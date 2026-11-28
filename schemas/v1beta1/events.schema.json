@@ -1018,6 +1018,132 @@
       "then": {
         "$ref": "#/$defs/ContextReservationExpiredEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "team_policy.set"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/TeamPolicySetEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "budget.reserved"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/BudgetReservedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "budget.released"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/BudgetReleasedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "preview.opened"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/PreviewOpenedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "preview.closed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/PreviewClosedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.guidance_sent"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionGuidanceSentEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.guidance_delivered"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionGuidanceDeliveredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "spawn.planned"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SpawnPlannedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "findings.reported"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/FindingsReportedEvent"
+      }
     }
   ],
   "$defs": {
@@ -1095,7 +1221,16 @@
         "context.paths_reserved",
         "context.reservation_renewed",
         "context.reservation_released",
-        "context.reservation_expired"
+        "context.reservation_expired",
+        "team_policy.set",
+        "budget.reserved",
+        "budget.released",
+        "preview.opened",
+        "preview.closed",
+        "session.guidance_sent",
+        "session.guidance_delivered",
+        "spawn.planned",
+        "findings.reported"
       ]
     },
     "TemplatePin": {
@@ -1193,6 +1328,10 @@
           "description": "The idempotency key of the effect whose outcome a lookup couldn't settle (reason outcome_unknown). `retry` with this key re-requests it.",
           "type": "string",
           "minLength": 1
+        },
+        "budget": {
+          "description": "For a run refused at admission (budget_exceeded, ADR-0019): the window it didn't fit. Absent when a run reached its own cost limit.",
+          "$ref": "user.schema.json#/$defs/BudgetBlock"
         }
       }
     },
@@ -1495,6 +1634,10 @@
           "description": "Digest of the effective config (all layers merged) the run started with.",
           "$ref": "common.schema.json#/$defs/Sha256"
         },
+        "teamPolicy": {
+          "description": "The team policy the run was compiled under (ADR-0019). Absent in solo mode and before a team sets one.",
+          "$ref": "team-policy.schema.json#/$defs/TeamPolicyPin"
+        },
         "params": {
           "type": "object"
         },
@@ -1509,6 +1652,18 @@
         "parentRunId": {
           "description": "The run whose spawn stage created this one.",
           "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "riskFloor": {
+          "description": "The lowest risk tier this run may be classified at: a spawned child's parent's tier. Its classification is the higher of the two.",
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "groups": {
+          "description": "The directory groups owning the run's repository when the run was created (DirectoryView.owners), read in the start transaction: the same groups budget admission checks (ADR-0019). Its ledger entry carries them for Insights by group, so a later regrouping doesn't move the run. Absent in solo mode.",
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/GroupId"
+          },
+          "uniqueItems": true
         },
         "retryOf": {
           "description": "The earlier run this one retries.",
@@ -2010,6 +2165,11 @@
         },
         "profile": {
           "$ref": "common.schema.json#/$defs/Name"
+        },
+        "profileBy": {
+          "description": "How the profile was chosen: named by the stage or its agent, or by its 'match' among the eligible profiles (ADR-0019).",
+          "type": "string",
+          "enum": ["named", "match"]
         },
         "bundleDigest": {
           "description": "Digest of the resource bundle rendered for this attempt.",
@@ -5845,6 +6005,610 @@
         "stream": {
           "type": "string",
           "pattern": "^context:paths:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        }
+      }
+    },
+    "TeamPolicySetPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "digest", "policy"],
+      "properties": {
+        "version": {
+          "description": "1 for the first policy, then one more with each set.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "description": "SHA-256 of the policy's canonical JSON, as runs pin it.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "policy": {
+          "$ref": "team-policy.schema.json"
+        },
+        "previousDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "TeamPolicySetEvent": {
+      "description": "An admin set the team policy (ADR-0019). Runs compiled from now on pin this version; runs in flight keep theirs. Its stream is 'team_policy'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "team_policy.set"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/TeamPolicySetPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "team_policy"
+        }
+      }
+    },
+    "BudgetReservedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "usd", "basis", "scopes"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "usd": {
+          "description": "What the run holds against every window in 'scopes' until it ends, less what it spends: its estimate, capped by its own cost limit.",
+          "type": "number",
+          "minimum": 0
+        },
+        "basis": {
+          "description": "'estimate': the cost estimate's expected value (capped by the run's limit). 'run_limit': no estimate, so the run's max_cost_usd. 'none': neither, so nothing is held.",
+          "type": "string",
+          "enum": ["estimate", "run_limit", "none"]
+        },
+        "groups": {
+          "description": "Every directory group owning the run's repository when this admission decided, with a limit or not (P2-R1b): the membership its hold and spend count under, so a limit a group gains later in the window still sees this run. Absent in solo mode and on reservations recorded before it existed, whose group scopes stand in.",
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/GroupId"
+          },
+          "uniqueItems": true
+        },
+        "scopes": {
+          "description": "The scopes that have a limit for this run.",
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/SpendScope"
+          }
+        },
+        "override": {
+          "description": "Set when a person admitted the run past a window with an over-budget retry: the window the block named, and in 'passed' any further window the same retry passed because the same person owns it too. The event's actor is that person.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "window", "reason"],
+          "properties": {
+            "scope": {
+              "$ref": "user.schema.json#/$defs/SpendScope"
+            },
+            "window": {
+              "type": "string",
+              "enum": ["daily", "monthly"]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 2000
+            },
+            "passed": {
+              "description": "Further windows this retry passed, in admission's order, each owned by the event's actor (ADR-0019 §6). Absent when the retry passed only the named window.",
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "window"],
+                "properties": {
+                  "scope": {
+                    "$ref": "user.schema.json#/$defs/SpendScope"
+                  },
+                  "window": {
+                    "type": "string",
+                    "enum": ["daily", "monthly"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "BudgetReservedEvent": {
+      "description": "A run was admitted under its spend windows, in the transaction that started it (ADR-0019).",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "budget.reserved"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/BudgetReservedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "BudgetReleasedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "usd", "spentUsd"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "usd": {
+          "description": "What was reserved.",
+          "type": "number",
+          "minimum": 0
+        },
+        "spentUsd": {
+          "description": "What the run spent in all.",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "BudgetReleasedEvent": {
+      "description": "A run's reservation ended, in the transaction that gave it a final status. Its spend stays in the windows.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "budget.released"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/BudgetReleasedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "PreviewOpenedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "previewId", "port", "url", "node"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "previewId": {
+          "description": "'pv:<leaseId>:<port>', so a retried report lands once.",
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "port": {
+          "description": "The port inside the sandbox.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "url": {
+          "description": "Where people open it: the worker's tailnet name and preview port, or 127.0.0.1 in solo mode. It carries no secret.",
+          "type": "string",
+          "format": "uri"
+        },
+        "node": {
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        }
+      }
+    },
+    "PreviewOpenedEvent": {
+      "description": "An attempt's preview port is being served (ADR-0020), recorded by the coordinator from the worker's report.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "preview.opened"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/PreviewOpenedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "PreviewClosedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "previewId", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "previewId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "reason": {
+          "description": "'attempt_ended': its attempt reported or was released. 'lease_lost': the lease expired or was reclaimed. 'canceled': the run or attempt was canceled. 'failed': the app stopped answering or the port couldn't be published.",
+          "type": "string",
+          "enum": ["attempt_ended", "lease_lost", "canceled", "failed"]
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "PreviewClosedEvent": {
+      "description": "A preview stopped being served. Recorded in the transaction that ended its lease, or from the worker's report of a failure.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "preview.closed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/PreviewClosedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "SessionGuidanceSentPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "guidanceId", "message", "mode"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "description": "The running attempt it is for.",
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "guidanceId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "mode": {
+          "description": "'interrupt': stop the running turn and continue with this. 'next_turn': give it when the running turn ends.",
+          "type": "string",
+          "enum": ["interrupt", "next_turn"]
+        }
+      }
+    },
+    "SessionGuidanceSentEvent": {
+      "description": "A person sent guidance to a running agent attempt (ADR-0020). The actor is that person, checked as one of the run's steerers.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "session.guidance_sent"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionGuidanceSentPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        }
+      }
+    },
+    "SessionGuidanceDeliveredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "guidanceId", "outcome"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "guidanceId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "outcome": {
+          "description": "'interrupted': the running turn was stopped and a new one started with it. 'next_turn': it started the next turn. 'injected': it was put into the running turn. 'unsupported': the harness can't take it. 'not_delivered': the attempt ended first.",
+          "type": "string",
+          "enum": ["interrupted", "next_turn", "injected", "unsupported", "not_delivered"]
+        },
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        }
+      }
+    },
+    "SessionGuidanceDeliveredEvent": {
+      "description": "What became of a guidance: recorded from the worker's report, or as not_delivered when its attempt's lease ended first.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "session.guidance_delivered"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionGuidanceDeliveredPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "SpawnPlannedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "template", "children"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "template": {
+          "description": "The workflow every child runs.",
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        },
+        "tasks": {
+          "description": "The factory/tasks artifact the children came from, when the stage has 'from'.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "children": {
+          "description": "Every child, checked whole before any was created: ids derived from the parent run, the stage and the task, so a retry creates none twice.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task", "title", "workItemId", "runId", "dependsOn"],
+            "properties": {
+              "task": {
+                "$ref": "common.schema.json#/$defs/Identifier"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "workItemId": {
+                "$ref": "common.schema.json#/$defs/WorkItemId"
+              },
+              "runId": {
+                "$ref": "common.schema.json#/$defs/RunId"
+              },
+              "dependsOn": {
+                "description": "Tasks whose change must merge first.",
+                "type": "array",
+                "items": {
+                  "$ref": "common.schema.json#/$defs/Identifier"
+                },
+                "uniqueItems": true
+              }
+            }
+          },
+          "minItems": 1,
+          "maxItems": 50
+        }
+      }
+    },
+    "SpawnPlannedEvent": {
+      "description": "A spawn stage checked its children and is creating them. Each child's work_item.created names this run as its parent; a child whose dependencies haven't merged waits blocked as waiting_on_dependency.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "spawn.planned"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SpawnPlannedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "FindingsReportedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reportId", "window", "markdown", "json", "findings"],
+      "properties": {
+        "reportId": {
+          "description": "From the window, so a retried schedule records one report.",
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "window": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from", "to"],
+          "properties": {
+            "from": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            },
+            "to": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            }
+          }
+        },
+        "markdown": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "json": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "findings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "FindingsReportedEvent": {
+      "description": "The scheduled findings report was mined from the ledger and stored (architecture plan \u00a75.12). Its stream is 'findings'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "findings.reported"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/FindingsReportedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          }
+        },
+        "stream": {
+          "const": "findings"
         }
       }
     }

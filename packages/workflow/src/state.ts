@@ -13,6 +13,7 @@ import type {
   ApprovalRequestedPayload,
   ArtifactManifest,
   Binding,
+  BudgetBlock,
   Decision,
   EffectRequestedPayload,
   EventEnvelope,
@@ -30,6 +31,8 @@ import type {
 } from "@agentrail/contracts";
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
+import { parseConflictTimer } from "./reservations.ts";
+import { parseSpawnTimer } from "./spawn.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -181,8 +184,12 @@ export function isIssueStatus(fx: EffectRecord, runId: string) {
   );
 }
 
-/** Where a fanout branch is (P2-37): waiting for a worker, leased, in its gates, or done. */
-export type BranchPhase = "ready" | "leased" | "gates" | "done";
+/**
+ * Where a fanout branch is (P2-37): waiting for a worker, leased, in its gates, or done.
+ * `blocked` (P2-40b): another holder's reservation overlaps its partition's paths, so it is
+ * offered to no worker until the timer in `conflict` fires or a person retries.
+ */
+export type BranchPhase = "ready" | "leased" | "gates" | "done" | "blocked";
 
 /** One branch of the run's fanout, folded from the events that name it in `stage.branch`. */
 export type BranchRecord = {
@@ -213,6 +220,12 @@ export type BranchRecord = {
   /** What selection did with it. */
   kept?: boolean;
   dropped?: string;
+  /**
+   * P2-40b: its last try at its partition's paths found another holder's reservation in the way
+   * (`blocked.paths`, `blocked.conflictsWith`), and `timer` offers it again. Kept until a lease
+   * is granted for it, so the run stays `blocked` as `conflict` between tries.
+   */
+  conflict?: { paths: string[]; conflictsWith?: string; timer?: string };
 };
 
 /** The run's fanout (P2-37): its branches, and how selection or integration ended. */
@@ -243,6 +256,76 @@ export type LeaseRecord = {
   epoch: number;
   worker: string;
   expiresAt: string;
+};
+
+/**
+ * A person's live guidance for a running attempt (ADR-0020 §5), from `session.guidance_sent` until
+ * its outcome is recorded (`session.guidance_delivered`). It belongs to the lease the attempt held
+ * when it was sent: a renewal of that lease carries it to the worker, and the transaction that ends
+ * the lease records it `not_delivered`.
+ */
+export type GuidanceRecord = {
+  guidanceId: string;
+  stage: StageInstance;
+  leaseId: string;
+  message: string;
+  mode: "interrupt" | "next_turn";
+  from: Principal;
+  at: string;
+};
+
+/**
+ * An attempt's preview while it is served (ADR-0020 §4): from `preview.opened` until
+ * `preview.closed`, which the transaction that ends its lease records when nothing closed it
+ * sooner.
+ */
+export type PreviewRecord = {
+  /** `pv:<leaseId>:<port>`. */
+  previewId: string;
+  stage: StageInstance;
+  leaseId: string;
+  /** The port inside the sandbox. */
+  port: number;
+  url: string;
+  /** The worker that serves it. */
+  node: string;
+  openedAt: string;
+};
+
+/** The id of the preview a lease serves on a sandbox port (ADR-0020 §4). */
+export const previewIdOf = (leaseId: string, port: number) => `pv:${leaseId}:${port}`;
+
+/** The lease and sandbox port a preview id names; undefined when it names none. */
+export function parsePreviewId(previewId: string): { leaseId: string; port: number } | undefined {
+  const m = /^pv:(.+):([1-9]\d{3,4})$/.exec(previewId);
+  const port = Number(m?.[2]);
+  return m?.[1] !== undefined && port >= 1024 && port <= 65535
+    ? { leaseId: m[1], port }
+    : undefined;
+}
+
+/**
+ * A spawn stage's plan (P2-40b), from `spawn.planned`: every child, checked whole before any was
+ * created, with the ids its dedupe key gives it. Kept by stage id for the run's life: a stage
+ * plans once, and whatever asks for its children again creates none twice.
+ */
+export type SpawnPlan = {
+  stage: StageInstance;
+  /** The workflow every child runs (`name` or `name@version`). */
+  template: string;
+  /** The `factory/tasks` artifact the children came from, when the stage has `from`. */
+  tasks?: string;
+  children: {
+    task: string;
+    title: string;
+    workItemId: string;
+    runId: string;
+    dependsOn: string[];
+  }[];
+  /** The latest creation asked of the outbox: its timer, and how many were asked. */
+  request?: { timer: string; n: number };
+  /** Every child was created (the stage completed). */
+  created?: true;
 };
 
 /** The requester's answer to an agent's question, with the question it answers. */
@@ -289,6 +372,8 @@ export type Current =
   | { kind: "inconclusive"; stage: StageInstance; passId: string }
   /** A fanout runs its branches, then selects or integrates (`RunView.fanout`). */
   | { kind: "fanout"; stage: StageInstance }
+  /** A spawn stage planned its children and waits for them to be created (`RunView.spawned`). */
+  | { kind: "spawn"; stage: StageInstance }
   | {
       kind: "blocked";
       stage?: StageInstance;
@@ -301,6 +386,13 @@ export type Current =
       connection?: string;
       /** For `needs_connection`: whose grant it needs, the requester's (`own`) or the team's. */
       connectionScope?: "own" | "team";
+      /**
+       * Wave 4 (ADR-0019): for a run refused at admission (`budget_exceeded`), the window it
+       * didn't fit and the estimate it is admitted again with.
+       */
+      budget?: BudgetBlock;
+      /** For `waiting_on_dependency`: the work item whose change must merge first. */
+      dependsOn?: string;
     }
   | { kind: "none" };
 
@@ -316,6 +408,21 @@ export type RunView = {
   createdAt: string;
   /** The run's budgets as `run.created` recorded them. Absent in logs from before Wave 8. */
   limits?: Limits;
+  /**
+   * Wave 4 (ADR-0019): the directory groups owning the repository when the run was created
+   * (`run.created.groups`). Absent in solo mode.
+   */
+  groups?: string[];
+  /**
+   * Wave 4 (ADR-0019 §6): what the run reserved at admission (`budget.reserved`), and whether
+   * it was released (`budget.released`, in the transaction of its final status).
+   */
+  budget?: {
+    usd: number;
+    basis: "estimate" | "run_limit" | "none";
+    override?: { window: "daily" | "monthly"; reason: string };
+    released?: true;
+  };
   status: RunStatus;
   reason?: string;
   /** The timer that ends the current wait, if any. */
@@ -335,6 +442,24 @@ export type RunView = {
   kinds: Record<string, StageKind>;
   /** The current version of each named artifact. */
   artifacts: Record<string, ArtifactRecord>;
+  /**
+   * P2-F76 (P2-R1 H1): what each `gate` stage checks, by stage id: its declared input as the
+   * version that was current when the stage started, which the decider names in the stage's
+   * `stage.submitted`. The stage's passes (a rerun's and a waiver's too) bind to it, never to a
+   * newer change of another name. Absent for a gate stage with no declared input, and in logs
+   * from before: their passes bind to the run's newest change, as they did.
+   */
+  gateInputs?: Record<string, Binding>;
+  /**
+   * P2-F80 (P2-R1b 5): what each stage last produced under each output name, by stage id, then
+   * name, as a hash. Kept apart from `versions`, which hold one version per content: a stage whose
+   * output repeats the current version's content records no version of its own, and is still its
+   * producer here. From an agent stage's `stage.submitted` (every output it submitted), a fanout's
+   * `fanout.selected` (its kept branch's outputs) and every `artifact.recorded` (a merge's
+   * included). A qualified reference (`<stage>.<output>`) resolves through it (spawn.ts's `producedBy`).
+   * Absent in a view stored before it, whose lookups read `versions` as they did.
+   */
+  produced?: Record<string, Record<string, string>>;
   /** Every version, oldest first. */
   versions: ArtifactRecord[];
   /** The latest resume bundle per stage id, by blob hash. */
@@ -385,6 +510,27 @@ export type RunView = {
    * them. Absent for a merge recorded before Wave 3c.
    */
   mergeStats?: Record<string, RecordedStats>;
+  /**
+   * Wave 4 (ADR-0020 §5): live guidance sent to a running attempt and not yet reported delivered,
+   * oldest first. Absent when none waits.
+   */
+  guidance?: GuidanceRecord[];
+  /**
+   * Wave 4 (P2-40b): the run whose spawn stage created this one (`run.created.parentRunId`), and
+   * the lowest tier it may be classified at (`riskFloor`: the parent's tier when it spawned).
+   */
+  parentRunId?: string;
+  riskFloor?: RiskTier;
+  /** Wave 4 (P2-40b): this run's spawn stages' plans, by stage id. */
+  spawned?: Record<string, SpawnPlan>;
+  /** Wave 4 (ADR-0020 §4): the previews open now, oldest first. Absent when none is. */
+  previews?: PreviewRecord[];
+  /**
+   * The previews a worker reported failed (`preview.closed` with `failed`), by the lease that
+   * served them, while that lease lasts: one of them is never opened again, so an opening that
+   * arrives after its own failure opens nothing.
+   */
+  failedPreviews?: Record<string, string[]>;
 };
 
 /** A change's statistics as the log records them: its paths and size, or `unknown`. */
@@ -474,6 +620,14 @@ export function agentAttempts(v: RunView | null): AgentAttempt[] {
 export const agentAttempt = (v: RunView | null, stage: StageInstance) =>
   agentAttempts(v).find((a) => sameStageInstance(a.stage, stage));
 
+/** The previews open under a lease (ADR-0020 §4). */
+export const openPreviews = (v: RunView | null, leaseId: string): PreviewRecord[] =>
+  (v?.previews ?? []).filter((p) => p.leaseId === leaseId);
+
+/** The live guidance waiting under a lease, oldest first (ADR-0020 §5). */
+export const pendingGuidance = (v: RunView | null, leaseId: string): GuidanceRecord[] =>
+  (v?.guidance ?? []).filter((g) => g.leaseId === leaseId);
+
 function actorPrincipal(e: EventEnvelope): Principal {
   const a = e.actor;
   if (a.kind === "user") return { kind: "user", id: a.id };
@@ -549,11 +703,14 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         const n = (s.passCount[key] ?? 0) + 1;
         s.passCount[key] = n;
         const passId = passIdFor(s.runId, p.stage, n);
-        // The change the stage produced, or, for a `gate` stage, the run's current one.
+        // The change the stage produced; for a `gate` stage, the input it names (P2-R1 H1), or
+        // with none named, the run's current one.
         const change =
           Object.values(s.artifacts).find(
             (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
-          ) ?? currentChange(s);
+          ) ??
+          gateInputOf(s, p.stage.id) ??
+          currentChange(s);
         s.passes[passId] = {
           passId,
           stage: p.stage,
@@ -563,6 +720,22 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         };
         s.lastPassId = passId;
         s.current = { kind: "gates", stage: p.stage, passId };
+      } else if (
+        p.to === "blocked" &&
+        p.reason === "conflict" &&
+        p.stage?.branch !== undefined &&
+        s.current.kind === "fanout" &&
+        branchOf(s, p.stage)
+      ) {
+        // A branch's path conflict (P2-40b): the fanout stays the run's position, so its other
+        // branches go on; only that branch waits.
+        const b = branchOf(s, p.stage) as BranchRecord;
+        b.conflict = {
+          paths: [...(p.blocked?.paths ?? [])],
+          ...(p.blocked?.conflictsWith === undefined
+            ? {}
+            : { conflictsWith: p.blocked.conflictsWith }),
+        };
       } else if (p.to === "blocked") {
         s.current = {
           kind: "blocked",
@@ -575,6 +748,8 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.blocked?.connectionScope === undefined
             ? {}
             : { connectionScope: p.blocked.connectionScope }),
+          ...(p.blocked?.budget === undefined ? {} : { budget: p.blocked.budget }),
+          ...(p.blocked?.dependsOn === undefined ? {} : { dependsOn: p.blocked.dependsOn }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.
@@ -605,6 +780,18 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "run.risk_classified":
       s.risk = { tier: e.payload.tier, rule: e.payload.rule };
+      break;
+    case "budget.reserved":
+      s.budget = {
+        usd: e.payload.usd,
+        basis: e.payload.basis,
+        ...(e.payload.override === undefined
+          ? {}
+          : { override: { window: e.payload.override.window, reason: e.payload.override.reason } }),
+      };
+      break;
+    case "budget.released":
+      if (s.budget) s.budget.released = true;
       break;
     case "change.resolved": {
       const p = e.payload;
@@ -667,6 +854,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       } else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
       else if (p.kind === "effect") s.current = { kind: "effect", stage: p.stage };
       else if (p.kind === "fanout") s.current = { kind: "fanout", stage: p.stage };
+      else if (p.kind === "spawn") s.current = { kind: "spawn", stage: p.stage };
       break;
     }
     case "stage.skipped":
@@ -674,7 +862,35 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (e.payload.kind) s.kinds[e.payload.stage.id] = e.payload.kind;
       if (!s.detour.includes(e.payload.stage.id)) s.cursor = e.payload.stage.id;
       break;
-    case "stage.completed":
+    case "spawn.planned": {
+      const p = e.payload;
+      s.spawned = {
+        ...s.spawned,
+        [p.stage.id]: {
+          stage: p.stage,
+          template: p.template,
+          ...(p.tasks === undefined ? {} : { tasks: p.tasks }),
+          children: p.children.map((c) => ({
+            task: c.task,
+            title: c.title,
+            workItemId: c.workItemId,
+            runId: c.runId,
+            dependsOn: [...c.dependsOn],
+          })),
+        },
+      };
+      break;
+    }
+    case "stage.completed": {
+      // A spawn stage that completed created every child it planned.
+      const plan = s.spawned?.[e.payload.stage.id];
+      if (
+        plan &&
+        e.payload.outcome === "succeeded" &&
+        s.current.kind === "spawn" &&
+        same(s.current.stage, e.payload.stage)
+      )
+        plan.created = true;
       // Every branch's spend counts against the run's budget.
       if (e.payload.usage) s.usage.push(e.payload.usage);
       if (e.payload.stage.branch !== undefined) {
@@ -682,6 +898,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         if (b && e.payload.resume !== undefined) b.resume = e.payload.resume;
       } else if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       break;
+    }
     case "stage.retry_scheduled": {
       const p = e.payload;
       if (p.stage.branch !== undefined) {
@@ -779,6 +996,14 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         break;
       }
       if (s.reviewFeedback) delete s.reviewFeedback[p.stage.id];
+      // A gate stage submits the input it checks (P2-R1 H1): its passes bind to that version.
+      const input = p.artifacts[0];
+      if (s.kinds[p.stage.id] === "gate" && input !== undefined)
+        s.gateInputs = { ...s.gateInputs, [p.stage.id]: { name: input.name, hash: input.hash } };
+      // An agent stage's submission names every output it produced, including one whose content
+      // the run already had (no version recorded): it is that output's producer (P2-R1b 5).
+      else if (s.kinds[p.stage.id] === "agent")
+        for (const a of p.artifacts) bindProduced(s, p.stage.id, a.name, a.hash);
       break;
     }
     case "artifact.recorded": {
@@ -806,6 +1031,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       else if (m.type !== TRANSCRIPT_TYPE) {
         s.artifacts[m.name] = record;
         s.versions.push(record);
+        bindProduced(s, m.producedBy.stage.id, m.name, m.hash);
       }
       break;
     }
@@ -813,6 +1039,8 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       const b = branchOf(s, e.payload.stage);
       if (b && b.attempt === e.payload.stage.attempt && b.phase !== "done") {
         b.phase = "leased";
+        // Its paths are its own now: whatever conflict it waited on is over.
+        delete b.conflict;
         b.lease = {
           leaseId: e.payload.leaseId,
           epoch: e.payload.epoch,
@@ -835,6 +1063,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "lease.released":
     case "lease.expired": {
+      if (s.failedPreviews?.[e.payload.leaseId]) {
+        const { [e.payload.leaseId]: _over, ...rest } = s.failedPreviews;
+        if (Object.keys(rest).length > 0) s.failedPreviews = rest;
+        else delete s.failedPreviews;
+      }
       if (s.current.kind === "agent" && s.current.lease?.leaseId === e.payload.leaseId) {
         delete s.current.lease;
         s.current.phase = "ready";
@@ -1060,7 +1293,21 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       // A connection check's timer asks for the check; it bounds no wait.
       const check = parsePreflightTimer(p.timerId);
       const merge = check ? undefined : parseIntegrateTimer(p.timerId);
-      if (check)
+      const paths = check || merge ? undefined : parseConflictTimer(p.timerId);
+      const spawn = check || merge || paths ? undefined : parseSpawnTimer(p.timerId);
+      if (spawn) {
+        // A spawn stage's children, asked of the outbox; it bounds no wait.
+        const plan = s.spawned?.[spawn.stage.id];
+        if (plan) plan.request = { timer: p.timerId, n: spawn.n };
+      } else if (paths) {
+        // A branch waits for the reservation in its way to end; the timer bounds no wait of the
+        // run's.
+        const b = s.fanout?.branches.find((x) => x.branch === paths.branch);
+        if (b && b.phase === "ready") {
+          b.phase = "blocked";
+          b.conflict = { paths: [], ...b.conflict, timer: p.timerId };
+        }
+      } else if (check)
         s.preflight = {
           stage: check.stage,
           timer: p.timerId,
@@ -1134,6 +1381,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         const b = f.branches.find((x) => x.branch === k.branch);
         if (b) b.kept = true;
       }
+      // The first kept branch's outputs become the fanout's own, recorded under its stage, or
+      // not when the run already had that content (P2-R1b 5): either way the fanout produced them.
+      const best = f.branches.find((x) => x.branch === p.kept[0]?.branch);
+      for (const a of Object.values(best?.artifacts ?? {}))
+        bindProduced(s, p.stage.id, a.name, a.hash);
       for (const d of p.dropped) {
         const b = f.branches.find((x) => x.branch === d.branch);
         if (b) b.dropped = d.reason;
@@ -1174,11 +1426,71 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       };
       break;
     }
+    case "preview.opened": {
+      const p = e.payload;
+      if (s.previews?.some((x) => x.previewId === p.previewId)) break;
+      s.previews = [
+        ...(s.previews ?? []),
+        {
+          previewId: p.previewId,
+          stage: p.stage,
+          leaseId: p.leaseId,
+          port: p.port,
+          url: p.url,
+          node: p.node,
+          openedAt: e.occurredAt,
+        },
+      ];
+      break;
+    }
+    case "preview.closed": {
+      const { previewId, reason } = e.payload;
+      const left = (s.previews ?? []).filter((p) => p.previewId !== previewId);
+      if (left.length > 0) s.previews = left;
+      else delete s.previews;
+      const leaseId = reason === "failed" ? parsePreviewId(previewId)?.leaseId : undefined;
+      if (leaseId !== undefined && !s.failedPreviews?.[leaseId]?.includes(previewId))
+        s.failedPreviews = {
+          ...s.failedPreviews,
+          [leaseId]: [...(s.failedPreviews?.[leaseId] ?? []), previewId],
+        };
+      break;
+    }
+    case "session.guidance_sent": {
+      const p = e.payload;
+      // It waits under the lease its attempt holds now; an attempt with none takes no guidance.
+      const leaseId = agentAttempt(s, p.stage)?.lease?.leaseId;
+      if (leaseId === undefined || s.guidance?.some((g) => g.guidanceId === p.guidanceId)) break;
+      s.guidance = [
+        ...(s.guidance ?? []),
+        {
+          guidanceId: p.guidanceId,
+          stage: p.stage,
+          leaseId,
+          message: p.message,
+          mode: p.mode,
+          from: actorPrincipal(e),
+          at: e.occurredAt,
+        },
+      ];
+      break;
+    }
+    case "session.guidance_delivered": {
+      const left = (s.guidance ?? []).filter((g) => g.guidanceId !== e.payload.guidanceId);
+      if (left.length > 0) s.guidance = left;
+      else delete s.guidance;
+      break;
+    }
     case "timer.fired":
     case "timer.canceled": {
       const t = s.timers[e.payload.timerId];
       if (t) t.open = false;
       if (s.waitTimer === e.payload.timerId) delete s.waitTimer;
+      // The reservation in a branch's way has ended, or a person retried: it is offered again.
+      const waited = s.fanout?.branches.find(
+        (b) => b.phase === "blocked" && b.conflict?.timer === e.payload.timerId,
+      );
+      if (waited) waited.phase = "ready";
       break;
     }
     default:
@@ -1230,6 +1542,9 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     initiator: e.payload.initiator,
     createdAt: e.occurredAt,
     ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
+    ...(e.payload.groups === undefined ? {} : { groups: [...e.payload.groups] }),
+    ...(e.payload.parentRunId === undefined ? {} : { parentRunId: e.payload.parentRunId }),
+    ...(e.payload.riskFloor === undefined ? {} : { riskFloor: e.payload.riskFloor }),
   };
 }
 
@@ -1257,6 +1572,22 @@ export function latestPull(view: RunView): { number: number; url?: string } | un
       number: result.number,
       ...(typeof result.url === "string" ? { url: result.url } : {}),
     };
+}
+
+/** Records that `stage` produced `hash` under `name` (`RunView.produced`). */
+function bindProduced(s: RunView, stage: string, name: string, hash: string) {
+  s.produced = { ...s.produced, [stage]: { ...s.produced?.[stage], [name]: hash } };
+}
+
+/**
+ * The change a `gate` stage checks, as its `stage.submitted` named it (P2-R1 H1): the version of
+ * its declared input when it started. Undefined for a stage that named none.
+ */
+export function gateInputOf(view: RunView, stageId: string): ArtifactRecord | undefined {
+  const bound = view.gateInputs?.[stageId];
+  return bound === undefined
+    ? undefined
+    : view.versions.find((v) => v.hash === bound.hash && v.type === "git/change");
 }
 
 /** The current change artifact (the newest `git/change`), if any. */

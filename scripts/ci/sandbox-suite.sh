@@ -36,4 +36,15 @@ fi
 
 echo "sandbox-suite: packages/sandbox/fixtures/check.sh"
 bash packages/sandbox/fixtures/check.sh
+if [ "$(uname -s)" = Linux ]; then
+  uid=$(id -u)
+  if [ "$uid" -eq 0 ] || [ "$uid" -eq 65534 ]; then
+    echo "sandbox-suite: the Linux preview test needs a worker uid other than 0 or 65534" >&2
+    exit 1
+  fi
+  # check.sh builds this pinned runner image during Docker conformance.
+  export SF_P2_41_PREVIEW_IMAGE=sf-p2-10-runner:local
+  bun run test packages/sandbox/test/preview.test.ts
+  bun test packages/sandbox/test/preview.test.ts
+fi
 echo "sandbox-suite: ok"

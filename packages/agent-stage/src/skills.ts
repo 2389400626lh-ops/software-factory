@@ -49,6 +49,7 @@ export type CatalogSkillRef = {
 export type FetchedSkill = { skill: SkillRef | CatalogSkillRef; files: SkillFile[] };
 
 const REF = /^(https:\/\/\S+)#([^@\s]+)@([a-f0-9]{40}|[a-f0-9]{64})$/;
+export const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const MAX_SKILL_FILES = 200;
 export const MAX_SKILL_BYTES = 4 * 1024 * 1024;
 
@@ -68,14 +69,14 @@ export function parseSkillRef(ref: string): Step<SkillRef> {
     return fail("skill_invalid", `skill ${ref} has an invalid directory`, false);
   }
   const name = segments[segments.length - 1] as string;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+  if (!SKILL_NAME.test(name)) {
     return fail("skill_invalid", `skill ${ref}: ${name} can't be a skill directory name`, false);
   }
   return ok({ ref, url, directory, commit, name });
 }
 
 /** A path inside a skill: relative, normalized, never escaping it. */
-function safeRelative(path: string): boolean {
+export function safeSkillPath(path: string): boolean {
   if (!path || path.startsWith("/") || path.includes("\0") || path.includes("\\")) return false;
   return path.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 }
@@ -125,7 +126,7 @@ export async function fetchSkills(
         false,
       );
     }
-    const bad = files.find((f) => !safeRelative(f.path));
+    const bad = files.find((f) => !safeSkillPath(f.path));
     if (bad)
       return fail(
         "skill_invalid",
@@ -160,7 +161,9 @@ export async function renderSkills(
  * render. The resolver has already checked their digests and paths; executables keep no mode in
  * the sandbox, as with the agent's own skills.
  */
-export function fromResolved(skills: readonly ResolvedSkill[]): FetchedSkill[] {
+export function fromResolved(
+  skills: readonly Pick<ResolvedSkill, "id" | "name" | "version" | "digest" | "files">[],
+): FetchedSkill[] {
   return skills.map((s) => ({
     skill: {
       ref: `${s.id}@${s.version}`,

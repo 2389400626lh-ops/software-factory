@@ -1,0 +1,8 @@
+{
+  "kind": "TeamPolicy",
+  "why": "A floor that makes every LLM judge hard-mandatory. A judge is advisory until calibrated, so no floor can make it block without a waiver.",
+  "error": {
+    "pointer": "/spec/floors/gates/0/enforcement",
+    "keyword": "enum"
+  }
+}

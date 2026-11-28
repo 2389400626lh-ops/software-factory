@@ -11,6 +11,20 @@
  * - `directory`: the directory's domain, composed into this engine beside the run domain
  *   (`composeDomains`), so the run decider reads the directory's projection in the transaction
  *   that decides each command (ADR-0015).
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - `teamPolicy`: the view of the team policy domain's projection (P2-47's, composed through
+ *   `domains`), read by the decider in the transaction that starts a run, and by the
+ *   coordinator, which compiles under it (`teamPolicy()`).
+ * - `budgetBook()`: the budget book as the store holds it now, for the budgets route.
+ *
+ * Wave 4 (P2-40b, spawn.ts):
+ * - A spawned run's lineage (how deep it is, and where each run it depends on stands) is read
+ *   from the other runs' rows before each command for it, as its configuration is: the decider
+ *   reads no stream but its own.
+ * - The engine delivers the two spawn jobs itself, inside `core.dispatch`: a planned stage's
+ *   children are created through the coordinator attached with `spawnThrough`
+ *   (`createCoordinator` attaches itself), and a merged child's dependents are told.
  */
 import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
 import {
@@ -24,18 +38,23 @@ import {
   type Json,
 } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
+import { BUDGET_BOOK, budgetBookOf } from "./budget-book.ts";
 import { canonical } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
   ApprovalPolicies,
   BlobStore,
+  BudgetBook,
   BudgetPolicy,
   DirectoryView,
   Effector,
   GitChange,
   ProducedArtifact,
   Result,
+  TeamPolicyView,
+  WorkItemAccepted,
+  WorkItemRequest,
 } from "./contract.ts";
 import {
   ConfigUnavailable,
@@ -46,8 +65,9 @@ import {
   type EngineApprovalPolicies,
   LeaseLapsed,
   type RunCommand,
+  StalePolicy,
 } from "./decide.ts";
-import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
+import { LEASE_COMMANDS, type RunViews, runDomain, SYSTEM } from "./domain.ts";
 import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
 import {
   checkConnections,
@@ -56,6 +76,17 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
+import {
+  createChildren,
+  isMergedJob,
+  isRecheckJob,
+  isSpawnJob,
+  type Lineage,
+  loadLineage,
+  notifyDependents,
+  type SpawnerDeps,
+  TASKS_TYPE,
+} from "./spawn.ts";
 import {
   type ArtifactRecord,
   currentChange,
@@ -71,6 +102,7 @@ function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined
   return undefined;
 }
 
+export * from "./budget-book.ts";
 export * from "./preflight.ts";
 
 export type WorkflowEngineOptions = {
@@ -126,6 +158,16 @@ export type WorkflowEngineOptions = {
     // biome-ignore lint/suspicious/noExplicitAny: each domain has its own command and view types.
     domain: Domain<any, any>;
   }[];
+  /**
+   * Wave 4 (ADR-0019, P2-40a): the team policy, as the view of a projection composed into this
+   * engine (P2-47's policy domain, through `domains`). `view` gets the projections of the
+   * transaction deciding a command (every global projection's row), and answers version 0, or
+   * undefined, before the first policy. The transaction that starts a run checks the run's pin
+   * against it (`stale_policy`). Absent: solo mode, no check.
+   */
+  teamPolicy?: {
+    view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
+  };
 };
 
 /** Whether the run is in its connection check: checking, or blocked on a missing connection. */
@@ -182,9 +224,14 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const configs = new Map<string, CompiledWorkflow>();
   const contents = new Map<string, unknown>();
   const stats = new Map<string, ChangeStats>();
+  /** Each spawned run's lineage as last read (P2-40b), until the run ends. */
+  const lineage = new Map<string, Lineage>();
+  /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
+  let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
     configs,
     contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
+    lineage: { get: (runId) => lineage.get(runId) },
     approvals: options.approvals,
     budget: options.budget,
     effectors: {
@@ -218,6 +265,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           },
         }
       : {}),
+    ...(options.teamPolicy ? { teamPolicy: { view: options.teamPolicy.view } } : {}),
   };
   const runs = runDomain(deps);
   // With a directory, one engine runs both domains, so a run command's transaction reads the
@@ -246,11 +294,15 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const core: typeof raw = {
     ...raw,
     dispatch: (deliver, visibilityMs) =>
-      raw.dispatch(
-        (effect: Delivered) =>
-          isPreflightJob(effect.request) ? deliverPreflight(effect.request) : deliver(effect),
-        visibilityMs,
-      ),
+      raw.dispatch((effect: Delivered) => {
+        const job = effect.request;
+        if (isPreflightJob(job)) return deliverPreflight(job);
+        if (isSpawnJob(job)) return deliverSpawn(job);
+        if (isMergedJob(job)) return notifyDependents(spawner, job);
+        // What the child's next look reads: its dependencies' rows as they are now.
+        if (isRecheckJob(job)) return prepare(job.runId).then((): Json => ({ ok: true }));
+        return deliver(effect);
+      }, visibilityMs),
   };
 
   async function view(runId: string): Promise<RunView | null> {
@@ -287,7 +339,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   ) {
     for (const a of artifacts) {
       if (contents.has(a.hash)) continue;
-      const json = a.type === "factory/triage" || a.mediaType === "application/json";
+      const json =
+        a.type === "factory/triage" || a.type === TASKS_TYPE || a.mediaType === "application/json";
       if (!json || (a.sizeBytes ?? 0) > MAX_JSON_BYTES) continue;
       const blob = await options.blobs.get(a.hash);
       if (!blob || blob.content.byteLength > MAX_JSON_BYTES) continue;
@@ -319,7 +372,13 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     const v = await view(runId);
     if (!v) return v;
     await loadConfig(v.configDigest);
-    await learn(Object.values(v.artifacts));
+    // And the task lists earlier stages wrote (P2-R1 M4): a spawn stage that names the stage
+    // that wrote its list reads that version, which a later stage may have replaced as the run's
+    // current one.
+    await learn([
+      ...Object.values(v.artifacts),
+      ...v.versions.filter((a) => a.type === TASKS_TYPE),
+    ]);
     const head = gitChangeOf(v);
     const recorded = head ? recordedStats(v, head.hash) : undefined;
     if (recorded === undefined || recorded === "unknown") await describe(head);
@@ -327,7 +386,52 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     for (const b of v.fanout?.branches ?? [])
       for (const a of Object.values(b.artifacts))
         if (a.type === "git/change") await describe(gitChangeOf(v, a.hash, a));
+    await readLineage(v);
     return v;
+  }
+
+  /**
+   * A spawned run's lineage, for its next decision (P2-40b): read once for its depth, and again
+   * before each command until its first stage has started, so its start, a retry or a poke
+   * decides on the siblings' rows as they are now. Dropped once the run has ended.
+   */
+  async function readLineage(v: RunView) {
+    const parent = v.parentRunId ?? v.workItem.parent?.runId;
+    if (parent === undefined) return;
+    if (TERMINAL.has(v.status)) {
+      lineage.delete(v.runId);
+      return;
+    }
+    // Until its first stage starts, where its dependencies stand may still decide its start.
+    if (v.cursor === undefined || !lineage.has(v.runId))
+      lineage.set(v.runId, await loadLineage(view, v.runId, parent));
+  }
+
+  /** What the spawn jobs use of this engine (spawn.ts). */
+  const spawner: SpawnerDeps = {
+    view,
+    async config(run) {
+      await loadConfig(run.configDigest);
+      return configs.get(run.configDigest);
+    },
+    blobs: options.blobs,
+    get submit() {
+      return submitChild;
+    },
+    poke: (runId, cause) =>
+      handle({
+        key: `dependency:${runId}:${cause}`,
+        stream: runStream(runId),
+        actor: SYSTEM.coordinator,
+        body: { type: "dependency_check" },
+      }),
+  };
+
+  /** Creates a planned spawn stage's children; its answer is decided as `spawn_result`. */
+  async function deliverSpawn(job: Parameters<typeof createChildren>[1]): Promise<Json> {
+    // What the answer's decision reads (the stage after the spawn may start in it).
+    await prepare(job.runId);
+    return JSON.parse(JSON.stringify(await createChildren(spawner, job))) as Json;
   }
 
   /**
@@ -389,11 +493,18 @@ export function workflowEngine(options: WorkflowEngineOptions) {
    * answer even after the lease ended, whatever command it would be built into now.
    */
   async function handle(command: Command<Json>, fence?: Fence, request?: { digest: Sha256 }) {
-    // An agent stage's outcome comes only from the worker holding the attempt's lease.
-    if (fence === undefined && (command.body as { type?: unknown }).type === "agent_outcome")
+    // An agent stage's outcome, and what it reports of its live session, come only from the
+    // worker holding the attempt's lease.
+    const type = (command.body as { type?: unknown }).type;
+    if (fence === undefined && (type === "agent_outcome" || LEASE_COMMANDS.has(type as string)))
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
+    // A spawned child's start reads where its dependencies stand before its run exists.
+    const origin =
+      type === "submit" ? (command.body as { spawn?: { parentRunId?: unknown } }).spawn : undefined;
+    if (runId !== undefined && typeof origin?.parentRunId === "string")
+      lineage.set(runId, await loadLineage(view, runId, origin.parentRunId));
     return lapsed(() =>
       fence ? core.handleWorker(command, fence, request) : core.handle(command, undefined, request),
     );
@@ -414,13 +525,14 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
       if (error instanceof ConfigUnavailable)
         return { ok: false, error: "config-unavailable" } as const;
+      if (error instanceof StalePolicy) return { ok: false, error: "stale-policy" } as const;
       throw error;
     }
   }
 
   /**
-   * A fanout branch's outcome or blackboard note (P2-37), under the branch's own lease (P2-R3d
-   * H3). It is admitted in the transaction that records it, as a run's own lease admits its
+   * A fanout branch's outcome or blackboard note (P2-37), or what it reports of its live session
+   * (`LEASE_COMMANDS`, P2-40b), under the branch's own lease (P2-R3d H3). It is admitted in the transaction that records it, as a run's own lease admits its
    * outcome: core reads the receipt first (an identical retry gets its first answer, even after
    * the lease ended), then the branch lease's row (its exact fence, and its current expiry, which
    * a renewal made meanwhile moved later), and the decider records it only while the run's branch
@@ -436,7 +548,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       stage?: { branch?: unknown };
     };
     if (
-      (body.type !== "agent_outcome" && body.type !== "blackboard_append") ||
+      (body.type !== "agent_outcome" &&
+        body.type !== "blackboard_append" &&
+        !LEASE_COMMANDS.has(body.type as string)) ||
       !isBranchLease(fence.stream) ||
       runStreamOfLease(fence.stream) !== command.stream ||
       fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
@@ -463,6 +577,16 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     handle,
     handleBranch,
     config: (digest: string) => configs.get(digest),
+    /**
+     * Wave 4 (P2-40b): how spawn stages' children are created: through `submit`, the
+     * coordinator's `submitWorkItem` (`createCoordinator` attaches itself). Until one is attached
+     * a spawn stage blocks, saying so.
+     */
+    spawnThrough(
+      submit: ((request: WorkItemRequest) => Promise<Result<WorkItemAccepted>>) | undefined,
+    ) {
+      submitChild = submit;
+    },
     async active(): Promise<string[]> {
       return ((await core.projections("")).active as string[] | null) ?? [];
     },
@@ -470,6 +594,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     async preview(runId: string, body: RunCommand, actor: Actor): Promise<Decision> {
       await prepare(runId);
       const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
+      const policy = deps.teamPolicy ? (deps.teamPolicy.view(views) ?? { version: 0 }) : undefined;
       return decideRun(
         body,
         views.run as RunView | null,
@@ -478,7 +603,32 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         clock(),
         deps,
         deps.directory?.view(views),
+        { ...(policy ? { teamPolicy: policy } : {}), book: budgetBookOf(views[BUDGET_BOOK]) },
       );
+    },
+    /**
+     * Wave 4 (ADR-0019): the team policy as the store holds it now (version 0 before the first),
+     * or undefined when this engine has none (solo mode). The coordinator compiles under it.
+     */
+    async teamPolicy(): Promise<TeamPolicyView | undefined> {
+      if (!deps.teamPolicy) return undefined;
+      const views = (await core.projections("")) as Record<string, unknown>;
+      return deps.teamPolicy.view(views) ?? { version: 0 };
+    },
+    /**
+     * Wave 4 (P2-40b): the team's directory as the store holds it now, with `runId`'s run as the
+     * same transaction read it: what the dispatcher answers a preview's viewer from, and names a
+     * guidance's sender by. Undefined directory: solo mode, or a team with no directory yet.
+     */
+    async runAndDirectory(
+      runId: string,
+    ): Promise<{ directory: DirectoryView | undefined; run: RunView | null }> {
+      const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
+      return { directory: deps.directory?.view(views), run: views.run as RunView | null };
+    },
+    /** Wave 4 (ADR-0019 §6): the budget book as the store holds it now (P2-47's budgets route). */
+    async budgetBook(): Promise<BudgetBook> {
+      return budgetBookOf((await core.projections(""))[BUDGET_BOOK]);
     },
     /**
      * A connection observation (P2-24): a grant was stored or changed, or may have been. Every

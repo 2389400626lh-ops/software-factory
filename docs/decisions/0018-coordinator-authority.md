@@ -170,6 +170,7 @@ ADR-0014 has the worker side. The coordinator's side:
 | The model-proxy token | the model proxy, in the coordinator's process (P2-20) | checked against the live lease table on every request; a stopped coordinator serves nothing |
 
 - **The hard cap** is the attempt's time limit plus ten minutes, or six hours when it has none. No renewal moves a grant, or the lease itself, past it: near the cap a renewal gives less than the TTL, and at the cap the lease runs out (P2-F28). Core enforces the cap in the transaction that renews or confirms the fence, and a lease claimed for longer is cut to the cap when its grant is recorded (P2-F38).
+- **The reservation limit** (Wave 4, P2-F81): a lease whose attempt holds path reservations (a partitioned fanout's branch, ADR-0019) also ends at the reservation's last confirmed deadline. Core keeps it beside the cap (`LeaseBound.limit`): an absolute time, moved later only, applied in the same transactions. So the lease, its model token, its data-plane grant, its broker deadline and report admission all end there, and a lease that reached it isn't revived. The git session still ends one TTL after the lease, as above.
 - **The coordinator also revokes all four:**
   - on release, reclaim and cancel;
   - within one heartbeat of the lease's expiry;

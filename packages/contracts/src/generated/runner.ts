@@ -44,6 +44,7 @@ export type RunnerSpec = {
   setup?: string[];
   /** Named commands gates can use, as '{{ runner.verify_commands.<name> }}'. */
   verify_commands?: { [key: string]: string };
+  preview?: RunnerPreview;
   /** Network egress is denied by default. Only these hosts are reachable. */
   egress?: {
     allow: HostPattern[];
@@ -63,4 +64,19 @@ export type RunnerSpec = {
     | "conservative"
     | "schedutil"
     | "userspace";
+};
+
+/**
+ * A port the run's app listens on inside the sandbox, served to the team while the attempt's lease
+ * lives (ADR-0020). Needs a sandbox provider that can expose ports.
+ */
+export type RunnerPreview = {
+  port: number;
+  /**
+   * Started in the background in the workspace once setup has finished, and stopped with the
+   * sandbox. Without it the agent starts the app itself.
+   */
+  command?: string;
+  /** Fetched until it answers before the preview opens. */
+  ready_path?: string;
 };

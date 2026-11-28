@@ -5,8 +5,12 @@
  *
  * A fanout's branches (P2-37) are scripted by `<stage id>.<branch>` (`generate.b2`), falling back
  * to the stage id; each branch's change is its own, so branches never share a head.
+ *
+ * A `factory/tasks` output (a spawn stage's list, P2-40b) is written as the JSON a spawn stage
+ * reads (`SpawnTaskList`, P2-49): the stage's `tasks` script, else one task named after the work
+ * item, so `factory simulate` of a spawn workflow plans its children.
  */
-import type { GateSpec, Principal, StageInstance } from "@agentrail/contracts";
+import type { GateSpec, Principal, SpawnTask, StageInstance } from "@agentrail/contracts";
 import type { ResumeBundle } from "@agentrail/harness";
 import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
 import type {
@@ -25,6 +29,7 @@ import type {
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
+import { TASKS_MEDIA_TYPE, TASKS_TYPE, taskListJson } from "./spawn.ts";
 
 /** A script key for a stage instance: `<id>.<branch>` for a fanout branch, else the id. */
 const scriptKey = (stage: StageInstance) =>
@@ -53,6 +58,11 @@ export type ScriptedExecutorOptions = {
   summaries?: Record<string, string>;
   /** What a triage stage answers (merged over a low-risk bugfix). */
   triage?: Partial<TriageResult>;
+  /**
+   * The task list a `factory/tasks` output holds, per script key. Default: one task, `task_1`,
+   * titled after the work item.
+   */
+  tasks?: Record<string, SpawnTask[]>;
   /** Cost of each attempt. */
   costUsd?: number;
   /** A run whose bundle the executor exports with every outcome. Default true. */
@@ -131,6 +141,20 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           hash,
           mediaType: "application/json",
           sizeBytes: text.length,
+        });
+      } else if (o.type === TASKS_TYPE) {
+        const tasks = options.tasks?.[scriptKey(req.stage)] ??
+          options.tasks?.[req.stage.id] ?? [
+            { id: "task_1", title: req.workItem.title.slice(0, 200) || "Follow-up" },
+          ];
+        const text = taskListJson(tasks);
+        const hash = await options.blobs.put(text, TASKS_MEDIA_TYPE);
+        out.push({
+          name: o.name,
+          type: o.type,
+          hash,
+          mediaType: TASKS_MEDIA_TYPE,
+          sizeBytes: new TextEncoder().encode(text).byteLength,
         });
       } else {
         const text = `# ${req.workItem.title}\n\nAttempt ${req.stage.attempt} of ${req.stage.id}.${req.feedback ? `\n\nAddressed: ${req.feedback.text}` : ""}\n`;

@@ -1,16 +1,27 @@
 // The executor on the local sandbox provider, with the fake harness replaying recorded Claude
 // Code and Codex output, a local bare repository as the forge and a fake git proxy in front of it.
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
+import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
 import { createLocalProvider } from "@agentrail/sandbox/local";
-import type { AgentDefinition, AgentStageOutcome, AgentStageRequest } from "@agentrail/workflow";
+import {
+  type AgentDefinition,
+  type AgentStageOutcome,
+  type AgentStageRequest,
+  type FactoryDocument,
+  memoryBlobStore,
+  scriptedExecutor,
+  TASKS_BYTES,
+} from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { setup as coordinatorSetup, REPO } from "../../workflow/test/fixture.ts";
 import { LINE_TOO_LONG } from "../src/commands.ts";
 import {
   type AgentStageDeps,
@@ -26,9 +37,11 @@ import { SETUP_OUTPUT_LIMIT } from "../src/setup.ts";
 import { type FakeGitProxy, startFakeGitProxy } from "./fake-git-proxy.ts";
 import {
   baseRequest,
+  boundaryTasks,
   CLAUDE_DOCS,
   CLAUDE_SIMPLE,
   CODEX_SESSION,
+  expandingTasks,
   FAKE_TOKEN,
   type FakeTurn,
   fakeHarness,
@@ -477,6 +490,273 @@ describe("triage", () => {
   });
 });
 
+describe("a factory/tasks output (P2-49)", () => {
+  const TASKS = {
+    tasks: [
+      { title: "Add the settings table", id: "schema" },
+      { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+    ],
+  };
+  const tasksRequest = () => triageRequest({ outputs: [{ name: "tasks", type: "factory/tasks" }] });
+
+  test("asks for the list as JSON, checks it, and stores it in the schema's order", async () => {
+    const good = await hostFile("tasks.json", JSON.stringify(TASKS));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    expect(outcome.artifacts).toHaveLength(1);
+    expect(outcome.artifacts[0]).toMatchObject({
+      name: "tasks",
+      type: "factory/tasks",
+      mediaType: "application/json",
+    });
+    const stored = text(blobs, outcome.artifacts[0]?.hash ?? "");
+    expect(stored).toBe(
+      `${JSON.stringify(
+        {
+          tasks: [
+            { id: "schema", title: "Add the settings table" },
+            { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const [turn] = await fake.recorded();
+    expect(turn?.prompt).toContain(
+      '- `tasks` (factory/tasks): the follow-up tasks to start, as one JSON object in `.factory-out/tasks.json` (not Markdown): `{"tasks": [...]}`, 1 to 50 tasks',
+    );
+    expect(turn?.prompt).toContain("`dependsOn` (array of task ids, optional)");
+    expect(turn?.prompt).not.toContain("write it as Markdown to `.factory-out/tasks.json`");
+    expectCleanedUp();
+  });
+
+  test("asks the agent to fix a list the coordinator would refuse, and submits the fixed one", async () => {
+    const cycle = await hostFile(
+      "cycle.json",
+      JSON.stringify({
+        tasks: [
+          { id: "a", title: "One", dependsOn: ["b"] },
+          { id: "b", title: "Two", dependsOn: ["a"] },
+        ],
+      }),
+    );
+    const good = await hostFile("tasks.json", JSON.stringify(TASKS));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(cycle, "tasks.json"),
+        },
+        {
+          prompt: HEADINGS.followUp,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual({
+      tasks: [
+        { id: "schema", title: "Add the settings table" },
+        { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+      ],
+    });
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.prompt).toContain(
+      "`tasks`: the tasks depend on each other in a cycle: a → b → a.",
+    );
+    expect(turns[1]?.args).toEqual(expect.arrayContaining(["--resume", CLAUDE_SIMPLE]));
+    expectCleanedUp();
+  });
+
+  test("asks again for a list written as Markdown, and fails without retry when it stays Markdown", async () => {
+    const markdown = await hostFile("tasks.md", "# Tasks\n\n- Add the settings table\n");
+    const turn = { stdout: "claude/simple.jsonl", run: writeOutput(markdown, "tasks.json") };
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        { prompt: HEADINGS.workItem, ...turn },
+        { prompt: HEADINGS.followUp, ...turn },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "output_invalid" } });
+    expect(outcome.error.message).toContain("`tasks`: `.factory-out/tasks.json` is not valid JSON");
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(3);
+    expect(turns[1]?.prompt).toContain("`tasks`: `.factory-out/tasks.json` is not valid JSON");
+    expectCleanedUp();
+  });
+
+  /** A planner that writes the task list, and the spawn stage that creates a run per task. */
+  const planFlow: FactoryDocument = {
+    file: ".factory/workflows/plan.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.plan", version: 1 },
+      spec: {
+        artifacts: { triage: { type: "factory/triage" }, tasks: { type: "factory/tasks" } },
+        stages: [
+          { id: "triage", kind: "agent", outputs: ["triage"] },
+          { id: "plan", kind: "agent", agent: "planner", inputs: ["triage"], outputs: ["tasks"] },
+          { id: "fan", kind: "spawn", template: "acme.task", from: "tasks", max_children: 20 },
+        ],
+      },
+    },
+  };
+  const taskFlow: FactoryDocument = {
+    file: ".factory/workflows/task.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.task", version: 1 },
+      spec: {
+        artifacts: { change: { type: "git/change" } },
+        stages: [
+          {
+            id: "implement",
+            kind: "agent",
+            agent: "implementer",
+            permissions: "workspace_write",
+            outputs: ["change"],
+          },
+        ],
+      },
+    },
+  };
+
+  test("stores a list at the read limit so that the coordinator reads it and plans every child (P2-F81)", async () => {
+    // P2-R1b finding 6's boundary case: 262,000 bytes as written, 262,485 indented, with 262,144
+    // read. Through collection here, the coordinator's read of the stored blob, and the
+    // submission that the spawn stage plans from.
+    const tasks = boundaryTasks();
+    const written = JSON.stringify({ tasks });
+    expect(Buffer.byteLength(written)).toBe(262_000);
+    const file = await hostFile("boundary.json", written);
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(file, "tasks.json"),
+        },
+      ],
+    });
+    // A coordinator whose `plan` stage is run by this executor, in this test's sandbox, on the
+    // coordinator's own blob store; its other stages are scripted.
+    const stored = memoryBlobStore();
+    const scripted = scriptedExecutor({ blobs: stored, triage: { risk: "low" } });
+    const real = createAgentStageExecutor(deps(fake.factory, { blobs: stored }));
+    let collected: AgentStageOutcome | undefined;
+    const t = await coordinatorSetup({
+      docs: [planFlow, taskFlow],
+      blobs: stored,
+      scheduler: {
+        executor: {
+          async run(request, attempt) {
+            if (request.stage.id !== "plan") return scripted.run(request, attempt);
+            const { runId, stage, outputs } = request;
+            collected = await real.run({ ...tasksRequest(), runId, stage, outputs }, attempt);
+            return collected;
+          },
+        },
+      },
+    });
+    const parent = await t.submit({ workflow: "acme.plan", dedupeKey: `${REPO}#81` });
+    await t.drain();
+    // Collection: the artifact is the list, on one line, within what the coordinator reads.
+    if (!collected) throw new Error("the plan stage never ran");
+    const artifact = kind(collected, "submitted").artifacts.find((a) => a.name === "tasks");
+    expect(artifact).toMatchObject({ type: "factory/tasks", mediaType: "application/json" });
+    expect(artifact?.sizeBytes).toBe(262_001);
+    expect(artifact?.sizeBytes).toBeLessThanOrEqual(TASKS_BYTES);
+    // Blob loading: what is stored is that many bytes, and reads back as the list.
+    const blob = await stored.get(artifact?.hash ?? "");
+    expect(blob?.content.byteLength).toBe(artifact?.sizeBytes);
+    expect(JSON.parse(new TextDecoder().decode(blob?.content))).toEqual({ tasks });
+    // Submission: the coordinator took the outcome, read the list and planned a child per task.
+    const events = await t.events(parent);
+    const planned = events.filter((e) => e.type === "spawn.planned");
+    expect(planned).toHaveLength(1);
+    const plan = planned[0]?.payload as { tasks?: string; children: { task: string }[] };
+    expect(plan.tasks).toBe(artifact?.hash);
+    expect(plan.children.map((c) => c.task)).toEqual(tasks.map((task) => task.id));
+    const created = (await t.events()).filter(
+      (e) => e.type === "run.created" && (e.payload as { parentRunId?: string }).parentRunId,
+    );
+    expect(created).toHaveLength(14);
+    expect((await t.view(parent)).status).not.toBe("failed");
+    expectCleanedUp();
+  });
+
+  test("asks the agent to shorten a list that is too large as stored, though its file was within the limit", async () => {
+    // Each task's params holds a number written `1e20`, which JSON stores in full: the file is
+    // 262,080 bytes and the list 262,319 as stored, more than is read of it.
+    const large = expandingTasks();
+    expect(Buffer.byteLength(large.written)).toBeLessThanOrEqual(TASKS_BYTES);
+    const tooLarge = await hostFile("large.json", large.written);
+    const good = await hostFile("tasks.json", JSON.stringify({ tasks: boundaryTasks() }));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(tooLarge, "tasks.json"),
+        },
+        {
+          prompt: HEADINGS.followUp,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.prompt).toContain(
+      "`tasks`: the task list is 262319 bytes as it is stored (JSON on one line), and at most 262144 are read: shorten it (fewer tasks, or shorter titles, bodies and params).",
+    );
+    expect(outcome.artifacts[0]?.sizeBytes).toBe(262_001);
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual({
+      tasks: boundaryTasks(),
+    });
+    expectCleanedUp();
+  });
+});
+
 describe("skills", () => {
   const ref = `https://example.test/catalog.git#skills/tdd@${"a".repeat(40)}`;
   const fetcher: SkillFetcher = {
@@ -552,6 +832,108 @@ describe("skills", () => {
     expect(outcome).toMatchObject({ retryable: true, error: { code: "skill_fetch_failed" } });
     expect(provider.boxes).toHaveLength(0);
     expect(proxy.opened).toHaveLength(0);
+  });
+});
+
+describe("profile resources (ADR-0019 §7)", () => {
+  const GATEWAY = "https://gateway.example.test/mcp/github";
+  const enc = (text: string) => Buffer.from(text).toString("base64");
+  /** A resolved profile's archive in the blob store, and the request's reference to it. */
+  async function archived(): Promise<NonNullable<AgentStageRequest["resources"]>> {
+    const skill = {
+      id: "acme/tdd",
+      name: "tdd",
+      version: "1.0.0",
+      digest: `sha256:${"c".repeat(64)}`,
+      extra: false,
+    };
+    const archive = {
+      format: 1,
+      profile: "small",
+      skills: [
+        {
+          ...skill,
+          files: [
+            { path: "SKILL.md", contentBase64: enc("---\nname: tdd\n---\nArchived test first.\n") },
+          ],
+        },
+      ],
+    };
+    const hash = await blobs.put(JSON.stringify(archive), "application/json");
+    return {
+      profile: "small",
+      skills: [skill],
+      mcp: [{ server: "github", url: GATEWAY }],
+      archive: hash,
+    };
+  }
+
+  test("refuses bundle MCP without a lease gateway before creating a sandbox", async () => {
+    const fake = await triageHarness();
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(
+      triageRequest({ resources: await archived() }),
+      hooks(),
+    );
+    expect(outcome).toMatchObject({ kind: "failed", error: { code: "mcp_unavailable" } });
+    expect(provider.boxes).toHaveLength(0);
+  });
+
+  test("installs the archive's skills and configures the lease gateway", async () => {
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const leaseUrl = "http://lease.example.test/mcp";
+    const skills = '"$CLAUDE_CONFIG_DIR/skills"';
+    const mcp = '"$CLAUDE_CONFIG_DIR/../mcp.json"';
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: `grep -q "Archived test first." ${skills}/tdd/SKILL.md && grep -q ${JSON.stringify(leaseUrl)} ${mcp} && ${writeOutput(triage, "triage.json")}`,
+        },
+      ],
+    });
+    const outcome = await createAgentStageExecutor(
+      deps(fake.factory, { mcpServers: { gateway: leaseUrl } }),
+    ).run(triageRequest({ resources: await archived() }), hooks());
+    kind(outcome, "submitted");
+    expectCleanedUp();
+  });
+
+  test("an archive whose bytes don't hash to the request's fails before git or any sandbox", async () => {
+    const fake = await triageHarness();
+    const resources = await archived();
+    const tampered: AgentStageDeps["blobs"] = {
+      put: (content, mediaType) => blobs.put(content, mediaType),
+      async get(hash) {
+        const found = await blobs.get(hash);
+        return hash === resources.archive && found
+          ? { ...found, content: new TextEncoder().encode('{"format":1}') }
+          : found;
+      },
+    };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory, { blobs: tampered })).run(
+        triageRequest({ resources }),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "lock_mismatch" } });
+    expect(provider.boxes).toHaveLength(0);
+    expect(proxy.opened).toHaveLength(0);
+  });
+
+  test("a missing archive is retried", async () => {
+    const fake = await triageHarness();
+    const resources = { ...(await archived()), archive: `sha256:${"d".repeat(64)}` };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(triageRequest({ resources }), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: true, error: { code: "resource_unavailable" } });
+    expect(provider.boxes).toHaveLength(0);
   });
 });
 
@@ -1327,6 +1709,93 @@ describe("failures", () => {
       expect(new TextDecoder().decode(blob.content)).not.toMatch(secret);
     }
     expect(JSON.stringify(h.events)).not.toMatch(secret);
+  });
+
+  test("redacts a credential JSON escapes from event keys and values, in the hook and the transcript (P2-R1c 5)", async () => {
+    // A synthetic forge credential with a quote and a backslash: serialized, it reads
+    // `test-token-q\"uote\\slash-…`, so the raw credential isn't in the JSON text.
+    const credential = 'test-token-q"uote\\slash-0000000000000000';
+    const escaped = JSON.stringify(credential).slice(1, -1);
+    expect(escaped).not.toBe(credential);
+    // The agent writes the credential into a tool call's input, as a key and as a value.
+    const session = "77171d01-fb4f-4dff-a961-d9dd334be93d";
+    const toolUse = {
+      type: "assistant",
+      message: {
+        id: "msg_escaped",
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-4-6",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_escaped",
+            name: "Read",
+            input: { file_path: "/workspace/README.md", [credential]: credential },
+          },
+        ],
+      },
+      parent_tool_use_id: null,
+      session_id: session,
+    };
+    const simple = (await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"), "utf8")).split("\n");
+    const stdout = join(dir, "escaped-credential.jsonl");
+    await writeFile(
+      stdout,
+      [...simple.slice(0, 3), JSON.stringify(toolUse), ...simple.slice(3)].join("\n"),
+    );
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: relative(FIXTURES_DIR, stdout),
+          run: "mkdir -p .factory-out && echo 'A spec.' > .factory-out/spec.md",
+        },
+      ],
+    });
+    const h = hooks();
+    const request = triageRequest({ outputs: [{ name: "spec", type: "text/spec" }] });
+    const outcome = kind(
+      await createAgentStageExecutor(
+        deps(fake.factory, {
+          gitCredential: async () => ({
+            ok: true,
+            value: { token: credential, expiresAt: Date.now() + 3_600_000 },
+          }),
+        }),
+      ).run(request, h),
+      "submitted",
+    );
+    // The proxy fetched the credential, so the guard knows it.
+    expect(proxy.tokens).toContain(credential);
+
+    /** Every key and string value in a decoded JSON value. */
+    const strings = (v: unknown): string[] =>
+      typeof v === "string"
+        ? [v]
+        : Array.isArray(v)
+          ? v.flatMap(strings)
+          : v !== null && typeof v === "object"
+            ? Object.entries(v).flatMap(([k, item]) => [k, ...strings(item)])
+            : [];
+    const started = h.events.find((e) => e.type === "tool.started");
+    expect(started).toMatchObject({
+      callId: "toolu_escaped",
+      input: { file_path: "/workspace/README.md", "[redacted]": "[redacted]" },
+    });
+    for (const s of strings(h.events)) expect(s).not.toContain(credential);
+    expect(JSON.stringify(h.events)).not.toContain(escaped);
+
+    const raw = text(blobs, outcome.transcript?.hash ?? "");
+    expect(raw).not.toContain(escaped);
+    const lines = raw
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines).toEqual(JSON.parse(JSON.stringify(h.events)));
+    for (const s of strings(lines)) expect(s).not.toContain(credential);
   });
 });
 
@@ -2538,6 +3007,156 @@ describe("attempt timeouts", () => {
       retryable: true,
       error: { code: "cleanup_timeout" },
     });
+    expectCleanedUp();
+  });
+});
+
+describe("live guidance", () => {
+  const cases = [
+    {
+      harness: "claude-code",
+      mode: "interrupt",
+      stdout: "claude/simple.jsonl",
+      id: CLAUDE_SIMPLE,
+      resume: "--resume",
+    },
+    {
+      harness: "claude-code",
+      mode: "next_turn",
+      stdout: "claude/simple.jsonl",
+      id: CLAUDE_SIMPLE,
+      resume: "--resume",
+    },
+    {
+      harness: "codex",
+      mode: "interrupt",
+      stdout: "codex/simple.jsonl",
+      id: CODEX_SESSION,
+      resume: "resume",
+    },
+    {
+      harness: "codex",
+      mode: "next_turn",
+      stdout: "codex/simple.jsonl",
+      id: CODEX_SESSION,
+      resume: "resume",
+      invalid: true,
+    },
+  ] as const;
+  for (const fixture of cases) {
+    const { harness, mode, stdout, id, resume } = fixture;
+    const invalid = "invalid" in fixture;
+    test(`continues the recorded ${harness} session with ${mode} guidance and ${invalid ? "rejects invalid" : "validates"} outputs`, async () => {
+      const triage = await hostFile("triage.json", JSON.stringify(invalid ? {} : TRIAGE));
+      const fake = await fakeHarness({
+        dir,
+        harness,
+        sessionId: id,
+        knobs: { FAKE_HARNESS_DELAY_MS: "100" },
+        turns: [
+          { prompt: HEADINGS.workItem, stdout },
+          {
+            prompt: "Guidance from Alice",
+            stdout,
+            run: writeOutput(triage, "triage.json"),
+          },
+        ],
+      });
+      let guidance: ((value: import("@agentrail/workflow").LiveGuidance) => void) | undefined;
+      const deliveries: unknown[] = [];
+      const input = hooks({
+        session: {
+          onGuidance(fn) {
+            guidance = fn;
+            return () => {
+              guidance = undefined;
+            };
+          },
+          delivered(value) {
+            deliveries.push(value);
+          },
+        },
+        onEvent(event) {
+          if (event.type === "session.started" && event.turn === 1)
+            guidance?.({
+              id: "g1",
+              mode,
+              at: "2026-11-27T10:00:00Z",
+              from: { kind: "user", id: "alice", displayName: "Alice" },
+              message: "Please finish the triage artifact.",
+            });
+        },
+      });
+      const result = await createAgentStageExecutor(deps(fake.factory)).run(
+        triageRequest({
+          harness,
+          limits: { maxTurns: 2 },
+          ...(harness === "codex" ? { model: "openai/gpt-5.4" } : {}),
+        }),
+        input,
+      );
+      if (invalid)
+        expect(result).toMatchObject({ kind: "failed", error: { code: "output_invalid" } });
+      else expect(result).toMatchObject({ kind: "submitted", artifacts: [{ name: "triage" }] });
+      expect(deliveries).toEqual([
+        { id: "g1", outcome: mode === "interrupt" ? "interrupted" : "next_turn" },
+      ]);
+      const turns = await fake.recorded();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]?.args).toContain(resume);
+      expect(turns[1]?.args).toContain(id);
+      expect(turns[1]?.prompt).toContain("Please finish the triage artifact.");
+    });
+  }
+
+  test("a preview command runs after setup and readiness is checked before publication", async () => {
+    const reserve = await import("node:net").then(({ createServer }) => createServer());
+    reserve.listen(0, "127.0.0.1");
+    await once(reserve, "listening");
+    const addr = reserve.address();
+    if (!addr || typeof addr === "string") throw new Error("test port unavailable");
+    await new Promise<void>((resolve) => reserve.close(() => resolve()));
+    const { port } = addr;
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const marker = await hostFile("published", "");
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: `Preview port: ${port}`,
+          stdout: "claude/simple.jsonl",
+          run: `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done; ${writeOutput(triage, "triage.json")}`,
+        },
+      ],
+    });
+    const attempt = triageRequest({
+      runner: {
+        name: "preview",
+        spec: {
+          setup: ["printf ready > preview-ready"],
+          preview: {
+            port,
+            ready_path: "/preview-ready",
+            command: `test -f preview-ready && python3 -m http.server ${port} --bind 127.0.0.1`,
+          },
+        },
+      },
+    });
+    const h = hooks({
+      session: {
+        onGuidance: () => () => {},
+        delivered() {},
+        async preview(opened, target) {
+          expect(opened).toBe(port);
+          expect(await (await fetch(new URL("/preview-ready", target))).text()).toBe("ready");
+          await writeFile(marker, "yes");
+          return { ok: true, value: { url: "http://preview.test:7400/" } };
+        },
+      },
+    });
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(attempt, h);
+    expect(outcome.kind).toBe("submitted");
     expectCleanedUp();
   });
 });

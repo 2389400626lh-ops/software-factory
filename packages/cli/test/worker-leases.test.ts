@@ -32,6 +32,7 @@ import { gatewayRoutes } from "../../sandbox/src/gateway.ts";
 import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
 import type { LeaseId } from "../../workflow/src/contract.ts";
 import { openMcpTlsFront } from "../src/up-mcp-http.ts";
+import type { AgentSandboxes } from "../src/up-sandboxes.ts";
 import { startWorker, type WorkerExecutorContext } from "../src/worker.ts";
 import type { WorkerMcpLane } from "../src/worker-mcp.ts";
 import { mcpCall } from "./serve-workers/mcp-fakes.ts";
@@ -283,6 +284,8 @@ async function worker(options: {
   assignments: Omit<WorkerAttemptAssignment, "claimId">[];
   clocks?: ReturnType<typeof fakeClocks>;
   gate?: Promise<void>;
+  /** The Docker egress gateway's sandboxes (`dockerGatewaySandboxes()` in production). */
+  gateway?: AgentSandboxes;
 }) {
   const coordinator = fakeCoordinator(options.assignments);
   const running = new Map<string, Running>();
@@ -309,6 +312,7 @@ async function worker(options: {
       claimWaitMs: 100,
       retryMs: 50,
       ...(options.clocks ? { clocks: options.clocks.clocks } : {}),
+      ...(options.gateway ? { gateway: options.gateway } : {}),
       executor: (ctx) => {
         context = ctx;
         return {
@@ -556,3 +560,22 @@ it("R3d M5: the runner stopping the attempt (a cancel) closes its lane and cuts 
   one.finish.resolve(done);
   await until(() => w.coordinator.reports.has(b1.lease.leaseId), "b1's report");
 }, 30_000);
+
+it("P2-F73: names a missing Docker gateway image at startup, as factory up does", async () => {
+  let checked = 0;
+  const gateway: AgentSandboxes = {
+    types: ["docker"],
+    preflight() {
+      checked += 1;
+      return ["the Docker preview gateway image sf-preview:missing is missing"];
+    },
+    async open() {
+      return { ok: false, error: { code: "gateway_missing", message: "not in this test" } };
+    },
+  };
+  const w = await worker({ assignments: [], gateway });
+  expect(checked).toBe(1);
+  expect(w.errors).toContain(
+    "factory worker: the Docker preview gateway image sf-preview:missing is missing\n",
+  );
+});

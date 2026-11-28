@@ -34,6 +34,7 @@ import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.t
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
+import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
 import { type PushOptions, pushRoutes } from "./push-routes.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
@@ -86,6 +87,7 @@ export interface AppOptions {
    * `contextRecord`) over P2-28's service. Served in team mode, and read-only on a replica.
    */
   context?: ContextRoutesOptions;
+  wave4?: PolicyRoutesOptions;
   /** P2-38: `TEAM_API_ROUTES.connect` and `connections`, over the running broker (P2-30). */
   connections?: ConnectionsOptions;
   /** P2-38: web push registrations (`pushKey`, `pushSubscriptions`, `pushSubscription`; P2-31). */
@@ -512,12 +514,17 @@ export function createApp(options: AppOptions) {
       if (!isTimestamp(value)) return error(c, 400, `${name} must be an RFC 3339 timestamp`);
       window[name] = value;
     }
+    const groups = c.req.queries("group") ?? [];
+    if (groups.some((g) => !/^[a-z0-9](?:[a-z0-9._/-]{0,126}[a-z0-9])?$/.test(g)))
+      return error(c, 400, "invalid group id");
     const [head, body]: [EventId | undefined, LedgerResponse] = await Promise.all([
       source.head(),
       source.ledger(window),
     ]);
     if (head) c.header(HEAD_HEADER, head);
-    return c.json(body);
+    return c.json(
+      groups.length ? body.filter((e) => e.groups?.some((g) => groups.includes(g))) : body,
+    );
   });
 
   async function events(c: Context<ServerEnv>, runId?: string) {
@@ -682,8 +689,6 @@ export function createApp(options: AppOptions) {
     return new Response(new Uint8Array(blob.content), { headers });
   });
 
-  // Phase 2 Wave 3 (P2-38): context, connections and push. Each answers 404 without a team
-  // caller: in solo mode, and before the directory exists.
   /** The caller in team mode: a coordinator with a directory, or a replica's owner. */
   function teamCaller(c: Context<ServerEnv>): Caller | undefined {
     const caller = c.get("caller");
@@ -707,11 +712,18 @@ export function createApp(options: AppOptions) {
         now.view.can(now.actor, action),
     );
   }
+  const closeSessions = policyRoutes(app, options.wave4, source, {
+    error,
+    jsonBody,
+    replica: !!team?.replica,
+    mayRead: async (c) => (await accessFor(c)?.mayRead()) ?? true,
+  });
   contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
   connectionRoutes(app, options.connections, {
     error,
     caller: coordinatorCaller,
-    solo: (c) => !team && (c.env?.listener ?? "loopback") === "loopback",
+    // In team mode the middleware sets the caller on every request that reaches these routes.
+    solo: (c) => !team?.replica && !c.get("caller") && c.env?.listener !== "tailnet",
     stillMay,
   });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
@@ -727,6 +739,15 @@ export function createApp(options: AppOptions) {
 
   // Known API paths with the wrong method.
   const allowed: [string, string][] = [
+    [TEAM_API_ROUTES.connections, "GET, HEAD"],
+    [TEAM_API_ROUTES.connect, "POST"],
+    [TEAM_API_ROUTES.factoryMcpSessions, "POST"],
+    [TEAM_API_ROUTES.factoryMcpSessionRevoke, "POST"],
+    [TEAM_API_ROUTES.teamPolicy, "GET, HEAD, PUT"],
+    [TEAM_API_ROUTES.budgets, "GET, HEAD"],
+    [TEAM_API_ROUTES.runPreviews, "GET, HEAD"],
+    [TEAM_API_ROUTES.runSession, "GET, HEAD"],
+    [TEAM_API_ROUTES.findingsReports, "GET, HEAD"],
     [API_ROUTES.health, "GET, HEAD"],
     [API_ROUTES.me, "GET, HEAD"],
     [API_ROUTES.runs, "GET, HEAD"],
@@ -749,8 +770,6 @@ export function createApp(options: AppOptions) {
       [TEAM_API_ROUTES.login, "GET"],
       [TEAM_API_ROUTES.context, "GET, HEAD, POST"],
       [TEAM_API_ROUTES.contextRecord, "GET, HEAD, POST"],
-      [TEAM_API_ROUTES.connections, "GET, HEAD"],
-      [TEAM_API_ROUTES.connect, "POST"],
       [TEAM_API_ROUTES.pushKey, "GET, HEAD"],
       [TEAM_API_ROUTES.pushSubscriptions, "POST"],
       [TEAM_API_ROUTES.pushSubscription, "DELETE"],
@@ -779,7 +798,10 @@ export function createApp(options: AppOptions) {
     /** Open SSE streams. */
     streams: () => hub.size(),
     /** Ends every SSE stream; call before closing the socket. */
-    closeStreams: () => hub.closeAll(),
+    closeStreams: () => {
+      closeSessions();
+      hub.closeAll();
+    },
   };
 }
 

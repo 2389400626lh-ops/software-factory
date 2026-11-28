@@ -374,7 +374,7 @@ describe("the team routes over HTTP", () => {
     expect(n.ok && n.value.map((x) => x.id)).toEqual([
       "mini-1",
       "mini-2",
-      "priya-laptop",
+      "jun-laptop",
       "build-old",
     ]);
     expect(server.hits.map((h) => h.route)).toEqual(["users", "nodes"]);
@@ -836,6 +836,21 @@ describe("the Team and Nodes screens' bodies", () => {
     });
   });
 
+  it("models only supported worker transports and personal replica owners", () => {
+    for (const node of demoNodes(NOW)) {
+      if (node.roles.includes("worker")) expect(node.transport).not.toBe("https");
+      if (node.roles.includes("replica") && node.owner?.kind === "user") {
+        const owner = DEMO_DIRECTORY.users.find((user) => user.id === node.owner?.id);
+        expect(owner?.roles.some((role) => role === "maintainer" || role === "admin")).toBe(true);
+      }
+    }
+  });
+
+  it("tells a team with no nodes that agent runs wait for a worker", () => {
+    const markup = html(createElement(NodesTable, { nodes: [], now: NOW }));
+    expect(markup).toContain("In team mode, agent runs wait for a worker");
+  });
+
   it("lists nodes connected first, with their leases", () => {
     const nodes = demoNodes(NOW);
     expect(sortNodes(nodes).map((n) => n.state)).toEqual([
@@ -848,7 +863,7 @@ describe("the Team and Nodes screens' bodies", () => {
     expect(markup).toContain('data-node="mini-1" data-state="connected"');
     expect(markup).toContain("1 of 2 free");
     expect(markup).toContain("<code>r_a03</code>");
-    expect(markup).toContain("Priya Nair");
+    expect(markup).toContain("Jun Kato");
     expect(markup).toContain("shared (tag:factory-worker)");
     expect(html(createElement(NodesTable, { nodes: [], now: NOW }))).toContain(
       "No workers or replicas yet",

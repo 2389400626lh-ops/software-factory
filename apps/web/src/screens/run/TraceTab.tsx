@@ -15,7 +15,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { TraceWaterfall } from "@/components/ui/trace-waterfall";
 import { useBlob } from "@/data/react";
 import { minutes, money } from "@/lib/format";
-import { attemptTranscripts, parseTranscript } from "@/model/transcript";
+import { attemptKey, attemptTranscripts, parseTranscript } from "@/model/transcript";
 import type { EvidenceLink, RunDetail, TraceNode } from "@/model/types";
 
 export function toCostSteps(node: TraceNode): CostStep {
@@ -83,9 +83,10 @@ function StageAttempts({ run }: { run: RunDetail }) {
         </thead>
         <tbody>
           {attempts.map((a) => (
-            <tr key={`${a.stageId}:${a.attempt}`} data-attempt={`${a.stageId}#${a.attempt}`}>
+            <tr key={attemptKey(a)} data-attempt={attemptKey(a)}>
               <th scope="row">
                 <code>{a.stageId}</code>
+                {a.branch && <span className="sf-muted"> branch {a.branch}</span>}
                 {a.attempt > 1 && <span className="sf-muted"> attempt {a.attempt}</span>}
               </th>
               <td>

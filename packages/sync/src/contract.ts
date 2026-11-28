@@ -126,6 +126,24 @@ export const WORKER_ROUTES = {
    * it says, so a retry lands once and gets the first answer, whatever was written since.
    */
   blackboardAppend: `${SYNC_PREFIX}/worker/blackboard/append`,
+  /**
+   * Wave 4-0 (ADR-0020), the optional `WorkerService` methods, each `{ fence, … }` for a live lease
+   * the caller holds; a route the coordinator doesn't serve yet answers 404, and the worker then
+   * offers no preview and forwards no events. `{ fence, preview }` (`PreviewOpenedReport`) →
+   * `{ previewId }`.
+   */
+  previewOpened: `${SYNC_PREFIX}/worker/previews/opened`,
+  /** `{ fence, closed: { previewId, detail? } }` → `{ previewId }`. */
+  previewClosed: `${SYNC_PREFIX}/worker/previews/closed`,
+  /** `{ fence, request }` (`PreviewViewerRequest`) → `PreviewViewer`. */
+  previewViewer: `${SYNC_PREFIX}/worker/previews/viewer`,
+  /**
+   * `{ fence, events }` (redacted `HarnessEvent`s, at most 64 per batch) → `{ accepted }`. Best
+   * effort: never stored, never retried by the worker.
+   */
+  sessionEvents: `${SYNC_PREFIX}/worker/session/events`,
+  /** `{ fence, delivered }` (`GuidanceDelivery[]`) → `{ recorded }`. */
+  guidanceDelivered: `${SYNC_PREFIX}/worker/session/guidance`,
 } as const;
 
 /**
@@ -317,6 +335,13 @@ export type PeerIdentity = {
   tags?: string[];
   /** A person's own machine: the directory user its owner resolved to. Tagged nodes have none. */
   owner?: Principal;
+  /**
+   * On the tailnet: the names WhoIs proved the node answers to (P2-49), lowercased, with no
+   * trailing dot: its host name (`node`) and, when the tailnet gives one, its MagicDNS name
+   * (`WhoIs.node.name`, the node's fully qualified name). A worker's preview URL is recorded only
+   * on one of them (`WorkerGrant.tailnetNames`). Absent on other transports.
+   */
+  tailnetNames?: string[];
 };
 
 /** What a transport knows about a caller before authentication. */

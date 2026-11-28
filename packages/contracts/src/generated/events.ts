@@ -22,11 +22,22 @@ import type {
   Sha256,
   Timestamp,
   WorkItemId,
+  WorkflowRef,
 } from "./common.ts";
 import type { Enforcement, GateKind } from "./gate.ts";
 import type { LedgerEntry } from "./ledger-entry.ts";
 import type { StageKind } from "./stage.ts";
-import type { Group, GroupId, Identity, Role, User, UserId } from "./user.ts";
+import type { TeamPolicy, TeamPolicyPin } from "./team-policy.ts";
+import type {
+  BudgetBlock,
+  Group,
+  GroupId,
+  Identity,
+  Role,
+  SpendScope,
+  User,
+  UserId,
+} from "./user.ts";
 import type { WorkItem } from "./work-item.ts";
 
 /**
@@ -106,7 +117,16 @@ export type FactoryEvent =
   | ContextPathsReservedEvent
   | ContextReservationRenewedEvent
   | ContextReservationReleasedEvent
-  | ContextReservationExpiredEvent;
+  | ContextReservationExpiredEvent
+  | TeamPolicySetEvent
+  | BudgetReservedEvent
+  | BudgetReleasedEvent
+  | PreviewOpenedEvent
+  | PreviewClosedEvent
+  | SessionGuidanceSentEvent
+  | SessionGuidanceDeliveredEvent
+  | SpawnPlannedEvent
+  | FindingsReportedEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -180,7 +200,16 @@ export type EventType =
   | "context.paths_reserved"
   | "context.reservation_renewed"
   | "context.reservation_released"
-  | "context.reservation_expired";
+  | "context.reservation_expired"
+  | "team_policy.set"
+  | "budget.reserved"
+  | "budget.released"
+  | "preview.opened"
+  | "preview.closed"
+  | "session.guidance_sent"
+  | "session.guidance_delivered"
+  | "spawn.planned"
+  | "findings.reported";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -227,6 +256,11 @@ export type BlockedDetail = {
    * outcome_unknown). `retry` with this key re-requests it.
    */
   effect?: string;
+  /**
+   * For a run refused at admission (budget_exceeded, ADR-0019): the window it didn't fit. Absent
+   * when a run reached its own cost limit.
+   */
+  budget?: BudgetBlock;
 };
 
 /** A piece of evidence in the blob store, by hash. */
@@ -349,6 +383,11 @@ export type RunCreatedPayload = {
   template: TemplatePin;
   /** Digest of the effective config (all layers merged) the run started with. */
   configDigest: Sha256;
+  /**
+   * The team policy the run was compiled under (ADR-0019). Absent in solo mode and before a team
+   * sets one.
+   */
+  teamPolicy?: TeamPolicyPin;
   params?: { [key: string]: unknown };
   /**
    * The run's budgets as the workflow resolved them when it started (defaults, then the agent and
@@ -359,6 +398,18 @@ export type RunCreatedPayload = {
   initiator: Principal;
   /** The run whose spawn stage created this one. */
   parentRunId?: RunId;
+  /**
+   * The lowest risk tier this run may be classified at: a spawned child's parent's tier. Its
+   * classification is the higher of the two.
+   */
+  riskFloor?: RiskTier;
+  /**
+   * The directory groups owning the run's repository when the run was created
+   * (DirectoryView.owners), read in the start transaction: the same groups budget admission checks
+   * (ADR-0019). Its ledger entry carries them for Insights by group, so a later regrouping doesn't
+   * move the run. Absent in solo mode.
+   */
+  groups?: GroupId[];
   /** The earlier run this one retries. */
   retryOf?: RunId;
 };
@@ -471,6 +522,11 @@ export type StageStartedPayload = {
   stage: StageInstance;
   kind: StageKind;
   profile?: Name;
+  /**
+   * How the profile was chosen: named by the stage or its agent, or by its 'match' among the
+   * eligible profiles (ADR-0019).
+   */
+  profileBy?: "named" | "match";
   /** Digest of the resource bundle rendered for this attempt. */
   bundleDigest?: Sha256;
   initialContextTokens?: number;
@@ -1706,4 +1762,268 @@ export type ContextReservationExpiredEvent = EventEnvelope & {
     kind: "system";
   };
   stream: string;
+};
+
+export type TeamPolicySetPayload = {
+  /** 1 for the first policy, then one more with each set. */
+  version: number;
+  /** SHA-256 of the policy's canonical JSON, as runs pin it. */
+  digest: Sha256;
+  policy: TeamPolicy;
+  previousDigest?: Sha256;
+  reason?: string;
+};
+
+/**
+ * An admin set the team policy (ADR-0019). Runs compiled from now on pin this version; runs in
+ * flight keep theirs. Its stream is 'team_policy'.
+ */
+export type TeamPolicySetEvent = EventEnvelope & {
+  type: "team_policy.set";
+  typeVersion: 1;
+  payload: TeamPolicySetPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "team_policy";
+};
+
+export type BudgetReservedPayload = {
+  runId: RunId;
+  /**
+   * What the run holds against every window in 'scopes' until it ends, less what it spends: its
+   * estimate, capped by its own cost limit.
+   */
+  usd: number;
+  /**
+   * 'estimate': the cost estimate's expected value (capped by the run's limit). 'run_limit': no
+   * estimate, so the run's max_cost_usd. 'none': neither, so nothing is held.
+   */
+  basis: "estimate" | "run_limit" | "none";
+  /**
+   * Every directory group owning the run's repository when this admission decided, with a limit or
+   * not (P2-R1b): the membership its hold and spend count under, so a limit a group gains later in
+   * the window still sees this run. Absent in solo mode and on reservations recorded before it
+   * existed, whose group scopes stand in.
+   */
+  groups?: GroupId[];
+  /** The scopes that have a limit for this run. */
+  scopes: SpendScope[];
+  /**
+   * Set when a person admitted the run past a window with an over-budget retry: the window the
+   * block named, and in 'passed' any further window the same retry passed because the same person
+   * owns it too. The event's actor is that person.
+   */
+  override?: {
+    scope: SpendScope;
+    window: "daily" | "monthly";
+    reason: string;
+    /**
+     * Further windows this retry passed, in admission's order, each owned by the event's actor
+     * (ADR-0019 §6). Absent when the retry passed only the named window.
+     */
+    passed?: Array<{
+      scope: SpendScope;
+      window: "daily" | "monthly";
+    }>;
+  };
+};
+
+/** A run was admitted under its spend windows, in the transaction that started it (ADR-0019). */
+export type BudgetReservedEvent = EventEnvelope & {
+  type: "budget.reserved";
+  typeVersion: 1;
+  payload: BudgetReservedPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type BudgetReleasedPayload = {
+  runId: RunId;
+  /** What was reserved. */
+  usd: number;
+  /** What the run spent in all. */
+  spentUsd: number;
+};
+
+/**
+ * A run's reservation ended, in the transaction that gave it a final status. Its spend stays in
+ * the windows.
+ */
+export type BudgetReleasedEvent = EventEnvelope & {
+  type: "budget.released";
+  typeVersion: 1;
+  payload: BudgetReleasedPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type PreviewOpenedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  leaseId: Id;
+  /** 'pv:<leaseId>:<port>', so a retried report lands once. */
+  previewId: Id;
+  /** The port inside the sandbox. */
+  port: number;
+  /**
+   * Where people open it: the worker's tailnet name and preview port, or 127.0.0.1 in solo mode.
+   * It carries no secret.
+   */
+  url: string;
+  node: NodeId;
+};
+
+/**
+ * An attempt's preview port is being served (ADR-0020), recorded by the coordinator from the
+ * worker's report.
+ */
+export type PreviewOpenedEvent = EventEnvelope & {
+  type: "preview.opened";
+  typeVersion: 1;
+  payload: PreviewOpenedPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type PreviewClosedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  previewId: Id;
+  /**
+   * 'attempt_ended': its attempt reported or was released. 'lease_lost': the lease expired or was
+   * reclaimed. 'canceled': the run or attempt was canceled. 'failed': the app stopped answering or
+   * the port couldn't be published.
+   */
+  reason: "attempt_ended" | "lease_lost" | "canceled" | "failed";
+  detail?: string;
+};
+
+/**
+ * A preview stopped being served. Recorded in the transaction that ended its lease, or from the
+ * worker's report of a failure.
+ */
+export type PreviewClosedEvent = EventEnvelope & {
+  type: "preview.closed";
+  typeVersion: 1;
+  payload: PreviewClosedPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type SessionGuidanceSentPayload = {
+  runId: RunId;
+  /** The running attempt it is for. */
+  stage: StageInstance;
+  guidanceId: Id;
+  message: string;
+  /**
+   * 'interrupt': stop the running turn and continue with this. 'next_turn': give it when the
+   * running turn ends.
+   */
+  mode: "interrupt" | "next_turn";
+};
+
+/**
+ * A person sent guidance to a running agent attempt (ADR-0020). The actor is that person, checked
+ * as one of the run's steerers.
+ */
+export type SessionGuidanceSentEvent = EventEnvelope & {
+  type: "session.guidance_sent";
+  typeVersion: 1;
+  payload: SessionGuidanceSentPayload;
+  actor: {
+    kind: "user";
+  };
+};
+
+export type SessionGuidanceDeliveredPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  guidanceId: Id;
+  /**
+   * 'interrupted': the running turn was stopped and a new one started with it. 'next_turn': it
+   * started the next turn. 'injected': it was put into the running turn. 'unsupported': the
+   * harness can't take it. 'not_delivered': the attempt ended first.
+   */
+  outcome: "interrupted" | "next_turn" | "injected" | "unsupported" | "not_delivered";
+  leaseId?: Id;
+};
+
+/**
+ * What became of a guidance: recorded from the worker's report, or as not_delivered when its
+ * attempt's lease ended first.
+ */
+export type SessionGuidanceDeliveredEvent = EventEnvelope & {
+  type: "session.guidance_delivered";
+  typeVersion: 1;
+  payload: SessionGuidanceDeliveredPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type SpawnPlannedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  /** The workflow every child runs. */
+  template: WorkflowRef;
+  /** The factory/tasks artifact the children came from, when the stage has 'from'. */
+  tasks?: Sha256;
+  /**
+   * Every child, checked whole before any was created: ids derived from the parent run, the stage
+   * and the task, so a retry creates none twice.
+   */
+  children: Array<{
+    task: Identifier;
+    title: string;
+    workItemId: WorkItemId;
+    runId: RunId;
+    /** Tasks whose change must merge first. */
+    dependsOn: Identifier[];
+  }>;
+};
+
+/**
+ * A spawn stage checked its children and is creating them. Each child's work_item.created names
+ * this run as its parent; a child whose dependencies haven't merged waits blocked as
+ * waiting_on_dependency.
+ */
+export type SpawnPlannedEvent = EventEnvelope & {
+  type: "spawn.planned";
+  typeVersion: 1;
+  payload: SpawnPlannedPayload;
+  actor: {
+    kind: "system" | "user" | "effector";
+  };
+};
+
+export type FindingsReportedPayload = {
+  /** From the window, so a retried schedule records one report. */
+  reportId: Id;
+  window: {
+    from: Timestamp;
+    to: Timestamp;
+  };
+  markdown: Sha256;
+  json: Sha256;
+  findings: number;
+};
+
+/**
+ * The scheduled findings report was mined from the ledger and stored (architecture plan §5.12).
+ * Its stream is 'findings'.
+ */
+export type FindingsReportedEvent = EventEnvelope & {
+  type: "findings.reported";
+  typeVersion: 1;
+  payload: FindingsReportedPayload;
+  actor: {
+    kind: "system";
+  };
+  stream: "findings";
 };

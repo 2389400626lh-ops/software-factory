@@ -1,0 +1,6 @@
+# INVALID: A preview on a privileged port. Sandboxes run unprivileged, so a preview listens on 1024 or above.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: web }
+spec:
+  preview: { port: 80, command: "pnpm dev --port 80" }

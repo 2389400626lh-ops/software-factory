@@ -9,6 +9,7 @@ export {
   parseAction,
   SECURITY_HEADERS,
 } from "./app.ts";
+export type { BudgetSnapshot } from "./budget-windows.ts";
 export {
   type ConnectionsOptions,
   connectionRoutes,
@@ -39,6 +40,7 @@ export {
   toEvents,
 } from "./demo.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
+export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
 export {
   createProjection,
   notRunReason,
@@ -51,6 +53,7 @@ export {
 export { type PushOptions, parseSubscription, pushRoutes } from "./push-routes.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";
+export { type LiveLeases, type LiveSessionRing, sessionFromRing } from "./session-ring.ts";
 export {
   type EventsQuery,
   type EventsResult,

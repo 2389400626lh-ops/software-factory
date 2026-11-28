@@ -1,0 +1,7 @@
+# INVALID: A floor that makes every LLM judge hard-mandatory. A judge is advisory until calibrated, so no floor can make it block without a waiver.
+apiVersion: factory/v1beta1
+kind: TeamPolicy
+spec:
+  floors:
+    gates:
+      - { kind: llm_judge, enforcement: hard_mandatory }

@@ -7,7 +7,14 @@
  * this stage, so they are fenced and marked as data.
  */
 import type { Permissions } from "@agentrail/contracts";
-import type { AgentStageRequest, ProducedArtifact } from "@agentrail/workflow";
+import { type AgentStageRequest, type ProducedArtifact, SPAWN_LIMITS } from "@agentrail/workflow";
+import {
+  CONTEXT_HEADING,
+  fence,
+  INTENT_BRIEFING_HEADING,
+  renderContextSection,
+  renderIntentBriefingSection,
+} from "./context.ts";
 import { OUTPUT_DIR } from "./git.ts";
 import {
   MAX_OPTION_CHARS,
@@ -38,6 +45,8 @@ export const MAX_INPUT_CHARS = 32 * 1024;
 export const HEADINGS = {
   instructions: "# Your instructions",
   workItem: "# Work item",
+  context: CONTEXT_HEADING,
+  intentBriefing: INTENT_BRIEFING_HEADING,
   inputs: "# Inputs from earlier stages",
   feedback: "# Feedback on the previous attempt",
   answer: "# The requester's answer",
@@ -45,13 +54,6 @@ export const HEADINGS = {
   outputs: "# Your outputs",
   followUp: "# Your outputs are not complete",
 } as const;
-
-function fence(text: string): string {
-  let longest = 2;
-  for (const match of text.matchAll(/`{3,}/g)) longest = Math.max(longest, match[0].length);
-  const ticks = "`".repeat(longest + 1);
-  return `${ticks}text\n${text.replace(/\s+$/, "")}\n${ticks}`;
-}
 
 function workItemSection(request: AgentStageRequest): string {
   const item = request.workItem;
@@ -174,6 +176,17 @@ function outputLine(output: PlannedOutput): string {
         "  No other fields.",
       ].join("\n");
     case "text":
+      if (output.format === "tasks")
+        return [
+          `- \`${output.name}\` (${output.type}): the follow-up tasks to start, as one JSON object in \`${output.file}\` (not Markdown): \`{"tasks": [...]}\`, 1 to ${SPAWN_LIMITS.maxChildren} tasks, each with these fields:`,
+          "  - `id` (string, required): a lowercase identifier such as `add_tests`, unique in the list",
+          "  - `title` (string, required): at most 200 characters",
+          "  - `body` (string, optional): what the task is, at most 20,000 characters",
+          "  - `dependsOn` (array of task ids, optional): tasks in this list whose change must merge before this one starts; no cycles",
+          "  - `params` (object, optional): run parameters for the task's workflow",
+          "  - `labels` (array of strings, optional)",
+          "  No other fields.",
+        ].join("\n");
       if (output.type === "text/review_response")
         return `- Write \`${output.file}\` (up to ${output.maxBytes} bytes). Answer every review remark, including its location, with the change you made or the reason you kept the code as written. The factory posts this on the pull request.`;
       return `- \`${output.name}\` (${output.type}): write it as Markdown to \`${output.file}\`.`;
@@ -216,6 +229,8 @@ export function initialPrompt(ctx: PromptContext): string {
     `You are the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}) of a software factory run.`,
     [HEADINGS.instructions, "", request.agent.instructions.trim()].join("\n"),
     workItemSection(request),
+    renderContextSection(request.context?.pack, request.profile?.spec.context.budget_tokens),
+    renderIntentBriefingSection(request.context?.briefing),
     inputsSection(ctx.inputs),
     feedbackSection(request),
     answerSection(request),
@@ -236,6 +251,7 @@ export function resumePrompt(ctx: PromptContext): string {
     `This continues your work as the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}). Your earlier session is restored in a fresh sandbox; files outside the repository from before are gone.`,
     answerSection(request),
     feedbackSection(request),
+    renderIntentBriefingSection(request.context?.briefing),
     inputsSection(ctx.inputs),
     workspaceSection(ctx, request.permissions),
     outputsSection(ctx.outputs),

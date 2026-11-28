@@ -2,14 +2,21 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { Fence, Lease } from "./domain.ts";
 
 /**
- * A lease's row: the lease, when it was last granted or renewed, and the absolute deadline it never
- * passes once one was named (`until`, ADR-0018's hard cap, P2-F38). Every write keeps
- * `expires <= until`, so whatever reads `expires` (a fence check, report admission) ends there.
+ * A lease's row: the lease, when it was last granted or renewed, and the two absolute bounds it
+ * never passes once one was named: `until`, a deadline that never moves later (ADR-0018's hard
+ * cap, P2-F38), and `limit`, one that moves later only (what the lease depends on is confirmed
+ * that far: its path reservation, P2-F81). Every write keeps `expires` within both, so whatever
+ * reads `expires` (a fence check, report admission) ends there.
  */
-type Row = Lease & { grantedAt?: number; until?: number };
+type Row = Lease & { grantedAt?: number; until?: number; limit?: number };
 
-// The grant interval belongs to this epoch. Retire it durably on observed expiry, at its deadline,
-// or if the wall clock moves behind the grant, including a renewal made during a spike.
+/** Where a row's bounds end it: the sooner of its deadline and its limit; `Infinity`: neither. */
+const bounded = (row: { until?: number; limit?: number }) =>
+  Math.min(row.until ?? Number.POSITIVE_INFINITY, row.limit ?? Number.POSITIVE_INFINITY);
+
+// The grant interval belongs to this epoch. Retire it durably on observed expiry, at its deadline
+// or its limit, or if the wall clock moves behind the grant, including a renewal made during a
+// spike.
 async function current(
   tx: StoreTransaction,
   stream: string,
@@ -24,7 +31,7 @@ async function current(
     (lease.grantedAt === undefined ||
       now < lease.grantedAt ||
       now >= lease.expires ||
-      (lease.until !== undefined && now >= lease.until))
+      now >= bounded(lease))
   ) {
     lease.expires = 0;
     await tx.put("lease", stream, JSON.stringify(lease));
@@ -47,13 +54,34 @@ export async function permits(
 ) {
   return (await holding(tx, stream, fence, now)) !== undefined;
 }
+/**
+ * The lease that holds `stream` at `now`, whoever holds it: its row as a fence check reads it,
+ * undefined when none is live (it ran out, reached its deadline, or belongs to another
+ * generation). For a decision that reads a lease it doesn't hold (`Domain.leasesRead`).
+ */
+export async function heldNow(
+  tx: StoreTransaction,
+  stream: string,
+  now: number,
+): Promise<Lease | undefined> {
+  const lease = await current(tx, stream, now);
+  if (
+    !lease ||
+    lease.generation !== (await generation(tx)) ||
+    !(lease.expires > now) ||
+    !(bounded(lease) > now)
+  )
+    return undefined;
+  const { stream: s, holder, epoch, generation: g, expires } = lease;
+  return { stream: s, holder, epoch, generation: g, expires };
+}
 /** The stream's lease, when `fence` names it and it permits now; undefined otherwise. */
 async function holding(
   tx: StoreTransaction,
   stream: string,
   fence: Fence | undefined,
   now: number,
-): Promise<(Lease & { until?: number }) | undefined> {
+): Promise<(Lease & { until?: number; limit?: number }) | undefined> {
   const lease = await current(tx, stream, now);
   if (
     !lease ||
@@ -64,10 +92,10 @@ async function holding(
     lease.generation !== fence.generation ||
     lease.generation !== (await generation(tx)) ||
     !(lease.expires > now) ||
-    (lease.until !== undefined && !(lease.until > now))
+    !(bounded(lease) > now)
   )
     return undefined;
-  const { stream: s, holder, epoch, generation: g, expires, until } = lease;
+  const { stream: s, holder, epoch, generation: g, expires, until, limit } = lease;
   return {
     stream: s,
     holder,
@@ -75,23 +103,37 @@ async function holding(
     generation: g,
     expires,
     ...(until === undefined ? {} : { until }),
+    ...(limit === undefined ? {} : { limit }),
   };
 }
 /**
- * An absolute deadline a lease never passes (ADR-0018's hard cap: the attempt's time limit and ten
- * minutes), on the store's clock, in ms. Named on a renewal or a confirmation, it is applied in that
- * transaction, before the fence is checked, and kept in the lease's row (P2-F38).
+ * Absolute bounds on a lease's expiry, on the store's clock, in ms. Named on a renewal or a
+ * confirmation, each is applied in that transaction, before the fence is checked, and kept in the
+ * lease's row, so every later write is held to it whether or not it names one.
+ *
+ * - `until`: a deadline the lease never passes (ADR-0018's hard cap: the attempt's time limit and
+ *   ten minutes, P2-F38). The row keeps the earliest one it was given.
+ * - `limit`: how far what the lease depends on is confirmed (its path reservation's deadline,
+ *   P2-F81). It moves later as that is confirmed further, and never earlier: the row keeps the
+ *   latest one it was given, so a caller that names an older one moves nothing back. The lease's
+ *   expiry is cut to it at once, and no renewal gives time past it, measured on the clock read in
+ *   that transaction: a caller that worked out a time to live from an earlier reading can't move
+ *   the lease past it. A lease that reached its limit is over (`stale-fence`), and naming a later
+ *   one afterwards doesn't bring it back.
  */
-export type LeaseBound = { until: number };
+export type LeaseBound = { until?: number; limit?: number };
 /**
  * Applies `bound` to the fence's own lease row, inside the caller's transaction: the row keeps the
- * earliest deadline it was given, and an expiry past it is cut to it. Another holder's or epoch's
- * row is left alone (the fence check refuses it next).
+ * earliest deadline and the latest limit it was given, and an expiry past either is cut to it.
+ * Another holder's or epoch's row is left alone (the fence check refuses it next).
  */
 async function bind(tx: StoreTransaction, fence: Fence, bound: LeaseBound | undefined) {
   if (bound === undefined) return;
-  if (!Number.isSafeInteger(bound.until) || bound.until < 0)
+  const { until, limit } = bound;
+  if (until !== undefined && (!Number.isSafeInteger(until) || until < 0))
     throw new RangeError("invalid deadline");
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0))
+    throw new RangeError("invalid limit");
   const raw = await tx.get("lease", fence.stream);
   if (raw === undefined) return;
   const row: Row = JSON.parse(raw);
@@ -101,9 +143,12 @@ async function bind(tx: StoreTransaction, fence: Fence, bound: LeaseBound | unde
     row.generation !== fence.generation
   )
     return;
-  if (row.until !== undefined && row.until <= bound.until) return;
-  row.until = bound.until;
-  if (row.expires > bound.until) row.expires = bound.until;
+  const sooner = until !== undefined && !(row.until !== undefined && row.until <= until);
+  const later = limit !== undefined && !(row.limit !== undefined && row.limit >= limit);
+  if (!sooner && !later) return;
+  if (sooner) row.until = until;
+  if (later) row.limit = limit;
+  row.expires = Math.min(row.expires, bounded(row));
   await tx.put("lease", fence.stream, JSON.stringify(row));
 }
 /**
@@ -150,11 +195,11 @@ export function leases(
     /**
      * Renews a current lease, never moving its expiry earlier (P2-F27): the later of the expiry
      * it has and `ttl` from now, so a renewal with less time (a replayed claim's, a slow caller's)
-     * can't undo one that gave more. Never past its deadline (P2-F38): the row's, or `bound`'s
-     * when that is earlier, measured on the clock read in this transaction, so a caller whose
-     * reading is stale by the time the store runs it can't move the lease past it; at the
-     * deadline the lease is over (`stale-fence`). `check` runs in the same transaction, after the
-     * fence.
+     * can't undo one that gave more. Never past its bounds (`LeaseBound`: its deadline, P2-F38,
+     * and its limit, P2-F81): the row's, with `bound`'s applied first, measured on the clock read
+     * in this transaction, so a caller whose reading is stale by the time the store runs it can't
+     * move the lease past either; at one the lease is over (`stale-fence`). `check` runs in the
+     * same transaction, after the fence.
      */
     renew(fence: Fence, ttl: number, check?: LeaseCheck, bound?: LeaseBound) {
       return store.transaction(async (tx) => {
@@ -165,13 +210,18 @@ export function leases(
         if (!held) return { ok: false, error: "stale-fence" } as const;
         const reason = await check?.(tx);
         if (reason !== undefined) return { ok: false, error: "refused", reason } as const;
-        const { until } = held;
+        const { until, limit } = held;
         const later = Math.max(held.expires, deadline(now, ttl));
-        const lease = { ...fence, expires: until === undefined ? later : Math.min(later, until) };
+        const lease = { ...fence, expires: Math.min(later, bounded(held)) };
         await tx.put(
           "lease",
           lease.stream,
-          JSON.stringify({ ...lease, grantedAt: now, ...(until === undefined ? {} : { until }) }),
+          JSON.stringify({
+            ...lease,
+            grantedAt: now,
+            ...(until === undefined ? {} : { until }),
+            ...(limit === undefined ? {} : { limit }),
+          }),
         );
         return { ok: true, lease } as const;
       });
@@ -180,9 +230,9 @@ export function leases(
      * Reads a current lease without renewing it (P2-F27): under writer authority, the fence (the
      * same holder, epoch and generation) and `check`, in one transaction. A replayed claim's
      * confirmation reads the lease so, and so can never move its expiry later. `bound`: the
-     * lease's deadline, kept in its row from then on, which cuts an expiry past it (a lease
-     * granted for longer than its attempt may run, P2-F38); at the deadline the lease is over
-     * (`stale-fence`).
+     * lease's deadline or its limit, kept in its row from then on, which cuts an expiry past it
+     * (a lease granted for longer than its attempt may run, P2-F38, or than what it depends on is
+     * confirmed for, P2-F81); at either the lease is over (`stale-fence`).
      */
     confirm(fence: Fence, check?: LeaseCheck, bound?: LeaseBound) {
       return store.transaction(async (tx) => {

@@ -20,11 +20,18 @@
  *
  * Given a run id, the run's `run.created` event names the workflow version and the digests it was
  * pinned to. Use the first verification pass's base commit when available in local Git history.
+ *
+ * A run compiled under a team policy (ADR-0019 §3–§4) also says which: the policy's version and
+ * digest from `run.created`, and what each of its floors raised (`RunConfig.floors`), read from
+ * the run's compiled configuration in the state directory's blob store (`evidence/`, where
+ * `factory up` keeps it under its digest). Those are the values the run ran with, whatever the
+ * working tree's files say now.
  */
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_GATE_TIMEOUT_MS, digestOf } from "@agentrail/gates";
-import { resolveVerifyPlan } from "@agentrail/verify";
+import { directoryBlobStore, resolveVerifyPlan } from "@agentrail/verify";
+import type { FloorRaise } from "@agentrail/workflow";
 import {
   type EffectiveConfig,
   type EffectiveDoc,
@@ -77,6 +84,14 @@ export interface RunPin {
   workflowUnchanged: boolean;
   /** The same for the whole configuration digest; null when it can't be computed offline. */
   configUnchanged: boolean | null;
+  /** The team policy the run was compiled under (`run.created`); null for none (solo mode). */
+  teamPolicy: { version: number; digest: string } | null;
+  /**
+   * What the policy's floors raised in this run's configuration (`RunConfig.floors`), in compile
+   * order: empty when none did; null when the run's compiled configuration isn't in this state
+   * directory's blob store.
+   */
+  floors: FloorRaise[] | null;
 }
 
 export interface Explanation {
@@ -394,6 +409,80 @@ const SECTIONS: Section[] = [
   "pools",
 ];
 
+const shown = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+
+/** The run's team policy, and each value one of its floors raised (ADR-0019 §4). */
+function policyLines(r: RunPin): string[] {
+  if (r.teamPolicy === null) return ["  Compiled under no team policy."];
+  const policy = `team policy v${r.teamPolicy.version}`;
+  const lines = [`  Compiled under ${policy} (${r.teamPolicy.digest}).`];
+  if (r.floors === null)
+    lines.push(
+      "  Its compiled configuration isn't in this state directory, so which floors raised which values can't be shown.",
+    );
+  else if (r.floors.length === 0) lines.push(`  No floor of ${policy} raised a value.`);
+  else {
+    lines.push(`  Raised by ${policy}'s floors:`);
+    for (const f of r.floors)
+      lines.push(
+        `    ${f.subject}: ${shown(f.from)} in ${f.file}${f.path === "" ? "" : `#${f.path}`}, raised to ${shown(f.to)} by ${policy} (floor ${f.floor})`,
+        `      ${f.message}`,
+      );
+  }
+  return lines;
+}
+
+const FLOORS: ReadonlySet<string> = new Set([
+  "gates.enforcement",
+  "approvals.exclude",
+  "approvals.min_count",
+  "never_auto",
+  "allow.profiles",
+]);
+
+/** `RunConfig.floors` as stored, or null when it isn't a list of raises. */
+function floorsOf(config: unknown): FloorRaise[] | null {
+  if (!isRec(config)) return null;
+  const floors = config.floors;
+  if (floors === undefined) return [];
+  if (!Array.isArray(floors)) return null;
+  const out: FloorRaise[] = [];
+  for (const f of floors) {
+    if (
+      !isRec(f) ||
+      !FLOORS.has(String(f.floor)) ||
+      typeof f.file !== "string" ||
+      typeof f.path !== "string" ||
+      typeof f.subject !== "string" ||
+      typeof f.message !== "string"
+    )
+      return null;
+    out.push({
+      floor: f.floor as FloorRaise["floor"],
+      file: f.file,
+      path: f.path,
+      subject: f.subject,
+      from: f.from,
+      to: f.to,
+      message: f.message,
+    });
+  }
+  return out;
+}
+
+/** What the floors raised, from the run's compiled configuration in `factory up`'s blob store. */
+async function runConfigFloors(stateDir: string, digest: string): Promise<FloorRaise[] | null> {
+  const dir = join(stateDir, "evidence");
+  if (!existsSync(dir)) return null;
+  try {
+    const blob = await directoryBlobStore(dir).get(digest);
+    if (!blob) return null;
+    return floorsOf(JSON.parse(new TextDecoder().decode(blob.content)));
+  } catch {
+    return null;
+  }
+}
+
 export function formatExplanation(e: Explanation): string {
   const lines: string[] = [];
   const label =
@@ -422,6 +511,7 @@ export function formatExplanation(e: Explanation): string {
           ? "  Verification configuration digest matches the run."
           : "  Verification configuration digest differs from the run.",
     );
+    lines.push(...policyLines(r));
   }
   const width = Math.min(
     64,
@@ -448,7 +538,10 @@ export function formatExplanation(e: Explanation): string {
 export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<number> {
   let ref = args.subject;
   let baseSha: string | undefined;
-  let pin: Omit<RunPin, "workflowUnchanged" | "configUnchanged" | "revision"> | undefined;
+  let pin:
+    | Omit<RunPin, "workflowUnchanged" | "configUnchanged" | "revision" | "floors">
+    | undefined;
+  let floors: FloorRaise[] | null = null;
   let params: Rec | undefined;
 
   if (RUN_ID.test(args.subject)) {
@@ -479,10 +572,12 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
           baseSha = event.payload.baseSha;
         }
         if (event.type !== "run.created" || event.payload.runId !== args.subject) continue;
+        const policy = event.payload.teamPolicy;
         pin = {
           id: event.payload.runId,
           template: event.payload.template,
           configDigest: event.payload.configDigest,
+          teamPolicy: policy ? { version: policy.version, digest: policy.digest } : null,
         };
         params = isRec(event.payload.params) ? event.payload.params : undefined;
       }
@@ -493,6 +588,7 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
       rt.err(`factory: no run ${args.subject} in ${dir}\n`);
       return EXPLAIN_EXIT.notFound;
     }
+    floors = await runConfigFloors(dir, pin.configDigest);
     ref = `${pin.template.name}@${pin.template.version}`;
   }
 
@@ -551,6 +647,7 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
     if (pin) {
       explanation.run = {
         ...pin,
+        floors,
         revision,
         workflowUnchanged: explanation.digests.workflow === pin.template.digest,
         configUnchanged:

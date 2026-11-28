@@ -85,7 +85,7 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
     if (server.address.transport !== "https") throw Error("expected TLS");
     const origin = server.address.origin;
     const token = async (...flags: string[]) => {
-      const r = await runAsync(["node", "token", "worker", "test", ...flags, "--state-dir", dir], {
+      const r = await runAsync(["node", "token", "replica", "test", ...flags, "--state-dir", dir], {
         cwd: dir,
       });
       expect(r.code).toBe(0);
@@ -139,6 +139,7 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
     expect(readmitted).toMatchObject({ ok: true, value: { status: 200 } });
     if (readmitted.ok)
       expect(JSON.parse(Buffer.from(readmitted.value.body).toString("utf8")).value).toMatchObject({
+        roles: ["replica"],
         pools: ["test"],
         tags: ["build", "mac"],
       });
@@ -158,12 +159,12 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
 
 it("parses repeated node token tags without treating them as pools", () => {
   expect(
-    parseArgs(["node", "token", "worker", "test", "--tag", "build", "--tag", "mac"]),
+    parseArgs(["node", "token", "replica", "test", "--tag", "build", "--tag", "mac"]),
   ).toMatchObject({
     command: "node",
-    args: { kind: "token", role: "worker", pools: ["test"], tags: ["build", "mac"] },
+    args: { kind: "token", role: "replica", pools: ["test"], tags: ["build", "mac"] },
   });
-  expect(parseArgs(["node", "token", "worker", "--tag"])).toMatchObject({ command: "error" });
+  expect(parseArgs(["node", "token", "replica", "--tag"])).toMatchObject({ command: "error" });
 });
 
 it("answers HTTPS admission failures before an upload sends its body", async () => {

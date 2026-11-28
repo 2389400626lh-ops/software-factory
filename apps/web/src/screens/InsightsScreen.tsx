@@ -6,15 +6,16 @@
  */
 import type { LedgerEntry } from "@agentrail/contracts";
 import { Link } from "@tanstack/react-router";
-import { AgentLedger, type LedgerEntry as EffectEntry } from "@/components/ui/agent-ledger";
-import { ChangeSummary } from "@/components/ui/change-summary";
-import { EmptyState } from "@/components/ui/empty-state";
-import { Skeleton } from "@/components/ui/skeleton";
-import { StatCard } from "@/components/ui/stat-card";
-import { toast } from "@/components/ui/toaster";
-import { TrendChart } from "@/components/ui/trend-chart";
-import { useFactory, useLedger } from "@/data/react";
-import { minutes, money, plural } from "@/lib/format";
+import { useState } from "react";
+import { GroupPicker } from "../components/team/GroupPicker.tsx";
+import { AgentLedger, type LedgerEntry as EffectEntry } from "../components/ui/agent-ledger.tsx";
+import { ChangeSummary } from "../components/ui/change-summary.tsx";
+import { EmptyState } from "../components/ui/empty-state.tsx";
+import { Skeleton } from "../components/ui/skeleton.tsx";
+import { StatCard } from "../components/ui/stat-card.tsx";
+import { TrendChart } from "../components/ui/trend-chart.tsx";
+import { useFactory, useGroupNames, useLedgerOf, useViewer } from "../data/react.tsx";
+import { minutes, money, plural } from "../lib/format.ts";
 import {
   type InsightsView,
   insightsView,
@@ -23,16 +24,25 @@ import {
   pctChange,
   series,
   toMinutes,
-} from "@/model/insights";
+} from "../model/insights.ts";
 
 const round = (n: number | null) => (n === null ? "—" : `${Math.round(n)}%`);
 
 export function InsightsScreen() {
-  const ledger = useLedger();
   const { client } = useFactory();
+  const viewer = useViewer();
+  const groups = useGroupNames();
+  // Wave 4: Insights by group (team mode), the ledger's `group` parameter; "" is everyone
+  const [group, setGroup] = useState("");
+  const ledger = useLedgerOf(group ? [group] : []);
+  const picker =
+    viewer.mode === "team" && groups.size > 0 ? (
+      <GroupPicker groups={groups} value={group} onChange={setGroup} />
+    ) : null;
   if (ledger.error && !ledger.data) {
     return (
       <div className="sf-page">
+        {picker}
         <EmptyState title="Couldn't load the ledger" text={ledger.error} />
       </div>
     );
@@ -40,6 +50,7 @@ export function InsightsScreen() {
   if (!ledger.data) {
     return (
       <div className="sf-page">
+        {picker}
         <Skeleton height={120} />
       </div>
     );
@@ -51,9 +62,18 @@ export function InsightsScreen() {
         <header className="sf-page__head">
           <h1>Insights</h1>
         </header>
+        {picker}
         <EmptyState
-          title="No ledger entries yet"
-          text="A run gets a ledger entry once its first gate pass completes or it ends. Verify a pull request and come back."
+          title={
+            group
+              ? `No ledger entries for ${groups.get(group) ?? group} yet`
+              : "No ledger entries yet"
+          }
+          text={
+            group
+              ? "A run counts for a group when the group owned its repository as the run finished. Pick another group, or Everyone."
+              : "A run gets a ledger entry once its first gate pass completes or it ends. Verify a pull request and come back."
+          }
           action={<Link to="/runs">See the runs</Link>}
           tall
         />
@@ -65,19 +85,22 @@ export function InsightsScreen() {
     <InsightsBody
       view={view}
       entries={entries}
-      source={client.source === "api" ? "run ledger" : "fixture ledger"}
+      source={`${client.source === "api" ? "run ledger" : "fixture ledger"}${group ? ` · ${groups.get(group) ?? group}` : ""}`}
+      picker={picker}
     />
   );
 }
 
-function InsightsBody({
+export function InsightsBody({
   view,
   entries,
   source,
+  picker,
 }: {
   view: InsightsView;
   entries: LedgerEntry[];
   source: string;
+  picker: React.ReactNode;
 }) {
   const { windows, weekly, span, current } = view;
   const labels = windows.map((w) => w.label);
@@ -114,7 +137,7 @@ function InsightsBody({
       system: e.workItem.repo ? `GitHub · ${e.workItem.repo}` : "GitHub",
       at: Date.parse(e.finishedAt ?? e.updatedAt),
       detail: `${e.workflow.name} v${e.workflow.version} · ${OUTCOME_LABEL[e.outcome.value]} · ${money(e.cost.usd)}`,
-      reversible: e.outcome.value !== "reverted",
+      reversible: false,
     }));
 
   return (
@@ -125,6 +148,7 @@ function InsightsBody({
           Last {plural(windows.length, "week")} · {plural(span.totals.runs, "run")} · {source}
         </span>
       </header>
+      {picker}
       <div className="sf-stats">
         <StatCard
           label="Cost per accepted outcome"
@@ -341,19 +365,7 @@ function InsightsBody({
           )}
         </section>
       </div>
-      {effects.length > 0 && (
-        <AgentLedger
-          title="Recent merges"
-          agent="GitHub"
-          entries={effects}
-          undone={[]}
-          onUndo={(ids) =>
-            toast.info(`Reverting ${ids.length > 1 ? "PRs" : "a PR"} isn't available yet`, {
-              description: "A revert would go through review again. It arrives with Milestone 1b.",
-            })
-          }
-        />
-      )}
+      {effects.length > 0 && <AgentLedger title="Recent merges" agent="GitHub" entries={effects} />}
     </div>
   );
 }

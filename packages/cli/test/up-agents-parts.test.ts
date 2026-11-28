@@ -953,3 +953,11 @@ ${pools}
     expect((await load("reviewer")).ok).toBe(false);
   });
 });
+
+it("refuses a model forwarder target outside loopback", async () => {
+  await expect(
+    keySwapForwarder("http://coord.lan:7310/model", "test-token-model").then(async (lane) =>
+      lane.close(),
+    ),
+  ).rejects.toThrow(/loopback/);
+});

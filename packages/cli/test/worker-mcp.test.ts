@@ -125,6 +125,20 @@ async function boxToken(mcp: WorkerMcp, lane: ReturnType<WorkerMcp["lane"]>) {
   return { spec, token: routes.find((r) => r.host === authority)?.token };
 }
 
+it("refuses to open an MCP front with a non-loopback relay", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sf-p2-f79-front-"));
+  try {
+    await expect(
+      openWorkerMcp({
+        stateDir: dir,
+        route: { relay: "http://10.0.0.5:7400" },
+      }).then(async (mcp) => mcp.close()),
+    ).rejects.toThrow(/loopback/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it("adds the lease's token outside the box and forwards only it, through the relay's /mcp", async () => {
   const relay = await fakeRelay();
   const mcp = await front({ relay: relay.url });

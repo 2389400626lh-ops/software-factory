@@ -10,13 +10,16 @@
  * slice of the work (`fanout_partition`), and the run's blackboard as it stood when the request
  * was built (`fanout_blackboard`), each stored as a blob the lease may read.
  */
-import type { AgentStage } from "@agentrail/contracts";
+import type { AgentStage, ErrorInfo } from "@agentrail/contracts";
 import type { ChangeStats } from "./cel.ts";
 import type {
   AgentStageOutcome,
   AgentStageRequest,
+  AttemptContext,
   GitChange,
   ProducedArtifact,
+  ProfileResolution,
+  ProfileResolutionInput,
   Result,
 } from "./contract.ts";
 import { limitsOf, type OutcomeBody, resolveAgent, reviewOutput, runBudget } from "./decide.ts";
@@ -31,6 +34,26 @@ import {
 import type { Current, RunView } from "./state.ts";
 
 export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
+
+/** The coordinator uses the agent's existing skill references to skip names during search. */
+export interface AttemptProfileResolution extends ProfileResolution {
+  resolve(
+    input: ProfileResolutionInput & { agentSkillRefs?: readonly string[] },
+    signal: AbortSignal,
+  ): ReturnType<ProfileResolution["resolve"]>;
+}
+
+export type AttemptContextProvider = (
+  request: AgentStageRequest,
+  signal?: AbortSignal,
+) => Promise<AttemptContext | undefined>;
+
+export type AttemptRequestOptions = {
+  profiles?: AttemptProfileResolution;
+  context?: AttemptContextProvider | undefined;
+};
+
+export type RequestBuildError = ErrorInfo & { retryable?: boolean };
 
 export type AgentCurrent = Extract<Current, { kind: "agent" }>;
 
@@ -107,7 +130,8 @@ export async function buildRequest(
   v: RunView,
   cur: AgentCurrent,
   signal: AbortSignal,
-): Promise<Result<AgentStageRequest>> {
+  options: AttemptRequestOptions = {},
+): Promise<Result<AgentStageRequest, RequestBuildError>> {
   const config = engine.config(v.configDigest);
   const stage = config ? agentStageOf(config.definition.spec.stages, cur.stage) : undefined;
   if (!config || stage === undefined)
@@ -199,35 +223,60 @@ export async function buildRequest(
   const maxCostUsd = cap(remaining.maxCostUsd, own?.max_cost_usd);
   const maxMinutes = cap(remaining.maxMinutes, ownMinutes);
   const profileSpec = r.profile === undefined ? undefined : config.profiles[r.profile];
-  return {
-    ok: true,
-    value: {
-      runId: v.runId,
-      stage: cur.stage,
-      agent,
-      harness: r.harness,
-      ...(r.model === undefined ? {} : { model: r.model }),
-      permissions: r.permissions,
-      ...(r.profile !== undefined && profileSpec
-        ? { profile: { name: r.profile, spec: profileSpec } }
-        : {}),
-      runner: { name: r.runner, spec: runner },
-      pool: { name: poolName, spec: pool },
-      workItem: v.workItem,
-      repo: { slug: v.workItem.repo, ...repo.value },
-      ...(pushRef === undefined ? {} : { pushRef }),
-      inputs,
-      outputs,
-      ...(feedback ? { feedback } : {}),
-      ...(cur.answer ? { answer: cur.answer } : {}),
-      ...(resume ? { resume } : {}),
-      limits: {
-        ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
-        ...(maxMinutes === undefined ? {} : { maxMinutes }),
-        ...(agent.meta.max_turns === undefined ? {} : { maxTurns: agent.meta.max_turns }),
-      },
+  const request: AgentStageRequest = {
+    runId: v.runId,
+    stage: cur.stage,
+    agent,
+    harness: r.harness,
+    // The model the decider checked (P2-R1 H4): the stage's, else the harness default the run's
+    // config pinned under a policy that restricts models, so a worker whose harness registry has
+    // another default can't run a model the policy never checked.
+    ...((r.model ?? config.harnessModels?.[r.harness]) === undefined
+      ? {}
+      : { model: (r.model ?? config.harnessModels?.[r.harness]) as string }),
+    permissions: r.permissions,
+    ...(r.profile !== undefined && profileSpec
+      ? { profile: { name: r.profile, spec: profileSpec } }
+      : {}),
+    runner: { name: r.runner, spec: runner },
+    pool: { name: poolName, spec: pool },
+    workItem: v.workItem,
+    repo: { slug: v.workItem.repo, ...repo.value },
+    ...(pushRef === undefined ? {} : { pushRef }),
+    inputs,
+    outputs,
+    ...(feedback ? { feedback } : {}),
+    ...(cur.answer ? { answer: cur.answer } : {}),
+    ...(resume ? { resume } : {}),
+    limits: {
+      ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+      ...(maxMinutes === undefined ? {} : { maxMinutes }),
+      ...(agent.meta.max_turns === undefined ? {} : { maxTurns: agent.meta.max_turns }),
     },
   };
+  if (request.profile && options.profiles) {
+    const { runId, stage, profile, harness } = request;
+    const resolved = await options.profiles.resolve(
+      {
+        runId,
+        stage,
+        profile,
+        harness,
+        ...(profile.spec.resources?.extra_skills?.search ? { query: request.workItem.title } : {}),
+        ...(request.agent.meta.skills ? { agentSkillRefs: request.agent.meta.skills } : {}),
+      },
+      signal,
+    );
+    if (!resolved.ok) return resolved;
+    request.resources = resolved.value;
+  }
+  if (options.context) {
+    signal.throwIfAborted();
+    const context = await options.context(request, signal);
+    signal.throwIfAborted();
+    if (context) request.context = context;
+  }
+  return { ok: true, value: request };
 }
 
 /** What a fanout branch is given besides its stage's inputs: its slice, and the blackboard. */
@@ -305,7 +354,7 @@ export async function toBody(
 
 /**
  * The blobs a request names, which a worker may read under its lease (`WORKER_ROUTES.blob` GET):
- * the content of its inputs, its feedback, and its resume bundle's state archive.
+ * its inputs, feedback, resume state archive, and resolved profile archive.
  */
 export function requestBlobs(request: AgentStageRequest): Set<string> {
   const names = new Set<string>();
@@ -313,6 +362,7 @@ export function requestBlobs(request: AgentStageRequest): Set<string> {
   if (request.feedback?.hash) names.add(request.feedback.hash);
   const archive = request.resume?.stateArchive?.hash;
   if (archive) names.add(archive);
+  if (request.resources) names.add(request.resources.archive);
   return names;
 }
 

@@ -10,6 +10,7 @@
  * write refused as `stale_revision` carries the current digest.
  */
 import type {
+  BudgetsResponse,
   ConnectionsResponse,
   ContextRecordChange,
   ContextRecordCreate,
@@ -17,22 +18,35 @@ import type {
   ContextSearchResponse,
   ContextStaleRevision,
   ContextWriteResponse,
+  FindingsReportsResponse,
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
+  RunPreviewsResponse,
+  TeamPolicyPut,
+  TeamPolicyResponse,
 } from "@agentrail/contracts";
 import { accessMessage, isAccessError, type Viewer } from "../model/access.ts";
 import { readConnectStream, SERVER_NAME } from "../model/connections.ts";
 import { contextQueryString, staleText } from "../model/context.ts";
+import { safePreviewUrl } from "../model/session.ts";
 import type {
   ConnectPrompt,
   ConnectRequest,
   ContextQuery,
   ContextWrite,
   FactoryClient,
+  PolicyWrite,
   Result,
 } from "./client.ts";
-import { BROWSER_FLOW_REFUSED, NO_MCP, NO_TEAM, NOT_FOUND, PUSH_OFF } from "./client.ts";
+import {
+  BROWSER_FLOW_REFUSED,
+  NO_MCP,
+  NO_TEAM,
+  NOT_FOUND,
+  NOT_SERVED,
+  PUSH_OFF,
+} from "./client.ts";
 
 /** The routes, as the web app's `TEAM_ROUTES` restates them. */
 type Routes = {
@@ -43,6 +57,10 @@ type Routes = {
   pushSubscription: string;
   context: string;
   contextRecord: string;
+  teamPolicy: string;
+  budgets: string;
+  runPreviews: string;
+  findingsReports: string;
 };
 
 export type TeamHttpOptions = {
@@ -64,6 +82,11 @@ export type TeamHttp = Pick<
   | "getContextRecord"
   | "createContextRecord"
   | "changeContextRecord"
+  | "getTeamPolicy"
+  | "putTeamPolicy"
+  | "listBudgets"
+  | "listPreviews"
+  | "listFindingsReports"
 >;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -192,6 +215,87 @@ const isWrite = (v: unknown): v is ContextWriteResponse =>
   typeof v.revision === "number" &&
   typeof v.digest === "string";
 
+/* ---------------------------------------------------------- Wave 4 shape checks */
+
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isStage = (v: unknown): boolean =>
+  isObject(v) && typeof v.id === "string" && typeof v.attempt === "number";
+
+const isPolicyResponse = (v: unknown): v is TeamPolicyResponse =>
+  isObject(v) &&
+  Number.isSafeInteger(v.version) &&
+  (v.version as number) >= 0 &&
+  (v.policy === undefined ||
+    (isObject(v.policy) && v.policy.kind === "TeamPolicy" && isObject(v.policy.spec)));
+
+const SCOPES = new Set(["workflow", "group", "factory", "team"]);
+const isBudgets = (v: unknown): v is BudgetsResponse =>
+  isObject(v) &&
+  typeof v.at === "string" &&
+  Array.isArray(v.windows) &&
+  v.windows.every(
+    (w) =>
+      isObject(w) &&
+      isObject(w.scope) &&
+      SCOPES.has(String(w.scope.kind)) &&
+      (w.window === "daily" || w.window === "monthly") &&
+      typeof w.from === "string" &&
+      typeof w.to === "string" &&
+      isNum(w.limitUsd) &&
+      isNum(w.spentUsd) &&
+      isNum(w.reservedUsd) &&
+      isNum(w.holders),
+  );
+
+const isPreviews = (v: unknown): v is RunPreviewsResponse =>
+  isObject(v) &&
+  Array.isArray(v.previews) &&
+  v.previews.every(
+    (p) =>
+      isObject(p) &&
+      typeof p.previewId === "string" &&
+      isStage(p.stage) &&
+      isNum(p.port) &&
+      typeof p.url === "string" &&
+      typeof p.openedAt === "string",
+  );
+
+const isFindings = (v: unknown): v is FindingsReportsResponse =>
+  Array.isArray(v) &&
+  v.every(
+    (r) =>
+      isObject(r) &&
+      typeof r.id === "string" &&
+      r.kind === "findings_report" &&
+      typeof r.title === "string" &&
+      typeof r.why === "string" &&
+      typeof r.since === "string" &&
+      isObject(r.report) &&
+      typeof r.report.reportId === "string" &&
+      isObject(r.report.window) &&
+      typeof r.report.window.from === "string" &&
+      typeof r.report.window.to === "string" &&
+      typeof r.report.markdown === "string" &&
+      typeof r.report.json === "string" &&
+      isNum(r.report.findings),
+  );
+
+/** 409 `TeamPolicyRefusal` `stale_policy`, and 422 `invalid_policy` with its problems. */
+const isPolicyRefusal = (
+  v: unknown,
+): v is { code: string; error?: string; current?: unknown; problems?: unknown } =>
+  isObject(v) && v.ok === false && (v.code === "stale_policy" || v.code === "invalid_policy");
+
+const problemsOf = (v: unknown): { pointer: string; message: string }[] =>
+  Array.isArray(v)
+    ? v
+        .filter(
+          (p): p is { pointer: string; message: string } =>
+            isObject(p) && typeof p.pointer === "string" && typeof p.message === "string",
+        )
+        .slice(0, 50)
+    : [];
+
 export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
   const team = o.viewer.mode === "team";
   const noTeam = { ok: false as const, error: NO_TEAM };
@@ -210,7 +314,7 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
   }
 
   async function send(
-    method: "POST" | "DELETE",
+    method: "POST" | "PUT" | "DELETE",
     path: string,
     body?: unknown,
   ): Promise<{ status: number; ok: boolean; body: unknown }> {
@@ -343,5 +447,61 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
 
     changeContextRecord: async (id: string, change: ContextRecordChange) =>
       team ? write(o.routes.contextRecord.replace(":id", encodeURIComponent(id)), change) : noTeam,
+
+    // Wave 4. Solo mode has no team policy: the server answers 404, so no request is made
+    async getTeamPolicy(): Promise<Result<TeamPolicyResponse>> {
+      if (!team) return noTeam;
+      const r = await get(o.routes.teamPolicy, isPolicyResponse);
+      return !r.ok && r.error === NOT_FOUND ? noTeam : r;
+    },
+
+    async putTeamPolicy(put: TeamPolicyPut): Promise<PolicyWrite> {
+      if (!team) return noTeam;
+      try {
+        const res = await send("PUT", o.routes.teamPolicy, put);
+        if (res.ok && isPolicyResponse(res.body)) return { ok: true, value: res.body };
+        if (res.ok) return { ok: false, error: `Unexpected response from ${o.routes.teamPolicy}` };
+        const b = res.body;
+        if (res.status === 409 && isPolicyRefusal(b) && b.code === "stale_policy")
+          return {
+            ok: false,
+            error: "Someone set a newer version of the team policy since you read it",
+            ...(isPolicyResponse(b.current) ? { stale: b.current } : {}),
+          };
+        if (res.status === 422 && isPolicyRefusal(b) && b.code === "invalid_policy")
+          return {
+            ok: false,
+            error: "The policy isn't valid: nothing was saved",
+            problems: problemsOf(b.problems),
+          };
+        if (res.status === 404) return noTeam;
+        return { ok: false, error: errorOf(res.status, b) };
+      } catch (e) {
+        return failed(e);
+      }
+    },
+
+    async listBudgets(): Promise<Result<BudgetsResponse>> {
+      const r = await get(o.routes.budgets, isBudgets);
+      return !r.ok && r.error === NOT_FOUND ? { ok: false, error: NOT_SERVED } : r;
+    },
+
+    async listPreviews(runId: string): Promise<Result<RunPreviewsResponse>> {
+      const r = await get(
+        o.routes.runPreviews.replace(":id", encodeURIComponent(runId)),
+        isPreviews,
+      );
+      if (!r.ok) return r.error === NOT_FOUND ? { ok: true, value: { previews: [] } } : r;
+      // A link people open: only http(s), never anything a browser would run
+      return {
+        ok: true,
+        value: { previews: r.value.previews.filter((p) => safePreviewUrl(p.url) !== undefined) },
+      };
+    },
+
+    async listFindingsReports(): Promise<Result<FindingsReportsResponse>> {
+      const r = await get(o.routes.findingsReports, isFindings);
+      return !r.ok && r.error === NOT_FOUND ? { ok: true, value: [] } : r;
+    },
   };
 }

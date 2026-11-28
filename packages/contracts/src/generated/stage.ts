@@ -137,11 +137,27 @@ export type VerifyLiveStage = StageCommon & {
   on_fail?: "rollback" | "block";
 } & Required<Pick<StageCommon, "id">>;
 
-/** Creates a child work item handled by another workflow. */
+/**
+ * Creates child work items handled by another workflow: one, or one per task of an earlier
+ * factory/tasks output ('from'). Each child keeps the parent run's requester and risk floor,
+ * starts only when the tasks it depends on have merged, and is counted against the cap before any
+ * child is created.
+ */
 export type SpawnStage = StageCommon & {
   kind: "spawn";
   template: WorkflowRef;
-  /** Artifacts handed to the child, recorded in its lineage. */
+  /**
+   * An earlier output of type factory/tasks (work-item.schema.json's SpawnTaskList). The task list
+   * is checked whole (schema, unknown or cyclic dependencies, the cap) before any child is
+   * created; without 'from' the stage creates one child.
+   */
+  from?: OutputRef;
+  /** The most children this stage may create. Default 10. */
+  max_children?: number;
+  /**
+   * Reserved, not supported in Phase 2: compile refuses a spawn stage with inputs, since no
+   * contract carries an artifact to a child yet. A child gets its task's title, body and params.
+   */
   inputs?: OutputRef[];
   /** Run parameters for the child. */
   params?: { [key: string]: unknown };

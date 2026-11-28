@@ -1,6 +1,12 @@
 /** Command-line options of `factory worker` (ADR-0014). */
 import { httpsOrigin, type PeerAddress } from "@agentrail/sync";
-import { DEFAULT_SYNC_PORT } from "./up-args.ts";
+import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
+import {
+  DEFAULT_PREVIEW_PORTS,
+  DEFAULT_SYNC_PORT,
+  PREVIEW_PORTS_MESSAGE,
+  parsePreviewPorts,
+} from "./up-args.ts";
 
 export interface WorkerArgs {
   /** The one coordinator this worker follows: `unix:<socket>`, or a tailnet `host[:port]`. */
@@ -23,6 +29,8 @@ export interface WorkerArgs {
   devUnsafeLocalSandbox?: boolean;
   /** Print one JSON line on stdout once the coordinator has welcomed it. */
   readyJson?: boolean;
+  /** The tailnet ports its previews are published on (`--preview-ports`, default 7400-7449). */
+  previewPorts?: string;
 }
 
 export type WorkerParsed = { ok: true; args: WorkerArgs } | { ok: false; message: string } | "help";
@@ -126,18 +134,22 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
         args.capacity = Number(v);
         break;
       }
-      case "--relay": {
-        const v = value();
-        if (!v || !/^http:\/\/[^/?#]+\/?$/.test(v))
-          return { ok: false, message: "--relay needs the relay's origin, http://<host>:<port>" };
-        args.relay = v.replace(/\/$/, "");
-        break;
-      }
+      case "--relay":
       case "--model-proxy": {
         const v = value();
-        if (!v || !/^http:\/\/[^/?#]+\/?$/.test(v))
-          return { ok: false, message: "--model-proxy needs an origin, http://<host>:<port>" };
-        args.modelProxy = v.replace(/\/$/, "");
+        if (!v || !loopbackHttpOrigin(v))
+          return {
+            ok: false,
+            message: `${flagName} needs a loopback HTTP origin with a port, such as http://127.0.0.1:7310`,
+          };
+        const key = flagName === "--relay" ? "relay" : "modelProxy";
+        args[key] = v.replace(/\/$/, "");
+        break;
+      }
+      case "--preview-ports": {
+        const ports = parsePreviewPorts(value());
+        if (!ports) return { ok: false, message: PREVIEW_PORTS_MESSAGE };
+        args.previewPorts = ports;
         break;
       }
       case "--dev-unsafe-local-sandbox":
@@ -191,7 +203,7 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
 }
 
 export const WORKER_USAGE_LINE =
-  "factory worker --coordinator <unix:<socket> | host[:port]> --pool <name>... [--capacity <n>] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path> --relay <origin>] [--model-proxy <origin>] [--dev-unsafe-local-sandbox] [--ready-json]";
+  "factory worker --coordinator <unix:<socket> | host[:port]> --pool <name>... [--capacity <n>] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path> --relay <origin>] [--model-proxy <origin>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--ready-json]";
 
 export const WORKER_USAGE = `worker    Run agent attempts for a team's coordinator (factory up --serve-workers). It claims
           attempts in its pools, runs each in a sandbox here, renews its lease, and reports
@@ -215,6 +227,10 @@ worker options:
   --model-proxy <origin>
                      The coordinator's model proxy, on its machine (default: read from
                      coordinator.json beside its socket).
+  --preview-ports <from-to>
+                     The tailnet ports this worker publishes a run's preview on while its
+                     attempt runs here (default ${DEFAULT_PREVIEW_PORTS}). Over a Unix socket a
+                     worker serves no previews.
   --dev-unsafe-local-sandbox
                      Development only: run agents on this machine WITHOUT a sandbox, as you.
   --ready-json       Once welcomed, print {"event":"ready","node":…,"coordinator":…} on stdout.

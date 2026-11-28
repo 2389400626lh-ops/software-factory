@@ -83,11 +83,20 @@ export function toActionRequest(action: RunAction): Mapped {
         request: { kind: "answer", questionId: action.questionId, text: action.text },
       };
     case "guide":
-      return { ok: true, request: { kind: "guide", message: action.text } };
+      return {
+        ok: true,
+        request: action.live
+          ? { kind: "guide", message: action.text, live: action.live }
+          : { kind: "guide", message: action.text },
+      };
     case "retry":
       return {
         ok: true,
-        request: action.effect ? { kind: "retry", effect: action.effect } : { kind: "retry" },
+        request: {
+          kind: "retry",
+          ...(action.effect ? { effect: action.effect } : {}),
+          ...(action.overBudget ? { overBudget: { reason: action.overBudget.reason } } : {}),
+        },
       };
     case "cancel":
       return {

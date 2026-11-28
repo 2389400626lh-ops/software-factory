@@ -21,6 +21,7 @@ import {
   type SchedulerOptions,
   type WorkerGrant,
   type WorkerHello,
+  type WorkItemRequest,
 } from "../src/index.ts";
 import {
   fakeBroker,
@@ -30,7 +31,7 @@ import {
   hookedStore,
   manualTimers,
 } from "./dispatch-fakes.ts";
-import { factoryYaml, loadAgent, runnerYaml, setup } from "./fixture.ts";
+import { factoryYaml, loadAgent, runnerYaml, type SetupOptions, setup } from "./fixture.ts";
 
 /**
  * One agent stage that pushes a change: one attempt per run, and the run ends with it. `limits`:
@@ -58,7 +59,7 @@ const implementFlow = (limits?: Record<string, number>): FactoryDocument => ({
   },
 });
 
-async function implementFactory(limits?: Record<string, number>): Promise<CompiledFactory> {
+export async function implementFactory(limits?: Record<string, number>): Promise<CompiledFactory> {
   const compiled = await compileFactory([factoryYaml(), runnerYaml, implementFlow(limits)], {
     loadAgent,
   });
@@ -107,6 +108,19 @@ export async function coordinatorFor(
     workflow?: string;
     /** The worker a run is held for (R3e N1, `SchedulerOptions.heldFor`). */
     heldFor?: SchedulerOptions["heldFor"];
+    /** What the coordinator adds to each request (P2-46: a resolved profile, the context). */
+    requestOptions?: SchedulerOptions["requestOptions"];
+    /** The coordinator's ring of live harness events (ADR-0020 §5); a restart keeps the option. */
+    sessions?: SchedulerOptions["sessions"];
+    /** Workflow engine options (the team's directory), and scripted gate passes, in order. */
+    engine?: SetupOptions["engine"];
+    gates?: SetupOptions["gates"];
+    specsFrom?: string;
+    /**
+     * Runs on each coordinator process once it is built, before a restart's startup sweep: what
+     * `factory up` attaches after the scheduler exists (the path reservations, P2-40b).
+     */
+    afterStart?(t: Awaited<ReturnType<typeof setup>>): void | Promise<void>;
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -136,7 +150,12 @@ export async function coordinatorFor(
     dataPlane: plane.plane,
     broker: broker.broker,
   };
-  const start = (store: EventStore, blobs = memoryBlobStore()) =>
+  const start = async (store: EventStore, blobs = memoryBlobStore()) => {
+    const started = await build(store, blobs);
+    await options.afterStart?.(started);
+    return started;
+  };
+  const build = (store: EventStore, blobs: ReturnType<typeof memoryBlobStore>) =>
     setup({
       factory,
       clock,
@@ -144,6 +163,9 @@ export async function coordinatorFor(
       blobs,
       ...(options.core ? { core: options.core } : {}),
       ...(options.ttlMs === undefined ? {} : { leaseTtlMs: options.ttlMs }),
+      ...(options.engine ? { engine: options.engine } : {}),
+      ...(options.gates ? { gates: options.gates } : {}),
+      ...(options.specsFrom ? { specsFrom: options.specsFrom } : {}),
       scheduler: {
         localWorker: false,
         access,
@@ -151,6 +173,8 @@ export async function coordinatorFor(
         leaseMonotonic: () => mono.now,
         onError: (e) => errors.push(e),
         ...(options.heldFor ? { heldFor: options.heldFor } : {}),
+        ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
+        ...(options.sessions ? { sessions: options.sessions } : {}),
       },
     });
   let t = await start(hooked.store);
@@ -178,12 +202,13 @@ export async function coordinatorFor(
       t = await start(t.store, t.blobs);
       await sweep();
     },
-    submit() {
+    submit(extra: Partial<WorkItemRequest> = {}) {
       runs += 1;
       return t.submit({
         workflow: options.workflow ?? "acme.implement",
         dedupeKey: `acme/app#${100 + runs}`,
         source: { type: "github.issue", externalId: `#${100 + runs}`, deliveryId: `w-${runs}` },
+        ...extra,
       });
     },
     /** The latest lease granted for the run, and its record. */
@@ -194,7 +219,8 @@ export async function coordinatorFor(
       if (!record) throw new Error("no lease record");
       return { leaseId, record };
     },
-    worker: (node: NodeId): Worker => workerFor(c, node),
+    /** `extra`: more of what the transport proves of it (its tailnet names, a Unix socket). */
+    worker: (node: NodeId, extra: Partial<WorkerGrant> = {}): Worker => workerFor(c, node, extra),
   };
   /** The sweep, its bounded waits let through. */
   async function sweep() {
@@ -219,13 +245,14 @@ type Reach = {
   hooks: { checking?: () => unknown };
 };
 
-export function workerFor(c: Reach, node: NodeId) {
+export function workerFor(c: Reach, node: NodeId, extra: Partial<WorkerGrant> = {}) {
   const grant: WorkerGrant = {
     key: `stable-${node}`,
     pools: ["local"],
     tags: [],
     relay: true,
     trusted: false,
+    ...extra,
   };
   c.directory.set(node, grant);
   const admit = () =>
@@ -258,6 +285,10 @@ export function workerFor(c: Reach, node: NodeId) {
       return r.value;
     },
     renew: (fence: Fence) => service().renew(node, fence),
+    /** The Wave 4 calls of the worker protocol (ADR-0020), as this worker. */
+    get live() {
+      return service();
+    },
     pushes: (fence: Fence) => service().pushes(node, fence),
     release: (fence: Fence) => service().release(node, fence, "shutdown"),
     report: (fence: Fence, outcome: AgentStageOutcome) =>

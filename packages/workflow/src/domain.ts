@@ -27,9 +27,27 @@
  *   base, so it is no `effect.*`. Its result comes back as an `integrate_result` command.
  * - The decider is given the directory as the command's transaction read it (`deps.directory`),
  *   when the directory's domain is composed into the same engine (ADR-0015).
+ * - Wave 4 (P2-40a, ADR-0019): the `budget` projection is the budget book (budget-book.ts),
+ *   global, read in every command's transaction; the decider is given it and the team policy
+ *   the transaction read (`deps.teamPolicy`). A start whose pinned policy is stale throws
+ *   `StalePolicy`, which undoes the transaction: the engine answers `stale-policy`. The book is
+ *   versioned (P2-F76): on a store written before it, core folds it from the whole log in the
+ *   coordinator's first transaction, so no admission reads a book missing what the log holds.
  * - Workers may send only `agent_outcome`, with their lease's fence, and a fanout branch's
  *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
  *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).
+ * - Wave 4 (P2-40b, ADR-0020): a worker also sends, under its lease, what its executor did with
+ *   live guidance (`guidance_delivered`), and its preview's opening and early close
+ *   (`preview_opened`, `preview_closed`). The decider is given the command's key, which a live
+ *   guidance's id is made from.
+ * - Wave 4 (P2-40b, spawn.ts): a fired spawn timer enqueues the creation of a spawn stage's
+ *   planned children as an outbox row (a `SpawnJob`), which the workflow engine delivers itself
+ *   through the coordinator; its result comes back as a `spawn_result` command. A change that
+ *   merged (`change.resolved`, or the merge effector's result) enqueues a `MergedJob`, which has
+ *   the run's dependents, if it is a spawned child with any, look at their dependencies again;
+ *   it records nothing of its own. A child blocked as `waiting_on_dependency` enqueues a
+ *   `RecheckJob`: the engine reads its dependencies' rows afresh, and the child looks again
+ *   (`dependency_check`).
  * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
  *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
  *   throws `LeaseLapsed` (P2-R3a H9, P2-R3d H3), which undoes that transaction: nothing is
@@ -37,6 +55,7 @@
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
+import { BUDGET_BOOK, bookIn, budgetBookProjection } from "./budget-book.ts";
 import {
   CONFIG_UNAVAILABLE,
   ConfigUnavailable,
@@ -47,12 +66,29 @@ import {
   LEASE_LAPSED,
   LeaseLapsed,
   type RunCommand,
+  STALE_POLICY,
+  StalePolicy,
 } from "./decide.ts";
-import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
+import {
+  type IntegrateJob,
+  isBranchLease,
+  isIntegrateJob,
+  leaseStreamOf,
+  parseIntegrateTimer,
+} from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
-import { foldRun, type RunView, TERMINAL } from "./state.ts";
+import {
+  isMergedJob,
+  isRecheckJob,
+  isSpawnJob,
+  type MergedJob,
+  parseSpawnTimer,
+  type RecheckJob,
+  type SpawnJob,
+} from "./spawn.ts";
+import { agentAttempts, foldRun, type RunView, TERMINAL } from "./state.ts";
 
-export type RunViews = { run: Json; active: Json };
+export type RunViews = { run: Json; active: Json; budget: Json };
 
 export const SYSTEM = {
   intake: { kind: "system", component: "intake" },
@@ -82,6 +118,37 @@ export function effectActor(p: { kind: string; effect: string; approvalId?: stri
     : SYSTEM.effects;
 }
 
+/**
+ * What a worker sends under its attempt's lease beside its outcome (ADR-0020, P2-40b): core admits
+ * each under that lease's row, receipt first, in the transaction that decides it, and the decider
+ * records it only while the run's attempt still names the lease.
+ */
+export const LEASE_COMMANDS: ReadonlySet<string> = new Set([
+  "guidance_delivered",
+  "preview_opened",
+  "preview_closed",
+]);
+
+/**
+ * Whether an event says the run's change landed on its base branch: the merge queue's verdict
+ * (`change.resolved`, `merged`), or the merge effector's result naming the commit it made (a
+ * queued merge names none yet).
+ */
+function landed(e: { type: string; payload: unknown }): boolean {
+  if (e.type === "change.resolved")
+    return (e.payload as { resolution?: unknown }).resolution === "merged";
+  if (e.type !== "effect.succeeded") return false;
+  const p = e.payload as { idempotencyKey?: unknown; result?: Record<string, unknown> };
+  if (
+    typeof p.idempotencyKey !== "string" ||
+    !p.idempotencyKey.endsWith(":github.merge_pull_request")
+  )
+    return false;
+  const r = p.result ?? {};
+  const sha = r.mergeSha ?? r.sha;
+  return r.status !== "queued" && typeof sha === "string" && sha !== "";
+}
+
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
     projections: {
@@ -105,8 +172,22 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             : active;
         },
       },
+      [BUDGET_BOOK]: budgetBookProjection,
     },
-    decide(command, views, now) {
+    // A live `guide` goes only to attempts whose lease is live in core's table (P2-R1 M7): the
+    // keys of the run's leased attempts, whose rows core reads in the deciding transaction.
+    leasesRead(command, views) {
+      const body = command.body as { type?: unknown; action?: { kind?: unknown; live?: unknown } };
+      const run = views.run as unknown as RunView | null;
+      if (!run || body.type !== "action" || body.action?.kind !== "guide") return [];
+      if (body.action.live === undefined) return [];
+      return agentAttempts(run)
+        .filter((a) => a.phase === "leased")
+        .map((a) => leaseStreamOf(run.runId, a.stage));
+    },
+    decide(command, views, now, leases) {
+      const read = views as Readonly<Record<string, unknown>>;
+      const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
       const decision = decideRun(
         command.body as unknown as RunCommand,
         views.run as unknown as RunView | null,
@@ -114,7 +195,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         command.actor,
         now,
         deps,
-        deps.directory?.view(views as Readonly<Record<string, unknown>>),
+        deps.directory?.view(read),
+        {
+          ...(policy ? { teamPolicy: policy } : {}),
+          book: bookIn(read),
+          key: command.key,
+          ...(leases ? { leases: { get: (key: string) => leases[key] } } : {}),
+        },
       );
       // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
       // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
@@ -124,6 +211,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       // and answered as retryable.
       if ("refusal" in decision && decision.refusal.code === CONFIG_UNAVAILABLE)
         throw new ConfigUnavailable(decision.refusal.message);
+      // A start compiled under a replaced team policy (ADR-0019 §3): undone the same way, so the
+      // coordinator compiles again and resubmits under the same key.
+      if ("refusal" in decision && decision.refusal.code === STALE_POLICY)
+        throw new StalePolicy(decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {
@@ -163,6 +254,24 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           const job: IntegrateJob = { integrate: true, runId: e.stream.slice(4), timerId };
           return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
         }
+        if (parseSpawnTimer(timerId)) {
+          const job: SpawnJob = { spawn: "create", runId: e.stream.slice(4), timerId };
+          return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+        }
+      }
+      // A spawned child began to wait for a dependency: it looks once more, the siblings' rows
+      // read afresh, in case one merged while the decision that blocked it was being made.
+      if (e.type === "run.status_changed") {
+        const p = e.payload as { to?: unknown; reason?: unknown };
+        if (p.to === "blocked" && p.reason === "waiting_on_dependency") {
+          const job: RecheckJob = { spawn: "recheck", runId: e.stream.slice(4) };
+          return { effects: [{ key: `recheck@${e.id}`, request: job }] };
+        }
+      }
+      // A change landed: a spawned child's dependents may start (spawn.ts).
+      if (landed(e)) {
+        const job: MergedJob = { spawn: "merged", runId: e.stream.slice(4) };
+        return { effects: [{ key: `merged@${e.id}`, request: job }] };
       }
       if (e.type === "effect.requested") {
         const p = e.payload as {
@@ -215,6 +324,26 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             result: result ?? null,
           } as Json,
         };
+      if (isSpawnJob(effect.request))
+        return {
+          key: `spawn-result:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.coordinator,
+          body: {
+            type: "spawn_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
+      // Telling a merged child's dependents records nothing on the child's own stream.
+      if (isMergedJob(effect.request)) return undefined;
+      if (isRecheckJob(effect.request))
+        return {
+          key: `dependency-recheck:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.coordinator,
+          body: { type: "dependency_check" },
+        };
       if (isPreflightJob(effect.request))
         return {
           key: `preflight-result:${effect.key}`,
@@ -244,11 +373,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         body: { type: "timer_fired", timerId: p.timerId, purpose: p.purpose },
       };
     },
-    // An attempt's outcome, and a fanout branch's note, which only a branch's lease writes.
+    // An attempt's outcome, what it did with its live guidance and its preview (ADR-0020), and a
+    // fanout branch's note, which only a branch's lease writes.
     workerCommand(command) {
       const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
       return (
         body.type === "agent_outcome" ||
+        LEASE_COMMANDS.has(body.type as string) ||
         (body.type === "blackboard_append" && typeof body.stage?.branch === "string")
       );
     },
@@ -260,7 +391,9 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
       const branch = body.stage?.branch;
       return (
-        (body.type === "agent_outcome" || body.type === "blackboard_append") &&
+        (body.type === "agent_outcome" ||
+          body.type === "blackboard_append" ||
+          LEASE_COMMANDS.has(body.type as string)) &&
         typeof branch === "string" &&
         isBranchLease(lease) &&
         lease === `${command.stream}/${branch}`

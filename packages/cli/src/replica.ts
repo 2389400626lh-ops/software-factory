@@ -65,13 +65,14 @@ import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
 import { defaultStateDir } from "./up.ts";
 import { replicaContext, replicaContextDomain } from "./up-context.ts";
+import { wirePolicy } from "./up-policy.ts";
 import { showAddress } from "./up-serve-workers.ts";
 
 /**
  * The domains a team's log is made of, for a replica's engine: the run domain (every catalog
  * event, as the coordinator's run engine accepts them), the directory (`directory` stream) and
- * the team's context records (`context:` streams; without it a replica refuses them as
- * `invalid-event`).
+ * the team's context records (`context:` streams) and its policy (`team_policy`); without one, a
+ * replica refuses its events as `invalid-event`.
  * A replica decides nothing, so the run domain's policies are never consulted; its projections
  * fold what it ingests.
  */
@@ -94,8 +95,11 @@ export function replicaRoutes() {
     { prefix: "", domain: run },
     { prefix: "directory", domain: directoryDomain() },
     replicaContextDomain(),
+    ...wirePolicy().domains,
   ];
 }
+
+type ReplicaViewCore = ReplicaCore & Pick<ReturnType<typeof engine>, "projections" | "handle">;
 
 /** What the replica's server is given (P2-21's replica mode). */
 export type ReplicaServeInput = {
@@ -107,7 +111,7 @@ export type ReplicaServeInput = {
   ownerSocket: string;
   coordinator: PeerAddress;
   /** The local copy. `log.core()` is the engine on the current store (a rebuild replaces it). */
-  log: LocalReplicaLog<ReplicaCore>;
+  log: LocalReplicaLog<ReplicaViewCore>;
   blobs: LocalReplicaBlobs;
   /** The replicator's status: `copying` until the baseline, then how stale the copy is. */
   status(): ReplicaStatus;
@@ -144,7 +148,7 @@ export type ReplicaStarted = {
   coordinator: PeerAddress;
   storePath: string;
   replicator: LocalReplicator;
-  log: LocalReplicaLog<ReplicaCore>;
+  log: LocalReplicaLog<ReplicaViewCore>;
   /** What `--rebuild` exported, when it ran. */
   rebuilt?: { exported: number; path: string };
   done: Promise<void>;
@@ -201,9 +205,6 @@ export function replicaServer(options: {
       status: input.status,
       disclosure: eventDisclosure,
     });
-    const views = input.log.core() as unknown as {
-      projections(stream: string): Promise<{ directory?: DirectorySnapshot | null }>;
-    };
     try {
       const server = await startServer({
         serve: options.serve,
@@ -216,9 +217,18 @@ export function replicaServer(options: {
         ownerSocket: input.ownerSocket,
         // One context reader for the process, over the store the server reads.
         context: { service: replicaContext(input.store) },
+        // The team policy, read from the copy (ADR-0019 §2); a write is refused by its engine.
+        wave4: {
+          policy: wirePolicy().attach({
+            projections: (stream) => input.log.core().projections(stream),
+            handle: (command) => input.log.core().handle(command),
+          }),
+        },
         team: {
           node: input.node,
-          directory: async () => (await views.projections("directory")).directory ?? null,
+          directory: async () =>
+            ((await input.log.core().projections("directory"))
+              .directory as DirectorySnapshot | null) ?? null,
           replica: { owner: options.owner, reads, blobs: input.blobs },
         },
       });
@@ -482,7 +492,7 @@ export async function startReplica(
     node,
     domain: replicaDomain(),
   });
-  let log: LocalReplicaLog<ReplicaCore>;
+  let log: LocalReplicaLog<ReplicaViewCore>;
   try {
     log = await replicaLog({
       store: files,

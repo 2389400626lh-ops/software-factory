@@ -1,6 +1,13 @@
 import { existsSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { type CompileError, compileFactory, type FactoryDocument } from "@agentrail/workflow";
+import {
+  type CompileError,
+  compileFactory,
+  type FactoryDocument,
+  type FloorRaise,
+  readFactoryDir,
+  type TeamPolicyView,
+} from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
 import { agentFiles, agentsApply, checkAgentFiles, checkAgentReferences } from "./checks/agents.ts";
 import { checkCel } from "./checks/cel.ts";
@@ -14,10 +21,19 @@ import { checkNames } from "./checks/names.ts";
 import { checkReferences } from "./checks/references.ts";
 import { checkSchema } from "./checks/schema.ts";
 import { checkStageIds } from "./checks/stages.ts";
+import {
+  asPolicyProblem,
+  isPolicyError,
+  leftOutProblem,
+  loadTeamPolicy,
+  raiseError,
+  type TeamPolicyReport,
+} from "./checks/team-policy.ts";
 import { hintFor } from "./hints.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
 import { KINDS, type Kind, type Seams } from "./seams.ts";
+import { type AdmissionInput, compileUnderPolicy, effectorNames } from "./up-admission.ts";
 import { isRec, type Rec } from "./util.ts";
 import {
   at,
@@ -38,6 +54,11 @@ export interface ValidationReport {
   problems: Problem[];
   summary: { errors: number; warnings: number; files: number };
   seams: { schemas: { name: string; stub: boolean }; cel: { name: string; stub: boolean } };
+  /**
+   * Wave 4 (ADR-0019 §5): the team policy the workflows were checked against
+   * (`--team-policy`), or null: without the flag no floors are checked.
+   */
+  teamPolicy: TeamPolicyReport | null;
 }
 
 export interface ValidateOptions {
@@ -47,6 +68,11 @@ export interface ValidateOptions {
   kind?: Kind | undefined;
   cwd: string;
   seams: Seams;
+  /**
+   * Wave 4 (ADR-0019 §5): `--team-policy <file|->`, as read: where from (`-` for standard
+   * input) and the text. Only `validateAndCompile` checks it.
+   */
+  teamPolicy?: { source: string; text: string };
 }
 
 function describeSeams(seams: Seams): ValidationReport["seams"] {
@@ -84,6 +110,7 @@ export function validateFactory(options: ValidateOptions): ValidationReport {
       problems: [withHint(problem)],
       summary: { errors: 1, warnings: 0, files: 0 },
       seams: describeSeams(seams),
+      teamPolicy: null,
     };
   }
 
@@ -150,6 +177,7 @@ function report(
   problems: Problem[],
   seams: Seams,
   extraFiles: string[],
+  teamPolicy: TeamPolicyReport | null = null,
 ): ValidationReport {
   const final = finalizeProblems(problems).map(withHint);
   const errors = final.filter((p) => p.severity === "error").length;
@@ -162,6 +190,7 @@ function report(
     problems: final,
     summary: { errors, warnings, files: files.length },
     seams: describeSeams(seams),
+    teamPolicy,
   };
 }
 
@@ -191,11 +220,33 @@ export function factoryDocuments(ws: Workspace): FactoryDocument[] {
  * Compiles a workspace's workflows the way `factory up` does: agents from its agents/, else the
  * default agents built into `factory`.
  */
-export function compileWorkspace(ws: Workspace, options: { builtins?: boolean } = {}) {
+export function compileWorkspace(
+  ws: Workspace,
+  options: {
+    builtins?: boolean;
+    teamPolicy?: TeamPolicyView;
+    policyLabel?: string;
+    onFloor?: (raise: FloorRaise) => void;
+  } = {},
+) {
   return compileFactory(factoryDocuments(ws), {
     loadAgent: agentLoader(ws.root),
     builtins: options.builtins ?? needsBuiltins(ws),
+    ...(options.teamPolicy === undefined ? {} : { teamPolicy: options.teamPolicy }),
+    ...(options.policyLabel === undefined ? {} : { policyLabel: options.policyLabel }),
+    ...(options.onFloor === undefined ? {} : { onFloor: options.onFloor }),
   });
+}
+
+/**
+ * What `factory up` compiles a workspace from: `.factory/` as `readFactoryDir` reads it (the
+ * validated documents when it can't: this is reached only once they all check), its agents, and
+ * the effectors it installs.
+ */
+function coordinatorInput(ws: Workspace): AdmissionInput {
+  const read = readFactoryDir(ws.root);
+  const documents = read.ok ? read.value : factoryDocuments(ws);
+  return { documents, loadAgent: agentLoader(ws.root), effectors: effectorNames(documents) };
 }
 
 const COMPILE_HINT =
@@ -292,15 +343,75 @@ export function compileProblems(ws: Workspace, errors: CompileError[]): Problem[
  * (an `extends:` chain, a reference, a CEL expression, an agent) is reported here too.
  */
 export async function validateAndCompile(options: ValidateOptions): Promise<ValidationReport> {
+  const policy =
+    options.teamPolicy === undefined
+      ? undefined
+      : loadTeamPolicy(options.teamPolicy.source, options.teamPolicy.text);
   const checked = validateFactory(options);
-  if (!checked.ok) return checked;
-  if (options.dir !== undefined && isFile(resolve(options.cwd, options.dir))) return checked;
+  /** The report with the policy's own problems and what it says about the policy. */
+  const withPolicy = (r: ValidationReport, extra: Problem[] = []): ValidationReport => {
+    if (policy === undefined) return r;
+    const final = finalizeProblems([...r.problems, ...extra]);
+    const errors = final.filter((p) => p.severity === "error").length;
+    return {
+      ...r,
+      ok: errors === 0,
+      problems: final,
+      summary: { ...r.summary, errors, warnings: final.length - errors },
+      teamPolicy: policy.report,
+    };
+  };
+  if (policy !== undefined && !policy.ok) return withPolicy(checked, policy.problems);
+  if (!checked.ok) return withPolicy(checked);
+  if (options.dir !== undefined && isFile(resolve(options.cwd, options.dir)))
+    return withPolicy(
+      checked,
+      policy === undefined
+        ? []
+        : [
+            {
+              severity: "error",
+              code: "team-policy-single-file",
+              message:
+                "--team-policy checks a whole .factory directory, as the coordinator compiles it, not one file",
+              file: checked.root,
+              line: null,
+              column: null,
+            },
+          ],
+    );
   const found = findFactoryDir(options.dir, options.cwd);
-  if (!found.ok) return checked;
+  if (!found.ok) return withPolicy(checked);
   const ws = loadWorkspace(found.root);
-  if (!agentsApply(ws)) return checked;
-  const compiled = await compileWorkspace(ws);
-  if (compiled.ok) return checked;
-  const problems = [...checked.problems, ...compileProblems(ws, compiled.error)];
-  return report(ws, problems, options.seams, checked.files);
+  const agents = agentsApply(ws);
+  const view = policy?.ok ? policy.view : undefined;
+  if (!agents && view === undefined) return withPolicy(checked);
+  const raises: FloorRaise[] = [];
+  const leftOut: Problem[] = [];
+  // Under a policy, exactly the coordinator's compile (P2-R1 M1): factory up's documents, agents
+  // and effectors, and its template selection, the built-ins included whether or not anything
+  // uses them, so what validate reports is what the coordinator would refuse.
+  const compiled =
+    view === undefined
+      ? await compileWorkspace(ws, { onFloor: (r) => raises.push(r) })
+      : await compileUnderPolicy(coordinatorInput(ws), view, {
+          ...(policy?.ok ? { policyLabel: policy.label } : {}),
+          onFloor: (r) => raises.push(r),
+          // A built-in the policy refuses is left out, as on the coordinator: a warning.
+          onLeftOut: (left) => leftOut.push(leftOutProblem(left)),
+        });
+  // A factory that runs no agents isn't compiled for its own sake: only the policy's problems.
+  const errors = compiled.ok ? [] : compiled.error.filter((e) => agents || isPolicyError(e));
+  const all: CompileError[] = [...errors, ...raises.map(raiseError)];
+  if (all.length === 0) return withPolicy(checked, leftOut);
+  const problems = [
+    ...checked.problems,
+    ...leftOut,
+    ...compileProblems(ws, all).map((p) =>
+      p.code.startsWith("compile-team_policy_")
+        ? asPolicyProblem(p, p.code.slice("compile-".length))
+        : p,
+    ),
+  ];
+  return withPolicy(report(ws, problems, options.seams, checked.files, policy?.report ?? null));
 }

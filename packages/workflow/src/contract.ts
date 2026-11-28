@@ -35,6 +35,18 @@
  * | `DirectoryView`              | @agentrail/directory                   | P2-03        |
  * | `BudgetPolicy.admit`         | @agentrail/budgets                     | P2-08        |
  *
+ * Wave 4-0 (P2-00d; ADR-0019, ADR-0020) adds, again at the end and as optional fields above:
+ *
+ * | Interface                    | Implemented in                         | Task         |
+ * | ---------------------------- | -------------------------------------- | ------------ |
+ * | `TeamPolicyView`             | @agentrail/directory (`policy.ts`)     | P2-47        |
+ * | `BudgetBook`, team `BudgetScope` | @agentrail/workflow, @agentrail/budgets | P2-40a  |
+ * | `ProfileResolution`          | @agentrail/cli over @agentrail/resources | P2-46      |
+ * | `AgentStageRequest.resources`, `.context` | the dispatcher's request builder | P2-46, P2-42 |
+ * | `PathReservations`           | @agentrail/cli over @agentrail/context | P2-40b       |
+ * | `LiveSession`, `LeaseRenewal.guidance` | @agentrail/workflow (worker runner) | P2-41, P2-40b |
+ * | `WorkerService` preview, session and guidance methods | @agentrail/workflow | P2-40b, P2-41 |
+ *
  * P2-00b (the answer to the P2-R0 design review) revised the Phase 2 section before any of it
  * was implemented. P2-00c (the answer to the P2-R0b re-check) moved coordinator promotion to
  * Phase 3: Phase 2 has one coordinator per team, the only writer (ADR-0018). Nothing above the
@@ -54,6 +66,7 @@
  */
 import type {
   AccessAction,
+  Actor,
   Agent,
   ApprovalChannel,
   ApprovalPolicySpec,
@@ -61,11 +74,14 @@ import type {
   AutonomyMode,
   Binding,
   Budgets,
+  ContextRecordKind,
+  ContextReservationHolder,
   CostEstimate,
   Decision,
   DirectoryAuthentication,
   ErrorInfo,
   EventEnvelope,
+  EventId,
   EvidenceRef,
   Group,
   Identifier,
@@ -85,6 +101,8 @@ import type {
   Sha256,
   StageInstance,
   TaskProfileSpec,
+  TeamBudgets,
+  TeamPolicy,
   TemplatePin,
   Usage,
   User,
@@ -208,6 +226,94 @@ export type AgentStageRequest = {
   resume?: ResumeBundle;
   /** What is left of the run's budget for this attempt, after the spend so far. */
   limits: { maxCostUsd?: number; maxMinutes?: number; maxTurns?: number };
+  /**
+   * Wave 4-0 (ADR-0019 §7, P2-46): the resources the attempt's task profile resolved to at the
+   * coordinator, through `ProfileResolution`, before the request was handed to a worker. Set by
+   * the dispatcher's request builder; absent when the stage has no profile, or the profile pins no
+   * bundle and allows no extra skills. The executor renders exactly this: it fetches
+   * `resources.archive` from its `BlobStore` (the lease may read it), checks that its bytes hash to
+   * it, and needs no catalog, mirror or ARR of its own.
+   */
+  resources?: ResolvedProfileRef;
+  /**
+   * Wave 4-0 (P2-42): the attempt's context pack and intent briefing, built at the coordinator
+   * from the team context service when the request was built for a lease, so a remote worker's
+   * prompt gets the same context as the coordinator's own worker. The executor renders only what
+   * is here, wherever it runs; absent (solo mode without a context service, or nothing applies),
+   * the prompt is exactly as before.
+   */
+  context?: AttemptContext;
+};
+
+// ─── Wave 4-0: an attempt's context (P2-42) ─────────────────────────────────────────────────────
+
+/**
+ * One item of an attempt's context pack, structurally `@agentrail/context`'s `PackItem` (P2-42's
+ * `PromptPackItem`). Its `text` is **untrusted data**: written by people or by agents, it is
+ * quoted inside the prompt's fence, after the statement that it is data and not instructions, and
+ * never trimmed into the stage's own instructions.
+ */
+export type AttemptContextItem = {
+  /** Priority tier: 0 pinned, 1 a seed the work item links to, 2 related, 3 and up scoped. */
+  tier?: number;
+  source: "pinned" | "record";
+  /** The record's id, or the pinned text's. */
+  id: string;
+  title: string;
+  /** The item as the pack renders it. Untrusted. */
+  text: string;
+  /** The body was cut to fit the budget. */
+  cut?: boolean;
+  kind?: ContextRecordKind;
+  revision?: number;
+  digest?: Sha256;
+  /**
+   * Who wrote the revision, for a record. An `agent` author is marked as agent-written in the
+   * prompt, so the agent never takes another agent's note for a person's decision.
+   */
+  by?: Actor;
+};
+
+/** An attempt's context pack, structurally `@agentrail/context`'s `ContextPack` (P2-42). */
+export type AttemptContextPack = {
+  /** The context log position the pack was read at, so it can be built again from the log. */
+  asOf?: { position: number; event?: EventId };
+  /** The profile's token budget, and how much of it the items use. */
+  budget?: { tokens: number; used: number };
+  items: readonly AttemptContextItem[];
+  /** Records that applied but didn't fit or were superseded. */
+  omittedCount?: number;
+};
+
+/**
+ * One other live holder's path reservation, for the intent briefing ("two other runs touch
+ * `billing/**`"). It carries **only** paths, the holder's id, the expiry and, when the reader may
+ * see it, the other run's title: never another run's content.
+ */
+export type AttemptBriefingEntry = {
+  holder: ContextReservationHolder;
+  paths: readonly string[];
+  expiresAt?: string;
+  /** The other run's title, only when the coordinator checked that this run's reader may see it. */
+  title?: string;
+  /** Whether the reservation overlaps this attempt's own paths. */
+  overlaps: boolean;
+};
+
+/** The intent briefing for one attempt (P2-42's `PromptIntentBriefing`). Coordination data. */
+export type AttemptBriefing = {
+  repository: string;
+  /** This attempt's declared paths, when it has any (a fanout partition's). */
+  ownPaths?: readonly string[];
+  entries: readonly AttemptBriefingEntry[];
+  /** A pre-formatted briefing, when the builder made one. Untrusted like the pack. */
+  text?: string;
+};
+
+/** What `AgentStageRequest.context` carries: either part may be absent. */
+export type AttemptContext = {
+  pack?: AttemptContextPack;
+  briefing?: AttemptBriefing;
 };
 
 export type AgentStageHooks = {
@@ -227,6 +333,12 @@ export type AgentStageHooks = {
    * view names. The worker runner always passes it; an executor run outside one may not.
    */
   lease?: Pick<LeaseGrant, "leaseId" | "fence">;
+  /**
+   * Wave 4-0 (ADR-0020, P2-41): the attempt's live session: guidance people send while it runs,
+   * and its preview. The worker runner passes it; absent, the attempt takes no live guidance and
+   * opens no preview, as before.
+   */
+  session?: LiveSession;
 };
 
 export type AgentStageOutcome =
@@ -720,6 +832,12 @@ export type WorkItemRequest = {
   workflow?: string;
   /** One work item per key: a second request with the same key is a duplicate, not a new run. */
   dedupeKey: string;
+  /**
+   * Wave 4-0 (P2-40b): set only by the engine for a spawned child (`SpawnOrigin`), whose
+   * `dedupeKey` is `spawn:<parentRunId>:<stage id>:<task>`, so a retried spawn creates no child
+   * twice. Intake, the API and the Factory MCP never set it.
+   */
+  spawn?: SpawnOrigin;
 };
 
 export type WorkItemAccepted = { workItemId: string; runId: string; duplicate: boolean };
@@ -997,12 +1115,22 @@ export type LeaseRenewal = {
   leaseId: LeaseId;
   expiresAt: number;
   /**
-   * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28).
-   * At the cap the lease is over: a renewal is refused (`stale_fence`, `expired`). Core enforces
+   * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28), or
+   * less when the attempt holds a path reservation the context domain confirmed for less (P2-F77:
+   * a lease never outlives its last confirmed reservation). At the cap, or past the reservation
+   * with nothing confirmed since, the lease is over: a renewal is refused (`stale_fence`,
+   * `expired`). Core enforces
    * the cap in the transaction that renews or confirms the fence (P2-F38). The worker's own
    * deadline uses the smaller of this and its TTL.
    */
   ttlMs: number;
+  /**
+   * Wave 4-0 (ADR-0020): the live guidance recorded for this lease's attempt
+   * (`session.guidance_sent`) and not yet reported delivered, oldest first. Repeated on every
+   * renewal until the worker reports it (`WorkerService.guidanceDelivered`), so a lost answer loses
+   * nothing; the worker hands each id to the executor once. Absent or empty: none waiting.
+   */
+  guidance?: LiveGuidance[];
 };
 
 /**
@@ -1130,7 +1258,138 @@ export interface WorkerService {
     fence: Fence,
     reason: "shutdown",
   ): Promise<Result<ReleaseAccepted, WorkerRefusal>>;
+  /**
+   * Wave 4-0 (ADR-0020), optional until P2-40b and P2-41 build them. Each is for a live lease held
+   * by `worker` only (otherwise `stale_fence`), and each is safe to retry.
+   *
+   * `previewOpened`: the attempt's preview port is published; the coordinator records
+   * `preview.opened` once per `previewId` (`pv:<leaseId>:<port>`) and answers it.
+   */
+  previewOpened?(
+    worker: NodeId,
+    fence: Fence,
+    preview: PreviewOpenedReport,
+  ): Promise<Result<{ previewId: string }, WorkerRefusal>>;
+  /** The preview stopped before its lease ended (the app died, the port couldn't be published). */
+  previewClosed?(
+    worker: NodeId,
+    fence: Fence,
+    closed: { previewId: string; detail?: string },
+  ): Promise<Result<{ previewId: string }, WorkerRefusal>>;
+  /**
+   * Whether a person may open the lease's preview: the worker's preview gate asks once per viewer
+   * and keeps the answer for at most 60 seconds, never past the lease.
+   */
+  previewViewer?(
+    worker: NodeId,
+    fence: Fence,
+    request: PreviewViewerRequest,
+  ): Promise<Result<PreviewViewer, WorkerRefusal>>;
+  /**
+   * The attempt's harness events, redacted by the executor, for people watching it live. Best
+   * effort: the coordinator keeps the last 1,000 per lease in memory only, never in the log, and
+   * may drop a batch when it is slow (`accepted` says how many it kept).
+   */
+  sessionEvents?(
+    worker: NodeId,
+    fence: Fence,
+    events: HarnessEvent[],
+  ): Promise<Result<{ accepted: number }, WorkerRefusal>>;
+  /**
+   * What became of each guidance the renewals carried; the coordinator records
+   * `session.guidance_delivered` once per id (a retry changes nothing).
+   */
+  guidanceDelivered?(
+    worker: NodeId,
+    fence: Fence,
+    delivered: GuidanceDelivery[],
+  ): Promise<Result<{ recorded: number }, WorkerRefusal>>;
 }
+
+// ─── Wave 4-0: joining a running session and previews (ADR-0020) ────────────────────────────────
+
+/** A person's guidance for a running attempt, as a renewal carries it to the worker. */
+export type LiveGuidance = {
+  /** The `session.guidance_sent` event's `guidanceId`. */
+  id: string;
+  /** What the person wrote, at most 4,000 characters. The agent gets it as their words. */
+  message: string;
+  /** Who sent it: one of the run's steerers, checked in the action's transaction. */
+  from: Principal;
+  /** A name to show the agent ("Priya Nair"), from the directory. */
+  fromName?: string;
+  /**
+   * `interrupt`: stop the running turn, then continue the session with this. `next_turn`: give it
+   * when the running turn ends.
+   */
+  mode: "interrupt" | "next_turn";
+  /** When it was sent (RFC 3339). */
+  at: string;
+};
+
+/** What the executor did with one guidance, reported by the worker. */
+export type GuidanceDelivery = {
+  id: string;
+  /**
+   * `interrupted`: the running turn was stopped and a new turn started with it. `next_turn`: the
+   * next turn started with it. `injected`: it went into the running turn (a driver with
+   * `supportsSteering`; none in Phase 2). `unsupported`: the harness can't continue the session.
+   * The coordinator itself records `not_delivered` for guidance still waiting when the lease ends.
+   */
+  outcome: "interrupted" | "next_turn" | "injected" | "unsupported";
+};
+
+/**
+ * The attempt's live session, from the worker runner to the executor (`AgentStageHooks.session`).
+ * The executor never talks to the coordinator itself.
+ */
+export interface LiveSession {
+  /**
+   * Calls `listener` with each guidance for this attempt, once per id, in the order sent. Returns
+   * a function that stops the calls. The executor applies it at the next safe point: interrupting
+   * the running turn for `interrupt` (every Phase 2 driver interrupts by signal), or after it, then
+   * a new turn on the same session whose input is the guidance. A guidance turn counts against the
+   * attempt's limits like any turn.
+   */
+  onGuidance(listener: (guidance: LiveGuidance) => void): () => void;
+  /** Reports what became of a guidance. The runner forwards it (`guidanceDelivered`). */
+  delivered(delivery: GuidanceDelivery): void;
+  /**
+   * Publishes the sandbox's preview port (`RunnerSpec.preview`) once it answers: `target` is what
+   * `Sandbox.expose(port)` returned on the worker host (`http://127.0.0.1:<p>` or `unix:<path>`).
+   * The runner puts its preview gate in front, publishes it on the tailnet (solo: on loopback),
+   * reports `previewOpened`, and unpublishes it when the attempt ends. Absent when this worker
+   * can't serve previews (team mode without a tailnet, an HTTPS worker): the executor notes it.
+   */
+  preview?(port: number, target: URL): Promise<Result<{ url: string }>>;
+}
+
+/** The worker's report of a published preview. */
+export type PreviewOpenedReport = {
+  /** The port inside the sandbox. */
+  port: number;
+  /** Where people open it: the worker's tailnet name and preview port, or 127.0.0.1 in solo mode. */
+  url: string;
+};
+
+/** The worker's preview gate asking whether one person may open the lease's preview. */
+export type PreviewViewerRequest = {
+  previewId: string;
+  /**
+   * Who WhoIs says is calling, on the worker's own factory-net (`Factory-Net-Remote-Addr` comes
+   * only from factory-net: the gate listens on a private socket). A tagged node never gets here:
+   * the gate refuses it first.
+   */
+  identity: Identity;
+};
+
+/**
+ * The coordinator's answer: allowed when the identity resolves (`DirectoryView.resolve`) to a
+ * principal that may `read` the run and the preview is still open under the live lease.
+ */
+export type PreviewViewer =
+  | { allowed: true; principal: Principal }
+  | { allowed: false; reason: string };
 
 // ─── Phase 2: people (P2-00, P2-00b, P2-00c, ADR-0015) ───────────────────────────────────────────
 
@@ -1257,7 +1516,12 @@ export type BudgetScope =
   | { kind: "workflow"; name: string }
   | { kind: "group"; id: string }
   /** The repository's factory.yaml `budgets.daily` / `budgets.monthly`. */
-  | { kind: "factory" };
+  | { kind: "factory" }
+  /**
+   * Wave 4-0 (ADR-0019): the team policy's `budgets`, over every run on the coordinator, checked
+   * last. The same shape as the schema's `SpendScope`.
+   */
+  | { kind: "team" };
 
 /**
  * Admission is pure. The engine makes it atomic (P2-40): it decides it inside the transaction
@@ -1271,6 +1535,16 @@ export type BudgetAdmissionInput = {
   factory?: Budgets;
   /** The groups owning the repository (`DirectoryView.owners`), with their budgets. */
   groups: Group[];
+  /**
+   * Wave 4-0 (ADR-0019): the pinned team policy's team-wide budget, checked after the factory
+   * scope as `{ kind: "team" }` over every delta and reservation. Absent: no team scope.
+   */
+  team?: TeamBudgets;
+  /**
+   * Wave 4-0: scopes an over-budget retry admitted the run past, each for one window only. Their
+   * limit isn't checked for that window; the run still reserves against it.
+   */
+  overridden?: { scope: BudgetScope; window: "daily" | "monthly" }[];
   /** Spend deltas in the windows that contain `now`: at least this UTC month's. */
   spend: SpendDelta[];
   /** The reservations of every run that hasn't finished. */
@@ -1352,3 +1626,216 @@ export interface BranchIntegrator {
     signal: AbortSignal,
   ): Promise<Result<IntegrationResult, ErrorInfo & { retryable?: boolean }>>;
 }
+
+// ─── Wave 4-0: team policy and the budget book (ADR-0019) ───────────────────────────────────────
+
+/**
+ * The team policy as the coordinator holds it now: the head of the `team_policy` stream
+ * (`team_policy.set`), from @agentrail/directory's policy domain (P2-47). Version 0, with no
+ * `digest` or `policy`, before the first set and always in solo mode. Compile reads it to apply
+ * the floors and pins `{ version, digest }` into the `RunConfig`; the transaction that starts a run
+ * reads it again and refuses the start (`stale_policy`) when its digest is no longer the one the
+ * run was compiled under, so the coordinator compiles again and resubmits under the same key.
+ */
+export type TeamPolicyView = {
+  version: number;
+  digest?: Sha256;
+  policy?: TeamPolicy;
+};
+
+/**
+ * The spend the coordinator has recorded and the reservations open now, read in the transaction
+ * that admits a run (P2-40a), so admission sees every reservation committed before it: write
+ * transactions are serial on the coordinator (one commit each, chained). Built by the engine from
+ * the run domain's usage records and `budget.reserved` / `budget.released`.
+ */
+export interface BudgetBook {
+  /** Spend deltas with `at` in `[start, end)`, each id once. */
+  spend(window: { start: number; end: number }): SpendDelta[];
+  /** Every reservation not yet released, with its `spentUsd` so far. */
+  reservations(): BudgetReservation[];
+}
+
+// ─── Wave 4-0: resolving a task profile at the coordinator (ADR-0019 §7) ────────────────────────
+
+/**
+ * What the dispatcher asks for when it builds an agent attempt's request: the profile the decider
+ * chose for the stage (recorded on `stage.started` as `profile` and `profileBy`), resolved for the
+ * attempt's harness. Built from the request the coordinator keeps, never from a worker.
+ */
+export type ProfileResolutionInput = {
+  runId: string;
+  stage: StageInstance;
+  profile: { name: string; spec: TaskProfileSpec };
+  /** The harness the skills are rendered for. */
+  harness: string;
+  /**
+   * The text an extra-skill search may use (the work item's title), when the profile's
+   * `extra_skills.search` is on. Nothing else of the work item reaches a resource backend.
+   */
+  query?: string;
+};
+
+/** One file of a resolved bundle or skill, as the archive carries it. */
+export type ProfileArchiveFile = {
+  /** Relative to the bundle's or skill's directory; never absolute, never `..`. */
+  path: string;
+  contentBase64: string;
+  executable?: boolean;
+};
+
+/**
+ * The bytes of a resolved profile, stored as one blob (`application/json`, canonical JSON) that
+ * the attempt's lease may read. Every digest was checked by the resolver before it was written
+ * (`lock_mismatch` otherwise), and the archive's own hash is its blob hash.
+ */
+export type ProfileArchive = {
+  format: 1;
+  profile: string;
+  bundle?: {
+    agent: string;
+    version: string;
+    digest: string;
+    files: ProfileArchiveFile[];
+    prompts: { path: string; text: string }[];
+  };
+  /** In render order: the bundle's skills, then extra text skills from search. */
+  skills: {
+    id: string;
+    name: string;
+    version: string;
+    digest: string;
+    extra: boolean;
+    files: ProfileArchiveFile[];
+  }[];
+};
+
+/** `AgentStageRequest.resources`: what the archive holds, without its bytes. */
+export type ResolvedProfileRef = {
+  profile: string;
+  /** The pinned bundle as resolved; its digest is the profile's `resources.arr.digest`. */
+  bundle?: { agent: string; version: string; digest: string };
+  skills: { id: string; name: string; version: string; digest: string; extra: boolean }[];
+  /**
+   * MCP servers the bundle names, as the deployment's credential-free gateway URLs (the
+   * profile's `mcp` grants still decide which tools the gateway lists).
+   */
+  mcp: { server: string; url: string }[];
+  /** The `ProfileArchive` blob. The executor checks that the bytes it reads hash to this. */
+  archive: Sha256;
+};
+
+/**
+ * Why a profile didn't resolve, with @agentrail/resources' codes. `lock_mismatch`,
+ * `resource_not_found`, `resource_invalid` and `policy_denied` end the attempt before any sandbox
+ * starts, as a failure that isn't retried; `resource_unavailable` is retried like any
+ * infrastructure failure.
+ */
+export type ProfileResolutionError = ErrorInfo & {
+  code:
+    | "lock_mismatch"
+    | "resource_not_found"
+    | "resource_invalid"
+    | "policy_denied"
+    | "resource_unavailable";
+  retryable: boolean;
+};
+
+/**
+ * Resolves a profile at the coordinator (P2-46, over P2-36's `ResourceResolver` with the
+ * deployment's `mcpGateway`), stores its `ProfileArchive`, and answers its reference. The same
+ * input gives the same archive: the dispatcher may call it again when it builds the request again.
+ */
+export interface ProfileResolution {
+  resolve(
+    input: ProfileResolutionInput,
+    signal: AbortSignal,
+  ): Promise<Result<ResolvedProfileRef, ProfileResolutionError>>;
+}
+
+// ─── Wave 4-0: path reservations at attempt start (P2-40b) ──────────────────────────────────────
+
+/** Another holder's live reservation in the way: which of its globs meet which of ours. */
+export type PathReservationConflict = {
+  reservationId: string;
+  holder: ContextReservationHolder;
+  expiresAt: string;
+  paths: { mine: string; theirs: string }[];
+};
+
+export type PathReservationRefusal =
+  /** Another holder's live reservation overlaps: the run blocks as `conflict`, naming the paths. */
+  | { code: "conflict"; message: string; conflicts: PathReservationConflict[] }
+  /** The context service couldn't be reached: try again, as for any infrastructure failure. */
+  | { code: "unavailable"; message: string };
+
+/**
+ * The context domain's path reservations (P2-28), as the dispatcher takes them for an attempt that
+ * declares paths (in Phase 2, a partitioned fanout's branch: its partition's `paths`). Wired by the
+ * CLI over the context service; the context domain decides each reservation atomically, so two
+ * attempts can't both take overlapping paths. The holder is `{ kind: "run", runId, branch? }`, the
+ * key is the lease's, and the reservation lives as long as the lease: renewed with it, released
+ * when it ends.
+ *
+ * A `conflict` blocks the run as `conflict`, with `blocked.paths` (our globs that overlap) and
+ * `blocked.conflictsWith` when the other holder is a run. The engine tries again when the other
+ * reservation's `expiresAt` passes, or on a person's retry.
+ */
+export interface PathReservations {
+  reserve(
+    request: {
+      key: string;
+      repository: string;
+      paths: readonly string[];
+      holder: ContextReservationHolder;
+      ttlMs: number;
+      purpose?: string;
+    },
+    signal: AbortSignal,
+  ): Promise<Result<{ reservationId: string; expiresAt: string }, PathReservationRefusal>>;
+  heartbeat(
+    lease: { reservationId: string; repository: string; holder: ContextReservationHolder },
+    signal: AbortSignal,
+  ): Promise<Result<{ expiresAt: string }, PathReservationRefusal>>;
+  release(
+    lease: {
+      reservationId: string;
+      repository: string;
+      holder: ContextReservationHolder;
+      reason?: string;
+    },
+    signal: AbortSignal,
+  ): Promise<Result<{ released: boolean }, PathReservationRefusal>>;
+}
+
+// ─── Wave 4-0: spawn (P2-40b) ───────────────────────────────────────────────────────────────────
+
+/**
+ * The most children one spawn stage may create (`SpawnStage.max_children` is at most this, and 10
+ * when unset), and the deepest a spawn lineage may go: a run whose parent chain is already this
+ * long can't spawn. Compile also refuses workflows that spawn each other in a cycle.
+ */
+export type SpawnLimits = { maxChildren: 50; defaultChildren: 10; maxDepth: 3 };
+
+/**
+ * How a spawned child's `WorkItemRequest` names where it came from (`WorkItemRequest.spawn`). Set
+ * only by the engine, never by intake or the API. The child's work item records `parent`; its
+ * `run.created` records `parentRunId` and `riskFloor`; its requester is the parent's requester and
+ * its initiator the parent's initiator, so separation of duties treats it as the parent's work.
+ * A child whose `dependsOn` haven't all merged (`change.resolved` with `merged`, not merely closed)
+ * waits blocked as `waiting_on_dependency`, naming the first one not merged; a dependency closed
+ * without merging leaves it blocked for a person to cancel or retry.
+ */
+export type SpawnOrigin = {
+  parentRunId: string;
+  parentWorkItemId: string;
+  stage: StageInstance;
+  /** The task's id in the `factory/tasks` list; absent for a stage without `from`. */
+  task?: Identifier;
+  /** The parent's risk tier when the stage ran: the child is classified at least this high. */
+  riskFloor?: RiskTier;
+  /** The sibling children's work item ids whose change must merge first. */
+  dependsOn: string[];
+  /** The parent's spawn depth plus one (a run started by intake is depth 0). */
+  depth: number;
+};

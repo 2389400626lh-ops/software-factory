@@ -25,6 +25,7 @@ import { serveProxy } from "@agentrail/model-proxy";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { Result } from "@agentrail/workflow";
+import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { sshPool, sshSandboxes } from "./up-ssh.ts";
 
@@ -97,7 +98,10 @@ export function poolRefusal(
  * a credential, and one that does mustn't reach the proxy under the run's name.
  */
 export async function keySwapForwarder(target: string, token: string) {
-  const upstream = target.replace(/\/+$/, "");
+  const upstream = target.replace(/\/$/, "");
+  // Workers reach the relay's /model prefix, while the coordinator uses its proxy origin.
+  if (!loopbackHttpOrigin(upstream.replace(/\/model$/, "")))
+    throw new Error("the model proxy must use a loopback HTTP origin with a port");
   const drop = new Set([
     "host",
     "connection",

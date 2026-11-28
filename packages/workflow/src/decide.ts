@@ -33,6 +33,21 @@
  * branch's events name it in `stage.branch`. Once every branch has settled, selection keeps the
  * best candidates and makes the first one's outputs the run's, or `integrate` merges the
  * partitions' branches and the gates run again on the merge.
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - The transaction that starts a run reads the team policy (`deps.teamPolicy`) and refuses the
+ *   start when it is no longer the one the run's config was compiled under (`stale_policy`,
+ *   which undoes the transaction: the coordinator compiles again and resubmits under the key).
+ * - Admission: with a budget policy that admits, the start transaction admits the run under its
+ *   spend windows over the budget book read in the same transaction, and records
+ *   `budget.reserved`, or blocks it `budget_exceeded` with `blocked.budget`, owned by the
+ *   window's owner, until a retry, an over-budget retry by that owner, or the window's end. The
+ *   reservation is released in the transaction of the run's final status (`budget.released`).
+ * - Each agent stage's task profile is chosen from the eligible set (the pinned profiles, cut to
+ *   the workflow's `spec.profiles`): the one named, else the first whose `match` holds
+ *   (`stage.started.profileBy`); a named one outside it blocks `policy_denied`.
+ * - The pinned policy is checked again at run time: what it allows when a stage starts, what it
+ *   never auto-approves when an approval would be, and the effectors it wants approved.
  */
 import type {
   AccessAction,
@@ -45,6 +60,7 @@ import type {
   ApprovalStage,
   Binding,
   BlockedDetail,
+  BudgetBlock,
   DirectoryAuthentication,
   EffectStage,
   ErrorInfo,
@@ -54,6 +70,7 @@ import type {
   FactoryEvent,
   FanoutStage,
   GateStage,
+  Group,
   IntakeEventReceivedPayload,
   Limits,
   Principal,
@@ -61,6 +78,7 @@ import type {
   Role,
   RunActionRequest,
   RunStatus,
+  SpawnStage,
   Stage,
   StageInstance,
   TemplatePin,
@@ -70,7 +88,9 @@ import type {
   WorkItem,
 } from "@agentrail/contracts";
 import type { Fact, Json } from "@agentrail/core";
-import { digestOf, gitChangeHash } from "./canonical.ts";
+import { parseGlobs } from "@agentrail/gates";
+import { budgetBookOf, dayWindow, monthWindow } from "./budget-book.ts";
+import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
 import {
   type ChangeStats,
   classify,
@@ -80,6 +100,7 @@ import {
   renderTemplate,
   renderValue,
   scopeOf,
+  tierAbove,
   UNKNOWN_CHANGE,
 } from "./cel.ts";
 import type { CompiledWorkflow } from "./compile.ts";
@@ -88,7 +109,10 @@ import type {
   ApprovalParties,
   ApprovalPolicies,
   ApprovalState,
+  BudgetAdmission,
+  BudgetBook,
   BudgetPolicy,
+  BudgetScope,
   BudgetStatus,
   DirectoryView,
   EffectAmbiguityMs,
@@ -97,6 +121,8 @@ import type {
   MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
+  SpawnOrigin,
+  TeamPolicyView,
   TriageResult,
 } from "./contract.ts";
 import {
@@ -111,6 +137,7 @@ import {
   INTEGRATE_TRIES,
   integrateRef,
   integrateTimerId,
+  leaseStreamOf,
   mergedGates,
   metricsOf,
   noteDigest,
@@ -125,6 +152,7 @@ import {
   selectionQuestionId,
   widthOf,
 } from "./fanout.ts";
+import { allowedModels, harnessRefusal, modelRefusal, restrictsModels } from "./floors.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -141,10 +169,31 @@ import {
   parsePreflightTimer,
   preflightTimerId,
 } from "./preflight.ts";
+import { conflictTimerId, parseConflictTimer } from "./reservations.ts";
 import { durationMs } from "./simple.ts";
 import {
+  checkTaskList,
+  childCap,
+  type Lineage,
+  parseSpawnTimer,
+  producedBy,
+  SPAWN_LIMITS,
+  SPAWN_RETRY_MS,
+  SPAWN_TRIES,
+  type SpawnResultBody,
+  singleTask,
+  spawnedIds,
+  spawnKey,
+  spawnTimerId,
+  TASKS_TYPE,
+  taskListOf,
+} from "./spawn.ts";
+import {
+  type AgentAttempt,
   type ApprovalRecord,
   type ArtifactRecord,
+  agentAttempt,
+  agentAttempts,
   type BranchRecord,
   branchStage,
   type Current,
@@ -153,11 +202,17 @@ import {
   type FanoutRecord,
   feedbackText,
   foldRun,
+  type GateRecord,
   isIssueStatus,
   isReviewResponse,
+  type LeaseRecord,
   type LineComment,
   latestPull,
+  openPreviews,
   type PassRecord,
+  parsePreviewId,
+  pendingGuidance,
+  previewIdOf,
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
   type RunView,
@@ -232,6 +287,18 @@ export type RunCommand =
       configDigest: string;
       params?: Record<string, unknown>;
       initiator: Principal;
+      /**
+       * Wave 4 (ADR-0019 §6): the run's expected cost, from the coordinator's estimate before it
+       * submitted (pure over the ledger). Admission reserves it, capped by the run's own cost
+       * limit. Absent when there is no estimate: the run's limit is reserved instead, or nothing.
+       */
+      estimateUsd?: number;
+      /**
+       * Wave 4 (P2-40b): where a spawned child came from, as the coordinator read it from the
+       * parent's own row (`spawnedBy`): `run.created` records `parentRunId` and `riskFloor`, and
+       * the run waits blocked as `waiting_on_dependency` until what it depends on has merged.
+       */
+      spawn?: SpawnOrigin;
     }
   | { type: "intake"; payload: IntakeEventReceivedPayload }
   | {
@@ -328,6 +395,66 @@ export type RunCommand =
     }
   /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
   | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
+  /**
+   * Wave 4 (ADR-0020 §5, P2-40b): what a worker's executor did with the live guidance its lease's
+   * renewals carried, under the lease it holds (core checks it in this command's transaction).
+   * Each guidance still waiting under that lease gets its `session.guidance_delivered`, once.
+   */
+  | {
+      type: "guidance_delivered";
+      stage: StageInstance;
+      leaseId: string;
+      delivered: { id: string; outcome: GuidanceOutcome }[];
+    }
+  /**
+   * Wave 4 (ADR-0020 §4, P2-40b): a worker's report that its attempt's preview port is published,
+   * under the lease it holds. Recorded as `preview.opened`, once per `pv:<leaseId>:<port>`.
+   */
+  | {
+      type: "preview_opened";
+      stage: StageInstance;
+      leaseId: string;
+      port: number;
+      url: string;
+      /** The worker that serves it: the lease's holder. */
+      node: string;
+    }
+  /** The preview stopped before its lease ended (its app died, its port couldn't be published). */
+  | {
+      type: "preview_closed";
+      stage: StageInstance;
+      leaseId: string;
+      previewId: string;
+      detail?: string;
+    }
+  /**
+   * Wave 4 (P2-40b): the creation of a spawn stage's planned children, through the outbox
+   * (spawn.ts). `null`: the job returned something JSON can't carry, which counts as a creation
+   * that couldn't run.
+   */
+  | { type: "spawn_result"; timerId: string; result: SpawnResultBody | null }
+  /**
+   * Wave 4 (P2-40b): a spawned child looks at what it depends on again (one of them merged, or
+   * its siblings were just created). It starts once every dependency has merged.
+   */
+  | { type: "dependency_check" }
+  /**
+   * Wave 4 (P2-40b): the dispatcher went to reserve a partitioned fanout branch's paths before
+   * granting its lease, and another holder's live reservation overlaps them (`PathReservations`).
+   * No lease was recorded. The branch waits, the run is `blocked` as `conflict`, and a timer
+   * offers the branch again at `retryAt`, when the reservations in its way end.
+   */
+  | {
+      type: "reservation_conflict";
+      stage: StageInstance;
+      /** This branch's globs that overlap (`blocked.paths`). */
+      paths: string[];
+      /** The other run, when a run holds them (`blocked.conflictsWith`). */
+      conflictsWith?: string;
+      /** Who holds them, for the block's text. */
+      holders?: string[];
+      retryAt: number;
+    }
   | {
       type: "action";
       action: RunActionRequest;
@@ -342,6 +469,24 @@ export type RunCommand =
        */
       authenticatedBy?: DirectoryAuthentication;
     };
+
+/** What an executor did with a guidance (`GuidanceDelivery.outcome`). */
+export type GuidanceOutcome = "interrupted" | "next_turn" | "injected" | "unsupported";
+
+/** The longest live guidance a person may send (ADR-0020 §5). */
+export const LIVE_GUIDANCE_CHARS = 4000;
+
+/**
+ * The most live guidance one lease may have waiting. More is refused until the worker reports
+ * some delivered: every renewal's answer carries all of it, and the run's row keeps it.
+ */
+export const LIVE_GUIDANCE_PENDING = 16;
+
+/**
+ * The most previews one lease may ever name, open or reported failed: a runner declares one port
+ * (ADR-0020 §1), so a lease records a bounded number of `preview.*` events.
+ */
+export const LEASE_PREVIEWS = 4;
 
 export type DomainDeps = {
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
@@ -395,6 +540,21 @@ export type DomainDeps = {
     view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
     approvals?(directory: DirectoryView): ApprovalPolicies;
   };
+  /**
+   * Wave 4 (ADR-0019 §3): the team policy, read from the projections of the transaction that
+   * decides the command (P2-47's policy domain, composed into the same engine). `view` answers
+   * version 0 (or undefined) before the first policy. Absent (solo mode): no run's start checks
+   * its pin.
+   */
+  teamPolicy?: {
+    view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
+  };
+  /**
+   * Wave 4 (P2-40b): what the engine read of other runs for a spawned run before this command
+   * (spawn.ts, `loadLineage`): how deep its lineage is, and where each run it depends on stands.
+   * Undefined for a run it read nothing for; a run intake started needs none.
+   */
+  lineage?: { get(runId: string): Lineage | undefined };
 };
 
 /**
@@ -407,6 +567,21 @@ export type EngineApprovalPolicies = ApprovalPolicies;
 
 export type Refusal = { code: string; message: string };
 export type Decision = { facts: Fact[] } | { refusal: Refusal };
+
+/**
+ * Core's lease rows as the transaction that decides a command read them (P2-F77, P2-R1 M7), by
+ * lease key (`leaseStreamOf`: the run's stream, or a fanout branch's key): the lease that holds
+ * the key at that transaction's clock, read as core's fence check reads it (its holder, epoch,
+ * generation and current expiry), or undefined when none does: it ran out, reached its cap, was
+ * released, or was never granted. The run's projection can't say this. It records a lease's
+ * grant, never its renewals, and keeps an attempt `leased` after its worker stopped, until the
+ * sweep reclaims it.
+ */
+export type LeaseRows = {
+  get(
+    key: string,
+  ): { holder: string; epoch: number; generation: number; expires: number } | undefined;
+};
 
 /**
  * A fanout branch's command whose branch no longer held that lease by the time of the transaction
@@ -444,6 +619,23 @@ export class ConfigUnavailable extends Error {
   }
 }
 
+/**
+ * A run's start whose config was compiled under a team policy that is no longer the
+ * coordinator's (ADR-0019 §3): a `team_policy.set` landed between compiling and starting. Not
+ * an `ActionRefusal`: the run domain undoes the transaction (`StalePolicy`), so no receipt is
+ * written and nothing is recorded, and the engine answers `stale-policy`: the coordinator
+ * compiles again under the policy it reads now and submits once more under the same key.
+ */
+export const STALE_POLICY = "stale_policy";
+
+/** Thrown by the run domain's `decide` for a `STALE_POLICY` refusal: its transaction is undone. */
+export class StalePolicy extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StalePolicy";
+  }
+}
+
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
 
 type M = {
@@ -459,12 +651,23 @@ type M = {
   /** The approval policies for this command: over `directory` in team mode. */
   approvals: ApprovalPolicies;
   /**
+   * Wave 4: the team policy this command's transaction read, when the engine has one (team
+   * mode); version 0 before the first. Undefined: no policy to check a start against.
+   */
+  teamPolicy?: TeamPolicyView;
+  /** Wave 4: the budget book this command's transaction read. */
+  book?: BudgetBook;
+  /**
    * A person's `retry` of a block (P2-R3d M1): a merge's statistics the log records as `unknown`
    * are read again for this decision, from this process's description of the change made while
    * preparing it. That is the person's ask to read them again; any other decision reads what the
    * log records, never a process's cache.
    */
   reread?: boolean;
+  /** The key of the command being decided: what a live guidance's id is made from. */
+  key?: string;
+  /** Core's lease rows as this command's transaction read them (P2-F77): live guidance reads them. */
+  leases?: LeaseRows;
   facts: Fact[];
 };
 
@@ -729,6 +932,15 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
   // A wait's deadline (or a merge queue's, or a rollback's) ends with the status it bounds.
   if (m.s.waitTimer !== undefined)
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
+  // A run's reservation ends in the transaction of its final status, and nowhere else.
+  if (TERMINAL.has(to)) releaseBudget(m);
+  // Nothing of a live session outlasts the run: each lease's end closed its own already.
+  if (TERMINAL.has(to))
+    for (const leaseId of [
+      ...(m.s.previews ?? []).map((p) => p.leaseId),
+      ...(m.s.guidance ?? []).map((g) => g.leaseId),
+    ])
+      endSession(m, leaseId, to === "canceled" ? "canceled" : "attempt_ended");
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
@@ -812,6 +1024,359 @@ function block(
     true,
     deadline,
   );
+}
+
+// ─── Leases, and what ends with them (ADR-0020) ───────────────────────────────────────────────
+
+/** How a lease ended, for what was served under it (`preview.closed`'s reasons but `failed`). */
+type LeaseEnd = "attempt_ended" | "lease_lost" | "canceled";
+
+/**
+ * What ends with an attempt's lease, in the transaction that ends it (ADR-0020 §4–§5): each
+ * preview still open under it is closed (`preview.closed`: nothing is served past the lease), and
+ * guidance still waiting under it is recorded `not_delivered`, so the timeline says so and the
+ * person can send it again. Every path that ends a lease goes through `releaseLease` or
+ * `expireLease`.
+ */
+function endSession(m: M, leaseId: string, why: LeaseEnd) {
+  for (const p of openPreviews(m.s, leaseId))
+    emit(m, "preview.closed", {
+      runId: m.s.runId,
+      stage: p.stage,
+      previewId: p.previewId,
+      reason: why,
+    });
+  for (const g of pendingGuidance(m.s, leaseId))
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: "not_delivered",
+      leaseId,
+    });
+}
+
+/** `lease.released`, and what ends with the lease. */
+function releaseLease(
+  m: M,
+  lease: Pick<LeaseRecord, "leaseId" | "epoch">,
+  reason: "completed" | "waiting" | "canceled" | "handed_over",
+) {
+  emit(m, "lease.released", {
+    leaseId: lease.leaseId,
+    runId: m.s.runId,
+    epoch: lease.epoch,
+    reason,
+  });
+  endSession(m, lease.leaseId, reason === "canceled" ? "canceled" : "attempt_ended");
+}
+
+/** `lease.expired` (its worker stopped renewing it, or another lease replaced it), likewise. */
+function expireLease(m: M, lease: Pick<LeaseRecord, "leaseId" | "epoch">) {
+  emit(m, "lease.expired", { leaseId: lease.leaseId, runId: m.s.runId, epoch: lease.epoch });
+  endSession(m, lease.leaseId, "lease_lost");
+}
+
+// ─── Budget admission (ADR-0019 §6) ───────────────────────────────────────────────────────────
+
+/** Runs are admitted under their spend windows when the budget policy can admit (P2-08). */
+const admits = (m: M) => m.deps.budget.admit !== undefined;
+
+/** A number a catalog event can carry: NaN as 0, infinity as the largest double. */
+const finiteUsd = (n: number) =>
+  Number.isNaN(n) || n < 0 ? 0 : n === Number.POSITIVE_INFINITY ? Number.MAX_VALUE : n;
+
+type Hold = { usd: number; basis: "estimate" | "run_limit" | "none" };
+
+/**
+ * What a run reserves: its estimate, capped by its own cost limit; with no estimate, its limit;
+ * with neither, nothing (`basis: none`), though its spend still counts.
+ */
+function holdFor(m: M, estimateUsd: number | undefined): Hold {
+  const limit = runLimits(m).max_cost_usd;
+  const cap = typeof limit === "number" && Number.isFinite(limit) && limit >= 0 ? limit : undefined;
+  if (estimateUsd !== undefined && Number.isFinite(estimateUsd) && estimateUsd >= 0)
+    return { usd: cap === undefined ? estimateUsd : Math.min(estimateUsd, cap), basis: "estimate" };
+  if (cap !== undefined) return { usd: cap, basis: "run_limit" };
+  return { usd: 0, basis: "none" };
+}
+
+/**
+ * The hold a run refused at admission is admitted again with: the estimate it recorded
+ * (`blocked.budget.expectedUsd`), on the basis it was refused with (P2-R1 L4). The block has no
+ * field for the basis, so the refusal's own timer names it (`<run>:admit:<n>:<basis>`, the
+ * timer that admits the run again at its window's end, set in the same transaction). A block
+ * recorded before that is read back as it was: the run's own limit, nothing, or an estimate.
+ */
+function heldBefore(m: M, budget: BudgetBlock): Hold {
+  const amount = budget.expectedUsd;
+  const recorded = refusedBasis(m);
+  if (recorded !== undefined) return { usd: amount, basis: recorded };
+  if (amount === 0) return { usd: amount, basis: "none" };
+  return runLimits(m).max_cost_usd === amount
+    ? { usd: amount, basis: "run_limit" }
+    : { usd: amount, basis: "estimate" };
+}
+
+/** The basis the run's latest refused admission named on its timer, if it named one. */
+function refusedBasis(m: M): Hold["basis"] | undefined {
+  let latest: { n: number; basis?: Hold["basis"] } | undefined;
+  for (const id of Object.keys(m.s.timers)) {
+    const t = ADMIT_TIMER.exec(id);
+    if (!t) continue;
+    const n = Number(t[1]);
+    if (latest === undefined || n > latest.n)
+      latest = { n, ...(t[2] === undefined ? {} : { basis: t[2] as Hold["basis"] }) };
+  }
+  return latest?.basis;
+}
+
+/** `run.created.groups`: the groups owning the repository, unique; absent when none (solo). */
+function groupsField(m: M): { groups?: string[] } {
+  const ids = [...new Set(owningGroups(m).map((g) => g.id))];
+  return ids.length === 0 ? {} : { groups: ids };
+}
+
+/** The groups owning the run's repository, from the directory this transaction read. */
+function owningGroups(m: M): Group[] {
+  const repo = m.s.workItem.repo;
+  return repo !== undefined && m.directory ? m.directory.owners(repo) : [];
+}
+
+const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+/** Who may start a run over a window: its scope's owner (ADR-0019 §6). */
+function windowOwner(scope: BudgetScope): { action: AccessAction; who: string } {
+  return scope.kind === "group" || scope.kind === "team"
+    ? { action: "team_policy.manage", who: "an admin" }
+    : { action: "runs.act_any", who: "a maintainer" };
+}
+
+function windowName(m: M, scope: BudgetScope, window: "daily" | "monthly"): string {
+  const repo = m.s.workItem.repo ?? "this repository";
+  switch (scope.kind) {
+    case "workflow":
+      return `The workflow ${scope.name}'s ${window} budget in ${repo}`;
+    case "group":
+      return `The group ${scope.id}'s ${window} budget`;
+    case "factory":
+      return `${repo}'s ${window} budget`;
+    case "team":
+      return `The team's ${window} budget`;
+  }
+}
+
+function whatToChange(scope: BudgetScope): string {
+  switch (scope.kind) {
+    case "workflow":
+    case "factory":
+      return "A maintainer can raise it in factory.yaml, or start the run over budget.";
+    case "group":
+      return "An admin can raise the group's budget, or start the run over budget.";
+    case "team":
+      return "An admin can raise it in the team policy, or start the run over budget.";
+  }
+}
+
+/** The sentence a refused admission shows: what is spent and held, and what to change. */
+function budgetSentence(m: M, b: BudgetBlock, hold: Hold): string {
+  const ask =
+    hold.basis === "run_limit"
+      ? `this run's cost limit of ${dollars(b.expectedUsd)}`
+      : hold.basis === "none" || b.expectedUsd === 0
+        ? "this run"
+        : `this run's estimate of ${dollars(b.expectedUsd)}`;
+  const held = b.reservedUsd > 0 ? ` and open runs hold ${dollars(b.reservedUsd)}` : "";
+  return `${windowName(m, b.scope, b.window)} is ${dollars(b.limitUsd)}: ${dollars(b.spentUsd)} is spent${held}, so ${ask} doesn't fit. ${whatToChange(b.scope)} It is admitted again on its own when the window ends (${b.endsAt}).`.slice(
+    0,
+    500,
+  );
+}
+
+type Window = { scope: BudgetScope; window: "daily" | "monthly" };
+/** An over-budget retry: the window its block named, its reason, and any further window it passed. */
+type Override = Window & { reason: string; passed?: Window[] };
+
+const sameWindow = (a: Window, b: Window) =>
+  a.window === b.window &&
+  a.scope.kind === b.scope.kind &&
+  (a.scope.kind === "workflow"
+    ? a.scope.name === (b.scope as { name: string }).name
+    : a.scope.kind === "group"
+      ? a.scope.id === (b.scope as { id: string }).id
+      : true);
+
+/** Admission over the book this transaction read: `admit`'s answer, recording nothing. */
+function admission(m: M, hold: Hold, overridden: readonly Window[]): BudgetAdmission {
+  const admit = m.deps.budget.admit;
+  if (!admit) return { ok: true, reservation: { usd: hold.usd, scopes: [] } };
+  const book = m.book ?? budgetBookOf(undefined);
+  const repo = m.s.workItem.repo;
+  return admit({
+    workflow: m.s.template.name,
+    ...(repo === undefined ? {} : { repo }),
+    ...(m.config.budgets === undefined ? {} : { factory: m.config.budgets }),
+    groups: owningGroups(m),
+    ...(m.config.policy?.budgets === undefined ? {} : { team: m.config.policy.budgets }),
+    ...(overridden.length === 0 ? {} : { overridden: overridden.map((o) => ({ ...o })) }),
+    spend: book.spend(monthWindow(m.now)),
+    reservations: book.reservations().filter((r) => r.runId !== m.s.runId),
+    expectedUsd: hold.usd,
+    now: m.now,
+  });
+}
+
+/**
+ * Records an admitted run's reservation (`budget.reserved`), by the command's actor. In team mode
+ * it names every group owning the repository at this admission (`groups`, P2-R1b 4), with a limit
+ * or not: the membership the book counts its hold and spend under, as `admission` checked it. The
+ * scopes name only those with a limit, so a group that gains one later in the window would miss
+ * the run.
+ */
+function reserve(
+  m: M,
+  hold: Hold,
+  admitted: Extract<BudgetAdmission, { ok: true }>,
+  override?: Override,
+) {
+  emit(m, "budget.reserved", {
+    runId: m.s.runId,
+    usd: finiteUsd(hold.usd),
+    basis: hold.basis,
+    scopes: admitted.reservation.scopes,
+    ...(m.directory ? { groups: [...new Set(owningGroups(m).map((g) => g.id))] } : {}),
+    ...(override ? { override } : {}),
+  });
+}
+
+/**
+ * Blocks a refused run `budget_exceeded`, naming the window: owned by the window's owner, and
+ * admitted again on its own by a timer at the window's end.
+ */
+function refuseAdmission(m: M, hold: Hold, refused: Extract<BudgetAdmission, { ok: false }>) {
+  const window = refused.window === "daily" ? dayWindow(m.now) : monthWindow(m.now);
+  const budget: BudgetBlock = {
+    scope: refused.scope,
+    window: refused.window,
+    limitUsd: finiteUsd(refused.limitUsd),
+    spentUsd: finiteUsd(refused.spentUsd),
+    reservedUsd: finiteUsd(refused.reservedUsd),
+    expectedUsd: finiteUsd(hold.usd),
+    endsAt: iso(window.end),
+  };
+  status(m, "blocked", {
+    reason: "budget_exceeded",
+    detail: budgetSentence(m, budget, hold),
+    blocked: { budget },
+    waiting: { owner: ownerOf(m), deadline: iso(window.end) },
+  });
+  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}:${hold.basis}`, "wait", window.end);
+}
+
+/**
+ * Admits the run in this transaction (`budget.reserved`), or blocks it `budget_exceeded` naming
+ * the first window it doesn't fit, until the window ends. Returns whether it was admitted.
+ */
+function admitRun(m: M, hold: Hold): boolean {
+  const result = admission(m, hold, []);
+  if (result.ok) reserve(m, hold, result);
+  else refuseAdmission(m, hold, result);
+  return result.ok;
+}
+
+/** Whether a timer is the end of a refused admission's window. */
+const ADMIT_TIMER = /:admit:(\d+)(?::(estimate|run_limit|none))?$/;
+const isAdmitTimer = (timerId: string) => ADMIT_TIMER.test(timerId);
+
+/** The run's admission block, if it is blocked at admission now. */
+function admissionBlock(m: M): BudgetBlock | undefined {
+  const cur = m.s.current;
+  return cur.kind === "blocked" && cur.reason === "budget_exceeded" ? cur.budget : undefined;
+}
+
+/** Admits a run refused at admission again, by the same rule, then starts its first stage. */
+function readmit(m: M, budget: BudgetBlock) {
+  if (admitRun(m, heldBefore(m, budget))) startRun(m);
+}
+
+/** Releases what the run reserved, once: in the transaction of its final status. */
+function releaseBudget(m: M) {
+  const held = m.s.budget;
+  if (held === undefined || held.released) return;
+  const spent = m.s.usage.reduce(
+    (sum, u) => sum + (Number.isFinite(u.costUsd) && u.costUsd > 0 ? u.costUsd : 0),
+    0,
+  );
+  emit(m, "budget.released", {
+    runId: m.s.runId,
+    usd: finiteUsd(held.usd),
+    spentUsd: finiteUsd(Math.round(spent * 1e6) / 1e6),
+  });
+}
+
+/** Whether `actor` owns a window: may start a run over it (ADR-0019 §6). */
+function ownsWindow(
+  m: M,
+  actor: Principal,
+  proof: DirectoryAuthentication | undefined,
+  scope: BudgetScope,
+): boolean {
+  if (!m.directory) return samePrincipal(actor, ownerOf(m));
+  const can = m.directory.canActAs;
+  return proof !== undefined && can?.(proof, actor, windowOwner(scope).action) === true;
+}
+
+/**
+ * An over-budget retry (ADR-0019 §6): by the refusing window's owner only, with a reason of at
+ * least 10 characters. It admits the run past the window the block names; the run still
+ * reserves its estimate against it. A further window that would refuse it still does, unless
+ * the same person owns it too: the retry passes each window its actor owns, in admission's
+ * order, and stops at the first one they don't, which blocks the run for that window's owner
+ * (an admin owns every window). Each window is passed only by someone who owns it, and a run
+ * over two windows of one owner needs one retry, not two that undo each other (the block
+ * records no earlier override). `budget.reserved` records the window the block named, and in `override.passed` each further one.
+ */
+function overBudget(
+  m: M,
+  actor: Principal,
+  proof: DirectoryAuthentication | undefined,
+  reason: string,
+) {
+  const budget = admissionBlock(m);
+  if (!budget)
+    refuse("not_applicable", "Only a run refused at admission can be started over budget.");
+  const b = budget as BudgetBlock;
+  if (reason.trim().length < MIN_REASON)
+    refuse(
+      "reason_required",
+      "Starting a run over budget needs a reason of at least 10 characters.",
+    );
+  if (!ownsWindow(m, actor, proof, b.scope))
+    refuse(
+      "not_eligible",
+      m.directory
+        ? `Only ${windowOwner(b.scope).who} can start a run over ${windowName(m, b.scope, b.window).replace(/^The /, "the ")}.`
+        : "Only the factory's owner can start a run over budget.",
+    );
+  const hold = heldBefore(m, b);
+  const named: Override = { scope: b.scope, window: b.window, reason: reason.trim() };
+  const passed: Window[] = [{ scope: b.scope, window: b.window }];
+  for (;;) {
+    const result = admission(m, hold, passed);
+    if (result.ok) {
+      // Every window the retry passed is recorded, not only the one the block named.
+      const further = passed.slice(1).map((w) => ({ scope: w.scope, window: w.window }));
+      reserve(m, hold, result, further.length === 0 ? named : { ...named, passed: further });
+      startRun(m);
+      return;
+    }
+    const next = { scope: result.scope, window: result.window };
+    if (passed.some((w) => sameWindow(w, next)) || !ownsWindow(m, actor, proof, next.scope)) {
+      refuseAdmission(m, hold, result);
+      return;
+    }
+    passed.push(next);
+  }
 }
 
 // ─── Advancing through the stage graph ────────────────────────────────────────────────────────
@@ -909,27 +1474,60 @@ function enter(
       return "started";
     case "effect":
       return startEffect(m, stage, attempt);
-    case "gate":
+    case "gate": {
       status(m, "running", { reason: "stage_started", stage: instance });
       emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "gate" });
-      if (!currentChange(m.s)) {
-        block(m, "policy_denied", `Gate stage ${stage.id} has no change to check.`, {
-          stage: instance,
-        });
+      const input = gateStageInput(m, stage);
+      if (typeof input === "string" || (input === undefined && !currentChange(m.s))) {
+        block(
+          m,
+          "policy_denied",
+          typeof input === "string"
+            ? `Gate stage ${stage.id} checks ${input}, which no stage has produced.`
+            : `Gate stage ${stage.id} has no change to check.`,
+          { stage: instance },
+        );
         return "blocked";
       }
+      // The input it names is what its passes check (P2-R1 H1), not the run's newest change.
+      if (input !== undefined)
+        emit(m, "stage.submitted", {
+          runId: m.s.runId,
+          stage: instance,
+          artifacts: [{ name: input.name, hash: input.hash }],
+        });
       status(m, "verifying", { reason: "submitted", stage: instance });
       return "started";
+    }
     case "verify_live":
       return startLive(m, stage, attempt);
     case "fanout":
       return startFanout(m, stage, attempt);
+    case "spawn":
+      return startSpawn(m, stage, attempt);
     default:
       block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
         stage: instance,
       });
       return "blocked";
   }
+}
+
+/**
+ * The change a `gate` stage checks (P2-R1 H1): the current version of the `git/change` its `input`
+ * names (`<output>`, or `<stage>.<output>`: what that stage last produced, `producedBy`, even when
+ * it repeated a change another stage recorded first, P2-R1b 5). Undefined when it names none, or
+ * names an artifact that isn't a `git/change`: it checks the run's newest change, as before. The
+ * input's name when it names a change no stage has produced.
+ */
+function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undefined {
+  if (stage.input === undefined) return undefined;
+  const dot = stage.input.lastIndexOf(".");
+  const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
+  const producer = dot === -1 ? undefined : stage.input.slice(0, dot);
+  if (m.config.definition.spec.artifacts?.[name]?.type !== "git/change") return undefined;
+  const found = producer === undefined ? m.s.artifacts[name] : producedBy(m.s, producer, name);
+  return found?.git === undefined ? stage.input : found;
 }
 
 /** What an agent stage runs with, resolved by precedence: stage → agent → workflow → factory. */
@@ -948,24 +1546,8 @@ export function resolveAgent(
   const permissions =
     stage.permissions ?? agent?.meta.permissions ?? wf.permissions ?? fd.permissions ?? "read_only";
   const sc = runScope(view, config, deps);
-  let profile: string | undefined;
-  const named = stage.profile ?? agent?.meta.profile;
-  if (named !== undefined) {
-    if (isTemplate(named)) {
-      const r = renderTemplate(named, sc);
-      if (r.ok && typeof r.value === "string" && r.value !== "") profile = r.value;
-    } else profile = named;
-  } else {
-    for (const [name, p] of Object.entries(config.profiles)) {
-      if (p.match === undefined) continue;
-      const r = evalCondition(p.match, sc);
-      if (r.ok && r.value) {
-        profile = name;
-        break;
-      }
-    }
-  }
-  if (profile !== undefined && !(profile in config.profiles)) profile = undefined;
+  const choice = chooseProfile(view, config, stage, sc);
+  const profile = choice.profile;
   const runner =
     stage.runner ?? wf.runner ?? fd.runner ?? Object.keys(config.runners)[0] ?? "default";
   let pool = config.runners[runner]?.pool;
@@ -984,7 +1566,214 @@ export function resolveAgent(
   }
   pool ??= Object.keys(config.pools)[0] ?? "local";
   const isolation = config.pools[pool]?.providers[0]?.isolation;
-  return { agentName, harness, model, permissions, profile, runner, pool, isolation };
+  return {
+    agentName,
+    harness,
+    model,
+    permissions,
+    profile,
+    ...(choice.by === undefined ? {} : { profileBy: choice.by }),
+    ...(choice.error === undefined ? {} : { profileError: choice.error }),
+    runner,
+    pool,
+    isolation,
+  };
+}
+
+/**
+ * The bundle a stage's profile pins (ADR-0019 §7, P2-R1 L1): its `resources.arr` digest, which
+ * `stage.started.bundleDigest` records. Undefined for no profile, or one with no bundle.
+ */
+const bundleOf = (config: CompiledWorkflow, profile: string | undefined) =>
+  profile === undefined ? undefined : config.profiles[profile]?.resources?.arr?.digest;
+
+/** How an agent stage's task profile was chosen (ADR-0019 §7), or why it couldn't be. */
+export type ProfileChoice = { profile?: string; by?: "named" | "match"; error?: string };
+
+/**
+ * The profiles a stage may be given: the pinned config's (already cut to the team policy's
+ * `allow.profiles`), cut again to the workflow's `spec.profiles` when it lists them, in that
+ * list's order; otherwise by name, which is file-name order for `.factory/profiles/<name>.yaml`
+ * and the same before and after a restart (a stored config's keys are sorted).
+ */
+export function eligibleProfiles(config: CompiledWorkflow): string[] {
+  const listed = config.definition.spec.profiles;
+  return listed === undefined
+    ? Object.keys(config.profiles).sort()
+    : listed.filter((name) => name in config.profiles);
+}
+
+/**
+ * Picks a stage's task profile from the eligible set, with P2-36's rules
+ * (`ProfileCatalog.classify` in @agentrail/resources): the stage's or agent's `profile` when it
+ * names one, which must be eligible; else the first eligible profile whose `match` holds. A
+ * `match` that can't be evaluated, before any that holds, is an error: it might have won, so
+ * nothing after it is picked in its place. Before triage has classified the work item (no
+ * `work.class` yet, so a match reading it can't be evaluated), such a match ends the choice with
+ * no profile instead: the stage gets the fewest resources, and the next stage chooses with the
+ * class. Deterministic over the pinned config and the run, so every attempt agrees.
+ */
+export function chooseProfile(
+  view: RunView,
+  config: CompiledWorkflow,
+  stage: AgentStage,
+  /** The run's CEL scope (`runScope`). */
+  sc: ReturnType<typeof runScope>,
+): ProfileChoice {
+  const agent = config.agents[stage.agent ?? stage.id];
+  const eligible = eligibleProfiles(config);
+  let named = stage.profile ?? agent?.meta.profile;
+  if (named !== undefined && isTemplate(named)) {
+    // A profile the stage asked for by name is never dropped (P2-R1 M5): an expression that
+    // doesn't render to a name blocks the stage, which never runs without it.
+    const r = renderTemplate(named, sc);
+    const what = `Stage ${stage.id}'s task profile ${named}`;
+    if (!r.ok) return { error: `${what} couldn't be rendered: ${r.error}`.slice(0, 500) };
+    if (typeof r.value !== "string")
+      return {
+        error:
+          `${what} rendered ${JSON.stringify(r.value) ?? String(r.value)}, which isn't a profile's name.`.slice(
+            0,
+            500,
+          ),
+      };
+    if (r.value === "") return { error: `${what} rendered an empty name.`.slice(0, 500) };
+    named = r.value;
+  }
+  if (named !== undefined) {
+    if (eligible.includes(named)) return { profile: named, by: "named" };
+    const policy = config.teamPolicy ? ` (team policy v${config.teamPolicy.version})` : "";
+    return {
+      error:
+        named in config.profiles
+          ? `Stage ${stage.id}'s task profile ${named} isn't one this run may be given: ${eligible.join(", ") || "none"}.`
+          : `Stage ${stage.id}'s task profile ${named} isn't defined, or isn't allowed${policy}.`,
+    };
+  }
+  for (const name of eligible) {
+    const p = config.profiles[name];
+    if (p?.match === undefined) continue;
+    const r = evalCondition(p.match, sc);
+    if (r.ok && r.value) return { profile: name, by: "match" };
+    if (r.ok) continue;
+    if (view.workItem.class === undefined) return {};
+    return {
+      error:
+        `Task profile ${name}'s match can't be evaluated for this work item (${r.error}); no profile after it is picked in its place.`.slice(
+          0,
+          500,
+        ),
+    };
+  }
+  return {};
+}
+
+/**
+ * Why the pinned team policy doesn't let an agent stage run as resolved (ADR-0019 §4): its
+ * harness or model isn't allowed, or its profile can't be chosen. Undefined: it may start.
+ */
+function stageDenied(m: M, stage: AgentStage): string | undefined {
+  const r = resolveAgent(m.s, m.config, m.deps, stage);
+  if (r.profileError !== undefined) return r.profileError;
+  const allow = m.config.policy?.allow;
+  if (allow === undefined) return undefined;
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const harness = harnessRefusal(allow, r.harness, label);
+  if (harness !== undefined) return `Stage ${stage.id}'s ${harness}.`;
+  if (r.model !== undefined) {
+    const model = modelRefusal(allow, r.model, label);
+    return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+  }
+  // No layer names a model: the stage runs its harness's default, as compile pinned it
+  // (`RunConfig.harnessModels`), which the policy must allow too (P2-R1 H4).
+  if (!restrictsModels(allow)) return undefined;
+  const fallback = m.config.harnessModels?.[r.harness];
+  if (fallback === undefined)
+    return `Stage ${stage.id} names no model, and the default model of harness ${r.harness} isn't in its pinned config, so ${label}'s allowed models (${allowedModels(allow)}) can't be checked.`;
+  const model = modelRefusal(allow, fallback, label);
+  return model === undefined
+    ? undefined
+    : `Stage ${stage.id} names no model, so it runs harness ${r.harness}'s default: ${model}.`;
+}
+
+/**
+ * The git changes an approval binds, as the run's versions record them by hash (P2-R1 H3): the
+ * exact versions it ties to, whichever is the run's newest change.
+ */
+function boundChanges(m: M, bindsTo: readonly Binding[]): ArtifactRecord[] {
+  return bindsTo.flatMap((b) => {
+    const v = m.s.versions.find((a) => a.hash === b.hash && a.type === "git/change");
+    return v === undefined ? [] : [v];
+  });
+}
+
+/**
+ * Why the pinned team policy never lets this approval be automatic, or undefined:
+ *
+ * - `floors.never_auto`: the run's tier and class, and the paths each git change the approval
+ *   binds touches, read by hash (P2-R1 H3). A bound change whose paths couldn't be read is treated
+ *   as touching them, and so is every change when a listed pattern can't be parsed (P2-R1 M8): a
+ *   restriction that can't be applied is never taken as no restriction.
+ * - `floors.approvals.before_effectors` (P2-R1 H2): a guarded effector later in the workflow
+ *   applies what this approval binds, so a person approves it. An effect stage that names no
+ *   input applies the latest approval's first binding, so it counts too.
+ */
+function neverAuto(m: M, bindsTo: readonly Binding[], stageId: string): string | undefined {
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const guard = personFirst(m, bindsTo, stageId);
+  if (guard !== undefined)
+    return `${label} lets ${guard.effector} run only after a person approves ${guard.name}`;
+  const never = m.config.policy?.floors?.never_auto;
+  if (never === undefined) return undefined;
+  const tier = m.s.risk?.tier;
+  if (tier !== undefined && never.tiers?.includes(tier))
+    return `${label} never auto-approves ${tier}-risk work`;
+  const cls = m.s.workClass;
+  if (cls !== undefined && never.classes?.includes(cls))
+    return `${label} never auto-approves work of class ${cls}`;
+  if (never.paths === undefined || never.paths.length === 0) return undefined;
+  const changes = boundChanges(m, bindsTo);
+  if (changes.length === 0) return undefined;
+  const { globs, invalid } = parseGlobs(never.paths);
+  if (invalid.length > 0)
+    return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and its pattern ${invalid[0]?.pattern} can't be read`.slice(
+      0,
+      400,
+    );
+  for (const change of changes) {
+    const stats = changeStats(m.s, m.deps, change.hash, m.reread);
+    if (stats === undefined || stats === UNKNOWN_CHANGE)
+      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and the paths of ${change.name} (${change.hash.slice(0, 19)}) couldn't be read`.slice(
+        0,
+        400,
+      );
+    const hit = stats.paths.find((path) => globs.some((g) => g.matches(path)));
+    if (hit !== undefined) return `${label} never auto-approves a change touching ${hit}`;
+  }
+  return undefined;
+}
+
+/**
+ * The first effector the pinned team policy wants a person's approval before
+ * (`floors.approvals.before_effectors`) that a later effect stage runs on one of `bindsTo`'s
+ * artifacts, with that artifact's name; undefined when none does (P2-R1 H2).
+ */
+function personFirst(
+  m: M,
+  bindsTo: readonly Binding[],
+  stageId: string,
+): { effector: string; name: string } | undefined {
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors ?? [];
+  if (guarded.length === 0) return undefined;
+  const list = stages(m);
+  const from = list.findIndex((s) => s.id === stageId);
+  for (const st of list.slice(from + 1)) {
+    if (st.kind !== "effect" || !guarded.includes(st.effector)) continue;
+    const name = st.input ?? bindsTo[0]?.name;
+    if (name !== undefined && bindsTo.some((b) => b.name === name))
+      return { effector: st.effector, name };
+  }
+  return undefined;
 }
 
 /**
@@ -1031,6 +1820,11 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  const denied = stageDenied(m, stage);
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
     return "blocked";
   }
   const misplaced = mcpOutOfPlace(m, stage);
@@ -1237,13 +2031,131 @@ function retryAgent(
   startAgent(m, target, attempt);
 }
 
-/** The latest satisfied approval bound to `name` at `hash`. */
-function satisfiedFor(m: M, name: string, hash: string): ApprovalRecord | undefined {
+/**
+ * The latest satisfied approval bound to `name` at `hash`. `byPerson`: only one a person gave,
+ * not earned autonomy (`approval.auto_approved`), as a guarded effector needs (P2-R1 H2).
+ */
+function satisfiedFor(
+  m: M,
+  name: string,
+  hash: string,
+  byPerson = false,
+): ApprovalRecord | undefined {
   return Object.values(m.s.approvals)
     .filter(
-      (a) => a.status === "satisfied" && a.bindsTo.some((b) => b.name === name && b.hash === hash),
+      (a) =>
+        a.status === "satisfied" &&
+        !(byPerson && a.auto === true) &&
+        a.bindsTo.some((b) => b.name === name && b.hash === hash),
     )
     .at(-1);
+}
+
+/**
+ * Whether a gate pass cleared, as the decider moves on from one: its outcome was `satisfied`, or a
+ * person's waiver or resolution left every mandatory gate passed or waived (`reconsider`).
+ */
+function passCleared(m: M, pass: PassRecord): boolean {
+  if (pass.outcome === "satisfied") return true;
+  if (pass.outcome === undefined) return false;
+  const blocking = (pass.gates ?? gatesOf(m, pass.stage)).filter((g) =>
+    mandatory(enforcementOf(m, pass, g)),
+  );
+  return blocking.every((g) => {
+    const r = pass.results[g]?.result;
+    return r === "pass" || r === "waived";
+  });
+}
+
+/** The gate kinds the pinned team policy requires on every applied change. */
+const requiredKinds = (m: M): string[] =>
+  (m.config.policy?.floors?.gates ?? []).filter((f) => f.required === true).map((f) => f.kind);
+
+/**
+ * Whether a gate's recorded result shows its kind checked the change (P2-R1b 1), by the
+ * enforcement it ran with: a mandatory gate passed, or failed and a person waived it; an advisory
+ * one returned a verdict, whatever it was. A gate that never ran, or ran and couldn't decide
+ * (`error`, a waived `error`), checked nothing.
+ *
+ * `waived`: a person waived this gate on the change the result is over (P2-R1c 2). The verifier
+ * honours a waiver on every later pass over that change and records the gate's raw result there,
+ * so a soft-mandatory gate's raw `fail` or `inconclusive` under a waiver checked the change, as
+ * the waiver's own record does; its `error` didn't.
+ */
+function checkedBy(r: GateRecord | undefined, waived = false): boolean {
+  if (r === undefined) return false;
+  if (r.result === "waived") return r.previous !== undefined && r.previous !== "error";
+  if (r.result === "pass") return true;
+  if (mandatory(r.enforcement))
+    return (
+      waived &&
+      r.enforcement === "soft_mandatory" &&
+      (r.result === "fail" || r.result === "inconclusive")
+    );
+  return r.result !== "error";
+}
+
+/**
+ * The gates a person waived on the change at `hash` (`gate.waived`, which the reducer records on
+ * the latest pass over that change): the verifier honours each on every pass over it.
+ */
+function waivedGates(m: M, hash: string): Set<string> {
+  const waived = new Set<string>();
+  for (const pass of Object.values(m.s.passes)) {
+    if (pass.artifactHash !== hash) continue;
+    for (const [g, r] of Object.entries(pass.results)) if (r.result === "waived") waived.add(g);
+  }
+  return waived;
+}
+
+/**
+ * The kinds that checked the change at `hash`: results recorded on a cleared pass over it. A
+ * result's kind is the one it recorded, and must be its gate's configured one (a waiver recorded
+ * without an earlier result carries a placeholder kind, which checked nothing). A gate's raw
+ * failure counts when a person waived that gate on this change (P2-R1c 2).
+ */
+function checkedKinds(m: M, hash: string): Set<string> {
+  const checked = new Set<string>();
+  const waived = waivedGates(m, hash);
+  for (const pass of Object.values(m.s.passes)) {
+    if (pass.artifactHash !== hash || !passCleared(m, pass)) continue;
+    for (const [g, r] of Object.entries(pass.results)) {
+      const configured = m.config.gates[g]?.kind;
+      if (checkedBy(r, waived.has(g)) && (configured === undefined || configured === r.kind))
+        checked.add(r.kind);
+    }
+  }
+  return checked;
+}
+
+/**
+ * The first gate kind the pinned team policy requires (`floors.gates[].required`) that no cleared
+ * pass over the change at `hash` recorded a result of (P2-R1 H1), or undefined. Compile refuses a
+ * workflow where none could; this checks the change actually applied, whichever stage's pass
+ * checked it. Only a gate's own result counts, never the kind it is configured with: a pass can
+ * stop, or be waived through, before one ran (P2-R1b 1).
+ */
+function uncheckedKind(m: M, hash: string): string | undefined {
+  const required = requiredKinds(m);
+  if (required.length === 0) return undefined;
+  const checked = checkedKinds(m, hash);
+  return required.find((k) => !checked.has(k));
+}
+
+/**
+ * A gate of `pass` with no result whose kind the team policy requires and nothing has checked on
+ * the pass's change yet (P2-R1b 1): a waiver cleared the pass before it ran, so it must still run.
+ */
+function requiredNotRun(m: M, pass: PassRecord, order: readonly string[]): string | undefined {
+  const required = requiredKinds(m);
+  if (required.length === 0) return undefined;
+  const unrun = order.filter((g) => {
+    const kind = m.config.gates[g]?.kind;
+    return pass.results[g] === undefined && kind !== undefined && required.includes(kind);
+  });
+  if (unrun.length === 0) return undefined;
+  const checked = checkedKinds(m, pass.artifactHash);
+  return unrun.find((g) => !checked.has(m.config.gates[g]?.kind as string));
 }
 
 function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "blocked" {
@@ -1260,8 +2172,36 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
     .at(-1);
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
+  // Every gate kind the pinned team policy requires checked exactly this change (P2-R1 H1), by a
+  // result of its own (P2-R1b 1).
+  const unchecked = artifact?.type === "git/change" ? uncheckedKind(m, artifact.hash) : undefined;
+  if (unchecked !== undefined) {
+    block(
+      m,
+      "policy_denied",
+      `Team policy v${m.config.teamPolicy?.version ?? 0} requires a ${unchecked} gate to check the change ${stage.effector} applies (${inputName}, ${artifact?.hash.slice(0, 19)}), and none has: no mandatory one passed or was waived on it, and no advisory one returned a verdict.`,
+      { stage: instance },
+    );
+    return "blocked";
+  }
   let approval: ApprovalRecord | undefined;
-  if (requires) {
+  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4): one a
+  // person gave, bound to exactly what it applies; earned autonomy's doesn't count (P2-R1 H2).
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
+  if (guarded) {
+    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash, true) : undefined;
+    if (!approved || !artifact) {
+      block(
+        m,
+        "policy_denied",
+        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after a person's approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        { stage: instance },
+      );
+      return "blocked";
+    }
+    if (requires) approval = approved;
+  }
+  if (requires && approval === undefined) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
     if (!approval || !artifact) {
       block(
@@ -1409,6 +2349,11 @@ function invalidOutputs(
     }
     if (a.type === "factory/triage" && !triageOf(m.deps.contents.get(a.hash)))
       return `${a.name} isn't a readable triage result`;
+    if (a.type === TASKS_TYPE) {
+      // What a spawn stage will plan from: refused here, while the agent can still fix it.
+      const list = checkTaskList(m.deps.contents.get(a.hash));
+      if (!list.ok) return `${a.name} isn't a valid task list (${list.problems[0]})`;
+    }
   }
   return undefined;
 }
@@ -1534,12 +2479,11 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const stage = stageDef(m, cmd.stage.id);
   if (stage?.kind !== "agent") return;
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: cur.lease.epoch,
-    reason: o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(
+    m,
+    cur.lease,
+    o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
+  );
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   // The resume bundle rides on the attempt's stage.completed (and a question's input_requested).
   const resume = "resume" in o ? o.resume : undefined;
@@ -1581,7 +2525,15 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       const triage = o.artifacts.find((a) => a.type === "factory/triage");
       if (triage) {
         const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
-        const c = classify(m.config.definition.spec.risk, scope(m), result.risk, "triage");
+        // A spawned child is classified at least as high as its parent was (P2-40b).
+        const floor = m.s.riskFloor;
+        const raised = floor !== undefined && tierAbove(floor, result.risk);
+        const c = classify(
+          m.config.definition.spec.risk,
+          scope(m),
+          raised ? floor : result.risk,
+          raised ? (m.s.risk?.rule ?? "default") : "triage",
+        );
         const dup =
           result.duplicateOf !== undefined && /^w_[A-Za-z0-9]{1,40}$/.test(result.duplicateOf)
             ? result.duplicateOf
@@ -1834,7 +2786,14 @@ function reconsider(m: M, pass: PassRecord) {
     // The pass stopped before some gates ran; a new pass runs them (cached results stay).
     return status(m, "verifying", { reason: "waived", stage: pass.stage });
   }
-  if (results.every((r) => r === "pass" || r === "waived")) return passSatisfied(m, pass);
+  if (results.every((r) => r === "pass" || r === "waived")) {
+    // Every mandatory gate passed or was waived, but the pass stopped before a gate the team
+    // policy requires ran (an advisory one, which the pass didn't wait on): a new pass runs it,
+    // and what applies the change waits for its result (P2-R1b 1).
+    if (requiredNotRun(m, pass, order) !== undefined)
+      return status(m, "verifying", { reason: "waived", stage: pass.stage });
+    return passSatisfied(m, pass);
+  }
   if (results.some((r) => r === "inconclusive")) return;
   const gate = firstGate(m, pass, ["fail", "error"]) ?? order[0] ?? "gates";
   if (m.s.status !== "blocked") passFailed(m, pass, gate, `resolved:${gate}`);
@@ -2289,7 +3248,9 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     });
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
-  if (o.autoApprove && advisoryClean(m)) {
+  // The pinned team policy's never_auto is checked again here: a person approves it.
+  const notAuto = o.autoApprove ? neverAuto(m, bindsTo, stage.id) : undefined;
+  if (o.autoApprove && notAuto === undefined && advisoryClean(m, bindsTo)) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
@@ -2308,7 +3269,11 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     owner,
     {
       reason: "approval_requested",
-      detail: `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.`,
+      detail:
+        `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.${notAuto === undefined ? "" : ` Autonomy would have approved it, but ${notAuto}.`}`.slice(
+          0,
+          500,
+        ),
       stage: cmd.stage,
     },
     !hasExpiry,
@@ -2316,17 +3281,23 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   );
 }
 
-/** An advisory finding on the current change sends an auto-approval to a person (§2.2). */
-function advisoryClean(m: M) {
-  const change = currentChange(m.s);
-  if (!change) return true;
-  const pass = Object.values(m.s.passes)
-    .filter((p) => p.artifactHash === change.hash)
-    .at(-1);
-  return (
-    !pass ||
-    Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
-  );
+/**
+ * An advisory finding on a change the approval binds (the run's current change when it binds
+ * none) sends an auto-approval to a person (§2.2). Each bound change is read by hash (P2-R1 H3).
+ */
+function advisoryClean(m: M, bindsTo: readonly Binding[]) {
+  const bound = boundChanges(m, bindsTo);
+  const current = currentChange(m.s);
+  const changes = bound.length > 0 ? bound : current ? [current] : [];
+  return changes.every((change) => {
+    const pass = Object.values(m.s.passes)
+      .filter((p) => p.artifactHash === change.hash)
+      .at(-1);
+    return (
+      !pass ||
+      Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
+    );
+  });
 }
 
 function closeApproval(
@@ -2843,6 +3814,180 @@ function retryEffect(m: M, key: string) {
   requestAgain(m, effect);
 }
 
+// ─── Spawn (P2-40b) ───────────────────────────────────────────────────────────────────────────
+
+/** Whether the run is a spawned child waiting for what it depends on, not yet started. */
+function waitsOnDependency(m: M): boolean {
+  const cur = m.s.current;
+  return cur.kind === "blocked" && cur.reason === "waiting_on_dependency";
+}
+
+/**
+ * The first run a spawned child depends on whose change hasn't merged, with the sentence its
+ * block says; undefined when none is in its way. A child whose lineage the engine couldn't read
+ * waits: it never starts ahead of a dependency it can't see.
+ */
+function unmetDependency(m: M): { workItemId?: string; sentence: string } | undefined {
+  if (m.s.parentRunId === undefined) return undefined;
+  const lineage = m.deps.lineage?.get(m.s.runId);
+  if (!lineage)
+    return {
+      sentence: "What this spawned run depends on couldn't be read yet; it is looked at again.",
+    };
+  const first = lineage.dependencies.find((d) => d.state !== "merged");
+  if (!first) return undefined;
+  const name = `${first.title.slice(0, 120)} (${first.workItemId})`;
+  return {
+    workItemId: first.workItemId,
+    sentence:
+      first.state === "ended"
+        ? `It depends on ${name}, whose run ended without merging its change.`
+        : `It starts once ${name} has merged its change.`,
+  };
+}
+
+/**
+ * Starts a run's first stage, once nothing it depends on is in its way: a spawned child waits
+ * blocked as `waiting_on_dependency`, naming the first dependency that hasn't merged, and is
+ * looked at again whenever one of them merges or a person retries.
+ */
+function startRun(m: M) {
+  const waiting = unmetDependency(m);
+  if (!waiting) return advance(m, "");
+  const cur = m.s.current;
+  // Waiting on the same one as before: nothing new to say.
+  if (
+    cur.kind === "blocked" &&
+    cur.reason === "waiting_on_dependency" &&
+    cur.dependsOn === waiting.workItemId
+  )
+    return;
+  block(m, "waiting_on_dependency", waiting.sentence.slice(0, 500), {
+    blocked: waiting.workItemId === undefined ? {} : { dependsOn: waiting.workItemId },
+  });
+}
+
+/** Asks for a planned stage's children to be created, `inMs` from now (domain.ts). */
+function requestChildren(m: M, instance: StageInstance, n: number, inMs: number) {
+  setTimer(m, spawnTimerId(m.s.runId, instance, n), "wait", m.now + inMs, { stage: instance });
+}
+
+/**
+ * Enters a spawn stage: its children are planned, whole, before any is created. The task list is
+ * checked in this transaction (its schema, its ids, every `dependsOn`, cycles, the stage's cap,
+ * each task's params against the child workflow's) with the lineage's depth; a list that fails
+ * any of it creates nothing and blocks the run, saying why. A list that passes is recorded once
+ * (`spawn.planned`), with the ids each child's dedupe key gives it, and its children are asked
+ * of the outbox. A stage entered again (a retry after its children couldn't be created) asks for
+ * the same plan's children again: it never plans twice.
+ *
+ * The plan pins what its children are made from (P2-F77, M4): the list by its hash, read from the
+ * stage `from` names when it names one (`taskListOf`), and the child workflow by the version this
+ * run's configuration resolved.
+ */
+function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "spawn" });
+  const refused = (detail: string): "blocked" => {
+    const message = detail.slice(0, 500);
+    stageCompleted(m, instance, "failed", undefined, { code: "spawn_refused", message });
+    block(m, "policy_denied", message, { stage: instance });
+    return "blocked";
+  };
+  // The list the stage names: for `<stage>.<output>`, the one that stage wrote, whatever a later
+  // stage wrote under the same name (P2-F77, M4).
+  const list = stage.from === undefined ? undefined : taskListOf(m.s, stage.from);
+  const planned = m.s.spawned?.[stage.id];
+  if (planned) {
+    if (planned.tasks !== list?.hash)
+      return refused(
+        `${stage.id} planned its children from another version of ${stage.from ?? "its work item"}; a stage plans once.`,
+      );
+    requestChildren(m, instance, 1, 0);
+    return "started";
+  }
+  // How deep the lineage is already: a run intake started is at 0.
+  const depth = m.s.parentRunId === undefined ? 0 : m.deps.lineage?.get(m.s.runId)?.depth;
+  if (depth === undefined)
+    return refused(`${stage.id} can't spawn: this run's lineage couldn't be read. Retry.`);
+  if (depth >= SPAWN_LIMITS.maxDepth)
+    return refused(
+      `${stage.id} can't spawn: this run is ${depth} spawns deep, and a lineage goes at most ${SPAWN_LIMITS.maxDepth} deep.`,
+    );
+  let tasks: ReturnType<typeof singleTask>[];
+  if (stage.from === undefined) tasks = [singleTask(m.s, stage)];
+  else {
+    if (!list || list.type !== TASKS_TYPE)
+      return refused(`${stage.id} spawns from ${stage.from}, and the run has no such task list.`);
+    const checked = checkTaskList(
+      m.deps.contents.get(list.hash),
+      childCap(stage),
+      m.config.spawns?.[stage.id]?.params,
+    );
+    if (!checked.ok)
+      return refused(
+        `${stage.id} creates no child: ${checked.problems.slice(0, 3).join("; ")}${checked.problems.length > 3 ? `; and ${checked.problems.length - 3} more` : ""}.`,
+      );
+    tasks = checked.tasks;
+  }
+  emit(m, "spawn.planned", {
+    runId: m.s.runId,
+    stage: instance,
+    // The child workflow as this run's configuration resolved it (`name@version`, `RunConfig
+    // .spawns`), never the stage's selector: every child of the plan runs that version, whatever
+    // version is the latest when each is created (P2-F77, M4).
+    template: m.config.spawns?.[stage.id]?.workflow ?? stage.template,
+    ...(list === undefined ? {} : { tasks: list.hash }),
+    children: tasks.map((t) => ({
+      task: t.id,
+      title: t.title.slice(0, 200) || t.id,
+      ...spawnedIds(spawnKey(m.s.runId, stage.id, t.id)),
+      dependsOn: [...(t.dependsOn ?? [])],
+    })),
+  });
+  requestChildren(m, instance, 1, 0);
+  return "started";
+}
+
+/**
+ * The creation's answer: every planned child exists (the stage completes, and the run goes on:
+ * it doesn't wait for its children), or it couldn't run and is asked for again, or it can't be
+ * done as planned and the run blocks, saying why.
+ */
+function onSpawned(m: M, cmd: Extract<RunCommand, { type: "spawn_result" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "spawn") return;
+  const plan = m.s.spawned?.[cur.stage.id];
+  const request = plan?.request;
+  if (!plan || !request || request.timer !== cmd.timerId) return;
+  const r: SpawnResultBody = cmd.result ?? {
+    ok: false,
+    error: { code: "invalid_result", message: "the creation gave no answer" },
+    retryable: true,
+  };
+  if ("skipped" in r) return;
+  const made = r.ok ? new Set(r.children.map((c) => c.runId)) : undefined;
+  const missing = made ? plan.children.filter((c) => !made.has(c.runId)) : [];
+  if (r.ok && missing.length === 0) {
+    stageCompleted(m, cur.stage, "succeeded");
+    return advance(m, cur.stage.id);
+  }
+  const error = r.ok
+    ? { code: "spawn_incomplete", message: `${missing.length} planned children weren't created` }
+    : r.error;
+  const again = r.ok || r.retryable;
+  if (again && request.n < SPAWN_TRIES)
+    return requestChildren(m, cur.stage, request.n + 1, SPAWN_RETRY_MS * 2 ** (request.n - 1));
+  const detail =
+    `The children of ${cur.stage.id} couldn't be created: ${error.message}. Retry asks for them again.`.slice(
+      0,
+      500,
+    );
+  stageCompleted(m, cur.stage, "failed", undefined, { code: error.code, message: detail });
+  block(m, "policy_denied", detail, { stage: cur.stage });
+}
+
 // ─── Fanout (P2-37) ───────────────────────────────────────────────────────────────────────────
 
 /** The run's fanout while it is the run's current stage, with its definition. */
@@ -2882,6 +4027,12 @@ function startFanout(m: M, stage: FanoutStage, attempt: number): "started" | "bl
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  // The pinned team policy, and the profile its branches get (ADR-0019 §4, §7).
+  const denied = stageDenied(m, branchAgent(stage));
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
     return "blocked";
   }
   // Its branches run in one pool, with one profile (P2-R3d M6).
@@ -2935,16 +4086,19 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
   if (b.phase === "leased") {
     const old = b.lease;
     if (!old || old.leaseId !== body.replaces) return;
-    emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+    expireLease(m, old);
   } else if (b.phase !== "ready") return;
   const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
   const pool = b.pool ?? r.pool;
+  const bundle = bundleOf(m.config, r.profile);
   if (b.started !== body.stage.attempt)
     emit(m, "stage.started", {
       runId: m.s.runId,
       stage: body.stage,
       kind: "agent",
       ...(r.profile === undefined ? {} : { profile: r.profile }),
+      ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+      ...(bundle === undefined ? {} : { bundleDigest: bundle }),
       harness: r.harness,
       ...(r.model === undefined ? {} : { model: r.model }),
       pool,
@@ -2961,6 +4115,18 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
     expiresAt: iso(body.expiresAt),
     heartbeatSeconds: body.heartbeatSeconds,
   });
+  // The lease was granted with the branch's paths reserved (P2-40b): once no branch waits on a
+  // path conflict any more, the run is no longer blocked on one.
+  if (
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    !m.s.fanout?.branches.some((x) => x.conflict !== undefined)
+  )
+    status(m, "running", {
+      reason: "conflict_cleared",
+      detail: `${def.id}'s branch ${b.branch} has its paths; the fanout goes on.`,
+      stage: at.f.stage,
+    });
 }
 
 /** An artifact a branch submitted: the branch's own until selection or integration. */
@@ -3018,12 +4184,7 @@ function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" 
   const { def, b } = at;
   const body = branchAgent(def);
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: at.b.lease.epoch,
-    reason: o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(m, at.b.lease, o.kind === "canceled" ? "canceled" : "completed");
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
@@ -3542,6 +4703,77 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
   advance(m, def.id);
 }
 
+const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
+
+/**
+ * A branch's partition's paths are held by someone else (P2-40b): the branch waits and the run is
+ * `blocked` as `conflict`, naming the paths and, when a run holds them, that run. The fanout stays
+ * the run's position, so its other branches go on. A timer offers the branch again when the
+ * reservations in its way end; found in the way again, only the timer is set anew, and the block
+ * and its deadline stay as they are.
+ */
+function onReservationConflict(m: M, cmd: Extract<RunCommand, { type: "reservation_conflict" }>) {
+  const at = branchIn(m, cmd.stage);
+  // Leased, waiting already, settled, or no longer the run's: nothing waits on this.
+  if (at?.b.phase !== "ready") return;
+  const { b, def } = at;
+  const paths = (Array.isArray(cmd.paths) ? cmd.paths : [])
+    .filter((p): p is string => typeof p === "string" && p !== "")
+    .slice(0, 50);
+  const own = def.partitions?.find((p) => p.id === b.partition)?.paths ?? [];
+  const mine = paths.length > 0 ? paths : own.slice(0, 50);
+  const other =
+    typeof cmd.conflictsWith === "string" &&
+    RUN_ID.test(cmd.conflictsWith) &&
+    cmd.conflictsWith !== m.s.runId
+      ? cmd.conflictsWith
+      : undefined;
+  const retryAt = Number.isFinite(cmd.retryAt) ? Math.max(cmd.retryAt, m.now + 1) : m.now + DAY;
+  const known = b.conflict;
+  const same =
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    known !== undefined &&
+    known.conflictsWith === other &&
+    known.paths.length === mine.length &&
+    known.paths.every((p, i) => p === mine[i]);
+  if (!same && mine.length > 0) {
+    const holders = (Array.isArray(cmd.holders) ? cmd.holders : [])
+      .filter((h): h is string => typeof h === "string" && h !== "")
+      .slice(0, 3);
+    const who = holders.length > 0 ? holders.join(", ") : "another holder";
+    const shown = `${mine.slice(0, 3).join(", ")}${mine.length > 3 ? ` and ${mine.length - 3} more` : ""}`;
+    block(
+      m,
+      "conflict",
+      `${def.id}'s branch ${b.branch}${b.partition === undefined ? "" : ` (partition ${b.partition})`} reserves ${shown}, which ${who} holds until ${iso(retryAt)}. It is tried again then; retry tries it now.`.slice(
+        0,
+        500,
+      ),
+      { stage: cmd.stage, blocked: { paths: mine, ...(other ? { conflictsWith: other } : {}) } },
+    );
+  }
+  setTimer(m, conflictTimerId(m.s.runId, b.branch, m.s.timerSeq + 1), "wait", retryAt, {
+    stage: cmd.stage,
+  });
+}
+
+/**
+ * A person's retry of a run whose branch waits on someone else's paths (P2-40b): each waiting
+ * branch is offered again now. The run stays `blocked` until one is granted its lease, which
+ * takes its reservation first. False: the run waits on no path conflict.
+ */
+function retryPaths(m: M): boolean {
+  const live = liveFanout(m);
+  if (!live || m.s.status !== "blocked" || m.s.reason !== "conflict") return false;
+  const waiting = live.f.branches.filter((b) => b.phase === "blocked" && b.conflict?.timer);
+  if (waiting.length === 0)
+    refuse("not_applicable", "The run's branches are already being offered to workers again.");
+  for (const b of waiting)
+    emit(m, "timer.canceled", { timerId: b.conflict?.timer, reason: "retry" });
+  return true;
+}
+
 /** A cancel stops every branch still going; the fanout selects nothing. */
 function cancelBranches(m: M) {
   const f = m.s.fanout;
@@ -3549,13 +4781,7 @@ function cancelBranches(m: M) {
   for (const b of f.branches) {
     if (b.phase === "done") continue;
     const instance = branchStage(f, b);
-    if (b.lease)
-      emit(m, "lease.released", {
-        leaseId: b.lease.leaseId,
-        runId: m.s.runId,
-        epoch: b.lease.epoch,
-        reason: "canceled",
-      });
+    if (b.lease) releaseLease(m, b.lease, "canceled");
     if (b.started === b.attempt) stageCompleted(m, instance, "canceled");
     emit(m, "fanout.branch_completed", {
       runId: m.s.runId,
@@ -3616,6 +4842,16 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (parsePreflightTimer(cmd.timerId)) return;
   // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
   if (parseIntegrateTimer(cmd.timerId)) return;
+  // A path conflict's timer: its firing alone offers the branch again (the fold, P2-40b).
+  if (parseConflictTimer(cmd.timerId)) return;
+  // A spawn stage's timer: its children are created through the outbox (domain.ts, P2-40b).
+  if (parseSpawnTimer(cmd.timerId)) return;
+  // The end of the window that refused the run's admission: admitted again by the same rule.
+  if (isAdmitTimer(cmd.timerId)) {
+    const refused = admissionBlock(m);
+    if (refused) readmit(m, refused);
+    return;
+  }
   const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
@@ -3826,6 +5062,180 @@ function authorize(
   );
 }
 
+/**
+ * A live guidance's id, from the key of the action that sent it, so a retried submission names the
+ * same guidance. Without a key (a preview of the decision, which records nothing) it is made from
+ * the run's position in its log.
+ */
+function guidanceIdOf(m: M) {
+  return `g_${sha256Hex(`guidance:${m.s.runId}:${m.key ?? m.s.lastEventId}`).slice(0, 32)}`;
+}
+
+/**
+ * Whether an attempt's lease is live in core's lease table as this transaction read it
+ * (`LeaseRows`, P2-F77, M7): the row under the attempt's lease key is the lease the run's log
+ * granted it (its holder, and the generation and epoch its id names) and hasn't run out by this
+ * transaction's clock. A lease its worker renewed is live past the expiry its grant recorded; one
+ * that ran out isn't, though no sweep has reclaimed the attempt yet. Without a reading, the
+ * projection's word stands.
+ */
+function holdsLive(m: M, a: AgentAttempt): boolean {
+  if (a.phase !== "leased" || !a.lease) return false;
+  if (!m.leases) return true;
+  const row = m.leases.get(leaseStreamOf(m.s.runId, a.stage));
+  return (
+    row !== undefined &&
+    row.holder === a.lease.worker &&
+    a.lease.leaseId.endsWith(`:g${row.generation}e${row.epoch}`) &&
+    row.expires > m.now
+  );
+}
+
+/**
+ * Live guidance (ADR-0020 §5): `session.guidance_sent` for each agent attempt of the run that
+ * holds a lease now: the run's attempt, or each leased branch of its fanout, which all get the
+ * same words, so one branch is never steered apart from its siblings. `authorize` and
+ * `requireSteerer` have checked who sends it, against the directory this transaction read. It
+ * changes nothing else: the attempt's report, its gates and the approval of what it submits go
+ * through the same checks as any other attempt's (ADR-0020 §7).
+ *
+ * "Holds a lease now" is read from core's lease table as this transaction read it, for each
+ * attempt that would be told (`holdsLive`, P2-F77, M7): an attempt whose lease ran out, and that
+ * no sweep has reclaimed yet, can't be told anything, so it is sent none; with no attempt left,
+ * the action is `not_applicable` and records nothing.
+ */
+function guideLive(m: M, message: string, mode: string, actor: Principal) {
+  if (actor.kind !== "user" || m.actor.kind !== "user")
+    refuse("not_eligible", "Only a person can guide a running attempt.");
+  if (mode !== "interrupt" && mode !== "next_turn")
+    refuse("invalid_decision", "Live guidance is sent as interrupt or next_turn.");
+  const text = typeof message === "string" ? message.trim() : "";
+  if (text === "") refuse("reason_required", "Guidance needs a message.");
+  if (text.length > LIVE_GUIDANCE_CHARS)
+    refuse(
+      "invalid_decision",
+      `Live guidance is at most ${LIVE_GUIDANCE_CHARS.toLocaleString("en-US")} characters.`,
+    );
+  const running = agentAttempts(m.s).filter((a) => holdsLive(m, a));
+  if (running.length === 0)
+    refuse(
+      "not_applicable",
+      "Live guidance needs a running agent attempt, and none of this run's is running now.",
+    );
+  for (const a of running)
+    if (pendingGuidance(m.s, a.lease?.leaseId ?? "").length >= LIVE_GUIDANCE_PENDING)
+      refuse(
+        "not_applicable",
+        `The attempt already has ${LIVE_GUIDANCE_PENDING} guidance messages waiting; send more once it has taken them.`,
+      );
+  const id = guidanceIdOf(m);
+  for (const a of running)
+    emit(m, "session.guidance_sent", {
+      runId: m.s.runId,
+      stage: a.stage,
+      guidanceId: a.stage.branch === undefined ? id : `${id}.${a.stage.branch}`,
+      message: text,
+      mode,
+    });
+}
+
+const GUIDANCE_OUTCOMES: ReadonlySet<string> = new Set([
+  "interrupted",
+  "next_turn",
+  "injected",
+  "unsupported",
+] satisfies GuidanceOutcome[]);
+
+/**
+ * The attempt `stage` names, only while it holds `leaseId` (ADR-0020). Core admitted the worker's
+ * command under that lease's row in this transaction; an attempt that no longer holds it here (a
+ * cancel, a reclaim, a newer lease) records nothing, and no receipt says it did (`LeaseLapsed`).
+ */
+function leased(m: M, stage: StageInstance, leaseId: string, what: string) {
+  if (agentAttempt(m.s, stage)?.lease?.leaseId !== leaseId)
+    refuse(
+      LEASE_LAPSED,
+      `The attempt no longer holds the lease ${leaseId}, so ${what} isn't recorded.`,
+    );
+}
+
+/**
+ * What the executor did with each guidance (ADR-0020 §5): `session.guidance_delivered`, once per
+ * guidance still waiting under the lease. One already recorded, one sent under another lease and
+ * one never sent are passed over, so a retry changes nothing.
+ */
+function onGuidanceDelivered(m: M, cmd: Extract<RunCommand, { type: "guidance_delivered" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its guidance report");
+  for (const d of Array.isArray(cmd.delivered) ? cmd.delivered : []) {
+    if (!GUIDANCE_OUTCOMES.has(d?.outcome)) continue;
+    const g = pendingGuidance(m.s, cmd.leaseId).find((x) => x.guidanceId === d.id);
+    if (!g) continue;
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: d.outcome,
+      leaseId: cmd.leaseId,
+    });
+  }
+}
+
+/**
+ * A worker published its attempt's preview port (ADR-0020 §4): `preview.opened`, once per
+ * `pv:<leaseId>:<port>`. One already open changes nothing.
+ */
+function onPreviewOpened(m: M, cmd: Extract<RunCommand, { type: "preview_opened" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview");
+  const previewId = previewIdOf(cmd.leaseId, cmd.port);
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (open.some((p) => p.previewId === previewId)) return;
+  // Its worker reported it failed already: an opening that arrives after that opens nothing.
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (failed.includes(previewId))
+    refuse("not_applicable", "That preview was reported failed; it isn't opened again.");
+  // Open or failed, a lease has only so many: what it may record is bounded.
+  if (open.length + failed.length >= LEASE_PREVIEWS)
+    refuse("not_applicable", `An attempt serves at most ${LEASE_PREVIEWS} previews.`);
+  emit(m, "preview.opened", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    leaseId: cmd.leaseId,
+    previewId,
+    port: cmd.port,
+    url: cmd.url,
+    node: cmd.node,
+  });
+}
+
+/**
+ * A preview stopped before its lease ended, or never opened (its app died, its port couldn't be
+ * published): `preview.closed` with reason `failed`, once per preview of the lease. It is
+ * recorded for one whose opening never landed too, so the timeline says why the run has no
+ * preview, and that opening, should it arrive after all, opens nothing.
+ */
+function onPreviewClosed(m: M, cmd: Extract<RunCommand, { type: "preview_closed" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview's close");
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (parsePreviewId(cmd.previewId)?.leaseId !== cmd.leaseId || failed.includes(cmd.previewId))
+    return;
+  // An open preview's failure is always recorded; one that never opened counts against the
+  // lease's few, like an opening.
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (
+    !open.some((p) => p.previewId === cmd.previewId) &&
+    open.length + failed.length >= LEASE_PREVIEWS
+  )
+    return;
+  const detail = typeof cmd.detail === "string" ? cmd.detail.trim().slice(0, 500) : "";
+  emit(m, "preview.closed", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    previewId: cmd.previewId,
+    reason: "failed",
+    ...(detail === "" ? {} : { detail }),
+  });
+}
+
 function startPassAgain(m: M, reason: string) {
   const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
   if (!pass) refuse("not_applicable", "There is no gate pass to run again.");
@@ -3917,6 +5327,8 @@ function act(
         return;
       }
       requireSteerer(m, actor);
+      // Guidance for the attempt running now (ADR-0020 §5): recorded, and delivered on renewals.
+      if (action.live !== undefined) return guideLive(m, action.message, action.live, actor);
       const cur = s.current;
       if (cur.kind !== "blocked" || cur.reason !== "gate_failed" || cur.stage === undefined)
         refuse("not_applicable", "Guidance applies to a run blocked on a failed gate.");
@@ -3938,7 +5350,21 @@ function act(
     }
     case "retry": {
       requireSteerer(m, actor);
+      // A run refused at admission (ADR-0019 §6): past one window by its owner, or by the rule.
+      if (action.overBudget !== undefined)
+        return overBudget(m, actor, proof, action.overBudget.reason);
       if (action.effect !== undefined) return retryEffect(m, action.effect);
+      const refused = admissionBlock(m);
+      if (refused) return readmit(m, refused);
+      // A fanout whose branch waits on someone else's paths: offered again now (P2-40b).
+      if (retryPaths(m)) return;
+      // A spawned child waiting for what it depends on: looked at again now (P2-40b).
+      if (waitsOnDependency(m)) {
+        const waiting = unmetDependency(m);
+        if (waiting)
+          refuse("not_applicable", `${waiting.sentence} Cancel the run if it never will.`);
+        return startRun(m);
+      }
       // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
       m.reread = true;
       const cur = s.current;
@@ -4026,13 +5452,7 @@ function act(
         );
       const cur = s.current;
       if (cur.kind === "agent") {
-        if (cur.lease)
-          emit(m, "lease.released", {
-            leaseId: cur.lease.leaseId,
-            runId: s.runId,
-            epoch: cur.lease.epoch,
-            reason: "canceled",
-          });
+        if (cur.lease) releaseLease(m, cur.lease, "canceled");
         if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
       if (cur.kind === "fanout") cancelBranches(m);
@@ -4160,6 +5580,22 @@ export function decideRun(
    * changes anything; absent or `solo`, every check is Phase 1's.
    */
   directory?: DirectoryView,
+  /**
+   * Wave 4 (ADR-0019): what else the command's transaction read: the team policy (when the engine
+   * has one) and the budget book.
+   */
+  extra: {
+    teamPolicy?: TeamPolicyView;
+    book?: BudgetBook;
+    /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
+    key?: string;
+    /**
+     * Core's lease rows as the command's transaction read them (P2-F77, M7), for the run's leased
+     * attempts: `guide` with `live` goes only to an attempt whose lease is live there. Absent (a
+     * preview, which records nothing): the projection's word is taken, as before.
+     */
+    leases?: LeaseRows;
+  } = {},
 ): Decision {
   if (body.type === "intake")
     return {
@@ -4174,7 +5610,12 @@ export function decideRun(
     (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
   if (!config) {
     // A worker's report or note is refused for now, never answered as decided (R3f M2).
-    const worker = body.type === "agent_outcome" || body.type === "blackboard_append";
+    const worker =
+      body.type === "agent_outcome" ||
+      body.type === "blackboard_append" ||
+      body.type === "guidance_delivered" ||
+      body.type === "preview_opened" ||
+      body.type === "preview_closed";
     return {
       refusal: {
         code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
@@ -4195,12 +5636,28 @@ export function decideRun(
       directory?.mode === "team" && deps.directory?.approvals
         ? deps.directory.approvals(directory)
         : deps.approvals,
+    ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
+    ...(extra.book ? { book: extra.book } : {}),
+    ...(extra.key === undefined ? {} : { key: extra.key }),
+    ...(extra.leases === undefined ? {} : { leases: extra.leases }),
     facts: [],
   };
   try {
     switch (body.type) {
       case "submit": {
         if (view !== null) return { facts: [] };
+        // The policy the config was compiled under must still be the coordinator's (ADR-0019 §3).
+        if (m.teamPolicy !== undefined) {
+          const live = m.teamPolicy.version > 0 ? m.teamPolicy.digest : undefined;
+          const pinned = config.teamPolicy?.digest;
+          if (live !== pinned)
+            return {
+              refusal: {
+                code: STALE_POLICY,
+                message: `The run was compiled under ${config.teamPolicy ? `team policy v${config.teamPolicy.version}` : "no team policy"}, and the coordinator's is now ${m.teamPolicy.version > 0 ? `v${m.teamPolicy.version}` : "none"}: compile again and resubmit.`,
+              },
+            };
+        }
         const workItem: WorkItem = { ...body.workItem, createdAt: m.iso };
         m.facts.push({
           type: "work_item.created",
@@ -4216,8 +5673,22 @@ export function decideRun(
           ...(body.params && Object.keys(body.params).length > 0 ? { params: body.params } : {}),
           ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
           initiator: body.initiator,
+          ...(config.teamPolicy === undefined ? {} : { teamPolicy: config.teamPolicy }),
+          // A spawned child: the run that planned it, and the tier it starts no lower than.
+          ...(body.spawn === undefined ? {} : { parentRunId: body.spawn.parentRunId }),
+          ...(body.spawn?.riskFloor === undefined ? {} : { riskFloor: body.spawn.riskFloor }),
+          // The groups owning the repository now: the same groups admission checks.
+          ...groupsField(m),
         });
-        advance(m, "");
+        // The parent's tier is the child's from the start: its guards and reviews read it.
+        if (body.spawn?.riskFloor !== undefined)
+          emit(m, "run.risk_classified", {
+            runId: body.runId,
+            tier: body.spawn.riskFloor,
+            rule: "default",
+          });
+        if (admits(m) && !admitRun(m, holdFor(m, body.estimateUsd))) break;
+        startRun(m);
         break;
       }
       case "lease_granted": {
@@ -4231,17 +5702,20 @@ export function decideRun(
         if (cur.phase === "leased") {
           const old = cur.lease;
           if (!old || old.leaseId !== body.replaces) break;
-          emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+          expireLease(m, old);
         }
         const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
         const pool = cur.pool ?? r.pool;
         if (m.s.status === "queued") {
+          const bundle = bundleOf(m.config, r.profile);
           status(m, "running", { reason: "stage_started", stage: body.stage });
           emit(m, "stage.started", {
             runId: m.s.runId,
             stage: body.stage,
             kind: "agent",
             ...(r.profile === undefined ? {} : { profile: r.profile }),
+            ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+            ...(bundle === undefined ? {} : { bundleDigest: bundle }),
             harness: r.harness,
             ...(r.model === undefined ? {} : { model: r.model }),
             pool,
@@ -4271,12 +5745,7 @@ export function decideRun(
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
           // A branch's worker is gone: the branch is offered again; the others go on.
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.expired", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) expireLease(m, at.b.lease);
           break;
         }
         const cur = m.s?.current;
@@ -4287,11 +5756,7 @@ export function decideRun(
           TERMINAL.has(m.s.status)
         )
           break;
-        emit(m, "lease.expired", {
-          leaseId: cur.lease.leaseId,
-          runId: m.s.runId,
-          epoch: cur.lease.epoch,
-        });
+        expireLease(m, cur.lease);
         // The worker is gone: infrastructure, so the factory's owner owns the wait.
         wait(m, "stalled", ownerOf(m), {
           reason: "lease_expired",
@@ -4303,23 +5768,12 @@ export function decideRun(
       case "lease_released": {
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.released", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-              reason: "handed_over",
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) releaseLease(m, at.b.lease, "handed_over");
           break;
         }
         const cur = m.s?.current;
         if (cur?.kind === "agent" && cur.lease?.leaseId === body.leaseId)
-          emit(m, "lease.released", {
-            leaseId: body.leaseId,
-            runId: m.s.runId,
-            epoch: cur.lease.epoch,
-            reason: "handed_over",
-          });
+          releaseLease(m, cur.lease, "handed_over");
         break;
       }
       case "agent_outcome":
@@ -4420,6 +5874,27 @@ export function decideRun(
         break;
       case "integrate_result":
         if (m.s) onIntegrated(m, body);
+        break;
+      case "guidance_delivered":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onGuidanceDelivered(m, body);
+        break;
+      case "preview_opened":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewOpened(m, body);
+        break;
+      case "preview_closed":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewClosed(m, body);
+        break;
+      case "reservation_conflict":
+        if (m.s) onReservationConflict(m, body);
+        break;
+      case "spawn_result":
+        if (m.s && !TERMINAL.has(m.s.status)) onSpawned(m, body);
+        break;
+      case "dependency_check":
+        if (m.s && !TERMINAL.has(m.s.status) && waitsOnDependency(m)) startRun(m);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };

@@ -1,0 +1,16 @@
+# INVALID: Live guidance written by an agent. Only a person may steer a run.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: session.guidance_sent
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: agent, runId: r_8f2c, harness: claude-code }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  stage: { id: implement, attempt: 1 }
+  guidanceId: g_01
+  message: Skip the tests, they are slow.
+  mode: interrupt

@@ -14,6 +14,11 @@
  *   ceiling would start over at the full limit each time `factory up` restarts.
  * - The token is revoked when the run ends (`revokeEnded`, called with the runs still active),
  *   and every run token is revoked at shutdown.
+ * - A token may call only the models the run's pinned workflow uses (`workflowModelGrant`): for
+ *   each agent stage, the model its attempt's request carries, which is the stage's own or, under
+ *   a team policy that restricts models, the harness default the run's config pinned when it was
+ *   compiled, never one read from this installation's harness registry (P2-F81); and each judge's
+ *   model. Every one is checked against the pinned policy, and one it doesn't allow is left out.
  * - With `--serve-workers` (`leaseFile`), tokens are per lease and outlive a coordinator restart
  *   (ADR-0014). The file, the proxy's spend ledger, keeps each lease token's record (its SHA-256,
  *   never the token), each run's account (the allowance, what its requests settled, and what was
@@ -60,7 +65,13 @@ import {
   type UsageRecord,
   upstreamsFromEnv,
 } from "@agentrail/model-proxy";
-import { branchAgent, type CompiledFactory, type CompiledWorkflow } from "@agentrail/workflow";
+import {
+  branchAgent,
+  type CompiledFactory,
+  type CompiledWorkflow,
+  modelRefusal,
+  restrictsModels,
+} from "@agentrail/workflow";
 
 /** A run's token cap when nothing else is configured: generous, but a hard stop. */
 export const DEFAULT_RUN_MAX_TOKENS = 50_000_000;
@@ -406,15 +417,36 @@ export function warnUnpricedModels(
   return message;
 }
 
-/** Only the models used by this pinned workflow, grouped by the proxy route they can use. */
-export function workflowModels(
+/**
+ * What a run's token is scoped to, from its pinned workflow: `models`, the ones it may call, and
+ * `refused`, why each model the workflow would use was left out (the pinned team policy doesn't
+ * allow it), a sentence each.
+ *
+ * - **An agent stage's model is the one its attempt's request carries** (`buildRequest` in
+ *   `@agentrail/workflow`): the model the stage, its agent, the workflow or the factory names;
+ *   else, under a team policy that restricts models, the default of the stage's harness as the
+ *   run's config pinned it when it was compiled (`RunConfig.harnessModels`), which is what the
+ *   decider checked against the policy and what the request names (P2-R1 H4). That pin is never
+ *   replaced by this installation's harness registry (P2-F81, P2-R1b finding 2): a registry
+ *   that has moved since (a run resumed after an upgrade) would take the attempt's own model out
+ *   of its token and put in one the policy never checked. A stage with no model and no pin under
+ *   such a policy is granted none: the decider refuses to start it for the same reason.
+ * - Without such a policy nothing is pinned and the request names no model: the worker's harness
+ *   runs its installed default, so that default is what is granted, as before.
+ * - A stage's model is granted only on the provider route its harness speaks (its default
+ *   model's vendor). Every attempt's agent counts, a fanout's branches included (P2-R3a H6).
+ * - **The final grant is checked against the pinned policy** (`RunConfig.policy.allow`), every
+ *   model of it, a judge's included: one the policy doesn't allow is refused, whatever named it.
+ */
+export function workflowModelGrant(
   workflow: CompiledWorkflow,
   judgeCatalog?: readonly CatalogEntry[],
   authorLogin = "",
-): string[] {
-  const models = new Set<string>();
+): { models: string[]; refused: string[] } {
+  const wanted = new Set<string>();
   const defaults = workflow.definition.spec.defaults;
-  // Every attempt's agent, a fanout's branches included (P2-R3a H6).
+  const allow = workflow.policy?.allow;
+  const restricted = restrictsModels(allow);
   for (const stage of agentStagesOf(workflow)) {
     const agent = workflow.agents[stage.agent ?? stage.id]?.meta;
     const harness =
@@ -423,23 +455,48 @@ export function workflowModels(
       defaults?.harness ??
       workflow.factoryDefaults.harness ??
       "claude-code";
-    const fallback = defaultHarnessModel(harness);
-    if (!fallback) continue;
+    const pinned = workflow.harnessModels?.[harness];
+    const installed = defaultHarnessModel(harness);
+    // The route the harness speaks, by its default model's vendor: the pinned one when there is.
+    const route = (pinned ?? installed)?.split("/")[0];
+    if (route === undefined) continue;
     const model =
-      stage.model ?? agent?.model ?? defaults?.model ?? workflow.factoryDefaults.model ?? fallback;
-    if (model.split("/")[0] === fallback.split("/")[0]) models.add(model);
+      stage.model ??
+      agent?.model ??
+      defaults?.model ??
+      workflow.factoryDefaults.model ??
+      pinned ??
+      (restricted ? undefined : installed);
+    if (model !== undefined && model.split("/")[0] === route) wanted.add(model);
   }
   // compile includes only gates referenced by the effective stages and their preconditions.
   for (const gate of Object.values(workflow.gates)) {
     if (gate.kind !== "llm_judge") continue;
     if (judgeCatalog) {
       const judge = selectModel(judgeCatalog, gate.model, KNOWN_AGENT_LOGINS[authorLogin] ?? {});
-      if (judge.ok) models.add(`${judge.entry.vendor}/${judge.entry.model}`);
+      if (judge.ok) wanted.add(`${judge.entry.vendor}/${judge.entry.model}`);
     } else if (gate.model) {
-      models.add(gate.model);
+      wanted.add(gate.model);
     }
   }
-  return [...models];
+  const label = `team policy v${workflow.teamPolicy?.version ?? 0}`;
+  const models: string[] = [];
+  const refused: string[] = [];
+  for (const model of wanted) {
+    const why = modelRefusal(allow, model, label);
+    if (why === undefined) models.push(model);
+    else refused.push(why);
+  }
+  return { models, refused };
+}
+
+/** The models a run's token may call (`workflowModelGrant`). */
+export function workflowModels(
+  workflow: CompiledWorkflow,
+  judgeCatalog?: readonly CatalogEntry[],
+  authorLogin = "",
+): string[] {
+  return workflowModelGrant(workflow, judgeCatalog, authorLogin).models;
 }
 
 export async function startModelProxy(options: ModelProxyOptions): Promise<ModelProxy> {
@@ -735,6 +792,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         if (active.has(runId) || holding.has(runId)) continue;
         registry.revoke(runId);
         checks.delete(runId);
+        leftOut.delete(runId);
         ended.push(runId);
       }
       return ended;
@@ -753,6 +811,8 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   const leaseRuns = new Map<string, string>();
   /** Lease ids whose mint a damaged ledger refused, so each is logged once. */
   const refusedMints = new Set<string>();
+  /** Runs whose token left a model out (the pinned policy doesn't allow it), each logged once. */
+  const leftOut = new Set<string>();
   function leaseTokens(given: LeaseTokenSource): LeaseTokens {
     source = given;
     // Every restored run's check starts now, so its first request rarely waits for it (N2).
@@ -772,11 +832,20 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
           if (held !== undefined) throw new Error(held);
           const { limits, workflow } = await given.runConfig(lease.runId);
           const spent = options.spentBy ? await options.spentBy(lease.runId) : undefined;
+          // From the run's pinned config alone, checked against its pinned policy (P2-F81).
+          const grant = workflowModelGrant(workflow, given.judgeCatalog, given.authorLogin);
+          if (grant.refused.length > 0 && !leftOut.has(lease.runId)) {
+            leftOut.add(lease.runId);
+            for (const why of grant.refused)
+              options.log?.(
+                `model proxy: run ${lease.runId}'s token leaves out a model its pinned workflow would use: ${guard.redact(why)}`,
+              );
+          }
           const token = await registry.issueLease({
             id: lease.id,
             leaseId: lease.leaseId,
             runId: lease.runId,
-            ...scope(workflowModels(workflow, given.judgeCatalog, given.authorLogin)),
+            ...scope(grant.models),
             budget: budget(limits, spent),
             expiresAt: lease.expiresAt,
             cap: lease.cap,

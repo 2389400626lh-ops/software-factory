@@ -618,6 +618,22 @@ describe("secrets", () => {
     expect(guard.leaks("echo nothing")).toBe(false);
   });
 
+  for (const [service, prefix, sample] of [
+    ["Slack bot", "xoxb-", "1234567890-test-token-bot"],
+    ["Slack app", "xapp-1-", "TESTAPP-1234567890-test-token-app"],
+    ["Linear", "lin_api_", "testtokenlinearsynthetic01"],
+    ["Tailscale auth", "tskey-auth-", "test-token-auth_123456"],
+    ["Tailscale client", "tskey-client-", "test-token-client_123456"],
+    ["Tailscale API", "tskey-api-", "test-token-api_123456"],
+  ] as const) {
+    it(`redacts a ${service} credential and refuses it in the sandbox environment`, () => {
+      const guard = createSecretGuard();
+      const token = prefix + sample;
+      expect(guard.redact(`value=${token}`)).toBe("value=[redacted]");
+      expect(guard.checkEnv({ CUSTOM_VALUE: token })).toEqual(["CUSTOM_VALUE"]);
+    });
+  }
+
   it("redacts the session URL and its secret parts, everywhere in a value", () => {
     const guard = createSecretGuard();
     const url = "http://127.0.0.1:7400/s/0123456789abcdef0123456789abcdef/repo.git";
@@ -631,6 +647,104 @@ describe("secrets", () => {
     });
     // Redactions are not refused on the way in: a work item may mention the repository URL.
     expect(guard.leaks(url)).toBe(false);
+  });
+
+  it("redacts a secret written as an object key, at any depth (RT4-01)", () => {
+    const guard = createSecretGuard();
+    guard.addCredential("test-token-forge-123456");
+    const event = {
+      type: "tool.started",
+      seq: 3,
+      turn: 1,
+      callId: "toolu_1",
+      input: {
+        file_path: "/workspace/repo/README.md",
+        "test-token-forge-123456": "as a key",
+        nested: { "x test-token-forge-123456": true, list: [{ "test-token-forge-123456": 1 }] },
+      },
+    };
+    const out = redactDeep(event, (t) => guard.redact(t));
+    expect(JSON.stringify(out)).not.toContain("test-token-forge-123456");
+    expect(out).toEqual({
+      type: "tool.started",
+      seq: 3,
+      turn: 1,
+      callId: "toolu_1",
+      input: {
+        file_path: "/workspace/repo/README.md",
+        "[redacted]": "as a key",
+        nested: { "x [redacted]": true, list: [{ "[redacted]": 1 }] },
+      },
+    });
+  });
+
+  it("finds and redacts a credential in its JSON-escaped form too (P2-R1c 5)", () => {
+    const guard = createSecretGuard();
+    // A quote, a backslash and a tab: each is escaped inside a JSON string.
+    const quoted = 'test-token-q"uote\\slash-0000000000000000';
+    const tabbed = "test-token-tab\there-0000000000000000";
+    guard.addCredential(quoted);
+    guard.addCredential(tabbed);
+    for (const credential of [quoted, tabbed]) {
+      const serialized = JSON.stringify({ [credential]: credential });
+      expect(serialized).not.toContain(credential);
+      expect(guard.leaks(serialized)).toBe(true);
+      expect(guard.redact(serialized)).toBe('{"[redacted]":"[redacted]"}');
+      expect(guard.redact(`raw ${credential}`)).toBe("raw [redacted]");
+      const out = redactDeep(
+        { type: "tool.started", seq: 1, turn: 1, input: { [credential]: [credential] } },
+        (t) => guard.redact(t),
+      );
+      expect(out).toEqual({
+        type: "tool.started",
+        seq: 1,
+        turn: 1,
+        input: { "[redacted]": ["[redacted]"] },
+      });
+    }
+    // Text from another serializer that escapes everything outside printable ASCII (Python's
+    // json.dumps by default), in either hex case, is caught too (P2-R1d).
+    const unicode = "test-token-\u00e9t\u00e9-\u{1f511}-0000000000000000";
+    guard.addCredential(unicode);
+    for (const upper of [false, true]) {
+      const hex = (code: number) => {
+        const h = code.toString(16).padStart(4, "0");
+        return `\\u${upper ? h.toUpperCase() : h}`;
+      };
+      const python = `{"token": "test-token-${hex(0xe9)}t${hex(0xe9)}-${hex(0xd83d)}${hex(0xdd11)}-0000000000000000"}`;
+      expect(JSON.parse(python).token).toBe(unicode);
+      expect(guard.leaks(python)).toBe(true);
+      expect(guard.redact(python)).toBe('{"token": "[redacted]"}');
+      const out = redactDeep({ type: "tool.completed", seq: 2, turn: 1, output: python }, (t) =>
+        guard.redact(t),
+      );
+      expect(JSON.stringify(out)).not.toContain("0000000000000000");
+    }
+    // A redaction is matched the same way.
+    const url = 'http://127.0.0.1:7400/s/"0123456789abcdef"/repo.git';
+    guard.addRedaction(url);
+    expect(guard.redact(JSON.stringify([url]))).toBe('["[redacted]"]');
+  });
+
+  it("withholds the whole payload when a secret survives in its serialized form", () => {
+    // A secret that straddles a key and its value: neither alone carries it.
+    const secret = 'abcd":"efgh';
+    const redact = (t: string) => t.split(secret).join("[redacted]");
+    const event = { type: "tool.started", seq: 4, turn: 2, callId: "c", input: { abcd: "efgh" } };
+    expect(JSON.stringify(event)).toContain(secret);
+    const out = redactDeep(event, redact);
+    expect(JSON.stringify(out)).not.toContain(secret);
+    expect(out).toEqual({
+      type: "tool.started",
+      seq: 4,
+      turn: 2,
+      callId: "[redacted]",
+      input: "[redacted]",
+    });
+    // Not an object: replaced outright.
+    expect(redactDeep(["abcd", "efgh"], (t) => t.split('abcd","efgh').join("x"))).toBe(
+      "[redacted]",
+    );
   });
 });
 

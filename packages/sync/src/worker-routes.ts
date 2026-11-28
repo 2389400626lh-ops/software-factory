@@ -18,7 +18,7 @@
  * served from the grant its call carried); a Unix socket's worker keeps its configured grant.
  */
 import { createHash } from "node:crypto";
-import type { NodeId } from "@agentrail/contracts";
+import type { NodeId, TailnetIdentity } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type {
@@ -29,6 +29,7 @@ import type {
   WorkerRefusal,
   WorkerService,
 } from "@agentrail/workflow";
+import type { HarnessEvent } from "../../harness/src/index.ts";
 import {
   type InboundPeerRequest,
   LEASE_HEADER,
@@ -90,6 +91,10 @@ export function grantOf(peer: PeerIdentity): WorkerGrant {
     relay: peer.transport !== "unix",
     trusted: false,
     person: peer.owner !== undefined,
+    // The names the tailnet proved for it (P2-49): where its previews may be recorded.
+    ...(peer.tailnetNames && peer.tailnetNames.length > 0
+      ? { tailnetNames: [...peer.tailnetNames] }
+      : {}),
   };
 }
 
@@ -170,6 +175,22 @@ function asker(reauthenticate: Reauthenticate): GrantCheck<WorkerProof>["ask"] {
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+
+function isIdentity(value: unknown): value is TailnetIdentity {
+  return (
+    isRecord(value) &&
+    value.kind === "tailnet" &&
+    typeof value.login === "string" &&
+    value.login.length > 0 &&
+    value.login.length <= 320 &&
+    (value.id === undefined ||
+      (typeof value.id === "string" && value.id.length > 0 && value.id.length <= maxLiveIdLength))
+  );
+}
+
+const maxLiveIdLength = 256;
+const maxSessionEventBytes = 1024 * 1024;
+const guidanceOutcomes = new Set(["interrupted", "next_turn", "injected", "unsupported"]);
 
 function isFence(v: unknown): v is Fence {
   return (
@@ -295,6 +316,115 @@ export function workerRoutes(
               body.report as Parameters<WorkerService["report"]>[2],
             ),
           );
+        }
+        case WORKER_ROUTES.previewOpened:
+        case WORKER_ROUTES.previewClosed:
+        case WORKER_ROUTES.previewViewer:
+        case WORKER_ROUTES.sessionEvents:
+        case WORKER_ROUTES.guidanceDelivered: {
+          if (!isFence(body.fence)) return syncError(400, "invalid", "fence is missing.");
+          const { fence } = body;
+          const invalid = () =>
+            syncError(400, "invalid", "Invalid worker preview or session request.");
+          if (fence.stream.length > 512 || fence.holder.length > maxLiveIdLength) return invalid();
+          const missing = () => syncError(404, "not_found", "No such worker route.");
+          if (path === WORKER_ROUTES.previewOpened) {
+            if (!service.previewOpened) return missing();
+            const preview = body.preview;
+            if (
+              !isRecord(preview) ||
+              typeof preview.port !== "number" ||
+              !Number.isInteger(preview.port) ||
+              preview.port < 1024 ||
+              preview.port > 65535 ||
+              typeof preview.url !== "string" ||
+              preview.url.length > 2048
+            )
+              return invalid();
+            const url = URL.parse(preview.url);
+            if (
+              !url ||
+              !["http:", "https:"].includes(url.protocol) ||
+              url.username ||
+              url.password ||
+              url.pathname !== "/" ||
+              url.search ||
+              url.hash
+            )
+              return invalid();
+            return answer(
+              await service.previewOpened(worker, fence, { port: preview.port, url: preview.url }),
+            );
+          }
+          if (path === WORKER_ROUTES.previewClosed) {
+            if (!service.previewClosed) return missing();
+            const closed = body.closed;
+            if (
+              !isRecord(closed) ||
+              typeof closed.previewId !== "string" ||
+              closed.previewId.length > maxLiveIdLength ||
+              (closed.detail !== undefined &&
+                (typeof closed.detail !== "string" || closed.detail.length > 4096))
+            )
+              return invalid();
+            return answer(
+              await service.previewClosed(worker, fence, {
+                previewId: closed.previewId,
+                ...(typeof closed.detail === "string" ? { detail: closed.detail } : {}),
+              }),
+            );
+          }
+          if (path === WORKER_ROUTES.previewViewer) {
+            if (!service.previewViewer) return missing();
+            const viewer = body.request;
+            if (
+              !isRecord(viewer) ||
+              typeof viewer.previewId !== "string" ||
+              viewer.previewId.length > maxLiveIdLength ||
+              !isIdentity(viewer.identity)
+            )
+              return invalid();
+            return answer(
+              await service.previewViewer(worker, fence, {
+                previewId: viewer.previewId,
+                identity: viewer.identity,
+              }),
+            );
+          }
+          if (path === WORKER_ROUTES.sessionEvents) {
+            if (!service.sessionEvents) return missing();
+            const events = body.events;
+            if (
+              !Array.isArray(events) ||
+              events.length > 64 ||
+              !events.every(
+                (event: unknown) =>
+                  isRecord(event) &&
+                  typeof event.type === "string" &&
+                  Number.isSafeInteger(event.seq) &&
+                  Number.isSafeInteger(event.turn) &&
+                  Buffer.byteLength(JSON.stringify(event)) <= maxSessionEventBytes,
+              )
+            )
+              return invalid();
+            return answer(await service.sessionEvents(worker, fence, events as HarnessEvent[]));
+          }
+          if (!service.guidanceDelivered) return missing();
+          const delivered = body.delivered;
+          if (
+            !Array.isArray(delivered) ||
+            delivered.length > 64 ||
+            !delivered.every(
+              (item: unknown) =>
+                isRecord(item) &&
+                typeof item.id === "string" &&
+                item.id.length <= maxLiveIdLength &&
+                typeof item.outcome === "string" &&
+                guidanceOutcomes.has(item.outcome),
+            )
+          )
+            return invalid();
+          return answer(await service.guidanceDelivered(worker, fence, delivered));
         }
         case WORKER_ROUTES.blackboardRead:
         case WORKER_ROUTES.blackboardAppend: {

@@ -7,6 +7,7 @@ import {
   type EventEnvelope,
   type EventId,
   type FactoryEvent,
+  type FindingsReportedPayload,
   type InboxItem,
   type LedgerEntry,
   type Principal,
@@ -52,6 +53,7 @@ export interface ReadModelSource {
    */
   ledger(query?: LedgerQuery): Promise<LedgerEntry[]>;
   listWorkItems(): Promise<WorkItemsResponse>;
+  findingsReports?(): Promise<(FindingsReportedPayload & { at: string })[]>;
   restrictedBlob?(hash: string): Promise<boolean>;
   referencesBlob(hash: string): Promise<boolean>;
   hasRun(id: string): Promise<boolean>;
@@ -157,6 +159,7 @@ export function projectionSource(options: MemorySourceOptions = {}) {
       return projection.inbox(viewer);
     },
     listWorkItems: async () => projection.listWorkItems(),
+    findingsReports: async () => projection.findingsReports(),
     restrictedBlob: async (hash) => projection.restrictedBlob(hash),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
     async ledger(query = {}) {

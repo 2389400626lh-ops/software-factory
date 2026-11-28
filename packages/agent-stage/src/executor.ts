@@ -67,6 +67,7 @@ import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
   checkQuestion,
+  checkTasks,
   checkTriage,
   MAX_OUTPUT_BYTES,
   NO_OP_FILE,
@@ -74,6 +75,7 @@ import {
   planOutputs,
   QUESTION_FILE,
   type QuestionOutput,
+  storedTasks,
   triageJson,
 } from "./outputs.ts";
 import { permissionPolicy } from "./permissions.ts";
@@ -87,6 +89,7 @@ import {
   questionFollowUpPrompt,
   resumePrompt,
 } from "./prompt.ts";
+import { loadAttemptResources } from "./resources.ts";
 import { archiveState, restoreState } from "./resume-state.ts";
 import {
   type ChosenProvider,
@@ -102,6 +105,7 @@ import {
   sandboxTtl,
 } from "./sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "./secrets.ts";
+import { liveGuidance, startPreview } from "./session.ts";
 import {
   DEFAULT_SETUP_MS,
   excludeSetupFiles,
@@ -399,8 +403,15 @@ class Attempt {
   /** Set when setup's files are excluded by directory: what the commit needs to stay exact. */
   setupDirectories: SetupDirectories | undefined;
   configDir = "";
+  /**
+   * The harness's MCP servers: the lane's (`deps.mcpServers`), or, for a request whose profile
+   * was resolved at the coordinator, its archive's (`loadAttemptResources`).
+   */
+  mcpServers: Readonly<Record<string, string>> | undefined;
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
+  guiding?: ReturnType<typeof liveGuidance>;
+  closePreview?: () => Promise<void>;
 
   constructor(
     deps: AgentStageDeps,
@@ -508,6 +519,8 @@ class Attempt {
   async dispose(): Promise<Step<void>> {
     this.setStep("cleanup");
     clearTimeout(this.budgetTimer);
+    this.guiding?.close();
+    if (this.closePreview) await this.cleanup("close preview", this.closePreview);
     if (this.abortListener) this.hooks.signal.removeEventListener("abort", this.abortListener);
     // During shutdown, briefly join provisioning so the caller can close the provider and
     // proxy after in-flight allocations are revoked. The finalizers still handle late arrivals.
@@ -720,6 +733,23 @@ class Attempt {
     );
     if (this.reason) return this.stopped();
     if (!skills.ok) return this.failed(skills.error);
+    // The resolved profile (ADR-0019 §7): its archive checked against the request's hash, its
+    // skills beside the agent's, and its MCP servers, before git opens or any sandbox is made.
+    let attemptSkills: readonly FetchedSkill[] = skills.value;
+    this.mcpServers = deps.mcpServers;
+    if (request.resources) {
+      this.setStep("load profile resources");
+      const resources = await loadAttemptResources(
+        request,
+        this.blobs,
+        skills.value,
+        deps.mcpServers,
+      );
+      if (this.reason) return this.stopped();
+      if (!resources.ok) return this.failed(resources.error);
+      attemptSkills = resources.value.skills;
+      this.mcpServers = resources.value.mcpServers;
+    }
 
     // 3. The git session, then the sandbox with egress only to the proxies.
     const ttlMs = sandboxTtl(request.runner.spec, request.limits.maxMinutes);
@@ -729,7 +759,7 @@ class Attempt {
     if (!opened.ok) return this.failed(opened.error);
     const modelProxyUrl = provider.entry.modelProxyUrl ?? deps.modelProxyUrl;
     const allow = egressAllowlist(
-      [modelProxyUrl, opened.value.remoteUrl, ...Object.values(deps.mcpServers ?? {})],
+      [modelProxyUrl, opened.value.remoteUrl, ...Object.values(this.mcpServers ?? {})],
       request.runner.spec,
     );
     const egress = (deps.egress ?? defaultEgress)({
@@ -765,6 +795,25 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!setup.ok) return this.failed(setup.error);
 
+    const preview = request.runner.spec.preview;
+    if (preview) {
+      if (!provider.entry.provider.capabilities().exposedPorts) {
+        this.notes.push("This sandbox provider can't expose ports, so the run has no preview.");
+      } else if (!this.hooks.session?.preview || !this.sandbox) {
+        this.notes.push("This worker has no preview listener for its connection mode.");
+      } else {
+        this.closePreview = startPreview({
+          sandbox: this.sandbox,
+          preview,
+          session: this.hooks.session,
+          signal: this.halt.signal,
+          cwd: REPO_DIR,
+          env: prepared.value,
+          note: (message) => this.notes.push(message),
+        });
+      }
+    }
+
     // 5. The driver, the run-owned harness config and skills, and the session.
     this.setStep("build harness driver");
     const driver = await this.buildDriver(factory, sandbox);
@@ -780,7 +829,7 @@ class Attempt {
     }
     this.setStep("configure harness");
     const configured = await this.wait("sandbox_timeout", "configure harness", () =>
-      this.configureHarness(sandbox, kind, skills.value),
+      this.configureHarness(sandbox, kind, attemptSkills),
     );
     if (!configured.ok) return this.failed(configured.error);
     const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
@@ -798,7 +847,16 @@ class Attempt {
       start: this.checkedOut?.start ?? request.repo.baseSha,
       ...(this.checkedOut?.continued ? { continued: this.checkedOut.continued } : {}),
     };
-    const prompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+    if (this.session && this.hooks.session)
+      this.guiding = liveGuidance(this.hooks.session, this.session, driver.value.capabilities());
+    const basePrompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+    const prompt =
+      preview && this.closePreview
+        ? `${basePrompt}
+
+## Preview
+Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
+        : basePrompt;
 
     // 6–7. Turns, outputs, push.
     return this.turns(prompt);
@@ -963,6 +1021,9 @@ class Attempt {
         "io.agentrail.attempt": String(request.stage.attempt),
       },
     });
+    const preview = request.runner.spec.preview;
+    if (preview && this.hooks.session?.preview && entry.provider.capabilities().exposedPorts)
+      spec.ports = [preview.port];
     try {
       const box = await this.wait("sandbox_timeout", "create sandbox", () =>
         this.provision(
@@ -1183,7 +1244,7 @@ class Attempt {
     const layout = isolatedLayout(kind, {
       runDir: `${this.root}/${RUN_DIR}`,
       cwd: `${this.root}/${REPO_DIR}`,
-      ...(this.deps.mcpServers ? { mcpServers: this.deps.mcpServers } : {}),
+      ...(this.mcpServers ? { mcpServers: this.mcpServers } : {}),
     });
     this.configDir = this.relative(layout.configDir);
     try {
@@ -1332,19 +1393,19 @@ class Attempt {
 
   forward(event: HarnessEvent): void {
     if (this.halt.signal.aborted || this.transcriptFull) return;
-    const serialized = JSON.stringify(event);
-    const clean =
-      this.guard.redact(serialized) === serialized
-        ? event
-        : redactDeep(event, (t) => this.guard.redact(t));
-    this.transcriptBytes +=
-      Buffer.byteLength(clean === event ? serialized : JSON.stringify(clean)) + 1;
+    // Every event's decoded keys and values are redacted, always: a credential JSON escapes (a
+    // quote, a backslash) isn't in the event's serialized text as written, so a check of that
+    // text alone would pass it through (P2-R1c 5). redactDeep then checks the serialized result,
+    // for each secret raw and JSON-escaped, and withholds the payload if one survives.
+    const clean = redactDeep(event, (t) => this.guard.redact(t));
+    this.transcriptBytes += Buffer.byteLength(JSON.stringify(clean)) + 1;
     if (this.transcriptBytes > MAX_TRANSCRIPT_BYTES) {
       this.transcriptFull = true;
       this.interrupt();
       return;
     }
     this.events.push(clean);
+    if (event.type === "session.started") this.guiding?.sessionStarted();
     try {
       this.hooks.onEvent?.(clean);
     } catch {
@@ -1352,7 +1413,7 @@ class Attempt {
     }
   }
 
-  async runTurn(prompt: string): Promise<Step<TurnResult>> {
+  async runTurn(prompt: string, started: () => void): Promise<Step<TurnResult>> {
     const session = this.session;
     if (!session) return fail("internal_error", "no harness session", false);
     if (this.guard.leaks(prompt)) {
@@ -1364,6 +1425,7 @@ class Attempt {
     }
     const sent = session.sendTurn({ prompt });
     if (!sent.ok) return fail(sent.error.code, sent.error.message, sent.error.retryable);
+    started();
     const pump = (async () => {
       for await (const event of sent.value.events) this.forward(event);
     })();
@@ -1378,17 +1440,27 @@ class Attempt {
     const maxFollowUps = this.deps.maxFollowUps ?? 2;
     const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
     let prompt = firstPrompt;
+    let guide: ReturnType<NonNullable<typeof this.guiding>["next"]>;
     let followUps = 0;
     let questionFollowUps = 0;
     let sent = 0;
+    const canFollow = (turns: number) =>
+      (maxTurns === undefined || turns < maxTurns) &&
+      (request.limits.maxCostUsd === undefined || this.usage().costUsd < request.limits.maxCostUsd);
     for (;;) {
       this.setStep(`turn ${sent + 1}`);
       const turn = await this.wait(
         "turn_timeout",
         this.progress.step,
-        () => this.runTurn(prompt),
+        () =>
+          this.runTurn(guide?.prompt ?? prompt, () => {
+            if (guide) this.guiding?.delivered(guide.delivery);
+            this.guiding?.begin(canFollow(sent + 1));
+          }),
         this.deps.timeouts?.turnMs ?? wallMs(request) + 30_000,
       );
+      const requested = this.guiding?.end();
+      guide = undefined;
       sent += 1;
       if (this.reason) return this.stopped();
       if (this.transcriptFull)
@@ -1399,6 +1471,11 @@ class Attempt {
         });
       if (!turn.ok) return this.failedWithEvidence(turn.error);
       const result = turn.value;
+      if (result.status === "interrupted" && requested) {
+        if (!canFollow(sent)) return this.budgetExceeded();
+        guide = this.guiding?.next(requested);
+        if (guide) continue;
+      }
       if (result.status === "interrupted") {
         return this.failedWithEvidence(
           { code: "harness_interrupted", message: "the harness stopped the turn", retryable: true },
@@ -1421,6 +1498,8 @@ class Attempt {
       }
       if (result.result !== undefined)
         this.summary = this.guard.redact(result.result.trim()).slice(0, 4000);
+      guide = canFollow(sent) ? this.guiding?.next() : undefined;
+      if (guide) continue;
       if (result.question) {
         const options = questionOptions(this.events, result.question.questionId);
         return this.question({ ...result.question, ...(options ? { options } : {}) });
@@ -1429,6 +1508,8 @@ class Attempt {
       this.setStep("collect outputs");
       const collected = await this.wait("sandbox_timeout", "collect outputs", () => this.collect());
       if (!collected.ok) return this.failedWithEvidence(collected.error, true);
+      guide = canFollow(sent) ? this.guiding?.next() : undefined;
+      if (guide) continue;
       if (collected.value.question) {
         const asked = collected.value.question;
         return this.question({
@@ -1608,6 +1689,30 @@ class Attempt {
           continue;
         }
         contents.push({ output, content: triageJson(checked.value) });
+      } else if (output.format === "tasks") {
+        // A spawn stage's task list (P2-40b, P2-49): checked whole before it is submitted, so a
+        // list the coordinator would refuse is fixed in the follow-up turn instead.
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch (error) {
+          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
+          continue;
+        }
+        const checked = checkTasks(parsed);
+        if (!checked.ok) {
+          problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
+          continue;
+        }
+        // The limit holds for the bytes the artifact stores, which the coordinator reads, not
+        // only for the file as written (P2-F81): a list too large as stored is fixed in the
+        // follow-up turn, never submitted for the coordinator to find unreadable.
+        const stored = storedTasks(checked.value);
+        if (!stored.ok) {
+          problems.push(...stored.problems.map((p) => `\`${output.name}\`: ${p}.`));
+          continue;
+        }
+        contents.push({ output, content: stored.value });
       } else {
         if (text.trim() === "") {
           problems.push(`\`${output.name}\`: \`${file}\` is empty.`);

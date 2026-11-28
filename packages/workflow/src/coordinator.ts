@@ -10,6 +10,25 @@
  *   `ActionRefusal` code), then records it under `act:<run>:<key>`; the decider checks again
  *   under the writer lock, so a race is refused the same way.
  * - `estimate` hands the workflow's shape and the ledger's history to the `CostEstimator`.
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - With `compile`, the workflows are compiled under the team policy the engine holds now
+ *   (`engine.teamPolicy()`): again whenever its digest isn't the one they were last compiled
+ *   under, so a `team_policy.set` reaches the next submit. A start the engine refuses
+ *   `stale-policy` (a policy set between compiling and starting) is compiled again and submitted
+ *   once more under the same key. A workflow the policy refuses can't start: the submit fails
+ *   with the places compile names.
+ * - When the engine's budget policy admits runs, the submit carries the run's estimate
+ *   (`estimateUsd`), which the start transaction reserves.
+ *
+ * Wave 4 (P2-40b, spawn.ts): a request with `spawn` is honoured only for a child its parent's
+ * log planned (`spawnedBy`). The child's requester, initiator, risk floor and dependencies are
+ * read from the parent's own row, never taken from the request, and its work item names the
+ * parent. Its work is the planned task's (P2-F77, `plannedRequest`): the request is built again
+ * from the parent's `spawn.planned` and the task list it pins, and one whose workflow, title,
+ * body, params, labels, repository or source differs is refused (`spawn_refused`) with no child
+ * created. The coordinator attaches itself to the engine as the way spawn stages create children
+ * (`engine.spawnThrough`).
  */
 import {
   type ApprovalChannel,
@@ -24,18 +43,26 @@ import {
 } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
 import { sha256Hex } from "./canonical.ts";
-import type { CompiledFactory, CompiledWorkflow } from "./compile.ts";
+import type { CompiledFactory, CompiledWorkflow, CompileError } from "./compile.ts";
 import type {
   Coordinator,
   CostEstimator,
   EstimateInput,
   Result,
+  TeamPolicyView,
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
 import type { RunCommand } from "./decide.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, userActor, type WorkflowEngine } from "./engine.ts";
+import {
+  loadLineage,
+  plannedRequest,
+  SPAWN_KEY_PREFIX,
+  type SpawnedBy,
+  spawnedBy,
+} from "./spawn.ts";
 
 export type CoordinatorOptions = {
   engine: WorkflowEngine;
@@ -47,7 +74,35 @@ export type CoordinatorOptions = {
   scheduler?: { kick(): void; rerun(passId: string, gates: string[]): void };
   /** The workflow when neither the request nor the intake mapping names one. */
   defaultWorkflow?: string;
+  /**
+   * Wave 4 (ADR-0019 §3): compiles `.factory/` under a team policy (`compileFactory` with
+   * `teamPolicy`). With it, `factory` is what was compiled at start, used while the engine's
+   * policy is still version 0, and every other policy is compiled for when it is first needed.
+   * Absent: `factory` is used as it is, and a start refused `stale-policy` fails.
+   */
+  compile?(policy: TeamPolicyView): Promise<Result<CompiledFactory, CompileError[]>>;
 };
+
+/** How many times a submit is compiled again after a `stale-policy` refusal. */
+const STALE_RETRIES = 3;
+
+/** A workflow's stages as the estimate reads them: each agent stage's harness and model. */
+function stagesOf(config: CompiledWorkflow): EstimateInput["stages"] {
+  const defaults = config.definition.spec.defaults ?? {};
+  return config.definition.spec.stages.map((s) => {
+    if (s.kind !== "agent") return { id: s.id, kind: s.kind };
+    const agent = config.agents[s.agent ?? s.id];
+    const harness =
+      s.harness ?? agent?.meta.harness ?? defaults.harness ?? config.factoryDefaults.harness;
+    const model = s.model ?? agent?.meta.model ?? defaults.model ?? config.factoryDefaults.model;
+    return {
+      id: s.id,
+      kind: s.kind,
+      ...(harness === undefined ? {} : { harness }),
+      ...(model === undefined ? {} : { model }),
+    };
+  });
+}
 
 /** `w_<32 hex>` for a dedupe key. */
 export function workItemIdFor(dedupeKey: string) {
@@ -90,9 +145,67 @@ export type WorkflowCoordinator = Coordinator & {
 };
 
 export function createCoordinator(options: CoordinatorOptions): WorkflowCoordinator {
-  const { engine, factory } = options;
+  const { engine } = options;
+  /** The factory compiled under the policy with this digest (undefined: none; null: unknown). */
+  let compiled: { digest: string | undefined | null; result: Result<CompiledFactory> } = {
+    digest: undefined,
+    result: { ok: true, value: options.factory },
+  };
 
-  function workflowFor(request: WorkItemRequest): Result<CompiledWorkflow> {
+  /** The workflows under the team policy the engine holds now, compiled when it changed. */
+  async function factoryNow(): Promise<Result<CompiledFactory>> {
+    if (!options.compile) return { ok: true, value: options.factory };
+    const view = (await engine.teamPolicy()) ?? { version: 0 };
+    const digest = view.version > 0 ? view.digest : undefined;
+    if (compiled.digest === digest) return compiled.result;
+    const result = await options.compile(view);
+    compiled = {
+      digest,
+      result: result.ok
+        ? result
+        : fail(
+            "team_policy_refused",
+            `The workflows don't compile under team policy v${view.version}: ${result.error
+              .slice(0, 5)
+              .map((e) => `${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`)
+              .join(
+                "; ",
+              )}${result.error.length > 5 ? `; and ${result.error.length - 5} more` : ""}`,
+          ),
+    };
+    return compiled.result;
+  }
+
+  /** What the start transaction reserves: the estimate, unless there is none to speak of. */
+  async function estimateFor(
+    config: CompiledWorkflow,
+    request: WorkItemRequest,
+  ): Promise<number | undefined> {
+    if (engine.deps.budget.admit === undefined) return undefined;
+    try {
+      const estimate = options.estimator.estimate({
+        workflow: config.pin,
+        stages: stagesOf(config),
+        workItem: {
+          ...(request.repo === undefined ? {} : { repo: request.repo }),
+          ...(request.labels === undefined ? {} : { labels: request.labels }),
+        },
+        history: (await options.history?.()) ?? [],
+      });
+      const expected = estimate.usd.expected;
+      // List prices with no price for any stage aren't an estimate: the run's limit is held.
+      if (!Number.isFinite(expected) || expected < 0) return undefined;
+      if (estimate.basis.kind === "prices" && expected === 0) return undefined;
+      return expected;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function workflowFor(
+    request: WorkItemRequest,
+    factory: CompiledFactory,
+  ): Result<CompiledWorkflow> {
     const named =
       request.workflow ??
       factory.intake.find((i) => i.type === request.source.type)?.workflow ??
@@ -100,8 +213,13 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       "dev.issue-to-pr";
     const [name, version] = named.split("@") as [string, string | undefined];
     const found = factory.get(name, version === undefined ? undefined : Number(version));
-    return found
-      ? { ok: true, value: found }
+    if (found) return { ok: true, value: found };
+    // A built-in the team policy refuses is left out of the compile (P2-F82): say why.
+    const left = factory.leftOut?.find((l) =>
+      version === undefined ? l.workflow.startsWith(`${name}@`) : l.workflow === named,
+    );
+    return left
+      ? fail("team_policy_refused", `${named}: ${left.message}`)
       : fail("unknown_workflow", `no workflow ${named} in this factory`);
   }
 
@@ -122,60 +240,124 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
     return { ok: true, value: given ?? {} };
   }
 
-  return {
+  /** One submit under the factory compiled now: its result, or `stale-policy`. */
+  async function submitOnce(
+    request: WorkItemRequest,
+  ): Promise<Result<WorkItemAccepted> | "stale-policy"> {
+    // A spawned child's key is the spawn's alone: a run under it without `spawn` would be taken
+    // for the planned child when its parent creates it (RT4-03).
+    if (request.spawn === undefined && request.dedupeKey.startsWith(SPAWN_KEY_PREFIX))
+      return fail(
+        "spawn_refused",
+        `A dedupe key that starts with "${SPAWN_KEY_PREFIX}" is a spawned child's; only its parent's spawn stage submits it.`,
+      );
+    const factory = await factoryNow();
+    if (!factory.ok) return factory;
+    const workflow = workflowFor(request, factory.value);
+    if (!workflow.ok) return workflow;
+    const config = workflow.value;
+    const params = paramsFor(config, request.params);
+    if (!params.ok) return params;
+    const registered = await engine.register(config);
+    if (!registered.ok) return registered;
+    // A spawned child: only one its parent's log planned, with what the parent's row says.
+    let spawned: SpawnedBy | undefined;
+    if (request.spawn !== undefined) {
+      const parentRunId = String(request.spawn.parentRunId);
+      const parent = await engine.view(parentRunId);
+      const above = parent?.workItem.parent?.runId;
+      const depth =
+        above === undefined ? 1 : (await loadLineage(engine.view, parentRunId, above)).depth + 1;
+      const origin = spawnedBy(parent, request, depth);
+      if (!origin.ok) return origin;
+      // And only as the plan and its task list give it (P2-F77, M3): the request is built again
+      // from the parent's recorded plan, and one that says other work (another workflow, another
+      // title, body, params, labels, repository or source) is refused before anything is made.
+      // What it is checked equal in is all this submit reads of it.
+      const planned = await plannedRequest(
+        {
+          async config(run) {
+            await engine.loadConfig(run.configDigest);
+            return engine.config(run.configDigest);
+          },
+          blobs: engine.options.blobs,
+        },
+        parent as NonNullable<typeof parent>,
+        origin.value,
+        request,
+      );
+      if (!planned.ok) return planned;
+      spawned = origin.value;
+    }
+    const workItemId = workItemIdFor(request.dedupeKey);
+    const runId = runIdFor(request.dedupeKey);
+    const workItem: Omit<WorkItem, "createdAt"> = {
+      id: workItemId,
+      title: request.title,
+      ...(request.body === undefined ? {} : { body: request.body }),
+      source: {
+        type: sourceType(request.source.type),
+        ...(request.source.externalId === undefined
+          ? {}
+          : { externalId: request.source.externalId }),
+        ...(request.source.url === undefined ? {} : { url: request.source.url }),
+      },
+      requester: spawned?.requester ?? request.requester,
+      domain: config.definition.metadata.domain ?? "software",
+      ...(request.repo === undefined ? {} : { repo: request.repo }),
+      ...(request.labels === undefined ? {} : { labels: request.labels }),
+      dedupeKey: request.dedupeKey,
+      ...(spawned ? { parent: spawned.parent } : {}),
+      ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
+    };
+    const checked = validate("WorkItem", { ...workItem, createdAt: new Date(0).toISOString() });
+    if (!checked.ok)
+      return fail(
+        "invalid_work_item",
+        `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
+      );
+    const estimateUsd = await estimateFor(config, request);
+    const body: RunCommand = {
+      type: "submit",
+      runId,
+      workItem,
+      template: config.pin,
+      configDigest: config.configDigest,
+      ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
+      initiator: spawned?.initiator ?? request.requester,
+      ...(estimateUsd === undefined ? {} : { estimateUsd }),
+      ...(spawned ? { spawn: spawned.origin } : {}),
+    };
+    const result = await engine.handle({
+      key: `submit:${request.dedupeKey}:${request.source.deliveryId}`,
+      stream: runStream(runId),
+      actor: SYSTEM.intake,
+      body: body as unknown as Json,
+    });
+    if (!result.ok && result.error === "stale-policy") return "stale-policy";
+    // A delivery retried after the config was compiled again (a new team policy) is a new body
+    // under the key that started the run: it is that run.
+    if (!result.ok && result.error === "key-conflict" && (await engine.view(runId)) !== null)
+      return { ok: true, value: { workItemId, runId, duplicate: true } };
+    if (!result.ok) return fail("submit_failed", result.error);
+    options.scheduler?.kick();
+    return { ok: true, value: { workItemId, runId, duplicate: result.ids.length === 0 } };
+  }
+
+  const coordinator: WorkflowCoordinator = {
     async submitWorkItem(request): Promise<Result<WorkItemAccepted>> {
       try {
-        const workflow = workflowFor(request);
-        if (!workflow.ok) return workflow;
-        const config = workflow.value;
-        const params = paramsFor(config, request.params);
-        if (!params.ok) return params;
-        const registered = await engine.register(config);
-        if (!registered.ok) return registered;
-        const workItemId = workItemIdFor(request.dedupeKey);
-        const runId = runIdFor(request.dedupeKey);
-        const workItem: Omit<WorkItem, "createdAt"> = {
-          id: workItemId,
-          title: request.title,
-          ...(request.body === undefined ? {} : { body: request.body }),
-          source: {
-            type: sourceType(request.source.type),
-            ...(request.source.externalId === undefined
-              ? {}
-              : { externalId: request.source.externalId }),
-            ...(request.source.url === undefined ? {} : { url: request.source.url }),
-          },
-          requester: request.requester,
-          domain: config.definition.metadata.domain ?? "software",
-          ...(request.repo === undefined ? {} : { repo: request.repo }),
-          ...(request.labels === undefined ? {} : { labels: request.labels }),
-          dedupeKey: request.dedupeKey,
-          ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
-        };
-        const checked = validate("WorkItem", { ...workItem, createdAt: new Date(0).toISOString() });
-        if (!checked.ok)
-          return fail(
-            "invalid_work_item",
-            `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
-          );
-        const body: RunCommand = {
-          type: "submit",
-          runId,
-          workItem,
-          template: config.pin,
-          configDigest: config.configDigest,
-          ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
-          initiator: request.requester,
-        };
-        const result = await engine.handle({
-          key: `submit:${request.dedupeKey}:${request.source.deliveryId}`,
-          stream: runStream(runId),
-          actor: SYSTEM.intake,
-          body: body as unknown as Json,
-        });
-        if (!result.ok) return fail("submit_failed", result.error);
-        options.scheduler?.kick();
-        return { ok: true, value: { workItemId, runId, duplicate: result.ids.length === 0 } };
+        for (let tries = 0; ; tries++) {
+          const result = await submitOnce(request);
+          if (result !== "stale-policy") return result;
+          // The policy changed between compiling and starting: compile again, and resubmit.
+          compiled = { digest: null, result: compiled.result };
+          if (!options.compile || tries >= STALE_RETRIES)
+            return fail(
+              "stale_policy",
+              "The team policy changed while the run was starting; submit it again.",
+            );
+        }
       } catch (error) {
         return fail("submit_failed", errorText(error));
       }
@@ -281,28 +463,15 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
 
     async estimate(request) {
       try {
-        const workflow = workflowFor(request);
+        const factory = await factoryNow();
+        if (!factory.ok) return factory;
+        const workflow = workflowFor(request, factory.value);
         if (!workflow.ok) return workflow;
         const config = workflow.value;
-        const defaults = config.definition.spec.defaults ?? {};
-        const stages: EstimateInput["stages"] = config.definition.spec.stages.map((s) => {
-          if (s.kind !== "agent") return { id: s.id, kind: s.kind };
-          const agent = config.agents[s.agent ?? s.id];
-          const harness =
-            s.harness ?? agent?.meta.harness ?? defaults.harness ?? config.factoryDefaults.harness;
-          const model =
-            s.model ?? agent?.meta.model ?? defaults.model ?? config.factoryDefaults.model;
-          return {
-            id: s.id,
-            kind: s.kind,
-            ...(harness === undefined ? {} : { harness }),
-            ...(model === undefined ? {} : { model }),
-          };
-        });
         const history = (await options.history?.()) ?? [];
         const estimate = options.estimator.estimate({
           workflow: config.pin,
-          stages,
+          stages: stagesOf(config),
           workItem: {
             ...(request.repo === undefined ? {} : { repo: request.repo }),
             ...(request.labels === undefined ? {} : { labels: request.labels }),
@@ -315,4 +484,7 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       }
     },
   };
+  // Spawn stages create their children through this coordinator (P2-40b).
+  engine.spawnThrough((request) => coordinator.submitWorkItem(request));
+  return coordinator;
 }

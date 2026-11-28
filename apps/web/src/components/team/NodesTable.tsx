@@ -57,7 +57,7 @@ export function NodesTable({
     return (
       <EmptyState
         title="No workers or replicas yet"
-        text="The coordinator runs work itself. A worker joins with “factory worker --coordinator <address>”, a maintainer's replica with “factory replica”."
+        text="In team mode, agent runs wait for a worker. Join a worker with “factory worker --coordinator <address>” or a maintainer’s replica with “factory replica”."
       />
     );
   return (

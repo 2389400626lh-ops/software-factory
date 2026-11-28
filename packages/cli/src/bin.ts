@@ -134,6 +134,7 @@ if (parsed.command === "connect") {
   parsed.command === "replay" ||
   parsed.command === "findings" ||
   parsed.command === "team" ||
+  parsed.command === "team-policy" ||
   parsed.command === "login" ||
   parsed.command === "mcp-session"
 ) {

@@ -55,6 +55,7 @@ import type {
 import { changeStats, pullNumberOf, recordableStats } from "./decide.ts";
 import {
   createDispatcher,
+  type DispatcherOptions,
   type DispatchTimers,
   type LeaseAccess,
   LOCAL_GRANT,
@@ -84,6 +85,7 @@ import {
   windowTimerOf,
 } from "./state.ts";
 import { createWorkerRunner } from "./worker.ts";
+import type { PreviewPublisher } from "./worker-preview.ts";
 
 export type SchedulerOptions = {
   engine: WorkflowEngine;
@@ -92,6 +94,10 @@ export type SchedulerOptions = {
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
+  /** What the coordinator adds to each attempt's request: its resolved profile and context. */
+  requestOptions?: DispatcherOptions["requestOptions"];
+  /** The live-session ring the dispatcher appends to and the server reads (ADR-0020 §5). */
+  sessions?: DispatcherOptions["sessions"];
   /** What approval resolvers look up (CODEOWNERS, teams). Changed paths are filled in here. */
   resolverInputs?(
     run: RunView,
@@ -140,6 +146,11 @@ export type SchedulerOptions = {
    * Default true. False: a coordinator that leaves every attempt to its workers.
    */
   localWorker?: boolean;
+  /**
+   * ADR-0020: how the in-process worker serves a preview (`WorkerRunnerOptions.previews`). Without
+   * one, its attempts open none.
+   */
+  previews?: PreviewPublisher;
   /** This coordinator's node id, for the workers' welcome. Default: the engine's. */
   node?: NodeId;
   /**
@@ -211,6 +222,8 @@ export function createScheduler(options: SchedulerOptions) {
   const workers = createDispatcher({
     engine,
     resolveRepo: options.resolveRepo,
+    ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
+    ...(options.sessions ? { sessions: options.sessions } : {}),
     leaseTtlMs: ttl,
     heartbeatMs,
     ...(options.requestPrepareMs === undefined
@@ -247,6 +260,7 @@ export function createScheduler(options: SchedulerOptions) {
           },
           clocks: false,
           claimWaitMs: 0,
+          ...(options.previews ? { previews: options.previews } : {}),
           onError: report,
         });
   if (local) workers.admit(options.workerId, LOCAL_GRANT);

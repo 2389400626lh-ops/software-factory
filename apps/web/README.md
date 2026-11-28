@@ -225,6 +225,49 @@ every call answers `NO_TEAM` without a request). The server side is P2-38's; the
 To try it: `?data=fixtures&team=1`, then Connections, Notifications and Context in the nav. In
 ⌘K, "Simulate: Jun revises the merge-queue decision" makes an open revision stale.
 
+### Milestone 2d: several agents and context (Phase 2 Wave 4, P2-43)
+
+The server side is P2-47's (`TEAM_API_ROUTES.teamPolicy`, `budgets`, `runPreviews`, `runSession`,
+`findingsReports`, the ledger's `group`), with the engine's halves from P2-40a/b, P2-41 and P2-44;
+the app follows the Wave 4-0 contracts and was built against the fake server (`test/fake-server.ts`)
+and the team demo. Every action the viewer's role doesn't allow is hidden, and the reason shown.
+
+- **Fanout** (Wave 3's carried item): a branch's artifacts, attempts and transcripts
+  (`stage.branch`) are the branch's. They are never the run's current artifacts, plan, sandbox or
+  "what the run produced" (`splitBranchArtifacts`, `branchArtifacts`), and three branches of one
+  stage no longer overwrite each other's state and spend. The Fanout tab shows any fanout that
+  isn't a scored search branch by branch, with what each produced, as candidates.
+- **The Sandbox tab** (ADR-0020): the live session of the attempt running now (`runSession`, SSE,
+  through the event streams' reconnect and backoff; no resume, so repeats are dropped by lease and
+  `seq` and a jump in `seq` is said), "ended" as soon as the run shows no running attempt; live
+  guidance (`guide` with `live`: after the turn, or interrupting it; at most 4,000 characters) for
+  the run's steerers only (its requester, a maintainer, an admin; the solo owner); the preview
+  opened in a new tab with `rel="noopener noreferrer"`, never in a frame, and only `http(s)` URLs
+  as links. The Decision tab's guidance on a running attempt points there.
+- **Spawn**: a parent lists the children its spawn stage planned (`spawn.planned`, `childRunIds`)
+  with where each stands and what it waits for; a child names its parent and, while
+  `waiting_on_dependency`, says nobody needs to act, links the run it waits for, and offers only
+  cancel. Such a run isn't an Inbox row.
+- **Budgets** (ADR-0019 §6): a run refused at admission shows `blocked.budget` (whose window, the
+  limit, spent and held, what the run needs, when the window ends). "Start over budget" (`retry`
+  with `overBudget` and a reason of at least 10 characters) is shown only to the window's owner: an
+  admin for a group's or the team's window, a maintainer for a workflow's or the repository's.
+  No guidance is offered there: no agent has started. `/budgets` lists every window in admission's
+  order, and the runs waiting for room.
+- **The findings report** (P2-44): the newest is a row of its own at the top of the Inbox (not an
+  `InboxItem`); `/findings/$reportId` reads its Markdown blob and renders it as elements.
+- **Team policy** (`/policy`): read by everyone in plain sentences; admins edit it as JSON, and a
+  save names the version read. `stale_policy` saves nothing, keeps the admin's text, shows the
+  version current now, and replaces it only when pressed again; `invalid_policy` lists each problem.
+- **Insights by group**: Everyone or one directory group; a group's numbers ask the ledger with
+  `group`, so a run of two groups counts in each.
+
+To try it: `?data=fixtures&team=1`. Runs `r_a21` (a partitioned fanout), `r_a22` (a live session
+and a preview: act as Marco to guide it, as Sam to only watch), `r_a23` (refused at admission: only
+Avery can start it over budget), `r_a24` to `r_a27` (a spawn parent and its children); Team policy,
+Budgets and Insights in the nav; the findings report at the top of Needs you. In ⌘K, "Simulate:
+another admin sets a new team policy version" makes an open policy edit stale.
+
 ### Insights and verify-only runs on real data (P1-14)
 
 - **Insights** is computed from `GET /api/v0/ledger` with `@agentrail/ledger`'s pure functions, in
@@ -272,6 +315,10 @@ To try it: `?data=fixtures&team=1`, then Connections, Notifications and Context 
 | `/connections` (team) | MCP servers with your grant and the team's; the Connect flow | card, badge, button, dialog, segmented-control, spinner | `screens/ConnectionsScreen.tsx`, `components/team/ConnectFlow.tsx` |
 | `/notifications` (team) | Web push in this browser, or why it can't work here | card, badge, button, toaster | `screens/NotificationsScreen.tsx`, `model/push.ts`, `public/sw.js` |
 | `/context`, `/context/$recordId` (team) | Context search; a record with its revisions; create, revise, retire | text-field, text-area, select, tag-input, toggle-group, checkbox, dialog | `screens/ContextScreen.tsx`, `screens/ContextRecordScreen.tsx`, `components/context/*` |
+| `…?tab=sandbox` (Wave 4) | The live session and live guidance; the preview, in a new tab | badge, segmented-control, text-area, button | `components/agent/LiveSession.tsx`, `Previews.tsx`, `model/session.ts` |
+| `/policy` (team) | The team policy in words; the admins' editor, with `stale_policy` and `invalid_policy` | text-area, text-field, button | `screens/TeamPolicyScreen.tsx`, `components/team/TeamPolicyView.tsx`, `model/team-policy.ts` |
+| `/budgets` (team) | Spend windows in admission's order; runs refused at admission | empty-state, skeleton | `screens/BudgetsScreen.tsx`, `components/agent/OverBudget.tsx`, `model/budgets.ts` |
+| `/findings/$reportId` | The weekly findings report, from its Markdown blob | empty-state, skeleton, badge | `screens/FindingsReportScreen.tsx`, `components/agent/FindingsReport.tsx`, `model/findings.ts` |
 
 Routing is TanStack Router with code-based routes (`src/router.tsx`); the run tab and the runs layout
 live in the URL.

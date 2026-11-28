@@ -25,6 +25,13 @@
  * | push intake | up-intake.ts: webhooks (`--hooks-port`), the relay, Linear (its effectors too) |
  * | people | up-people.ts: the Slack app, the link page, web push, the notification outbox |
  * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
+ * | findings | up-findings.ts: the weekly findings report on this coordinator's timer (P2-44) |
+ * | previews | up-previews.ts: the in-process worker's preview gate, on 127.0.0.1 in solo mode (ADR-0020, P2-41) |
+ * | team policy | up-policy.ts: the `team_policy` domain in the engine; its read and set for the server (P2-47) |
+ * | live sessions | up-wave4-sessions.ts: one ring of each lease's harness events, `runSession`'s stream (ADR-0020 §5) |
+ * | task profiles' resources | up-wave4-resources.ts over up-resources.ts: resolved from `.factory/resources` at HEAD when the request is built (ADR-0019 §7, P2-46) |
+ * | path reservations | `contextReservations` (@agentrail/workflow) over the context service, given to the dispatcher (`reserveThrough`, P2-40b, P2-49) |
+ * | the context prompt's paths, the preview range | up-wave4-wiring.ts: a branch's partition paths (`pathsFor`), `--preview-ports` for the dispatcher (`previewsOn`) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
@@ -76,7 +83,7 @@ import {
   type WorkSourceConfig,
 } from "@agentrail/intake";
 import type { Price, PriceInput } from "@agentrail/model-proxy";
-import { createGitProxyClient } from "@agentrail/net";
+import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import {
   blobPolicies,
@@ -107,6 +114,7 @@ import {
   type CompiledWorkflow,
   type Coordinator,
   compileFactory,
+  contextReservations,
   createCoordinator,
   createScheduler,
   type Effector,
@@ -122,16 +130,20 @@ import {
   sameFence,
   workflowEngine,
 } from "@agentrail/workflow";
+import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
 import { openEncryptedVault } from "../../broker/src/index.ts";
 import { createLinearClient, LINEAR_EFFECTOR_SHAPES } from "../../linear/src/index.ts";
 import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
 import type { RelayConnection } from "../../relay/src/client.ts";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
+import { wireAdmission } from "./up-admission.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
+import { wireContextPrompt } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
+import { type FindingsSchedule, wireFindings } from "./up-findings.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import {
   type BotIdentity,
@@ -153,6 +165,8 @@ import {
   warnUnpricedModels,
 } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain, wirePeople } from "./up-people.ts";
+import { wirePolicy } from "./up-policy.ts";
+import { wirePreviews } from "./up-previews.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { platformSecretStore, type SecretStore } from "./up-secrets.ts";
@@ -172,6 +186,10 @@ import {
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
+import { budgetSnapshot, factoryBudgets, teamPolicyView } from "./up-wave4-budgets.ts";
+import { mcpScoped, wireProfileResources } from "./up-wave4-resources.ts";
+import { type LiveSessions, liveSessions } from "./up-wave4-sessions.ts";
+import { partitionPaths, previewRange } from "./up-wave4-wiring.ts";
 import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
@@ -251,6 +269,7 @@ export interface AgentsRuntime {
 export type AgentsServerOptions = Pick<
   StartOptions,
   | "context"
+  | "wave4"
   | "connections"
   | "push"
   | "link"
@@ -282,6 +301,22 @@ export type AgentsStarted = {
   server: AgentsServerOptions;
   /** The integrations as configured (P2-39). */
   integrations: IntegrationSettings;
+  /**
+   * The weekly findings schedule (P2-44), started by `start`. `tick()` waits for a tick in
+   * progress (ticks run one at a time), then looks again (tests).
+   */
+  findings: FindingsSchedule;
+  /**
+   * The coordinator's one ring of live harness events (ADR-0020 §5), which `runSession` reads.
+   * P2-40b's `sessionEvents` handler appends to it.
+   */
+  sessions: LiveSessions;
+  /**
+   * What each attempt's request is given as its context pack and intent briefing (P2-42), built
+   * with a fanout branch's partition paths (P2-49): the one the scheduler's request builder calls
+   * (tests). Undefined without a context service.
+   */
+  contextPrompt: ReturnType<typeof wireContextPrompt>;
   /** The webhook listener (`--hooks-port`), once started. */
   hooks: { port: number } | undefined;
   /**
@@ -433,6 +468,7 @@ export async function prepareAgents(input: {
     return fail(
       `cannot read ${factoryDir}: ${docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
     );
+  // `.factory/resources`, the resource catalog, isn't read as configuration (`readFactoryDir`).
   const documents: FactoryDocument[] = docs.value;
   const factoryDoc = documents.find(
     (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
@@ -448,9 +484,10 @@ export async function prepareAgents(input: {
   const configured = factoryDoc?.spec?.integrations;
   // Linear's effectors exist only where Linear is configured (P2-34).
   const extraShapes = configured?.linear ? LINEAR_EFFECTOR_SHAPES : [];
+  const effectorNames = [...EFFECTOR_SHAPES, ...extraShapes].map((e) => e.name);
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
-    effectors: [...EFFECTOR_SHAPES, ...extraShapes].map((e) => e.name),
+    effectors: effectorNames,
   });
   if (!compiled.ok)
     return fail(
@@ -732,6 +769,9 @@ export async function prepareAgents(input: {
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
   const context = wireContext({ store: input.store, clock: now });
+  // The team policy (P2-47, ADR-0019 §2): its domain on the `team_policy` stream, solo mode too
+  // (the server answers 404 there).
+  const policy = wirePolicy();
   const mcpSettings = integrations.mcp;
   // The servers are known now; the check is the broker's once it runs (below, after the store's
   // authority is settled). A check asked before that is one that couldn't run, never an empty one.
@@ -775,7 +815,10 @@ export async function prepareAgents(input: {
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
-    domains: context.domains,
+    domains: [...context.domains, ...policy.domains],
+    // A team's policy (ADR-0019 §3), read from the policy domain's projection: a run's pin is
+    // checked against it when it starts. Solo mode has none.
+    ...(plan ? { teamPolicy: { view: teamPolicyView } } : {}),
     ...(preflight ? { preflight } : {}),
     // A team's coordinator runs the directory in the same engine as the runs (P2-24), with the
     // Slack link command only trusted local code submits (P2-31).
@@ -797,6 +840,19 @@ export async function prepareAgents(input: {
     throw error;
   }
   const contextService = context.attach(engine.core.handle);
+  const policyService = policy.attach(engine.core);
+  // Live sessions (ADR-0020 §5): one ring for this coordinator.
+  const sessions = liveSessions(now);
+  // P2-42, P2-46 (ADR-0019 §8): each attempt's context pack and intent briefing, built when the
+  // coordinator builds its request, so a remote worker's prompt has them too. Another run's title
+  // isn't passed (`runTitle`): its requester may not be allowed to see it. A fanout branch's
+  // paths are its partition's (P2-F74, P2-49); no contract names a work item's seeds, so none.
+  const contextPrompt = wireContextPrompt({
+    service: contextService,
+    clock: now,
+    pathsFor: partitionPaths(engine),
+    onWarning: warn,
+  });
 
   // MCP (P2-30): the broker over the durable vault, and the supervised gateway. Its connection
   // routes are mounted once, by the server (`connections`), behind its authentication.
@@ -844,14 +900,77 @@ export async function prepareAgents(input: {
   // MCP on a team's workers (P2-F48): each lease's run token rides its handover, and factory-net's
   // data plane forwards the worker's `/mcp` to the gateway's TLS front. `lease` runs at claim time,
   // after the scheduler exists.
+  // With a resolved bundle, the run token allows the bundle's servers only (ADR-0019 §7).
+  const mintMcp = mcp && remoteMcpAccess(mcp);
   const workerMcp =
-    plan && mcp
+    plan && mcp && mintMcp
       ? serveWorkersMcp({
-          mint: remoteMcpAccess(mcp),
+          mint: (lease) => mintMcp({ ...lease, request: mcpScoped(lease.request) }),
           lease: (id) => scheduler.workers.lease(id),
           gateway: mcp.gateway,
         })
       : undefined;
+
+  // Task profiles' resources (P2-46, ADR-0019 §7): resolved from the git catalog at HEAD when an
+  // attempt's request is built, only when some profile names resources.
+  let profiles: Awaited<ReturnType<typeof wireProfileResources>>;
+  try {
+    const gateway = mcp?.gateway;
+    profiles = await wireProfileResources({
+      factory,
+      root: input.root,
+      stateDir: input.stateDir,
+      blobs,
+      // The deployment's credential-free gateway URL for a server it deploys (P2-30).
+      ...(gateway && mcpSettings
+        ? {
+            mcpGateway: (server: string) =>
+              mcpSettings.upstreams.some((u) => u.server === server)
+                ? gatewayMcpServers(`${gateway.serverName}:${gateway.port}`).gateway
+                : undefined,
+          }
+        : {}),
+      warn,
+    });
+  } catch (error) {
+    await stopProxies();
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  const requestOptions = {
+    ...(contextPrompt ? { context: contextPrompt } : {}),
+    ...(profiles ? { profiles } : {}),
+  };
+
+  // Previews (ADR-0020, P2-41): the in-process worker's, on 127.0.0.1 from `--preview-ports` in
+  // solo mode. A team's coordinator runs no agent of its own, so its publisher is never used; on
+  // the tailnet it still unpublishes what a dead process of this node left behind.
+  let previews: ReturnType<typeof wirePreviews>;
+  try {
+    previews = wirePreviews({
+      mode: plan ? (plan.tailnet ? "tailnet" : "team") : "solo",
+      ...(args.previewPorts ? { previewPorts: args.previewPorts } : {}),
+      // factory-net's own client: the plan's adds the coordinator's owner to every exposure,
+      // where a preview's owner is its process's.
+      ...(plan?.tailnet
+        ? {
+            net: rt.serveWorkers?.net ?? createNetClient({ socketPath: plan.tailnet.socketPath }),
+          }
+        : {}),
+      node: plan?.identity.coordinator ?? WORKFLOW_NODE,
+      ...(configured?.web?.https ? { https: configured.web.https } : {}),
+      configDir: factoryDir,
+    });
+  } catch (error) {
+    await stopProxies();
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  await previews
+    ?.reapOrphans()
+    .catch((error: unknown) =>
+      warn(
+        `couldn't unpublish an old preview: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
 
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
   const judge = rt.judge ?? judgeFrom(env);
@@ -934,16 +1053,18 @@ export async function prepareAgents(input: {
     // setup, and closed when the attempt ends (P2-30; P2-F47 for P2-R3a M1).
     ...(mcpSettings
       ? {
-          mcp: localMcpHook(mcp, {
-            record: (id) => scheduler.workers.lease(id),
-            expiresAt: (fence, leaseId) =>
-              input.store.transaction(async (tx) => {
-                const record = await accessIn(tx, leaseId);
-                if (!record || record.closed || !sameFence(record.fence, fence)) return undefined;
-                const state = await leaseState(tx, fence, now());
-                return state.live ? state.expires : undefined;
-              }),
-          }),
+          mcp: scopedMcpHook(
+            localMcpHook(mcp, {
+              record: (id) => scheduler.workers.lease(id),
+              expiresAt: (fence, leaseId) =>
+                input.store.transaction(async (tx) => {
+                  const record = await accessIn(tx, leaseId);
+                  if (!record || record.closed || !sameFence(record.fence, fence)) return undefined;
+                  const state = await leaseState(tx, fence, now());
+                  return state.live ? state.expires : undefined;
+                }),
+            }),
+          ),
         }
       : {}),
   });
@@ -979,6 +1100,11 @@ export async function prepareAgents(input: {
     observer,
     ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
+    ...(contextPrompt || profiles ? { requestOptions } : {}),
+    ...(previews ? { previews: previews.publish } : {}),
+    // The one live-session ring (ADR-0020 §5): the dispatcher's `sessionEvents` writes it, and
+    // `runSession` reads it.
+    sessions: sessions.ring,
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
     // A team's coordinator leaves every attempt to its workers, each lease with its own access.
@@ -1034,6 +1160,16 @@ export async function prepareAgents(input: {
     estimator: costEstimator({ prices: modelProxy.prices }),
     history: () => source.ledger(),
     scheduler,
+    // P2-40a (ADR-0019 §3): `.factory/` compiled again under the team policy whenever it
+    // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
+    // submit after the first `team_policy.set` would be refused `stale_policy`.
+    // A built-in the team policy refuses is left out with a warning, not a failed compile (P2-F82).
+    ...wireAdmission({
+      documents,
+      loadAgent: agentLoader(factoryDir),
+      effectors: effectorNames,
+      warn,
+    }),
   });
 
   // The team's directory, as the store holds it now: intake's requester, reviews, Slack.
@@ -1113,6 +1249,14 @@ export async function prepareAgents(input: {
     ...(rt.telemetryFetch ? { fetch: rt.telemetryFetch } : {}),
     onWarning: warn,
   });
+  // Path reservations (P2-40b): a partitioned fanout's branch takes its partition's paths in the
+  // context domain before its lease is recorded, and holds them with the lease. Given before the
+  // startup sweep, so the sweep releases what a lease that ended while this process was down held.
+  scheduler.workers.reserveThrough(contextReservations(contextService, { clock: now }));
+  // The preview range (`--preview-ports`), in solo mode too: a preview's URL is recorded only on a
+  // port of it. The default range is the dispatcher's own.
+  const previewPorts = previewRange(args.previewPorts);
+  if (previewPorts) scheduler.workers.previewsOn(previewPorts);
 
   // 11. `--serve-workers`: sweep the lease table, then open the data plane and the listeners
   // (ADR-0018's startup steps 2 and 3). The loops start after them, in `start`.
@@ -1322,6 +1466,10 @@ export async function prepareAgents(input: {
   // Recovery is done and every listener this process opens is open: input is admitted from now
   // until shutdown begins (P2-R3a M7).
   gate.open();
+  // The weekly findings report (P2-44), on this coordinator only: it writes the store, which a
+  // replica never runs. It starts with the loops (`start`): its first tick records the last whole
+  // week's report unless one is there, without holding up the listeners' startup.
+  const findings = wireFindings({ source, blobs, onWarning: warn, now });
   const drainMs = rt.drainMs ?? DRAIN_MS;
   const stopInput = () =>
     (stopping ??= gate.drain(drainMs).then((all) => {
@@ -1361,6 +1509,23 @@ export async function prepareAgents(input: {
     // in solo mode as in a team's (P2-R3a H1), whenever MCP runs.
     server: {
       context: { service: gated(gate, contextService) },
+      wave4: {
+        policy: gated(gate, policyService),
+        // The budget book and the configured limits now (ADR-0019 §6), for `TEAM_API_ROUTES.budgets`.
+        budgets: () =>
+          gate.run(
+            () =>
+              budgetSnapshot({
+                engine,
+                budgets: factoryBudgets(factory),
+                repos,
+                team: plan !== undefined,
+              }),
+            () => Promise.reject(new FactoryUnavailable()),
+          ),
+        session: sessions.session,
+        now,
+      },
       ...(mcp
         ? {
             connections: {
@@ -1409,6 +1574,9 @@ export async function prepareAgents(input: {
         ),
     },
     integrations,
+    findings,
+    sessions,
+    contextPrompt,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
     factoryMcp: () => factoryMcp,
     start(url) {
@@ -1423,6 +1591,8 @@ export async function prepareAgents(input: {
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
+      // Its failures are warnings, and the next tick retries the window.
+      void findings.start();
       // Slack's Socket Mode connection and the notification outbox, now the server listens.
       void people
         ?.start()
@@ -1447,6 +1617,7 @@ export async function prepareAgents(input: {
         for (const t of timers) clearTimeout(t);
         await intake.close().catch(() => undefined);
         await schedulerRun;
+        await findings.close();
         await watchRuns().catch(() => undefined);
         await sandboxes.close?.();
         await stopProxies();
@@ -1455,6 +1626,13 @@ export async function prepareAgents(input: {
       return closing;
     },
   };
+}
+
+/** An attempt's MCP hook, given the request its gateway binding is scoped by (`mcpScoped`). */
+function scopedMcpHook<A extends unknown[], T>(
+  hook: (request: AgentStageRequest, ...rest: A) => T,
+): (request: AgentStageRequest, ...rest: A) => T {
+  return (request, ...rest) => hook(mcpScoped(request), ...rest);
 }
 
 /** The bot: the App's `<slug>[bot]`, or, for a token, its user. */

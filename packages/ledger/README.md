@@ -179,3 +179,32 @@ pending): `from` inclusive, `to` exclusive.
 | `flakyTests` | Per (gate, test): runs, last seen. A gate flagged flaky without test names has `test: null` |
 
 Percentiles are nearest-rank, the definition `apps/web/src/model/insights.ts` uses.
+
+## Insights by group (Phase 2, P2-44)
+
+`insightsByGroup(entries, { from, to })` gives the Insights v0 numbers (`summarize`) for each
+directory group, over the entries whose `groups` name it. It is pure, like `insights`.
+
+- An entry counts once in each group it names; a repeated name counts once. A run owned by two
+  groups is in both, so the groups' `runs` add up to the memberships, not to the runs.
+- An entry with no `groups` (solo mode, or written before Wave 4) is counted in `ungrouped`.
+- Copies of one run's entry are merged first, so each run counts once.
+
+`LedgerEntry.groups` is the directory groups owning the run's repository when the run was created:
+the groups `run.created.groups` recorded in the start transaction, the same ones budget admission
+checked. It is absent in solo mode, and empty when no group owns the repository. The reducer keeps
+it in the run's facts; a later regrouping doesn't move it.
+
+## The weekly findings report (Phase 2, P2-44)
+
+The coordinator's timer (`wireFindings` in `packages/cli/src/up-findings.ts`) mines the last whole
+week once it has ended, with `mineFindings`, and records one `findings.reported` in the stream
+`findings`. Its helpers are here:
+
+- `completedWeek(nowMs)`: the last whole week, Monday 00:00 UTC to the next Monday (exclusive).
+- `findingsReportId(window)`: `findings_<from date>_<to date>`. One window is one report: the event's
+  key comes from the id. The store answers a repeated append with the same content by the earlier
+  event, and refuses other content under the key (`key-conflict`), so the window keeps one report.
+- `findingsReportItem(row, { mine, audience? })`: the standalone `FindingsReportInboxItem` built from
+  what the event records. The findings route serves it; it is never an `InboxItem`, since the
+  report names no run.

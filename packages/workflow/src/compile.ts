@@ -16,12 +16,28 @@
  * Its branches are checked as an agent stage is; its gates, its selection's metrics and judge,
  * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
  * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
- * `loop`, `spawn` and `wait` are still refused.
+ * `loop` and `wait` are still refused.
+ *
+ * Wave 4 (P2-40b): `spawn` stages compile (spawn.ts). The workflow a stage spawns must be one of
+ * this factory's, its `from` an earlier agent stage's `factory/tasks` output, and its `params`
+ * ones the child workflow declares; the child's declared params are pinned in `RunConfig.spawns`,
+ * so a task list's params are checked before any child is created. Workflows that spawn each other
+ * in a cycle don't compile, whichever of them is asked for. A spawn's `inputs` are refused: no
+ * contract hands an artifact to a child yet.
+ *
+ * Wave 4 (P2-40a, ADR-0019): compiled on the coordinator under a team policy
+ * (`CompileOptions.teamPolicy`), each workflow is brought up to the policy's floors (floors.ts):
+ * what has an order is raised and recorded in `RunConfig.floors`, and what doesn't is refused
+ * with the place it is at. The pin (`RunConfig.teamPolicy`) and the rules a run reads while it
+ * runs (`RunConfig.policy`) are part of the config, so `configDigest` covers them. A workflow's
+ * `spec.profiles` names the profiles its stages may be given; a stage or agent naming another
+ * doesn't compile.
  */
 import {
   type AgentStage,
   type ApprovalPolicySpec,
   type ArtifactDecl,
+  type Budgets,
   type Defaults,
   type Factory,
   type FanoutStage,
@@ -34,6 +50,8 @@ import {
   type Stage,
   type TaskProfile,
   type TaskProfileSpec,
+  type TeamPolicyPin,
+  type TeamPolicySpec,
   type TemplatePin,
   validate,
   type WorkflowDefinition,
@@ -42,10 +60,16 @@ import {
 import { parseGlobs } from "@agentrail/gates";
 import { canonical, digestOf, hashBytes } from "./canonical.ts";
 import { checkCel, isTemplate, scopeOf } from "./cel.ts";
-import type { AgentDefinition, Result } from "./contract.ts";
+import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
+import { applyFloors, type FloorRaise } from "./floors.ts";
+
+// The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
+export * from "./floors.ts";
+
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
+import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE, taskSource } from "./spawn.ts";
 import { builtinTemplates } from "./templates.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
@@ -76,6 +100,38 @@ export type RunConfig = {
   pools: Record<string, PoolSpec>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
+  /**
+   * Wave 4 (ADR-0019): the repository's factory.yaml `budgets`, which admission checks when a
+   * run starts (its `workflow` and `factory` windows). Absent when factory.yaml sets none.
+   */
+  budgets?: Budgets;
+  /**
+   * Wave 4 (ADR-0019 §3): the team policy this config was compiled under. Absent in solo mode
+   * and before a team sets one (version 0). The transaction that starts a run refuses it
+   * (`stale_policy`) when the coordinator's policy is no longer this one.
+   */
+  teamPolicy?: TeamPolicyPin;
+  /**
+   * The pinned policy's rules a run reads while it runs: what it allows (a templated harness,
+   * model or profile, checked when its stage starts), what is never auto-approved, the effectors
+   * that need an approval, and the team budget admission checks. Present with `teamPolicy`.
+   */
+  policy?: TeamPolicySpec;
+  /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
+  floors?: FloorRaise[];
+  /**
+   * P2-F76 (P2-R1 H4): when the pinned policy restricts models or providers, the default model of
+   * each harness a stage may run with, as compile's harness registry gave it
+   * (`CompileOptions.harnessModel`). The stage start checks the model a stage that names none
+   * runs against the policy with it. Absent otherwise.
+   */
+  harnessModels?: Record<string, string>;
+  /**
+   * Wave 4 (P2-40b): for each spawn stage, the workflow its children run as this factory resolved
+   * it (`name@version`), and the JSON type of each param that workflow declares, so a task list's
+   * params are checked whole before any child is created. Absent without a spawn stage.
+   */
+  spawns?: Record<string, { workflow: string; params: ParamTypes }>;
 };
 
 export type CompiledWorkflow = RunConfig & { configDigest: string };
@@ -89,6 +145,29 @@ export type CompiledFactory = {
   intake: IntakeMapping[];
   /** The highest version of `name`, or that exact version. */
   get(name: string, version?: number): CompiledWorkflow | undefined;
+  /**
+   * The built-in workflows the team policy refuses, left out of `workflows` (P2-F82): a submit
+   * or an intake source that names one is refused with why. Absent or empty: none.
+   */
+  leftOut?: LeftOutBuiltin[];
+};
+
+/**
+ * A built-in workflow left out under a team policy that refuses it (P2-F82, ADR-0019). The
+ * repository can't change a built-in, so a refusal in the built-in's own file doesn't fail the
+ * compile: the built-in is left out with a warning, and what names it is refused. A refusal at
+ * one of the repository's files (factory.yaml's defaults) is still an error. A repository
+ * workflow that `extends` the built-in is compiled, or refused, on its own merits.
+ */
+export type LeftOutBuiltin = {
+  /** `name@version`. */
+  workflow: string;
+  /** `builtin:<name>@<version>`. */
+  file: string;
+  /** What the policy refuses in its own file: compile's `team_policy_*` errors there. */
+  refusals: CompileError[];
+  /** One sentence naming the built-in and the policy's rules, for a warning or a refusal. */
+  message: string;
 };
 
 export type CompileOptions = {
@@ -97,6 +176,31 @@ export type CompileOptions = {
   effectors?: readonly string[];
   /** Include the built-in templates (dev.issue-to-pr) as bases and as workflows. Default true. */
   builtins?: boolean;
+  /**
+   * Wave 4 (ADR-0019): the coordinator's team policy. Version 0 (or absent, or no `policy`):
+   * nothing is raised or refused and no pin is written, exactly as before.
+   */
+  teamPolicy?: TeamPolicyView;
+  /**
+   * Called with each raise as compile makes it, whether or not the factory compiles in the end,
+   * so `factory validate --team-policy` reports every raise beside the refusals.
+   */
+  onFloor?: (raise: FloorRaise) => void;
+  /** How messages name the policy (`factory validate` names the file). Default `team policy v<n>`. */
+  policyLabel?: string;
+  /**
+   * Called with each built-in workflow the team policy refuses, as compile leaves it out
+   * (`CompiledFactory.leftOut`), whether or not the factory compiles in the end: `factory up`
+   * logs it and `factory validate --team-policy` reports it as a warning.
+   */
+  onLeftOut?: (left: LeftOutBuiltin) => void;
+  /**
+   * P2-F76 (P2-R1 H4): the harness registry, the model a harness runs when no layer names one
+   * (`defaultHarnessModel` in @agentrail/agent-stage). Under a policy that restricts models, a
+   * stage that names none is checked against its harness's default; without the registry it is
+   * refused, since what it would run can't be checked.
+   */
+  harnessModel?: (harness: string) => string | undefined;
 };
 
 const pointer = (path: ReadonlyArray<string | number>) =>
@@ -141,6 +245,7 @@ export async function compileFactory(
   const gates = new Map<string, { file: string; spec: GateSpec }>();
   const approvals = new Map<string, { file: string; spec: ApprovalPolicySpec }>();
   const profiles = new Map<string, TaskProfileSpec>();
+  const profileFiles = new Map<string, string>();
   const runners = new Map<string, RunnerSpec>();
   const pools = new Map<string, PoolSpec>();
   let factory: { file: string; doc: Factory } | undefined;
@@ -171,8 +276,10 @@ export async function compileFactory(
     else if (kind === "Gate") gates.set(name, { file, spec: spec as GateSpec });
     else if (kind === "ApprovalPolicy")
       approvals.set(name, { file, spec: spec as ApprovalPolicySpec });
-    else if (kind === "TaskProfile") profiles.set(name, (data as TaskProfile).spec);
-    else if (kind === "Runner") runners.set(name, (data as Runner).spec);
+    else if (kind === "TaskProfile") {
+      profiles.set(name, (data as TaskProfile).spec);
+      profileFiles.set(name, file);
+    } else if (kind === "Runner") runners.set(name, (data as Runner).spec);
     else if (kind === "Pool") pools.set(name, (data as Pool).spec);
     else if (factory)
       err(file, [], "duplicate-factory", `a second factory.yaml (first: ${factory.file})`);
@@ -213,6 +320,7 @@ export async function compileFactory(
 
   const factoryDefaults: Defaults = factory?.doc.spec.defaults ?? {};
   const routing: RoutingEntry[] = factory?.doc.spec.routing ?? [];
+  const budgets: Budgets | undefined = factory?.doc.spec.budgets;
   const compiled: CompiledWorkflow[] = [];
   const intake: IntakeMapping[] = (factory?.doc.spec.intake?.sources ?? []).map((s) => ({
     type: s.type,
@@ -221,6 +329,8 @@ export async function compileFactory(
     ...(s.filter === undefined ? {} : { filter: s.filter }),
   }));
 
+  // Every effective definition that is a valid workflow: what a spawn stage may name.
+  const defined: Defined[] = [];
   for (const entry of workflows) {
     const eff = effective.get(entry);
     if (!eff?.complete) continue;
@@ -231,7 +341,6 @@ export async function compileFactory(
       metadata: data.metadata,
       spec: eff.spec,
     } as WorkflowDefinition;
-    const before = errors.length;
     const checked = validate("WorkflowTemplate", definition);
     if (!checked.ok) {
       for (const issue of checked.errors)
@@ -243,28 +352,69 @@ export async function compileFactory(
         );
       continue;
     }
+    defined.push({ entry, definition });
+  }
+  checkSpawnCycles(defined, err);
+
+  const leftOut: LeftOutBuiltin[] = [];
+  const policyOn =
+    options.teamPolicy !== undefined &&
+    options.teamPolicy.version > 0 &&
+    options.teamPolicy.policy !== undefined;
+  for (const { entry, definition } of defined) {
+    const before = errors.length;
+    // A built-in under a team policy: its raises are held until it is known to be kept, since
+    // one left out runs nothing the raises would apply to.
+    const held: FloorRaise[] = [];
+    const mayLeaveOut = entry.builtin && policyOn;
+    const entryOptions: CompileOptions = mayLeaveOut
+      ? { ...options, onFloor: (r) => held.push(r) }
+      : options;
     const result = await compileOne(entry, definition, {
+      workflows: defined,
       gates,
       approvals,
       profiles,
+      profileFiles,
       runners,
       pools,
       routing,
       factoryDefaults,
-      options,
+      ...(budgets === undefined ? {} : { budgets }),
+      ...(factory === undefined ? {} : { factoryFile: factory.file }),
+      options: entryOptions,
       err: (path, code, message) => err(entry.file, path, code, message),
+      errAt: err,
     });
-    if (result && errors.length === before) compiled.push(result);
+    // What the policy refuses in the built-in's own file, the repository can't change: the
+    // built-in is left out, with why, instead of failing every compile (P2-F82). A refusal at the
+    // repository's own files (factory.yaml's defaults, a gate in .factory/gates/) stays an error,
+    // and so does anything that isn't the policy's. The intake mapping stays, so what names the
+    // built-in is refused with why.
+    const added = errors.slice(before);
+    const own = mayLeaveOut
+      ? added.filter((e) => e.file === entry.file && e.code.startsWith("team_policy_"))
+      : [];
+    if (own.length > 0) {
+      errors.splice(before, added.length, ...added.filter((e) => !own.includes(e)));
+      const left = leftOutBuiltin(entry.file, definition, dedupe(own), options);
+      leftOut.push(left);
+      options.onLeftOut?.(left);
+    } else {
+      for (const r of held) options.onFloor?.(r);
+      if (result && errors.length === before) compiled.push(result);
+    }
     for (const source of definition.spec.intake?.sources ?? [])
       intake.push({ type: source.type, workflow: definition.metadata.name });
   }
 
-  if (errors.length > 0) return { ok: false, error: errors };
+  if (errors.length > 0) return { ok: false, error: dedupe(errors) };
   return {
     ok: true,
     value: {
       workflows: compiled,
       intake,
+      ...(leftOut.length === 0 ? {} : { leftOut }),
       get(name, version) {
         const matches = compiled.filter(
           (w) => w.pin.name === name && (version === undefined || w.pin.version === version),
@@ -275,16 +425,120 @@ export async function compileFactory(
   };
 }
 
+/** What a left-out built-in's warning and refusals say: the built-in, and each rule it breaks. */
+function leftOutBuiltin(
+  file: string,
+  definition: WorkflowDefinition,
+  refusals: CompileError[],
+  options: CompileOptions,
+): LeftOutBuiltin {
+  const workflow = `${definition.metadata.name}@${definition.metadata.version}`;
+  const label = options.policyLabel ?? `team policy v${options.teamPolicy?.version ?? 0}`;
+  const shown = refusals
+    .slice(0, 3)
+    .map((e) => `${e.code}: ${e.message}`)
+    .join("; ");
+  const more = refusals.length > 3 ? `; and ${refusals.length - 3} more` : "";
+  return {
+    workflow,
+    file,
+    refusals,
+    message: `the built-in workflow ${workflow} is left out under ${label}, which refuses it (${shown}${more}); a work item or intake source that names it is refused`,
+  };
+}
+
+/** The same error reported twice (a factory.yaml default refused for every workflow): once. */
+function dedupe(errors: CompileError[]): CompileError[] {
+  const seen = new Set<string>();
+  return errors.filter((e) => {
+    const key = `${e.file}\n${e.path}\n${e.code}\n${e.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** A workflow as `.factory/` defines it, `extends:` applied and its schema checked. */
+type Defined = { entry: WorkflowEntry; definition: WorkflowDefinition };
+
+const refOf = (d: Defined) => `${d.definition.metadata.name}@${d.definition.metadata.version}`;
+
+/** The workflow a `WorkflowRef` names: that version, or the highest one of the name. */
+function resolveWorkflow(defined: readonly Defined[], ref: string): Defined | undefined {
+  const [name, version] = ref.split("@") as [string, string | undefined];
+  return defined
+    .filter(
+      (d) =>
+        d.definition.metadata.name === name &&
+        (version === undefined || d.definition.metadata.version === Number(version)),
+    )
+    .sort((a, b) => b.definition.metadata.version - a.definition.metadata.version)[0];
+}
+
+/**
+ * Workflows that spawn each other in a cycle don't compile (`SpawnLimits`): a child would spawn
+ * its own ancestor's workflow, without end but for the depth limit. Each spawn stage on a cycle is
+ * reported, with the cycle it closes.
+ */
+function checkSpawnCycles(
+  defined: readonly Defined[],
+  err: (file: string, path: ReadonlyArray<string | number>, code: string, message: string) => void,
+) {
+  const edges = new Map<Defined, { to: Defined; index: number; id: string }[]>();
+  for (const d of defined)
+    edges.set(
+      d,
+      expandStages(d.definition.spec.stages).flatMap((s, index) => {
+        const to = s.kind === "spawn" ? resolveWorkflow(defined, s.template) : undefined;
+        return to ? [{ to, index, id: s.id }] : [];
+      }),
+    );
+  /** The way from `from` back to `target`, when there is one. */
+  const wayBack = (from: Defined, target: Defined, seen: Set<Defined>): Defined[] | undefined => {
+    if (from === target) return [from];
+    if (seen.has(from)) return undefined;
+    seen.add(from);
+    for (const edge of edges.get(from) ?? []) {
+      const rest = wayBack(edge.to, target, seen);
+      if (rest) return [from, ...rest];
+    }
+    return undefined;
+  };
+  for (const d of defined)
+    for (const edge of edges.get(d) ?? []) {
+      const back = wayBack(edge.to, d, new Set());
+      if (!back) continue;
+      err(
+        d.entry.file,
+        ["spec", "stages", edge.index, "template"],
+        "spawn-cycle",
+        `stage ${edge.id} spawns ${refOf(edge.to)}, which leads back to this workflow: ${[d, ...back].map(refOf).join(" → ")}`,
+      );
+    }
+}
+
 type Context = {
+  /** Every valid workflow of the factory: what a spawn stage's `template` may name. */
+  workflows: readonly Defined[];
   gates: Map<string, { file: string; spec: GateSpec }>;
   approvals: Map<string, { file: string; spec: ApprovalPolicySpec }>;
   profiles: Map<string, TaskProfileSpec>;
+  profileFiles: Map<string, string>;
   runners: Map<string, RunnerSpec>;
   pools: Map<string, PoolSpec>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
+  budgets?: Budgets;
+  factoryFile?: string;
   options: CompileOptions;
   err: (path: ReadonlyArray<string | number>, code: string, message: string) => void;
+  /** An error in another file (factory.yaml, a gate's file). */
+  errAt: (
+    file: string,
+    path: ReadonlyArray<string | number>,
+    code: string,
+    message: string,
+  ) => void;
 };
 
 /** An agent stage's inline `approval:` becomes an approval stage right after it. */
@@ -319,6 +573,7 @@ async function compileOne(
   const profiles: Record<string, TaskProfileSpec> = {};
   const runners: Record<string, RunnerSpec> = {};
   const pools: Record<string, PoolSpec> = Object.fromEntries(ctx.pools);
+  const spawns: NonNullable<RunConfig["spawns"]> = {};
   const at = (i: number, ...rest: Array<string | number>) => ["spec", "stages", i, ...rest];
 
   // Stage ids are unique (expanded approval stages included).
@@ -326,7 +581,7 @@ async function compileOne(
   const fanouts = stages.filter((s) => s.kind === "fanout").length;
   let fanoutsSeen = 0;
   stages.forEach((s, i) => {
-    if (["loop", "spawn", "wait"].includes(s.kind))
+    if (["loop", "wait"].includes(s.kind))
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
@@ -562,6 +817,56 @@ async function compileOne(
       checkFanout(stage, (...rest) => at(i, ...rest));
     } else if (stage.kind === "gate") {
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+    } else if (stage.kind === "spawn") {
+      const target = resolveWorkflow(ctx.workflows, stage.template);
+      if (!target)
+        ctx.err(
+          at(i, "template"),
+          "unknown-workflow",
+          `stage ${stage.id} spawns ${stage.template}, which isn't a workflow of this factory`,
+        );
+      else {
+        const params = paramTypes(target.definition.spec.params);
+        const bad = paramProblem(stage.params, params);
+        if (bad)
+          ctx.err(
+            at(i, "params"),
+            "spawn-params",
+            `${refOf(target)} is spawned with params: ${bad}`,
+          );
+        spawns[stage.id] = { workflow: refOf(target), params };
+      }
+      if (stage.from !== undefined) {
+        // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits. Read as
+        // the decider reads it when the stage plans (`taskSource`, P2-F77 M4).
+        const { name, producer } = taskSource(stage.from);
+        const producers = stages
+          .slice(0, i)
+          .filter(
+            (s): s is AgentStage =>
+              s.kind === "agent" &&
+              s.outputs.includes(name) &&
+              (producer === undefined || s.id === producer),
+          );
+        if (artifacts[name]?.type !== TASKS_TYPE)
+          ctx.err(
+            at(i, "from"),
+            "spawn-from",
+            `stage ${stage.id} spawns from ${stage.from}, which isn't a ${TASKS_TYPE} artifact of spec.artifacts`,
+          );
+        else if (producers.length === 0)
+          ctx.err(
+            at(i, "from"),
+            "spawn-from",
+            `stage ${stage.id} spawns from ${stage.from}, which no earlier agent stage outputs`,
+          );
+      }
+      if (stage.inputs !== undefined)
+        ctx.err(
+          at(i, "inputs"),
+          "unsupported-spawn-inputs",
+          `stage ${stage.id}'s inputs can't be handed to its children yet; put what a child needs in its task`,
+        );
     } else if (stage.kind === "approval") {
       if (isTemplate(stage.policy)) {
         // Any policy the template can name: every policy the workflow and .factory/ define.
@@ -605,6 +910,7 @@ async function compileOne(
   }
   // Every task profile is a candidate for a stage that names none (its `match` picks it).
   for (const [name, p] of ctx.profiles) profiles[name] ??= p;
+  checkWorkflowProfiles(spec.profiles, stages, agents, ctx, at);
   if (
     stages.some((s) => s.kind === "agent" || s.kind === "fanout") &&
     Object.keys(pools).length === 0
@@ -643,6 +949,82 @@ async function compileOne(
     version: raw.metadata.version,
     digest: digestOf(definition),
   };
+
+  // Team policy floors (ADR-0019 §4): raised in copies of what the run reads, or refused.
+  const view = ctx.options.teamPolicy;
+  let floored: Pick<RunConfig, "teamPolicy" | "policy" | "floors" | "harnessModels"> = {};
+  let effectiveDefinition = definition;
+  let effectiveGates = gates;
+  let effectiveApprovals = approvals;
+  let effectiveProfiles = profiles;
+  if (view !== undefined && view.version > 0 && view.policy !== undefined && view.digest) {
+    const teamPolicy = { version: view.version, digest: view.digest };
+    const out = applyFloors({
+      pin: teamPolicy,
+      spec: view.policy.spec,
+      ...(ctx.options.policyLabel === undefined ? {} : { label: ctx.options.policyLabel }),
+      workflowFile: entry.file,
+      stages,
+      stagePath: at,
+      artifacts,
+      ...(spec.defaults === undefined ? {} : { workflowDefaults: spec.defaults }),
+      factoryDefaults: ctx.factoryDefaults,
+      ...(ctx.factoryFile === undefined ? {} : { factoryFile: ctx.factoryFile }),
+      ...(spec.autonomy === undefined ? {} : { autonomy: spec.autonomy }),
+      gates,
+      gateAt: (name) =>
+        spec.gates?.[name] !== undefined
+          ? { file: entry.file, path: ["spec", "gates", name] }
+          : { file: ctx.gates.get(name)?.file ?? entry.file, path: ["spec"] },
+      approvals,
+      approvalAt: (name) =>
+        spec.approvals?.[name] !== undefined
+          ? { file: entry.file, path: ["spec", "approvals", name] }
+          : { file: ctx.approvals.get(name)?.file ?? entry.file, path: ["spec"] },
+      agents,
+      profiles,
+      profileAt: (name) => ({
+        file: ctx.profileFiles.get(name) ?? entry.file,
+        path: ["metadata", "name"],
+      }),
+      ...(ctx.options.harnessModel === undefined ? {} : { harnessModel: ctx.options.harnessModel }),
+    });
+    for (const r of out.raises) ctx.options.onFloor?.(r);
+    for (const r of out.refusals) ctx.errAt(r.file, r.path, r.code, r.message);
+    effectiveGates = out.gates;
+    effectiveApprovals = out.approvals;
+    effectiveProfiles = out.profiles;
+    // The definition the run reads carries the raised values too (its inline gates and
+    // approvals, and its autonomy). The template pin stays the repository's template.
+    const ownSpec = definition.spec;
+    effectiveDefinition = {
+      ...definition,
+      spec: {
+        ...ownSpec,
+        ...(ownSpec.gates === undefined
+          ? {}
+          : {
+              gates: Object.fromEntries(
+                Object.entries(ownSpec.gates).map(([n, g]) => [n, out.gates[n] ?? g]),
+              ),
+            }),
+        ...(ownSpec.approvals === undefined
+          ? {}
+          : {
+              approvals: Object.fromEntries(
+                Object.entries(ownSpec.approvals).map(([n, a]) => [n, out.approvals[n] ?? a]),
+              ),
+            }),
+        ...(out.autonomy === undefined ? {} : { autonomy: out.autonomy }),
+      },
+    };
+    floored = {
+      teamPolicy,
+      policy: view.policy.spec,
+      ...(out.raises.length === 0 ? {} : { floors: out.raises }),
+      ...(out.harnessModels === undefined ? {} : { harnessModels: out.harnessModels }),
+    };
+  }
   const config: RunConfig = {
     pin,
     source: {
@@ -651,17 +1033,59 @@ async function compileOne(
         ? { extends: (entry.data as Rec).extends as string }
         : {}),
     },
-    definition,
-    gates,
-    approvals,
+    definition: effectiveDefinition,
+    gates: effectiveGates,
+    approvals: effectiveApprovals,
     agents,
-    profiles,
+    profiles: effectiveProfiles,
     runners,
     pools,
     routing: ctx.routing,
     factoryDefaults: ctx.factoryDefaults,
+    ...(ctx.budgets === undefined ? {} : { budgets: ctx.budgets }),
+    ...floored,
+    ...(Object.keys(spawns).length === 0 ? {} : { spawns }),
   };
   return { ...config, configDigest: configDigestOf(config) };
+}
+
+/**
+ * A workflow's `spec.profiles` (ADR-0019 §7): each name is a defined profile, and a stage or
+ * agent that names a profile as a literal names one of them.
+ */
+function checkWorkflowProfiles(
+  listed: readonly string[] | undefined,
+  stages: readonly Stage[],
+  agents: Readonly<Record<string, AgentDefinition>>,
+  ctx: Context,
+  at: (i: number, ...rest: Array<string | number>) => Array<string | number>,
+) {
+  if (listed === undefined) return;
+  for (const [j, name] of listed.entries())
+    if (!ctx.profiles.has(name))
+      ctx.err(
+        ["spec", "profiles", j],
+        "unknown-profile",
+        `spec.profiles names ${name}, which isn't defined in .factory/profiles/`,
+      );
+  for (const [i, stage] of stages.entries()) {
+    const body =
+      stage.kind === "agent"
+        ? stage
+        : stage.kind === "fanout"
+          ? { ...stage.stage, id: stage.id }
+          : undefined;
+    if (body === undefined) continue;
+    const prefix = stage.kind === "fanout" ? ["stage"] : [];
+    const agentName = body.agent ?? stage.id;
+    const named = body.profile ?? agents[agentName]?.meta.profile;
+    if (named === undefined || isTemplate(named) || listed.includes(named)) continue;
+    ctx.err(
+      at(i, ...prefix, body.profile === undefined ? "id" : "profile"),
+      "profile-not-listed",
+      `${body.profile === undefined ? `agent ${agentName}'s` : `stage ${stage.id}'s`} task profile ${named} isn't one of the workflow's spec.profiles (${listed.join(", ")})`,
+    );
+  }
 }
 
 /** The digest of a run configuration: SHA-256 of its canonical JSON, as the blob store hashes it. */

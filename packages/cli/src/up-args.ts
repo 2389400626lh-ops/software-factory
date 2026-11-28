@@ -59,6 +59,27 @@ export interface UpArgs {
    * secret. 0 picks a free port.
    */
   hooksPort?: number;
+  /**
+   * The ports previews are served on (`--preview-ports`, ADR-0020): an inclusive range such as
+   * `7400-7449`, the default. Loopback for a solo factory's own agents.
+   */
+  previewPorts?: string;
+}
+
+/** The default `--preview-ports` (ADR-0020). */
+export const DEFAULT_PREVIEW_PORTS = "7400-7449";
+
+export const PREVIEW_PORTS_MESSAGE =
+  "--preview-ports needs a port range <from>-<to>, from 1024 to 65535 (for example 7400-7449)";
+
+/** `--preview-ports`'s value, `<from>-<to>` (or one port), as `<from>-<to>`; undefined if invalid. */
+export function parsePreviewPorts(v: string | undefined): string | undefined {
+  const match = v === undefined ? null : /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(v);
+  if (!match) return undefined;
+  const from = Number(match[1]);
+  const to = Number(match[2] ?? match[1]);
+  if (from < 1024 || to > 65535 || to < from) return undefined;
+  return `${from}-${to}`;
 }
 
 export const DEFAULT_SYNC_PORT = 7350;
@@ -213,6 +234,12 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         else args.httpsPort = port;
         break;
       }
+      case "--preview-ports": {
+        const ports = parsePreviewPorts(value());
+        if (!ports) return { ok: false, message: PREVIEW_PORTS_MESSAGE };
+        args.previewPorts = ports;
+        break;
+      }
       case "--hooks-port": {
         const v = value();
         if (v === undefined || !/^\d{1,5}$/.test(v) || Number(v) > 65535)
@@ -249,6 +276,8 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
   if (args.prices && !args.agents) return { ok: false, message: "--prices requires --agents" };
   if (args.hooksPort !== undefined && !args.agents)
     return { ok: false, message: "--hooks-port requires --agents" };
+  if (args.previewPorts !== undefined && !args.agents)
+    return { ok: false, message: "--preview-ports requires --agents" };
   if (args.hooksPort !== undefined && args.hooksPort !== 0 && args.hooksPort === args.port)
     return { ok: false, message: "--hooks-port must differ from --port" };
   if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
@@ -305,7 +334,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--hooks-port <n>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -330,6 +359,10 @@ up options:
                      /hooks/v1/<source id>. Each source's signing secret is in the credential
                      store as intake.<source id>.signing_secret (see factory.yaml's
                      spec.integrations for Slack, Linear, the relay, MCP servers and web push).
+  --preview-ports <from-to>
+                     The ports a run's preview is served on while its attempt runs here (default
+                     ${DEFAULT_PREVIEW_PORTS}): on 127.0.0.1 for a solo factory. A team's coordinator
+                     runs no agents; its workers serve previews (factory worker --preview-ports).
   --dev-unsafe-local-sandbox
                      Development only: run agents on this machine WITHOUT a sandbox, as you, with
                      your files and network. Without it, agents run only in Docker (through the

@@ -29,6 +29,7 @@ import {
 import { ownerListener } from "../src/listeners.ts";
 import { serveBun } from "../src/serve-bun.ts";
 import { serveNode } from "../src/serve-node.ts";
+import { loginSessions } from "../src/team.ts";
 import { demoEvents, ORIGIN, OWNER, PORT, readFrames } from "./helpers.ts";
 
 const host = "factory.test";
@@ -438,6 +439,11 @@ describe("event disclosure", () => {
       if (!response.body) throw new Error("missing SSE stream");
       const user = directory().users[1];
       const payloads = {
+        "team_policy.set": {
+          version: 1,
+          digest: `sha256:${"1".repeat(64)}`,
+          policy: { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec: {} },
+        },
         "user.identity_bound": { id: alice, identity, provedBy: "admin" },
         "user.identity_unbound": { id: alice, identity },
         "user.added": { user },
@@ -447,20 +453,21 @@ describe("event disclosure", () => {
         type: row.type,
         typeVersion: 1,
         actor: { kind: "user" as const, id: owner },
-        stream: "directory",
+        stream: row.type === "team_policy.set" ? "team_policy" : "directory",
         payload: payloads[row.type],
       }));
       h.role("viewer");
       const batch = toEvents(rows, "disclosure");
       h.source.append(batch);
       const expected = eventDisclosure
-        .filter((row) => row.withoutRestricted === "identities_removed")
+        .filter((row) => row.withoutRestricted !== "omitted")
         .map((row) => row.type);
       if (stream === API_ROUTES.events) {
         const frames = await readFrames(response.body, expected.length);
         expect(frames.events.map((e) => e.data.type)).toEqual(expected);
         for (const { data } of frames.events)
-          expect(data.payload).toMatchObject({ user: { identities: [] } });
+          if (data.type === "team_policy.set") expect(data.payload).toEqual(payloads[data.type]);
+          else expect(data.payload).toMatchObject({ user: { identities: [] } });
       }
       // Exercise a read model that includes related directory events in a cached detail.
       const original = h.source.getRun;
@@ -474,7 +481,8 @@ describe("event disclosure", () => {
       const visible = detail.events.filter((e) => e.node === "disclosure");
       expect(visible.map((e) => e.type)).toEqual(expected);
       for (const event of visible)
-        expect(event.payload).toMatchObject({ user: { identities: [] } });
+        if (event.type === "team_policy.set") expect(event.payload).toEqual(payloads[event.type]);
+        else expect(event.payload).toMatchObject({ user: { identities: [] } });
       const deactivated = directory();
       deactivated.users = deactivated.users.filter((u) => u.id !== alice);
       h.snapshot(deactivated);
@@ -763,4 +771,12 @@ describe("review P2-R2b fixes", () => {
     ).toBe(409);
     expect(h.team.changeDirectory).not.toHaveBeenCalled();
   });
+});
+
+it("accepts a valid owner session among duplicate cookies", () => {
+  const sessions = loginSessions(() => 100);
+  const cookie = sessions.exchange(sessions.issue(7080).code, false)?.split(";")[0];
+  expect(cookie).toBeDefined();
+  expect(sessions.valid(`factory_owner=test-token-invalid; ${cookie}`)).toBe(true);
+  expect(sessions.valid(`${cookie}; factory_owner=test-token-invalid`)).toBe(true);
 });

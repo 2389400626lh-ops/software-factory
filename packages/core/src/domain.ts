@@ -22,11 +22,38 @@ export type Projections<S extends Views> = {
     appliesTo?(event: EventEnvelope): boolean;
     initial: S[K];
     reduce: (state: S[K], event: EventEnvelope) => S[K];
+    /**
+     * A global projection's version, for one added to a domain whose stores already hold events,
+     * or one whose fold changed (P2-F76). A store records the version its row was built at
+     * (`clock`, `projection-version:<name>`); while that is below this one, the row is folded
+     * from the whole log, once: by the writer in its next transaction, before that transaction's
+     * work reads anything, and by a replica in the transaction that ingests its next commit. Until
+     * then a read folds it in memory and writes nothing. Absent: the row starts at `initial` when
+     * it is absent, as before. Ignored on a per-stream projection.
+     */
+    version?: number;
   };
 };
 export interface Domain<C extends Json, S extends Views> {
   projections: Projections<S>;
-  decide(command: Readonly<Command<C>>, state: Readonly<S>, now: number): readonly Fact[];
+  /**
+   * `leases`: the leases `leasesRead` named that are live at `now`, by key, as this transaction
+   * read their rows. Absent when the domain names none.
+   */
+  decide(
+    command: Readonly<Command<C>>,
+    state: Readonly<S>,
+    now: number,
+    leases?: Readonly<Record<string, Lease>>,
+  ): readonly Fact[];
+  /**
+   * The lease keys a command's decision reads beside its state (P2-R1 M7): a decision that
+   * depends on whether a lease is live now, which no projection records (a renewal is no event).
+   * The engine reads each key's row in the transaction that decides the command, as a fence check
+   * reads it (its holder, epoch and generation, and its current expiry at that transaction's
+   * clock), and hands `decide` the ones that are live.
+   */
+  leasesRead?(command: Readonly<Command<C>>, state: Readonly<S>): readonly string[];
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
     /**
