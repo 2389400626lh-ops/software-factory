@@ -102,12 +102,14 @@ const policyArb: fc.Arbitrary<TeamPolicySpec> = fc.record(
 function workflowDoc(w: {
   gates: ReturnType<typeof gateSpec>[];
   agentGates: number[];
-  gateStage?: { gates: number[]; when: boolean };
+  gateStage?: { gates: number[]; when: boolean } | undefined;
   approval: {
-    exclude?: Exclusion[];
+    exclude?: Exclusion[] | undefined;
     shape: { count?: number; quorum?: { count: number; conditional: boolean }[] };
   };
-  autonomy?: { mode: "auto" | "shadow" | "approve"; tiers: RiskTier[]; classes?: string[] };
+  autonomy?:
+    | { mode: "auto" | "shadow" | "approve"; tiers: RiskTier[]; classes?: string[] | undefined }
+    | undefined;
 }): FactoryDocument {
   const name = (i: number) => `g${i % w.gates.length}`;
   const gates = Object.fromEntries(w.gates.map((g, i) => [`g${i}`, g]));
