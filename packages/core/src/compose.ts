@@ -42,11 +42,12 @@ export function composeDomains(
   const some = (has: (domain: AnyDomain) => unknown) => ordered.some((r) => has(r.domain));
   return {
     projections,
-    decide(command, state, now) {
+    decide(command, state, now, leases) {
       const domain = of(command.stream);
       if (!domain) throw new TypeError(`no domain takes commands for stream "${command.stream}"`);
-      return domain.decide(command, state, now);
+      return domain.decide(command, state, now, leases);
     },
+    leasesRead: (command, state) => of(command.stream)?.leasesRead?.(command, state) ?? [],
     intents: (event) => of(event.stream)?.intents?.(event) ?? {},
     ...(some((d) => d.completed)
       ? {

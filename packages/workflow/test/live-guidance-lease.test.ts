@@ -234,11 +234,9 @@ describe("guide with live reads the lease in core's table, not the run's project
 });
 
 describe("the action itself, through the coordinator", () => {
-  // Needs wiring outside P2-F77's lane, for the lead (see the P2-F77 report): core hands a
-  // domain's `decide` only its projections, so the run domain can't pass the decider core's lease
-  // rows yet. Until it does, the action decides on the projection, as before. Change `it.skip`
-  // to `it` with that wiring.
-  it.skip("refuses a guide sent after the lease ran out and before the sweep, and records nothing", async () => {
+  // Core reads the leased attempts' rows in the deciding transaction (`Domain.leasesRead`), and
+  // the run domain hands them to the decider.
+  it("refuses a guide sent after the lease ran out and before the sweep, and records nothing", async () => {
     const c = await coordinatorFor({ ttlMs: TTL });
     const alice = c.worker("alice-mbp");
     await alice.hello();

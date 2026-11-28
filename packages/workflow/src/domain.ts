@@ -67,7 +67,13 @@ import {
   STALE_POLICY,
   StalePolicy,
 } from "./decide.ts";
-import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
+import {
+  type IntegrateJob,
+  isBranchLease,
+  isIntegrateJob,
+  leaseStreamOf,
+  parseIntegrateTimer,
+} from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import {
   isMergedJob,
@@ -78,7 +84,7 @@ import {
   type RecheckJob,
   type SpawnJob,
 } from "./spawn.ts";
-import { foldRun, type RunView, TERMINAL } from "./state.ts";
+import { agentAttempts, foldRun, type RunView, TERMINAL } from "./state.ts";
 
 export type RunViews = { run: Json; active: Json; budget: Json };
 
@@ -166,7 +172,18 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       },
       [BUDGET_BOOK]: budgetBookProjection,
     },
-    decide(command, views, now) {
+    // A live `guide` goes only to attempts whose lease is live in core's table (P2-R1 M7): the
+    // keys of the run's leased attempts, whose rows core reads in the deciding transaction.
+    leasesRead(command, views) {
+      const body = command.body as { type?: unknown; action?: { kind?: unknown; live?: unknown } };
+      const run = views.run as unknown as RunView | null;
+      if (!run || body.type !== "action" || body.action?.kind !== "guide") return [];
+      if (body.action.live === undefined) return [];
+      return agentAttempts(run)
+        .filter((a) => a.phase === "leased")
+        .map((a) => leaseStreamOf(run.runId, a.stage));
+    },
+    decide(command, views, now, leases) {
       const read = views as Readonly<Record<string, unknown>>;
       const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
       const decision = decideRun(
@@ -177,7 +194,12 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         now,
         deps,
         deps.directory?.view(read),
-        { ...(policy ? { teamPolicy: policy } : {}), book: bookIn(read), key: command.key },
+        {
+          ...(policy ? { teamPolicy: policy } : {}),
+          book: bookIn(read),
+          key: command.key,
+          ...(leases ? { leases: { get: (key: string) => leases[key] } } : {}),
+        },
       );
       // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
       // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.

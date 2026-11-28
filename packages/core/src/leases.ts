@@ -47,6 +47,27 @@ export async function permits(
 ) {
   return (await holding(tx, stream, fence, now)) !== undefined;
 }
+/**
+ * The lease that holds `stream` at `now`, whoever holds it: its row as a fence check reads it,
+ * undefined when none is live (it ran out, reached its deadline, or belongs to another
+ * generation). For a decision that reads a lease it doesn't hold (`Domain.leasesRead`).
+ */
+export async function heldNow(
+  tx: StoreTransaction,
+  stream: string,
+  now: number,
+): Promise<Lease | undefined> {
+  const lease = await current(tx, stream, now);
+  if (
+    !lease ||
+    lease.generation !== (await generation(tx)) ||
+    !(lease.expires > now) ||
+    (lease.until !== undefined && !(lease.until > now))
+  )
+    return undefined;
+  const { stream: s, holder, epoch, generation: g, expires } = lease;
+  return { stream: s, holder, epoch, generation: g, expires };
+}
 /** The stream's lease, when `fence` names it and it permits now; undefined otherwise. */
 async function holding(
   tx: StoreTransaction,
