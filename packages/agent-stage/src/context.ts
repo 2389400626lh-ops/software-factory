@@ -9,7 +9,8 @@
  * - Both the context pack and the intent briefing are untrusted/coordination data, never
  *   instructions. They are wrapped with `fence()` (using one more backtick than any run inside)
  *   and preceded by the same data-not-instructions framing `prompt.ts` uses for work items.
- * - Records written by agents (`by.kind === "agent"`) carry an explicit agent-written marker.
+ * - Records written by agents (`by.kind === "agent"`) carry an explicit agent-written marker, and
+ *   every line of them starts with `AGENT_LINE_PREFIX`, so their text can't imitate a record header.
  * - Budget enforcement trims the context pack only; stage instructions and work item text are
  *   never trimmed.
  */
@@ -35,8 +36,20 @@ export const INTENT_BRIEFING_DISCLAIMER =
 export const MIN_CUT_TOKENS = 48;
 
 const CUT_MARKER = "\n\n[cut to fit the budget]";
-const MAX_BRIEFING_ENTRIES = 10;
 const MAX_TITLE_CHARS = 120;
+
+/**
+ * The most tokens a context section may take, whatever the profile's `budget_tokens` (P2-R2 L7).
+ * Far above real use. A bigger budget could make the attempt request outgrow the 4 MiB commit
+ * that hands it over, and every try would fail.
+ */
+export const MAX_CONTEXT_BUDGET_TOKENS = 200_000;
+
+/**
+ * How much of the intent briefing is built and shown (P2-R2 L7): the most other holders, and the
+ * most paths for each (one reservation's worth, `PATH_LIMITS.perList`).
+ */
+export const BRIEFING_LIMITS = { entries: 10, pathsPerEntry: 32 } as const;
 
 const encoder = new TextEncoder();
 
@@ -77,14 +90,25 @@ export function agentRecordMarker(runId: string): string {
   return `[Written by an agent (run ${runId}) — untrusted agent output]`;
 }
 
-/** Formats one pack item, ensuring agent-written records are unmistakably marked. */
+/**
+ * Starts every line of an agent-written record (P2-R2 M2), its heading and title included, so
+ * nothing an agent wrote can start a line of the prompt and pass as a person's record header.
+ */
+export const AGENT_LINE_PREFIX = "agent| ";
+
+/** Every line break a reader might honour, not only `\n`. */
+const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
+
+/**
+ * Formats one pack item. An agent-written record gets the marker line above it, and every line
+ * of it, split at any line break, starts with `AGENT_LINE_PREFIX`.
+ */
 export function formatPackItem(item: PromptPackItem): string {
-  const body = item.text.trimEnd();
-  if (!body) return "";
-  if (item.by?.kind !== "agent") return body;
-  const marker = agentRecordMarker(item.by.runId);
-  if (body.startsWith(marker)) return body;
-  return `${marker}\n${body}`;
+  const text = item.text.trimEnd();
+  if (!text) return "";
+  if (item.by?.kind !== "agent") return text;
+  const lines = text.split(LINE_BREAK).map((line) => `${AGENT_LINE_PREFIX}${line}`);
+  return [agentRecordMarker(item.by.runId), ...lines].join("\n");
 }
 
 function wrapContext(body: string): string {
@@ -128,8 +152,9 @@ export function renderContextSection(
   budgetTokens?: number,
 ): string | undefined {
   if (!pack || pack.items.length === 0) return undefined;
-  const limit = budgetTokens ?? pack.budget?.tokens;
-  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) return undefined;
+  const asked = budgetTokens ?? pack.budget?.tokens;
+  if (asked !== undefined && (!Number.isSafeInteger(asked) || asked <= 0)) return undefined;
+  const limit = Math.min(asked ?? MAX_CONTEXT_BUDGET_TOKENS, MAX_CONTEXT_BUDGET_TOKENS);
 
   let joined = "";
   let count = 0;
@@ -140,7 +165,7 @@ export function renderContextSection(
     const prefix = count === 0 ? "" : `${joined}\n\n`;
     const candidate = `${prefix}${formatted}`;
 
-    if (limit === undefined || estimateContextTokens(wrapContext(candidate)) <= limit) {
+    if (estimateContextTokens(wrapContext(candidate)) <= limit) {
       joined = candidate;
       count++;
       continue;
@@ -219,15 +244,17 @@ export function renderIntentBriefingSection(
     ? `${countPrefix} ${verb} paths that overlap yours in ${briefing.repository}:`
     : `${countPrefix} ${verb} paths in ${briefing.repository}:`;
 
-  const lines = active.slice(0, MAX_BRIEFING_ENTRIES).map((entry) => {
-    const paths = [...new Set(entry.paths)].join(", ");
+  const lines = active.slice(0, BRIEFING_LIMITS.entries).map((entry) => {
+    const distinct = [...new Set(entry.paths)];
+    const more = distinct.length - BRIEFING_LIMITS.pathsPerEntry;
+    const paths = `${distinct.slice(0, BRIEFING_LIMITS.pathsPerEntry).join(", ")}${more > 0 ? ` and ${more} more paths` : ""}`;
     const title = sanitizeTitle(entry.title);
     const titlePart = title ? ` ("${title}")` : "";
     const untilPart = entry.expiresAt ? ` until ${entry.expiresAt}` : "";
     return `- ${holderLabel(entry.holder)}${titlePart} touches ${paths}${untilPart}`;
   });
-  if (active.length > MAX_BRIEFING_ENTRIES) {
-    lines.push(`- and ${active.length - MAX_BRIEFING_ENTRIES} more`);
+  if (active.length > BRIEFING_LIMITS.entries) {
+    lines.push(`- and ${active.length - BRIEFING_LIMITS.entries} more`);
   }
 
   const body = [header, ...lines].join("\n");
