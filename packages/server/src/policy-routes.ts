@@ -6,6 +6,7 @@ import {
   type TeamPolicyPut,
   type TeamPolicyResponse,
 } from "@agentrail/contracts";
+import type { Handled } from "@agentrail/core";
 import { findingsReportItem } from "@agentrail/ledger";
 import type { Context, Hono } from "hono";
 import { PolicyError } from "../../directory/src/policy.ts";
@@ -21,7 +22,7 @@ export interface PolicyService {
     put: TeamPolicyPut,
     actor: { kind: "user"; id: string },
     proof: DirectoryAuthentication,
-  ): Promise<TeamPolicyResponse>;
+  ): Promise<TeamPolicyResponse | Extract<Handled, { ok: false }>>;
 }
 export interface PolicyRoutesOptions {
   policy?: PolicyService;
@@ -83,17 +84,23 @@ export function policyRoutes(
         "expected a policy document, a nonnegative integer expect and an optional reason",
       );
     try {
-      return c.json(
-        await opts.policy.set(
-          {
-            policy: b.policy as TeamPolicyPut["policy"],
-            expect: b.expect,
-            ...(b.reason === undefined ? {} : { reason: b.reason }),
-          },
-          { kind: "user", id: who.actor.id },
-          who.proof,
-        ),
+      const result = await opts.policy.set(
+        {
+          policy: b.policy as TeamPolicyPut["policy"],
+          expect: b.expect,
+          ...(b.reason === undefined ? {} : { reason: b.reason }),
+        },
+        { kind: "user", id: who.actor.id },
+        who.proof,
       );
+      if ("error" in result) {
+        const code = result.error;
+        return c.json(
+          { ok: false, code, error: `policy write refused (${code})` },
+          code === "not-authority" || code === "clock-ahead" ? 503 : 409,
+        );
+      }
+      return c.json(result);
     } catch (e) {
       if (!(e instanceof PolicyError)) throw e;
       if (e.code === "role_required") return denied(c, e.code, "team_policy.manage");

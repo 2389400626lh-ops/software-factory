@@ -27,7 +27,7 @@ export function wirePolicy() {
             actor,
             body: { ...put, kind: "set_team_policy", authenticatedBy: proof },
           });
-          if (!result.ok) throw Error(`policy write refused (${result.error})`);
+          if (!result.ok) return result;
           const version = put.expect + result.ids.length;
           const head = await read();
           // If another admin has already advanced the head, answer the version this write acknowledged.

@@ -164,6 +164,10 @@ describe("the team policy in factory up", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     expect(last).toMatchObject({ status: 200, json: { version: 1, policy: POLICY } });
+    expect(await onSocket(replicaSocket, "PUT", { expect: 1, policy: POLICY })).toMatchObject({
+      status: 403,
+      json: { code: "read_only_replica" },
+    });
   }, 90_000);
 });
 

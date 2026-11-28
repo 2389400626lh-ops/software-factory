@@ -2,6 +2,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { composeDomains, engine } from "@agentrail/core";
 import { memoryStore } from "@agentrail/workflow";
 import { expect, it } from "vitest";
@@ -76,5 +77,30 @@ it("sets YAML and shows the document as JSON over the owner's socket using the c
     h.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("reports engine refusals from a policy PUT", async () => {
+  for (const [error, status] of [
+    ["not-authority", 503],
+    ["clock-ahead", 503],
+    ["too-large", 409],
+    ["key-conflict", 409],
+  ] as const) {
+    const service = wirePolicy().attach({
+      projections: async () => ({}),
+      handle: async () => ({ ok: false, error }),
+    });
+    const h = await teamApp({ wave4: { policy: service } });
+    try {
+      const response = await h.owner(TEAM_API_ROUTES.teamPolicy, {
+        method: "PUT",
+        body: { expect: 0, policy: {} },
+      });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ code: error });
+    } finally {
+      h.close();
+    }
   }
 });
