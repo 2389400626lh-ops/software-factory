@@ -6,6 +6,7 @@ export {
   type RunStart,
   recordSpend,
   release,
+  sameScope,
 } from "./admission.ts";
 export {
   assumptionForStageKind,

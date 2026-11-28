@@ -7,7 +7,9 @@
  *    runs of the workflow;
  * 2. each group owning the repository, its `budgets`, over the runs of every repository the group
  *    owns (a delta counts for the groups it was recorded with);
- * 3. the repository's factory.yaml `budgets.daily` / `budgets.monthly`.
+ * 3. the repository's factory.yaml `budgets.daily` / `budgets.monthly`;
+ * 4. Wave 4 (ADR-0019): the pinned team policy's `budgets`, over every run on the coordinator
+ *    (`{ kind: "team" }`, last).
  *
  * A window holds its spend deltas in the window (`[start, end)`, UTC) plus what every open
  * reservation still holds: `max(usd - spentUsd, 0)` for each reservation in the scope, whatever
@@ -20,6 +22,11 @@
  * dollars, so a run that fills a window exactly fits: $0.10 spent plus $0.20 expected is not over
  * a $0.30 limit. Each amount (a delta, a reservation's estimate and spend, the expected cost, the
  * limit) is rounded to the nearest micro-dollar once, before any sum (`toMicros`).
+ *
+ * An over-budget retry (ADR-0019 §6) names the windows a person admitted the run past
+ * (`overridden`): each is skipped for that one window only. The reservation still counts the
+ * scope (it holds against the overridden window too, so the next run sees it), and every other
+ * window is checked as usual.
  *
  * Pure. The engine makes it atomic (P2-40): it runs inside the transaction that starts the run,
  * and records what `admit` returns with `openReservation`.
@@ -79,7 +86,7 @@ function hasOwnKey<T extends object>(record: T | undefined, key: string): boolea
   return record !== undefined && Object.hasOwn(record, key);
 }
 
-/** The scopes to check, in order: workflow, each group in the order given, factory. */
+/** The scopes to check, in order: workflow, each group in the order given, factory, team. */
 function scopeChecks(input: BudgetAdmissionInput): ScopeCheck[] {
   const checks: ScopeCheck[] = [];
   const workflowBudget = hasOwnKey(input.factory?.workflows, input.workflow)
@@ -113,7 +120,29 @@ function scopeChecks(input: BudgetAdmissionInput): ScopeCheck[] {
     },
     covers: (item) => item.repo === input.repo,
   });
+
+  if (input.team !== undefined)
+    checks.push({
+      scope: { kind: "team" },
+      limits: {
+        daily: limitValue(input.team.daily?.max_cost_usd),
+        monthly: limitValue(input.team.monthly?.max_cost_usd),
+      },
+      covers: () => true,
+    });
   return checks;
+}
+
+/** Whether two scopes name the same window owner. */
+export function sameScope(a: BudgetScope, b: BudgetScope): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "workflow") return a.name === (b as { name: string }).name;
+  if (a.kind === "group") return a.id === (b as { id: string }).id;
+  return true;
+}
+
+function overriddenWindow(input: BudgetAdmissionInput, scope: BudgetScope, window: WindowName) {
+  return (input.overridden ?? []).some((o) => o.window === window && sameScope(o.scope, scope));
 }
 
 /**
@@ -163,6 +192,7 @@ export function admit(input: BudgetAdmissionInput): BudgetAdmission {
     for (const name of ["daily", "monthly"] as const) {
       const limitUsd = check.limits[name];
       if (limitUsd === undefined) continue;
+      if (overriddenWindow(input, check.scope, name)) continue;
       const spentMicros = spentMicrosIn(input.spend, check.covers, windows[name]);
       if (
         Number.isNaN(limitUsd) ||
