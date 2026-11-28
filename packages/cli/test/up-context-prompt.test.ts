@@ -2,8 +2,10 @@
 // `@agentrail/agent-stage`'s prompts (`initialPrompt` / `resumePrompt`).
 import { HEADINGS, initialPrompt, planOutputs, resumePrompt } from "@agentrail/agent-stage";
 import type { Actor, ContextRecordContent } from "@agentrail/contracts";
+import { workerClient, workerRoutes } from "@agentrail/sync";
 import {
   type AgentStageRequest,
+  buildRequest,
   memoryBlobStore,
   memoryStore,
   SIMULATED,
@@ -14,6 +16,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { agentRecordMarker, estimateContextTokens } from "../../agent-stage/src/context.ts";
 import type { PromptContext } from "../../agent-stage/src/prompt.ts";
+import { setup as workflowFixture } from "../../workflow/test/fixture.ts";
 import { wireContext } from "../src/up-context.ts";
 import { wireContextPrompt } from "../src/up-context-prompt.ts";
 
@@ -145,13 +148,11 @@ function promptContextFor(
   const planned = planOutputs(request.outputs);
   if (!planned.ok) throw new Error("expected planned outputs");
   return {
-    request,
+    request: loaded ? { ...request, context: loaded } : request,
     outputs: planned.value,
     inputs: [],
     branch: `factory/${request.runId}/${request.stage.id}`,
     start: BASE_SHA,
-    ...(loaded?.pack ? { contextPack: loaded.pack } : {}),
-    ...(loaded?.briefing ? { intentBriefing: loaded.briefing } : {}),
   };
 }
 
@@ -421,3 +422,85 @@ describe("wireContextPrompt (P2-42)", () => {
     expect(warnings).toEqual(["context prompt: store unavailable"]);
   });
 });
+
+it("renders identical local and remote prompts from the coordinator's request", async () => {
+  const f = setup();
+  await f.addRecord("conv_cents", "convention", {
+    scope: { level: "repository", repository: WEB },
+    title: "Currency",
+    body: "Use integer cents.",
+  });
+  await f.reserve({
+    id: "rsv_other",
+    repository: WEB,
+    paths: ["billing/invoices/**"],
+    holder: { kind: "run", runId: "r_other" },
+    purpose: "Private reservation purpose.",
+  });
+  const context = wireContextPrompt({
+    service: f.service,
+    clock: f.clock,
+    pathsFor: () => ["billing/**"],
+  });
+  if (!context) throw Error("context provider is missing");
+  const t = await workflowFixture({ scheduler: { localWorker: false } });
+  const runId = await t.submit({ repo: WEB });
+  const view = await t.view(runId);
+  if (view.current.kind !== "agent") throw Error("fixture did not start an agent attempt");
+  const signal = new AbortController().signal;
+  const resolveRepo = async () => ({ ok: true as const, value: stageRequest().repo });
+  const built = await buildRequest(t.engine, resolveRepo, view, view.current, signal, { context });
+  if (!built.ok) throw Error(built.error.message);
+
+  const routes = workerRoutes({
+    ...t.scheduler.workers,
+    async claim(_worker, { claimId }) {
+      // This handover stands in for the dispatcher's call to buildRequest with the wired options.
+      return {
+        ok: true,
+        value: {
+          request: built.value,
+          claimId,
+          lease: {
+            leaseId: `${runId}:${built.value.stage.id}:${built.value.stage.attempt}:g1e1`,
+            fence: { holder: "test-worker", stream: `run:${runId}`, epoch: 1, generation: 1 },
+            expiresAt: START + 60_000,
+            ttlMs: 60_000,
+            remainingMs: 60_000,
+            heartbeatMs: 1000,
+          },
+          access: {},
+        },
+      };
+    },
+  });
+  const worker = workerClient({
+    coordinator: { transport: "unix", socketPath: "/unused-fake-socket" },
+    transport: {
+      async request(_peer, call) {
+        const response = await routes.handle(
+          { transport: "unix", node: "test-worker", key: "test-key", roles: ["worker"] },
+          { ...call, body: call.body ?? new Uint8Array(), headers: call.headers ?? {}, signal },
+        );
+        if (!response) throw Error("worker route did not handle claim");
+        return { ok: true, value: response };
+      },
+    },
+  });
+  const claimed = await worker.claim(
+    "test-worker",
+    { claimId: "test-claim", free: 1, waitMs: 0 },
+    signal,
+  );
+  if (!claimed.ok || !claimed.value) throw Error("worker claim failed");
+  const local = promptContextFor(built.value);
+  const remote = promptContextFor(claimed.value.request);
+  expect(remote.request.context).toEqual(local.request.context);
+  expect(initialPrompt(remote)).toBe(initialPrompt(local));
+  expect(resumePrompt(remote)).toBe(resumePrompt(local));
+  expect(initialPrompt(remote)).toContain("Use integer cents.");
+  expect(initialPrompt(remote)).toContain("run r_other touches billing/invoices/**");
+  expect(resumePrompt(remote)).toContain("run r_other touches billing/invoices/**");
+  expect(remote.request.context?.briefing?.entries[0]?.title).toBeUndefined();
+  expect(JSON.stringify(remote.request.context)).not.toContain("Private reservation purpose.");
+}, 30_000);
