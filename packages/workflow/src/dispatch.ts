@@ -150,7 +150,11 @@
  *   has `open` is told each lease when its assignment is handed out, under the same rule.
  * - **Previews** (ADR-0020 §3–§4, P2-40b). `previewOpened` records `preview.opened` under the
  *   lease's fence, once per `pv:<leaseId>:<port>`, for a port and a plain `http(s)` origin that
- *   carries no credential, path or query; `previewClosed` records a preview's failure
+ *   carries no credential, path or query. The origin must be the reporting worker's own (P2-R2
+ *   L3), since the Run detail links to it: in team mode a name the transport proved for the node
+ *   (`WorkerGrant.tailnetNames`; without them, a relay worker's node id, its tailnet host name),
+ *   in solo mode `http://127.0.0.1`, and in both a port of the preview range. Anything else is
+ *   refused with the reason, and nothing is recorded. `previewClosed` records a preview's failure
  *   (`preview.closed`, `failed`), once. The decider closes whatever is still open in the
  *   transaction that ends the lease. `previewViewer` answers a worker's preview gate: allowed
  *   only for a person's tailnet identity that the team's directory, read with the run in one
@@ -283,6 +287,23 @@ export type WorkerGrant = {
    * sandbox providers that enforce default-deny egress (ADR-0014 "Joining", rule 5).
    */
   person?: boolean;
+  /**
+   * The names the transport proved this node answers to on the tailnet (P2-R2 L3): its tailnet
+   * host name and, when the tailnet gives it one, its MagicDNS name, from WhoIs for the call that
+   * carried the grant. A worker's preview is recorded only on one of them. Absent: the transport
+   * passed none. A worker behind the relay is then known by its node id alone, which the tailnet
+   * transport proves is its tailnet host name; any other worker has no tailnet name here.
+   */
+  tailnetNames?: readonly string[];
+};
+
+/**
+ * The tailnet ports a worker publishes its previews on unless it is told others
+ * (`--preview-ports`, ADR-0020 §3).
+ */
+export const PREVIEW_PORTS: { readonly first: number; readonly last: number } = {
+  first: 7400,
+  last: 7449,
 };
 
 /**
@@ -428,6 +449,12 @@ export type DispatcherOptions = {
    * the lease again after its `end`.
    */
   sessions?: SessionEventRing & { open?(lease: { runId: string; leaseId: string }): void };
+  /**
+   * The tailnet ports the team's workers publish previews on (`--preview-ports`): a preview's
+   * URL is recorded only on one of them. Default `PREVIEW_PORTS` (7400–7449). `previewsOn`
+   * sets it once the dispatcher exists.
+   */
+  previewPorts?: { first: number; last: number };
   /**
    * The context domain's path reservations (P2-40b): what a partitioned fanout's branch takes
    * for its partition's paths before its lease is recorded, holds with the lease and gives back
@@ -612,6 +639,24 @@ export function boundedPushes(pushes: readonly GitPushRecord[]): GitPushRecord[]
 const lastPush = (pushes: readonly GitPushRecord[], ref: string) =>
   [...pushes].reverse().find((p) => p.ref === ref && p.accepted);
 
+/** A host name as names are compared: lower case, without the root's trailing dot. */
+const hostName = (name: string) => name.trim().toLowerCase().replace(/\.$/, "");
+
+/** A range of ports a preview may be published on; undefined when `range` isn't one. */
+function portRange(
+  range: { first: number; last: number } | undefined,
+): { first: number; last: number } | undefined {
+  if (!range) return undefined;
+  const { first, last } = range;
+  return Number.isInteger(first) &&
+    Number.isInteger(last) &&
+    first >= 1024 &&
+    last <= 65535 &&
+    first <= last
+    ? { first, last }
+    : undefined;
+}
+
 export function createDispatcher(options: DispatcherOptions) {
   const { engine } = options;
   const core = engine.core;
@@ -636,6 +681,8 @@ export function createDispatcher(options: DispatcherOptions) {
   const onError = (e: unknown) => options.onError?.(e);
   /** The path reservations attempts take (`DispatcherOptions.reservations`, `reserveThrough`). */
   let reservations = options.reservations;
+  /** The ports a preview's URL may name (`DispatcherOptions.previewPorts`). */
+  let previewPorts = portRange(options.previewPorts) ?? PREVIEW_PORTS;
   /** Each worker's grant as its latest call proved it, and how to ask for it again. */
   const grants = new Map<NodeId, { grant: WorkerGrant; check?: GrantCheck }>();
   const welcomed = new Map<NodeId, { hello: WorkerHello; pools: readonly string[] }>();
@@ -3259,22 +3306,69 @@ export function createDispatcher(options: DispatcherOptions) {
     typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
 
   /**
-   * Where people open a preview: the worker's tailnet name and preview port, or 127.0.0.1 in solo
-   * mode. A plain origin, so the log and every reader of it get no credential, path or query
-   * with it (the factory never puts secrets in URLs people share, ADR-0020).
+   * Where a worker says its preview is served, as the coordinator records it (ADR-0020 §3, P2-R2
+   * L3). The Run detail links to it, so it must be the reporting worker's own and nothing a
+   * worker could point people elsewhere with:
+   *
+   * - a plain origin: `http` or `https`, no credential, path or query (the factory never puts
+   *   secrets in URLs people share), with a port of the preview range;
+   * - **solo mode** (no team directory): `http://127.0.0.1:<port>` only, where the one-process
+   *   gate listens for the owner;
+   * - **team mode**: on a name the transport proved for the worker's node. With
+   *   `WorkerGrant.tailnetNames`, any of them (its host name, its MagicDNS name). Without them,
+   *   a worker behind the relay is known by its node id alone, its tailnet host name, so a URL
+   *   on its MagicDNS name can't be checked and is refused, saying so. A worker on this
+   *   machine's socket, and this process's own, have no tailnet name: no preview (ADR-0020 §3).
+   *
+   * `origin`: the URL as recorded: scheme, host without a trailing dot, and port.
    */
-  function previewOrigin(given: unknown): given is string {
-    if (typeof given !== "string" || given.length > 2048) return false;
-    const url = URL.parse(given);
-    return (
-      url !== null &&
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      url.username === "" &&
-      url.password === "" &&
-      url.pathname === "/" &&
-      url.search === "" &&
-      url.hash === ""
-    );
+  function previewUrl(
+    given: unknown,
+    worker: NodeId,
+    grant: WorkerGrant | undefined,
+    team: boolean,
+  ): { ok: true; origin: string } | { ok: false; reason: string } {
+    const no = (reason: string) => ({ ok: false as const, reason });
+    const url = typeof given === "string" && given.length <= 2048 ? URL.parse(given) : null;
+    if (
+      url === null ||
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.pathname !== "/" ||
+      url.search !== "" ||
+      url.hash !== ""
+    )
+      return no(
+        "A preview's URL is a plain http or https origin, with no credential, path or query.",
+      );
+    const { first, last } = previewPorts;
+    const port = url.port === "" ? Number.NaN : Number(url.port);
+    if (!(port >= first && port <= last))
+      return no(
+        `A preview's URL names a port of the preview range, ${first} to ${last}${url.port === "" ? "" : `, not ${url.port}`}.`,
+      );
+    const host = hostName(url.hostname);
+    if (!team) {
+      if (url.protocol !== "http:" || host !== "127.0.0.1")
+        return no(
+          `In solo mode a preview is served on this machine only: http://127.0.0.1:${port}, not ${url.origin}.`,
+        );
+      return { ok: true, origin: `http://127.0.0.1:${port}` };
+    }
+    const proved = (grant?.tailnetNames ?? []).map(hostName).filter((n) => n !== "");
+    const names = proved.length > 0 ? proved : grant?.relay ? [hostName(worker)] : [];
+    if (names.length === 0)
+      return no(
+        `${worker} has no tailnet name at this coordinator (it isn't a worker on the tailnet), so it serves no preview.`,
+      );
+    if (!names.includes(host))
+      return no(
+        proved.length > 0
+          ? `The preview's URL is on ${host}, not on ${worker}'s own tailnet name (${names.join(", ")}).`
+          : `The preview's URL is on ${host}. This coordinator knows ${worker} only by its tailnet host name, ${names[0]}: its transport passed no other name, so a URL on any other, its MagicDNS name included, can't be checked.`,
+      );
+    return { ok: true, origin: `${url.protocol}//${host}:${port}` };
   }
 
   /**
@@ -3576,11 +3670,13 @@ export function createDispatcher(options: DispatcherOptions) {
           reason: "expired",
         });
       const { port, url } = (preview ?? {}) as { port?: unknown; url?: unknown };
-      if (!previewPort(port) || !previewOrigin(url))
-        return refuse(
-          "invalid_report",
-          "A preview names a port from 1024 to 65535 and a plain http or https origin, with no credential, path or query.",
-        );
+      if (!previewPort(port))
+        return refuse("invalid_report", "A preview names a sandbox port from 1024 to 65535.");
+      // Only on the reporting worker's own name (P2-R2 L3): checked before anything is recorded,
+      // against the grant its latest call proved and the mode the store is in now.
+      const { directory } = await engine.runAndDirectory(rec.runId);
+      const where = previewUrl(url, worker, grants.get(worker)?.grant, directory?.mode === "team");
+      if (!where.ok) return refuse("invalid_report", where.reason);
       const previewId = previewIdOf(rec.leaseId, port);
       const handled = await recordOutcome(
         {
@@ -3592,7 +3688,7 @@ export function createDispatcher(options: DispatcherOptions) {
             stage: rec.stage,
             leaseId: rec.leaseId,
             port,
-            url,
+            url: where.origin,
             node: worker,
           } as unknown as Json,
         },
@@ -3948,6 +4044,13 @@ export function createDispatcher(options: DispatcherOptions) {
      */
     reserveThrough(port: PathReservations | undefined) {
       reservations = port;
+    },
+    /**
+     * The tailnet ports a preview's URL may name from now on (`DispatcherOptions.previewPorts`):
+     * the team's `--preview-ports` range. A range that isn't one leaves the ports as they were.
+     */
+    previewsOn(range: { first: number; last: number }) {
+      previewPorts = portRange(range) ?? previewPorts;
     },
     sweep,
     blobs,

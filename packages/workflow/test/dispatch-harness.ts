@@ -219,7 +219,8 @@ export async function coordinatorFor(
       if (!record) throw new Error("no lease record");
       return { leaseId, record };
     },
-    worker: (node: NodeId): Worker => workerFor(c, node),
+    /** `extra`: more of what the transport proves of it (its tailnet names, a Unix socket). */
+    worker: (node: NodeId, extra: Partial<WorkerGrant> = {}): Worker => workerFor(c, node, extra),
   };
   /** The sweep, its bounded waits let through. */
   async function sweep() {
@@ -244,13 +245,14 @@ type Reach = {
   hooks: { checking?: () => unknown };
 };
 
-export function workerFor(c: Reach, node: NodeId) {
+export function workerFor(c: Reach, node: NodeId, extra: Partial<WorkerGrant> = {}) {
   const grant: WorkerGrant = {
     key: `stable-${node}`,
     pools: ["local"],
     tags: [],
     relay: true,
     trusted: false,
+    ...extra,
   };
   c.directory.set(node, grant);
   const admit = () =>

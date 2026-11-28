@@ -14,8 +14,10 @@ import {
   compileFactory,
   type FactoryDocument,
   LEASE_PREVIEWS,
+  PREVIEW_PORTS,
   type PreviewViewer,
   type Result,
+  type WorkerGrant,
   type WorkerRefusal,
 } from "../src/index.ts";
 import { type Coordinator, coordinatorFor, ofType, type Worker } from "./dispatch-harness.ts";
@@ -23,7 +25,12 @@ import { factoryYaml, loadAgent, owner, requester, runnerYaml } from "./fixture.
 import { directoryOption, NODE, PRIYA, seedTeam, tailnet, teamAdmin, VIK } from "./team-fixture.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
-const URL_3000 = "http://alice-mbp.tail0.example.test:7400/";
+/** Where the one-process gate serves a preview in solo mode. */
+const SOLO_URL = "http://127.0.0.1:7400";
+/** What WhoIs proves a tailnet node answers to: its host name and its MagicDNS name. */
+const namesOf = (node: string) => [node, `${node}.tail0.example.test`];
+/** Where a tailnet worker serves a preview: its own MagicDNS name, on a preview port. */
+const TEAM_URL = "https://alice-mbp.tail0.example.test:7400";
 
 type Opened = { previewId: string; port: number; url: string; node: string; leaseId: string };
 type Closed = { previewId: string; reason: string; detail?: string };
@@ -36,11 +43,11 @@ async function recordedBy(c: Coordinator, key: string) {
   return (await c.t.events()).filter((e) => ids.has(e.id)).map((e) => e.type);
 }
 
-/** The Wave 4 preview calls, as `worker` under `fence`. */
-function previewsOf(worker: Worker) {
+/** The Wave 4 preview calls, as `worker` under `fence`; `at`: where it says its previews are. */
+function previewsOf(worker: Worker, at = SOLO_URL) {
   const service = () => worker.live;
   return {
-    open: (fence: Parameters<Worker["renew"]>[0], port = 3000, url = URL_3000) => {
+    open: (fence: Parameters<Worker["renew"]>[0], port = 3000, url = at) => {
       const call = service().previewOpened;
       if (!call) throw new Error("the dispatcher has no previewOpened");
       return call(worker.node, fence, { port, url });
@@ -58,16 +65,26 @@ function previewsOf(worker: Worker) {
   };
 }
 
-/** A coordinator with one remote worker holding the run's `implement` attempt. */
-async function running(options: Parameters<typeof coordinatorFor>[0] = {}) {
+/**
+ * A coordinator with one worker holding the run's `implement` attempt. With a team directory the
+ * worker is on the tailnet, proved by its names, and serves on its MagicDNS name; without one
+ * (solo mode) a preview is on loopback.
+ */
+async function running(
+  options: Parameters<typeof coordinatorFor>[0] = {},
+  proved: Partial<WorkerGrant> = options.engine?.directory
+    ? { tailnetNames: namesOf("alice-mbp") }
+    : {},
+) {
   const c = await coordinatorFor({ ttlMs: 6_000, ...options });
   if (options.engine?.directory) await seedTeam(c.t.engine);
-  const alice = c.worker("alice-mbp");
+  const alice = c.worker("alice-mbp", proved);
   await alice.hello();
   const runId = await c.submit(options.engine?.directory ? { requester: PRIYA } : {});
   await c.t.drain();
   const a = await alice.assigned("a-1");
-  const previews = previewsOf(alice);
+  const url = options.engine?.directory ? TEAM_URL : SOLO_URL;
+  const previews = previewsOf(alice, url);
   const previewId = `pv:${a.lease.leaseId}:3000`;
   const opened = async () => payloads<Opened>(await c.t.events(runId), "preview.opened");
   const closed = async () => payloads<Closed>(await c.t.events(runId), "preview.closed");
@@ -77,10 +94,11 @@ async function running(options: Parameters<typeof coordinatorFor>[0] = {}) {
     for (const e of await c.t.events()) projection.apply(e);
     return projection.getRun(runId)?.run.previews ?? [];
   };
-  return { c, alice, runId, a, previews, previewId, opened, closed, listed };
+  return { c, alice, runId, a, previews, previewId, opened, closed, listed, url };
 }
 
-const team = () => running({ engine: { directory: directoryOption } });
+const team = (proved?: Partial<WorkerGrant>) =>
+  running({ engine: { directory: directoryOption } }, proved);
 
 describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a live fence", () => {
   it("records the port, the URL and the worker that serves it, and lists it on the run", async () => {
@@ -94,7 +112,7 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
         leaseId: a.lease.leaseId,
         previewId,
         port: 3000,
-        url: URL_3000,
+        url: SOLO_URL,
         node: alice.node,
       },
     ]);
@@ -105,7 +123,7 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
         previewId,
         stage: a.request.stage,
         port: 3000,
-        url: URL_3000,
+        url: SOLO_URL,
         openedAt: "2026-11-27T10:00:02.000Z",
       },
     ]);
@@ -117,10 +135,11 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
     const { a, previews, previewId, opened } = await running();
     expect((await previews.open(a.lease.fence)).ok).toBe(true);
     expect(await previews.open(a.lease.fence)).toEqual({ ok: true, value: { previewId } });
-    expect(
-      await previews.open(a.lease.fence, 3000, "http://alice-mbp.tail0.example.test:7401/"),
-    ).toEqual({ ok: true, value: { previewId } });
-    expect((await opened()).map((p) => p.url)).toEqual([URL_3000]);
+    expect(await previews.open(a.lease.fence, 3000, "http://127.0.0.1:7401")).toEqual({
+      ok: true,
+      value: { previewId },
+    });
+    expect((await opened()).map((p) => p.url)).toEqual([SOLO_URL]);
     // Another port is another preview, up to the few an attempt may serve.
     for (let i = 1; i < LEASE_PREVIEWS; i++)
       expect((await previews.open(a.lease.fence, 3000 + i)).ok).toBe(true);
@@ -166,14 +185,14 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
         error: { code: "invalid_report" },
       });
     for (const url of [
-      "http://test-user:test-token-preview@alice-mbp.example.test:7400/",
-      "http://alice-mbp.example.test:7400/?token=test-token-preview",
-      "http://alice-mbp.example.test:7400/#test-token-preview",
-      "http://alice-mbp.example.test:7400/open/test-token-preview",
-      "ftp://alice-mbp.example.test:7400/",
+      "http://test-user:test-token-preview@127.0.0.1:7400/",
+      "http://127.0.0.1:7400/?token=test-token-preview",
+      "http://127.0.0.1:7400/#test-token-preview",
+      "http://127.0.0.1:7400/open/test-token-preview",
+      "ftp://127.0.0.1:7400/",
       "unix:/tmp/preview.sock",
-      "alice-mbp:7400",
-      `http://alice-mbp.example.test/${"x".repeat(2100)}`,
+      "127.0.0.1:7400",
+      `http://127.0.0.1:7400/${"x".repeat(2100)}`,
       7400,
     ])
       expect(await previews.open(a.lease.fence, 3000, url as string)).toMatchObject({
@@ -206,6 +225,190 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
       error: { code: "stale_fence" },
     });
     expect(await opened()).toEqual([]);
+  });
+});
+
+describe("previewOpened: only on the reporting worker's own name (P2-R2 L3)", () => {
+  const refusal = (r: Awaited<ReturnType<ReturnType<typeof previewsOf>["open"]>>) =>
+    r.ok ? "recorded" : `${r.error.code}: ${r.error.message}`;
+
+  it("records its own URL: on its MagicDNS name or its host name, in a canonical form", async () => {
+    const { a, alice, previews, opened, listed } = await team();
+    expect(await previews.open(a.lease.fence)).toEqual({
+      ok: true,
+      value: { previewId: `pv:${a.lease.leaseId}:3000` },
+    });
+    // Plain HTTP on its tailnet host name, and a spelling a browser would take for the same host.
+    expect((await previews.open(a.lease.fence, 3001, "http://alice-mbp:7401/")).ok).toBe(true);
+    expect(
+      (await previews.open(a.lease.fence, 3002, "HTTPS://Alice-MBP.tail0.example.test.:7402")).ok,
+    ).toBe(true);
+    expect((await opened()).map((p) => [p.port, p.url, p.node])).toEqual([
+      [3000, "https://alice-mbp.tail0.example.test:7400", alice.node],
+      [3001, "http://alice-mbp:7401", alice.node],
+      [3002, "https://alice-mbp.tail0.example.test:7402", alice.node],
+    ]);
+    expect((await listed()).map((p) => p.url)).toEqual([
+      "https://alice-mbp.tail0.example.test:7400",
+      "http://alice-mbp:7401",
+      "https://alice-mbp.tail0.example.test:7402",
+    ]);
+  });
+
+  it("refuses a worker reporting another host's URL, with the reason, and records nothing", async () => {
+    const { c, a, previews, opened, listed } = await team();
+    c.worker("bob-mbp", { tailnetNames: namesOf("bob-mbp") });
+    for (const url of [
+      // Another worker's, the coordinator's, anything else on or off the tailnet.
+      "https://bob-mbp.tail0.example.test:7400",
+      "http://bob-mbp:7400",
+      "https://mini.tail0.example.test:7400",
+      "https://evil.example.test:7400",
+      "http://100.64.0.7:7400",
+      // Names made to look like its own.
+      "https://alice-mbp.evil.example.test:7400",
+      "https://alice-mbp.tail0.example.test.evil.example.test:7400",
+      "https://xalice-mbp.tail0.example.test:7400",
+      "https://tail0.example.test:7400",
+      // Loopback is this machine's, and in team mode nobody's preview.
+      "http://127.0.0.1:7400",
+      "http://localhost:7400",
+    ]) {
+      const answer = await previews.open(a.lease.fence, 3000, url);
+      expect(answer).toMatchObject({ ok: false, error: { code: "invalid_report" } });
+      expect(refusal(answer)).toContain(
+        "not on alice-mbp's own tailnet name (alice-mbp, alice-mbp.tail0.example.test)",
+      );
+    }
+    expect(await opened()).toEqual([]);
+    expect(await listed()).toEqual([]);
+    // Its own is still taken afterwards: a refusal leaves nothing behind, no receipt either.
+    expect((await previews.open(a.lease.fence)).ok).toBe(true);
+    expect(await opened()).toHaveLength(1);
+  });
+
+  it("refuses a URL with a path, a query or a credential, on its own name too", async () => {
+    const { a, previews, opened } = await team();
+    for (const url of [
+      "https://alice-mbp.tail0.example.test:7400/login",
+      "https://alice-mbp.tail0.example.test:7400/a/../b",
+      "https://alice-mbp.tail0.example.test:7400/?next=https://evil.example.test",
+      "https://alice-mbp.tail0.example.test:7400/#fragment",
+      "https://test-user:test-token-preview@alice-mbp.tail0.example.test:7400",
+      "https://bob-mbp.tail0.example.test@alice-mbp.tail0.example.test:7400",
+    ]) {
+      const answer = await previews.open(a.lease.fence, 3000, url);
+      expect(refusal(answer)).toBe(
+        "invalid_report: A preview's URL is a plain http or https origin, with no credential, path or query.",
+      );
+    }
+    expect(await opened()).toEqual([]);
+  });
+
+  it("refuses a port outside the preview range, and takes the range the team uses", async () => {
+    const { c, a, previews, opened } = await team();
+    expect(PREVIEW_PORTS).toEqual({ first: 7400, last: 7449 });
+    for (const url of [
+      "https://alice-mbp.tail0.example.test",
+      "http://alice-mbp.tail0.example.test",
+      "https://alice-mbp.tail0.example.test:443",
+      "https://alice-mbp.tail0.example.test:7399",
+      "https://alice-mbp.tail0.example.test:7450",
+      "https://alice-mbp.tail0.example.test:8080",
+    ])
+      expect(refusal(await previews.open(a.lease.fence, 3000, url))).toContain(
+        "names a port of the preview range, 7400 to 7449",
+      );
+    expect((await previews.open(a.lease.fence, 3000, `${TEAM_URL.slice(0, -4)}7449`)).ok).toBe(
+      true,
+    );
+    // A team that runs its workers with `--preview-ports 7500-7509` tells the coordinator so.
+    c.dispatcher.previewsOn({ first: 7500, last: 7509 });
+    expect(refusal(await previews.open(a.lease.fence, 3001))).toContain(
+      "names a port of the preview range, 7500 to 7509, not 7400",
+    );
+    expect(
+      (await previews.open(a.lease.fence, 3001, "https://alice-mbp.tail0.example.test:7505")).ok,
+    ).toBe(true);
+    // A range that isn't one changes nothing.
+    c.dispatcher.previewsOn({ first: 80, last: 90 });
+    c.dispatcher.previewsOn({ first: 7600, last: 7500 });
+    expect(
+      (await previews.open(a.lease.fence, 3002, "https://alice-mbp.tail0.example.test:7509")).ok,
+    ).toBe(true);
+    expect((await opened()).map((p) => p.url)).toEqual([
+      "https://alice-mbp.tail0.example.test:7449",
+      "https://alice-mbp.tail0.example.test:7505",
+      "https://alice-mbp.tail0.example.test:7509",
+    ]);
+  });
+
+  it("is judged by the grant the worker's latest call proved", async () => {
+    const { a, alice, previews, opened } = await team();
+    // The transport now proves another name for the node: its old one is no longer its own.
+    alice.grant.tailnetNames = ["alice-mbp", "alice-mbp.tail9.example.test"];
+    expect(refusal(await previews.open(a.lease.fence))).toContain(
+      "not on alice-mbp's own tailnet name (alice-mbp, alice-mbp.tail9.example.test)",
+    );
+    expect(
+      (await previews.open(a.lease.fence, 3000, "https://alice-mbp.tail9.example.test:7400")).ok,
+    ).toBe(true);
+    expect((await opened()).map((p) => p.url)).toEqual([
+      "https://alice-mbp.tail9.example.test:7400",
+    ]);
+  });
+
+  it("when the transport passes no tailnet name, knows a relay worker by its host name alone", async () => {
+    // A worker behind the relay whose grant names no tailnet name: its node id is the tailnet
+    // host name the transport proved it by, and nothing else of it is known here.
+    const { a, previews, opened } = await team({});
+    const answer = await previews.open(a.lease.fence);
+    expect(refusal(answer)).toBe(
+      "invalid_report: The preview's URL is on alice-mbp.tail0.example.test. This coordinator knows alice-mbp only by its tailnet host name, alice-mbp: its transport passed no other name, so a URL on any other, its MagicDNS name included, can't be checked.",
+    );
+    expect(refusal(await previews.open(a.lease.fence, 3000, "http://bob-mbp:7400"))).toContain(
+      "knows alice-mbp only by its tailnet host name",
+    );
+    expect(await opened()).toEqual([]);
+    expect((await previews.open(a.lease.fence, 3000, "http://alice-mbp:7400")).ok).toBe(true);
+    expect((await opened()).map((p) => p.url)).toEqual(["http://alice-mbp:7400"]);
+  });
+
+  it("refuses a worker that isn't on the tailnet: no name of its own to serve on", async () => {
+    // A worker on this machine's socket in team mode (ADR-0020 §3): no preview, whatever it says.
+    const { a, previews, opened } = await team({ relay: false });
+    for (const url of ["http://alice-mbp:7400", "http://127.0.0.1:7400", TEAM_URL])
+      expect(refusal(await previews.open(a.lease.fence, 3000, url))).toBe(
+        "invalid_report: alice-mbp has no tailnet name at this coordinator (it isn't a worker on the tailnet), so it serves no preview.",
+      );
+    expect(await opened()).toEqual([]);
+  });
+
+  it("in solo mode, accepts only http://127.0.0.1 on a preview port", async () => {
+    // Whatever names a transport proved: with no team directory, a preview is this machine's.
+    const { a, previews, opened } = await running({}, { tailnetNames: namesOf("alice-mbp") });
+    for (const url of [
+      TEAM_URL,
+      "http://alice-mbp:7400",
+      "https://127.0.0.1:7400",
+      "http://localhost:7400",
+      "http://127.0.0.2:7400",
+      "http://0.0.0.0:7400",
+      "http://[::1]:7400",
+      "http://127.0.0.1.evil.example.test:7400",
+    ])
+      expect(refusal(await previews.open(a.lease.fence, 3000, url))).toContain(
+        "In solo mode a preview is served on this machine only: http://127.0.0.1:7400",
+      );
+    expect(refusal(await previews.open(a.lease.fence, 3000, "http://127.0.0.1:3000"))).toContain(
+      "names a port of the preview range",
+    );
+    expect(
+      refusal(await previews.open(a.lease.fence, 3000, "http://127.0.0.1:7400/app")),
+    ).toContain("plain http or https origin");
+    expect(await opened()).toEqual([]);
+    expect((await previews.open(a.lease.fence, 3000, "http://127.0.0.1:7412/")).ok).toBe(true);
+    expect((await opened()).map((p) => p.url)).toEqual(["http://127.0.0.1:7412"]);
   });
 });
 
@@ -611,9 +814,10 @@ describe("a fanout's branches each serve their own preview", () => {
       ok: true,
       value: { previewId: ida },
     });
-    expect(
-      await previewsOf(bob).open(b.lease.fence, 3000, "http://bob-mbp.tail0.example.test:7400/"),
-    ).toEqual({ ok: true, value: { previewId: idb } });
+    expect(await previewsOf(bob).open(b.lease.fence, 3000, "http://127.0.0.1:7401")).toEqual({
+      ok: true,
+      value: { previewId: idb },
+    });
     // A branch's worker can't open or close a sibling's.
     expect(await previewsOf(alice).close(a.lease.fence, idb)).toMatchObject({
       ok: false,
