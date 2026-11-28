@@ -63,9 +63,18 @@ const actionFields: Record<RunActionRequest["kind"], Fields> = {
     ),
   },
   answer: { questionId: matches(ID), text },
-  guide: { message: text },
+  // With `live` (ADR-0020): guidance for the attempt running now, into its session.
+  guide: {
+    message: text,
+    live: optional((value) => value === "interrupt" || value === "next_turn"),
+  },
   // With `effect`: re-request that effect under its own key, after its outcome was unknown (H4).
-  retry: { effect: optional(matches(EFFECT_KEY)) },
+  // With `overBudget` (ADR-0019): admit a run refused at admission past that window, with a
+  // reason; the coordinator checks who may and how long the reason is.
+  retry: {
+    effect: optional(matches(EFFECT_KEY)),
+    overBudget: optional((value) => isRecord(value) && !validateFields(value, { reason: text })),
+  },
   cancel: { reason: optional(text) },
   waive_gate: gateBinding,
   resolve_gate: { ...gateBinding, pass: (value) => typeof value === "boolean" },

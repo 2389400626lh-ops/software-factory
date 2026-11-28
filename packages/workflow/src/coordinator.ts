@@ -20,6 +20,12 @@
  *   with the places compile names.
  * - When the engine's budget policy admits runs, the submit carries the run's estimate
  *   (`estimateUsd`), which the start transaction reserves.
+ *
+ * Wave 4 (P2-40b, spawn.ts): a request with `spawn` is honoured only for a child its parent's
+ * log planned (`spawnedBy`). The child's requester, initiator, risk floor and dependencies are
+ * read from the parent's own row, never taken from the request, and its work item names the
+ * parent. The coordinator attaches itself to the engine as the way spawn stages create children
+ * (`engine.spawnThrough`).
  */
 import {
   type ApprovalChannel,
@@ -47,6 +53,7 @@ import type {
 import type { RunCommand } from "./decide.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, userActor, type WorkflowEngine } from "./engine.ts";
+import { loadLineage, type SpawnedBy, spawnedBy } from "./spawn.ts";
 
 export type CoordinatorOptions = {
   engine: WorkflowEngine;
@@ -232,6 +239,18 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
     if (!params.ok) return params;
     const registered = await engine.register(config);
     if (!registered.ok) return registered;
+    // A spawned child: only one its parent's log planned, with what the parent's row says.
+    let spawned: SpawnedBy | undefined;
+    if (request.spawn !== undefined) {
+      const parentRunId = String(request.spawn.parentRunId);
+      const parent = await engine.view(parentRunId);
+      const above = parent?.workItem.parent?.runId;
+      const depth =
+        above === undefined ? 1 : (await loadLineage(engine.view, parentRunId, above)).depth + 1;
+      const origin = spawnedBy(parent, request, depth);
+      if (!origin.ok) return origin;
+      spawned = origin.value;
+    }
     const workItemId = workItemIdFor(request.dedupeKey);
     const runId = runIdFor(request.dedupeKey);
     const workItem: Omit<WorkItem, "createdAt"> = {
@@ -245,11 +264,12 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
           : { externalId: request.source.externalId }),
         ...(request.source.url === undefined ? {} : { url: request.source.url }),
       },
-      requester: request.requester,
+      requester: spawned?.requester ?? request.requester,
       domain: config.definition.metadata.domain ?? "software",
       ...(request.repo === undefined ? {} : { repo: request.repo }),
       ...(request.labels === undefined ? {} : { labels: request.labels }),
       dedupeKey: request.dedupeKey,
+      ...(spawned ? { parent: spawned.parent } : {}),
       ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
     };
     const checked = validate("WorkItem", { ...workItem, createdAt: new Date(0).toISOString() });
@@ -266,8 +286,9 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       template: config.pin,
       configDigest: config.configDigest,
       ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
-      initiator: request.requester,
+      initiator: spawned?.initiator ?? request.requester,
       ...(estimateUsd === undefined ? {} : { estimateUsd }),
+      ...(spawned ? { spawn: spawned.origin } : {}),
     };
     const result = await engine.handle({
       key: `submit:${request.dedupeKey}:${request.source.deliveryId}`,
@@ -285,7 +306,7 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
     return { ok: true, value: { workItemId, runId, duplicate: result.ids.length === 0 } };
   }
 
-  return {
+  const coordinator: WorkflowCoordinator = {
     async submitWorkItem(request): Promise<Result<WorkItemAccepted>> {
       try {
         for (let tries = 0; ; tries++) {
@@ -425,4 +446,7 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       }
     },
   };
+  // Spawn stages create their children through this coordinator (P2-40b).
+  engine.spawnThrough((request) => coordinator.submitWorkItem(request));
+  return coordinator;
 }

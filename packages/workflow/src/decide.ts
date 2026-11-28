@@ -78,6 +78,7 @@ import type {
   Role,
   RunActionRequest,
   RunStatus,
+  SpawnStage,
   Stage,
   StageInstance,
   TemplatePin,
@@ -89,7 +90,7 @@ import type {
 import type { Fact, Json } from "@agentrail/core";
 import { parseGlobs } from "@agentrail/gates";
 import { budgetBookOf, dayWindow, monthWindow } from "./budget-book.ts";
-import { digestOf, gitChangeHash } from "./canonical.ts";
+import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
 import {
   type ChangeStats,
   classify,
@@ -99,6 +100,7 @@ import {
   renderTemplate,
   renderValue,
   scopeOf,
+  tierAbove,
   UNKNOWN_CHANGE,
 } from "./cel.ts";
 import type { CompiledWorkflow } from "./compile.ts";
@@ -119,6 +121,7 @@ import type {
   MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
+  SpawnOrigin,
   TeamPolicyView,
   TriageResult,
 } from "./contract.ts";
@@ -165,10 +168,28 @@ import {
   parsePreflightTimer,
   preflightTimerId,
 } from "./preflight.ts";
+import { conflictTimerId, parseConflictTimer } from "./reservations.ts";
 import { durationMs } from "./simple.ts";
+import {
+  checkTaskList,
+  childCap,
+  type Lineage,
+  parseSpawnTimer,
+  SPAWN_LIMITS,
+  SPAWN_RETRY_MS,
+  SPAWN_TRIES,
+  type SpawnResultBody,
+  singleTask,
+  spawnedIds,
+  spawnKey,
+  spawnTimerId,
+  TASKS_TYPE,
+} from "./spawn.ts";
 import {
   type ApprovalRecord,
   type ArtifactRecord,
+  agentAttempt,
+  agentAttempts,
   type BranchRecord,
   branchStage,
   type Current,
@@ -179,9 +200,14 @@ import {
   foldRun,
   isIssueStatus,
   isReviewResponse,
+  type LeaseRecord,
   type LineComment,
   latestPull,
+  openPreviews,
   type PassRecord,
+  parsePreviewId,
+  pendingGuidance,
+  previewIdOf,
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
   type RunView,
@@ -262,6 +288,12 @@ export type RunCommand =
        * limit. Absent when there is no estimate: the run's limit is reserved instead, or nothing.
        */
       estimateUsd?: number;
+      /**
+       * Wave 4 (P2-40b): where a spawned child came from, as the coordinator read it from the
+       * parent's own row (`spawnedBy`): `run.created` records `parentRunId` and `riskFloor`, and
+       * the run waits blocked as `waiting_on_dependency` until what it depends on has merged.
+       */
+      spawn?: SpawnOrigin;
     }
   | { type: "intake"; payload: IntakeEventReceivedPayload }
   | {
@@ -358,6 +390,66 @@ export type RunCommand =
     }
   /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
   | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
+  /**
+   * Wave 4 (ADR-0020 §5, P2-40b): what a worker's executor did with the live guidance its lease's
+   * renewals carried, under the lease it holds (core checks it in this command's transaction).
+   * Each guidance still waiting under that lease gets its `session.guidance_delivered`, once.
+   */
+  | {
+      type: "guidance_delivered";
+      stage: StageInstance;
+      leaseId: string;
+      delivered: { id: string; outcome: GuidanceOutcome }[];
+    }
+  /**
+   * Wave 4 (ADR-0020 §4, P2-40b): a worker's report that its attempt's preview port is published,
+   * under the lease it holds. Recorded as `preview.opened`, once per `pv:<leaseId>:<port>`.
+   */
+  | {
+      type: "preview_opened";
+      stage: StageInstance;
+      leaseId: string;
+      port: number;
+      url: string;
+      /** The worker that serves it: the lease's holder. */
+      node: string;
+    }
+  /** The preview stopped before its lease ended (its app died, its port couldn't be published). */
+  | {
+      type: "preview_closed";
+      stage: StageInstance;
+      leaseId: string;
+      previewId: string;
+      detail?: string;
+    }
+  /**
+   * Wave 4 (P2-40b): the creation of a spawn stage's planned children, through the outbox
+   * (spawn.ts). `null`: the job returned something JSON can't carry, which counts as a creation
+   * that couldn't run.
+   */
+  | { type: "spawn_result"; timerId: string; result: SpawnResultBody | null }
+  /**
+   * Wave 4 (P2-40b): a spawned child looks at what it depends on again (one of them merged, or
+   * its siblings were just created). It starts once every dependency has merged.
+   */
+  | { type: "dependency_check" }
+  /**
+   * Wave 4 (P2-40b): the dispatcher went to reserve a partitioned fanout branch's paths before
+   * granting its lease, and another holder's live reservation overlaps them (`PathReservations`).
+   * No lease was recorded. The branch waits, the run is `blocked` as `conflict`, and a timer
+   * offers the branch again at `retryAt`, when the reservations in its way end.
+   */
+  | {
+      type: "reservation_conflict";
+      stage: StageInstance;
+      /** This branch's globs that overlap (`blocked.paths`). */
+      paths: string[];
+      /** The other run, when a run holds them (`blocked.conflictsWith`). */
+      conflictsWith?: string;
+      /** Who holds them, for the block's text. */
+      holders?: string[];
+      retryAt: number;
+    }
   | {
       type: "action";
       action: RunActionRequest;
@@ -372,6 +464,24 @@ export type RunCommand =
        */
       authenticatedBy?: DirectoryAuthentication;
     };
+
+/** What an executor did with a guidance (`GuidanceDelivery.outcome`). */
+export type GuidanceOutcome = "interrupted" | "next_turn" | "injected" | "unsupported";
+
+/** The longest live guidance a person may send (ADR-0020 §5). */
+export const LIVE_GUIDANCE_CHARS = 4000;
+
+/**
+ * The most live guidance one lease may have waiting. More is refused until the worker reports
+ * some delivered: every renewal's answer carries all of it, and the run's row keeps it.
+ */
+export const LIVE_GUIDANCE_PENDING = 16;
+
+/**
+ * The most previews one lease may ever name, open or reported failed: a runner declares one port
+ * (ADR-0020 §1), so a lease records a bounded number of `preview.*` events.
+ */
+export const LEASE_PREVIEWS = 4;
 
 export type DomainDeps = {
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
@@ -434,6 +544,12 @@ export type DomainDeps = {
   teamPolicy?: {
     view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
   };
+  /**
+   * Wave 4 (P2-40b): what the engine read of other runs for a spawned run before this command
+   * (spawn.ts, `loadLineage`): how deep its lineage is, and where each run it depends on stands.
+   * Undefined for a run it read nothing for; a run intake started needs none.
+   */
+  lineage?: { get(runId: string): Lineage | undefined };
 };
 
 /**
@@ -528,6 +644,8 @@ type M = {
    * log records, never a process's cache.
    */
   reread?: boolean;
+  /** The key of the command being decided: what a live guidance's id is made from. */
+  key?: string;
   facts: Fact[];
 };
 
@@ -794,6 +912,13 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
   // A run's reservation ends in the transaction of its final status, and nowhere else.
   if (TERMINAL.has(to)) releaseBudget(m);
+  // Nothing of a live session outlasts the run: each lease's end closed its own already.
+  if (TERMINAL.has(to))
+    for (const leaseId of [
+      ...(m.s.previews ?? []).map((p) => p.leaseId),
+      ...(m.s.guidance ?? []).map((g) => g.leaseId),
+    ])
+      endSession(m, leaseId, to === "canceled" ? "canceled" : "attempt_ended");
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
@@ -877,6 +1002,57 @@ function block(
     true,
     deadline,
   );
+}
+
+// ─── Leases, and what ends with them (ADR-0020) ───────────────────────────────────────────────
+
+/** How a lease ended, for what was served under it (`preview.closed`'s reasons but `failed`). */
+type LeaseEnd = "attempt_ended" | "lease_lost" | "canceled";
+
+/**
+ * What ends with an attempt's lease, in the transaction that ends it (ADR-0020 §4–§5): each
+ * preview still open under it is closed (`preview.closed`: nothing is served past the lease), and
+ * guidance still waiting under it is recorded `not_delivered`, so the timeline says so and the
+ * person can send it again. Every path that ends a lease goes through `releaseLease` or
+ * `expireLease`.
+ */
+function endSession(m: M, leaseId: string, why: LeaseEnd) {
+  for (const p of openPreviews(m.s, leaseId))
+    emit(m, "preview.closed", {
+      runId: m.s.runId,
+      stage: p.stage,
+      previewId: p.previewId,
+      reason: why,
+    });
+  for (const g of pendingGuidance(m.s, leaseId))
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: "not_delivered",
+      leaseId,
+    });
+}
+
+/** `lease.released`, and what ends with the lease. */
+function releaseLease(
+  m: M,
+  lease: Pick<LeaseRecord, "leaseId" | "epoch">,
+  reason: "completed" | "waiting" | "canceled" | "handed_over",
+) {
+  emit(m, "lease.released", {
+    leaseId: lease.leaseId,
+    runId: m.s.runId,
+    epoch: lease.epoch,
+    reason,
+  });
+  endSession(m, lease.leaseId, reason === "canceled" ? "canceled" : "attempt_ended");
+}
+
+/** `lease.expired` (its worker stopped renewing it, or another lease replaced it), likewise. */
+function expireLease(m: M, lease: Pick<LeaseRecord, "leaseId" | "epoch">) {
+  emit(m, "lease.expired", { leaseId: lease.leaseId, runId: m.s.runId, epoch: lease.epoch });
+  endSession(m, lease.leaseId, "lease_lost");
 }
 
 // ─── Budget admission (ADR-0019 §6) ───────────────────────────────────────────────────────────
@@ -1073,7 +1249,7 @@ function admissionBlock(m: M): BudgetBlock | undefined {
 
 /** Admits a run refused at admission again, by the same rule, then starts its first stage. */
 function readmit(m: M, budget: BudgetBlock) {
-  if (admitRun(m, heldBefore(m, budget))) advance(m, "");
+  if (admitRun(m, heldBefore(m, budget))) startRun(m);
 }
 
 /** Releases what the run reserved, once: in the transaction of its final status. */
@@ -1144,7 +1320,7 @@ function overBudget(
       // Every window the retry passed is recorded, not only the one the block named.
       const further = passed.slice(1).map((w) => ({ scope: w.scope, window: w.window }));
       reserve(m, hold, result, further.length === 0 ? named : { ...named, passed: further });
-      advance(m, "");
+      startRun(m);
       return;
     }
     const next = { scope: result.scope, window: result.window };
@@ -1266,6 +1442,8 @@ function enter(
       return startLive(m, stage, attempt);
     case "fanout":
       return startFanout(m, stage, attempt);
+    case "spawn":
+      return startSpawn(m, stage, attempt);
     default:
       block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
         stage: instance,
@@ -1876,6 +2054,11 @@ function invalidOutputs(
     }
     if (a.type === "factory/triage" && !triageOf(m.deps.contents.get(a.hash)))
       return `${a.name} isn't a readable triage result`;
+    if (a.type === TASKS_TYPE) {
+      // What a spawn stage will plan from: refused here, while the agent can still fix it.
+      const list = checkTaskList(m.deps.contents.get(a.hash));
+      if (!list.ok) return `${a.name} isn't a valid task list (${list.problems[0]})`;
+    }
   }
   return undefined;
 }
@@ -2001,12 +2184,11 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const stage = stageDef(m, cmd.stage.id);
   if (stage?.kind !== "agent") return;
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: cur.lease.epoch,
-    reason: o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(
+    m,
+    cur.lease,
+    o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
+  );
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   // The resume bundle rides on the attempt's stage.completed (and a question's input_requested).
   const resume = "resume" in o ? o.resume : undefined;
@@ -2048,7 +2230,15 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       const triage = o.artifacts.find((a) => a.type === "factory/triage");
       if (triage) {
         const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
-        const c = classify(m.config.definition.spec.risk, scope(m), result.risk, "triage");
+        // A spawned child is classified at least as high as its parent was (P2-40b).
+        const floor = m.s.riskFloor;
+        const raised = floor !== undefined && tierAbove(floor, result.risk);
+        const c = classify(
+          m.config.definition.spec.risk,
+          scope(m),
+          raised ? floor : result.risk,
+          raised ? (m.s.risk?.rule ?? "default") : "triage",
+        );
         const dup =
           result.duplicateOf !== undefined && /^w_[A-Za-z0-9]{1,40}$/.test(result.duplicateOf)
             ? result.duplicateOf
@@ -3316,6 +3506,172 @@ function retryEffect(m: M, key: string) {
   requestAgain(m, effect);
 }
 
+// ─── Spawn (P2-40b) ───────────────────────────────────────────────────────────────────────────
+
+/** Whether the run is a spawned child waiting for what it depends on, not yet started. */
+function waitsOnDependency(m: M): boolean {
+  const cur = m.s.current;
+  return cur.kind === "blocked" && cur.reason === "waiting_on_dependency";
+}
+
+/**
+ * The first run a spawned child depends on whose change hasn't merged, with the sentence its
+ * block says; undefined when none is in its way. A child whose lineage the engine couldn't read
+ * waits: it never starts ahead of a dependency it can't see.
+ */
+function unmetDependency(m: M): { workItemId?: string; sentence: string } | undefined {
+  if (m.s.parentRunId === undefined) return undefined;
+  const lineage = m.deps.lineage?.get(m.s.runId);
+  if (!lineage)
+    return {
+      sentence: "What this spawned run depends on couldn't be read yet; it is looked at again.",
+    };
+  const first = lineage.dependencies.find((d) => d.state !== "merged");
+  if (!first) return undefined;
+  const name = `${first.title.slice(0, 120)} (${first.workItemId})`;
+  return {
+    workItemId: first.workItemId,
+    sentence:
+      first.state === "ended"
+        ? `It depends on ${name}, whose run ended without merging its change.`
+        : `It starts once ${name} has merged its change.`,
+  };
+}
+
+/**
+ * Starts a run's first stage, once nothing it depends on is in its way: a spawned child waits
+ * blocked as `waiting_on_dependency`, naming the first dependency that hasn't merged, and is
+ * looked at again whenever one of them merges or a person retries.
+ */
+function startRun(m: M) {
+  const waiting = unmetDependency(m);
+  if (!waiting) return advance(m, "");
+  const cur = m.s.current;
+  // Waiting on the same one as before: nothing new to say.
+  if (
+    cur.kind === "blocked" &&
+    cur.reason === "waiting_on_dependency" &&
+    cur.dependsOn === waiting.workItemId
+  )
+    return;
+  block(m, "waiting_on_dependency", waiting.sentence.slice(0, 500), {
+    blocked: waiting.workItemId === undefined ? {} : { dependsOn: waiting.workItemId },
+  });
+}
+
+/** Asks for a planned stage's children to be created, `inMs` from now (domain.ts). */
+function requestChildren(m: M, instance: StageInstance, n: number, inMs: number) {
+  setTimer(m, spawnTimerId(m.s.runId, instance, n), "wait", m.now + inMs, { stage: instance });
+}
+
+/**
+ * Enters a spawn stage: its children are planned, whole, before any is created. The task list is
+ * checked in this transaction (its schema, its ids, every `dependsOn`, cycles, the stage's cap,
+ * each task's params against the child workflow's) with the lineage's depth; a list that fails
+ * any of it creates nothing and blocks the run, saying why. A list that passes is recorded once
+ * (`spawn.planned`), with the ids each child's dedupe key gives it, and its children are asked
+ * of the outbox. A stage entered again (a retry after its children couldn't be created) asks for
+ * the same plan's children again: it never plans twice.
+ */
+function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "spawn" });
+  const refused = (detail: string): "blocked" => {
+    const message = detail.slice(0, 500);
+    stageCompleted(m, instance, "failed", undefined, { code: "spawn_refused", message });
+    block(m, "policy_denied", message, { stage: instance });
+    return "blocked";
+  };
+  const name = stage.from?.split(".").pop();
+  const list = name === undefined ? undefined : m.s.artifacts[name];
+  const planned = m.s.spawned?.[stage.id];
+  if (planned) {
+    if (planned.tasks !== list?.hash)
+      return refused(
+        `${stage.id} planned its children from another version of ${name ?? "its work item"}; a stage plans once.`,
+      );
+    requestChildren(m, instance, 1, 0);
+    return "started";
+  }
+  // How deep the lineage is already: a run intake started is at 0.
+  const depth = m.s.parentRunId === undefined ? 0 : m.deps.lineage?.get(m.s.runId)?.depth;
+  if (depth === undefined)
+    return refused(`${stage.id} can't spawn: this run's lineage couldn't be read. Retry.`);
+  if (depth >= SPAWN_LIMITS.maxDepth)
+    return refused(
+      `${stage.id} can't spawn: this run is ${depth} spawns deep, and a lineage goes at most ${SPAWN_LIMITS.maxDepth} deep.`,
+    );
+  let tasks: ReturnType<typeof singleTask>[];
+  if (name === undefined) tasks = [singleTask(m.s, stage)];
+  else {
+    if (!list || list.type !== TASKS_TYPE)
+      return refused(`${stage.id} spawns from ${name}, and the run has no such task list.`);
+    const checked = checkTaskList(
+      m.deps.contents.get(list.hash),
+      childCap(stage),
+      m.config.spawns?.[stage.id]?.params,
+    );
+    if (!checked.ok)
+      return refused(
+        `${stage.id} creates no child: ${checked.problems.slice(0, 3).join("; ")}${checked.problems.length > 3 ? `; and ${checked.problems.length - 3} more` : ""}.`,
+      );
+    tasks = checked.tasks;
+  }
+  emit(m, "spawn.planned", {
+    runId: m.s.runId,
+    stage: instance,
+    template: stage.template,
+    ...(list === undefined ? {} : { tasks: list.hash }),
+    children: tasks.map((t) => ({
+      task: t.id,
+      title: t.title.slice(0, 200) || t.id,
+      ...spawnedIds(spawnKey(m.s.runId, stage.id, t.id)),
+      dependsOn: [...(t.dependsOn ?? [])],
+    })),
+  });
+  requestChildren(m, instance, 1, 0);
+  return "started";
+}
+
+/**
+ * The creation's answer: every planned child exists (the stage completes, and the run goes on:
+ * it doesn't wait for its children), or it couldn't run and is asked for again, or it can't be
+ * done as planned and the run blocks, saying why.
+ */
+function onSpawned(m: M, cmd: Extract<RunCommand, { type: "spawn_result" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "spawn") return;
+  const plan = m.s.spawned?.[cur.stage.id];
+  const request = plan?.request;
+  if (!plan || !request || request.timer !== cmd.timerId) return;
+  const r: SpawnResultBody = cmd.result ?? {
+    ok: false,
+    error: { code: "invalid_result", message: "the creation gave no answer" },
+    retryable: true,
+  };
+  if ("skipped" in r) return;
+  const made = r.ok ? new Set(r.children.map((c) => c.runId)) : undefined;
+  const missing = made ? plan.children.filter((c) => !made.has(c.runId)) : [];
+  if (r.ok && missing.length === 0) {
+    stageCompleted(m, cur.stage, "succeeded");
+    return advance(m, cur.stage.id);
+  }
+  const error = r.ok
+    ? { code: "spawn_incomplete", message: `${missing.length} planned children weren't created` }
+    : r.error;
+  const again = r.ok || r.retryable;
+  if (again && request.n < SPAWN_TRIES)
+    return requestChildren(m, cur.stage, request.n + 1, SPAWN_RETRY_MS * 2 ** (request.n - 1));
+  const detail =
+    `The children of ${cur.stage.id} couldn't be created: ${error.message}. Retry asks for them again.`.slice(
+      0,
+      500,
+    );
+  stageCompleted(m, cur.stage, "failed", undefined, { code: error.code, message: detail });
+  block(m, "policy_denied", detail, { stage: cur.stage });
+}
+
 // ─── Fanout (P2-37) ───────────────────────────────────────────────────────────────────────────
 
 /** The run's fanout while it is the run's current stage, with its definition. */
@@ -3414,7 +3770,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
   if (b.phase === "leased") {
     const old = b.lease;
     if (!old || old.leaseId !== body.replaces) return;
-    emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+    expireLease(m, old);
   } else if (b.phase !== "ready") return;
   const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
   const pool = b.pool ?? r.pool;
@@ -3441,6 +3797,18 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
     expiresAt: iso(body.expiresAt),
     heartbeatSeconds: body.heartbeatSeconds,
   });
+  // The lease was granted with the branch's paths reserved (P2-40b): once no branch waits on a
+  // path conflict any more, the run is no longer blocked on one.
+  if (
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    !m.s.fanout?.branches.some((x) => x.conflict !== undefined)
+  )
+    status(m, "running", {
+      reason: "conflict_cleared",
+      detail: `${def.id}'s branch ${b.branch} has its paths; the fanout goes on.`,
+      stage: at.f.stage,
+    });
 }
 
 /** An artifact a branch submitted: the branch's own until selection or integration. */
@@ -3498,12 +3866,7 @@ function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" 
   const { def, b } = at;
   const body = branchAgent(def);
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: at.b.lease.epoch,
-    reason: o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(m, at.b.lease, o.kind === "canceled" ? "canceled" : "completed");
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
@@ -4022,6 +4385,77 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
   advance(m, def.id);
 }
 
+const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
+
+/**
+ * A branch's partition's paths are held by someone else (P2-40b): the branch waits and the run is
+ * `blocked` as `conflict`, naming the paths and, when a run holds them, that run. The fanout stays
+ * the run's position, so its other branches go on. A timer offers the branch again when the
+ * reservations in its way end; found in the way again, only the timer is set anew, and the block
+ * and its deadline stay as they are.
+ */
+function onReservationConflict(m: M, cmd: Extract<RunCommand, { type: "reservation_conflict" }>) {
+  const at = branchIn(m, cmd.stage);
+  // Leased, waiting already, settled, or no longer the run's: nothing waits on this.
+  if (at?.b.phase !== "ready") return;
+  const { b, def } = at;
+  const paths = (Array.isArray(cmd.paths) ? cmd.paths : [])
+    .filter((p): p is string => typeof p === "string" && p !== "")
+    .slice(0, 50);
+  const own = def.partitions?.find((p) => p.id === b.partition)?.paths ?? [];
+  const mine = paths.length > 0 ? paths : own.slice(0, 50);
+  const other =
+    typeof cmd.conflictsWith === "string" &&
+    RUN_ID.test(cmd.conflictsWith) &&
+    cmd.conflictsWith !== m.s.runId
+      ? cmd.conflictsWith
+      : undefined;
+  const retryAt = Number.isFinite(cmd.retryAt) ? Math.max(cmd.retryAt, m.now + 1) : m.now + DAY;
+  const known = b.conflict;
+  const same =
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    known !== undefined &&
+    known.conflictsWith === other &&
+    known.paths.length === mine.length &&
+    known.paths.every((p, i) => p === mine[i]);
+  if (!same && mine.length > 0) {
+    const holders = (Array.isArray(cmd.holders) ? cmd.holders : [])
+      .filter((h): h is string => typeof h === "string" && h !== "")
+      .slice(0, 3);
+    const who = holders.length > 0 ? holders.join(", ") : "another holder";
+    const shown = `${mine.slice(0, 3).join(", ")}${mine.length > 3 ? ` and ${mine.length - 3} more` : ""}`;
+    block(
+      m,
+      "conflict",
+      `${def.id}'s branch ${b.branch}${b.partition === undefined ? "" : ` (partition ${b.partition})`} reserves ${shown}, which ${who} holds until ${iso(retryAt)}. It is tried again then; retry tries it now.`.slice(
+        0,
+        500,
+      ),
+      { stage: cmd.stage, blocked: { paths: mine, ...(other ? { conflictsWith: other } : {}) } },
+    );
+  }
+  setTimer(m, conflictTimerId(m.s.runId, b.branch, m.s.timerSeq + 1), "wait", retryAt, {
+    stage: cmd.stage,
+  });
+}
+
+/**
+ * A person's retry of a run whose branch waits on someone else's paths (P2-40b): each waiting
+ * branch is offered again now. The run stays `blocked` until one is granted its lease, which
+ * takes its reservation first. False: the run waits on no path conflict.
+ */
+function retryPaths(m: M): boolean {
+  const live = liveFanout(m);
+  if (!live || m.s.status !== "blocked" || m.s.reason !== "conflict") return false;
+  const waiting = live.f.branches.filter((b) => b.phase === "blocked" && b.conflict?.timer);
+  if (waiting.length === 0)
+    refuse("not_applicable", "The run's branches are already being offered to workers again.");
+  for (const b of waiting)
+    emit(m, "timer.canceled", { timerId: b.conflict?.timer, reason: "retry" });
+  return true;
+}
+
 /** A cancel stops every branch still going; the fanout selects nothing. */
 function cancelBranches(m: M) {
   const f = m.s.fanout;
@@ -4029,13 +4463,7 @@ function cancelBranches(m: M) {
   for (const b of f.branches) {
     if (b.phase === "done") continue;
     const instance = branchStage(f, b);
-    if (b.lease)
-      emit(m, "lease.released", {
-        leaseId: b.lease.leaseId,
-        runId: m.s.runId,
-        epoch: b.lease.epoch,
-        reason: "canceled",
-      });
+    if (b.lease) releaseLease(m, b.lease, "canceled");
     if (b.started === b.attempt) stageCompleted(m, instance, "canceled");
     emit(m, "fanout.branch_completed", {
       runId: m.s.runId,
@@ -4096,6 +4524,10 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (parsePreflightTimer(cmd.timerId)) return;
   // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
   if (parseIntegrateTimer(cmd.timerId)) return;
+  // A path conflict's timer: its firing alone offers the branch again (the fold, P2-40b).
+  if (parseConflictTimer(cmd.timerId)) return;
+  // A spawn stage's timer: its children are created through the outbox (domain.ts, P2-40b).
+  if (parseSpawnTimer(cmd.timerId)) return;
   // The end of the window that refused the run's admission: admitted again by the same rule.
   if (isAdmitTimer(cmd.timerId)) {
     const refused = admissionBlock(m);
@@ -4312,6 +4744,155 @@ function authorize(
   );
 }
 
+/**
+ * A live guidance's id, from the key of the action that sent it, so a retried submission names the
+ * same guidance. Without a key (a preview of the decision, which records nothing) it is made from
+ * the run's position in its log.
+ */
+function guidanceIdOf(m: M) {
+  return `g_${sha256Hex(`guidance:${m.s.runId}:${m.key ?? m.s.lastEventId}`).slice(0, 32)}`;
+}
+
+/**
+ * Live guidance (ADR-0020 §5): `session.guidance_sent` for each agent attempt of the run that
+ * holds a lease now: the run's attempt, or each leased branch of its fanout, which all get the
+ * same words, so one branch is never steered apart from its siblings. `authorize` and
+ * `requireSteerer` have checked who sends it, against the directory this transaction read. It
+ * changes nothing else: the attempt's report, its gates and the approval of what it submits go
+ * through the same checks as any other attempt's (ADR-0020 §7).
+ */
+function guideLive(m: M, message: string, mode: string, actor: Principal) {
+  if (actor.kind !== "user" || m.actor.kind !== "user")
+    refuse("not_eligible", "Only a person can guide a running attempt.");
+  if (mode !== "interrupt" && mode !== "next_turn")
+    refuse("invalid_decision", "Live guidance is sent as interrupt or next_turn.");
+  const text = typeof message === "string" ? message.trim() : "";
+  if (text === "") refuse("reason_required", "Guidance needs a message.");
+  if (text.length > LIVE_GUIDANCE_CHARS)
+    refuse(
+      "invalid_decision",
+      `Live guidance is at most ${LIVE_GUIDANCE_CHARS.toLocaleString("en-US")} characters.`,
+    );
+  const running = agentAttempts(m.s).filter((a) => a.phase === "leased" && a.lease !== undefined);
+  if (running.length === 0)
+    refuse(
+      "not_applicable",
+      "Live guidance needs a running agent attempt, and none of this run's is running now.",
+    );
+  for (const a of running)
+    if (pendingGuidance(m.s, a.lease?.leaseId ?? "").length >= LIVE_GUIDANCE_PENDING)
+      refuse(
+        "not_applicable",
+        `The attempt already has ${LIVE_GUIDANCE_PENDING} guidance messages waiting; send more once it has taken them.`,
+      );
+  const id = guidanceIdOf(m);
+  for (const a of running)
+    emit(m, "session.guidance_sent", {
+      runId: m.s.runId,
+      stage: a.stage,
+      guidanceId: a.stage.branch === undefined ? id : `${id}.${a.stage.branch}`,
+      message: text,
+      mode,
+    });
+}
+
+const GUIDANCE_OUTCOMES: ReadonlySet<string> = new Set([
+  "interrupted",
+  "next_turn",
+  "injected",
+  "unsupported",
+] satisfies GuidanceOutcome[]);
+
+/**
+ * The attempt `stage` names, only while it holds `leaseId` (ADR-0020). Core admitted the worker's
+ * command under that lease's row in this transaction; an attempt that no longer holds it here (a
+ * cancel, a reclaim, a newer lease) records nothing, and no receipt says it did (`LeaseLapsed`).
+ */
+function leased(m: M, stage: StageInstance, leaseId: string, what: string) {
+  if (agentAttempt(m.s, stage)?.lease?.leaseId !== leaseId)
+    refuse(
+      LEASE_LAPSED,
+      `The attempt no longer holds the lease ${leaseId}, so ${what} isn't recorded.`,
+    );
+}
+
+/**
+ * What the executor did with each guidance (ADR-0020 §5): `session.guidance_delivered`, once per
+ * guidance still waiting under the lease. One already recorded, one sent under another lease and
+ * one never sent are passed over, so a retry changes nothing.
+ */
+function onGuidanceDelivered(m: M, cmd: Extract<RunCommand, { type: "guidance_delivered" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its guidance report");
+  for (const d of Array.isArray(cmd.delivered) ? cmd.delivered : []) {
+    if (!GUIDANCE_OUTCOMES.has(d?.outcome)) continue;
+    const g = pendingGuidance(m.s, cmd.leaseId).find((x) => x.guidanceId === d.id);
+    if (!g) continue;
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: d.outcome,
+      leaseId: cmd.leaseId,
+    });
+  }
+}
+
+/**
+ * A worker published its attempt's preview port (ADR-0020 §4): `preview.opened`, once per
+ * `pv:<leaseId>:<port>`. One already open changes nothing.
+ */
+function onPreviewOpened(m: M, cmd: Extract<RunCommand, { type: "preview_opened" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview");
+  const previewId = previewIdOf(cmd.leaseId, cmd.port);
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (open.some((p) => p.previewId === previewId)) return;
+  // Its worker reported it failed already: an opening that arrives after that opens nothing.
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (failed.includes(previewId))
+    refuse("not_applicable", "That preview was reported failed; it isn't opened again.");
+  // Open or failed, a lease has only so many: what it may record is bounded.
+  if (open.length + failed.length >= LEASE_PREVIEWS)
+    refuse("not_applicable", `An attempt serves at most ${LEASE_PREVIEWS} previews.`);
+  emit(m, "preview.opened", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    leaseId: cmd.leaseId,
+    previewId,
+    port: cmd.port,
+    url: cmd.url,
+    node: cmd.node,
+  });
+}
+
+/**
+ * A preview stopped before its lease ended, or never opened (its app died, its port couldn't be
+ * published): `preview.closed` with reason `failed`, once per preview of the lease. It is
+ * recorded for one whose opening never landed too, so the timeline says why the run has no
+ * preview, and that opening, should it arrive after all, opens nothing.
+ */
+function onPreviewClosed(m: M, cmd: Extract<RunCommand, { type: "preview_closed" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview's close");
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (parsePreviewId(cmd.previewId)?.leaseId !== cmd.leaseId || failed.includes(cmd.previewId))
+    return;
+  // An open preview's failure is always recorded; one that never opened counts against the
+  // lease's few, like an opening.
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (
+    !open.some((p) => p.previewId === cmd.previewId) &&
+    open.length + failed.length >= LEASE_PREVIEWS
+  )
+    return;
+  const detail = typeof cmd.detail === "string" ? cmd.detail.trim().slice(0, 500) : "";
+  emit(m, "preview.closed", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    previewId: cmd.previewId,
+    reason: "failed",
+    ...(detail === "" ? {} : { detail }),
+  });
+}
+
 function startPassAgain(m: M, reason: string) {
   const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
   if (!pass) refuse("not_applicable", "There is no gate pass to run again.");
@@ -4403,6 +4984,8 @@ function act(
         return;
       }
       requireSteerer(m, actor);
+      // Guidance for the attempt running now (ADR-0020 §5): recorded, and delivered on renewals.
+      if (action.live !== undefined) return guideLive(m, action.message, action.live, actor);
       const cur = s.current;
       if (cur.kind !== "blocked" || cur.reason !== "gate_failed" || cur.stage === undefined)
         refuse("not_applicable", "Guidance applies to a run blocked on a failed gate.");
@@ -4430,6 +5013,15 @@ function act(
       if (action.effect !== undefined) return retryEffect(m, action.effect);
       const refused = admissionBlock(m);
       if (refused) return readmit(m, refused);
+      // A fanout whose branch waits on someone else's paths: offered again now (P2-40b).
+      if (retryPaths(m)) return;
+      // A spawned child waiting for what it depends on: looked at again now (P2-40b).
+      if (waitsOnDependency(m)) {
+        const waiting = unmetDependency(m);
+        if (waiting)
+          refuse("not_applicable", `${waiting.sentence} Cancel the run if it never will.`);
+        return startRun(m);
+      }
       // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
       m.reread = true;
       const cur = s.current;
@@ -4517,13 +5109,7 @@ function act(
         );
       const cur = s.current;
       if (cur.kind === "agent") {
-        if (cur.lease)
-          emit(m, "lease.released", {
-            leaseId: cur.lease.leaseId,
-            runId: s.runId,
-            epoch: cur.lease.epoch,
-            reason: "canceled",
-          });
+        if (cur.lease) releaseLease(m, cur.lease, "canceled");
         if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
       if (cur.kind === "fanout") cancelBranches(m);
@@ -4655,7 +5241,12 @@ export function decideRun(
    * Wave 4 (ADR-0019): what else the command's transaction read: the team policy (when the engine
    * has one) and the budget book.
    */
-  extra: { teamPolicy?: TeamPolicyView; book?: BudgetBook } = {},
+  extra: {
+    teamPolicy?: TeamPolicyView;
+    book?: BudgetBook;
+    /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
+    key?: string;
+  } = {},
 ): Decision {
   if (body.type === "intake")
     return {
@@ -4670,7 +5261,12 @@ export function decideRun(
     (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
   if (!config) {
     // A worker's report or note is refused for now, never answered as decided (R3f M2).
-    const worker = body.type === "agent_outcome" || body.type === "blackboard_append";
+    const worker =
+      body.type === "agent_outcome" ||
+      body.type === "blackboard_append" ||
+      body.type === "guidance_delivered" ||
+      body.type === "preview_opened" ||
+      body.type === "preview_closed";
     return {
       refusal: {
         code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
@@ -4693,6 +5289,7 @@ export function decideRun(
         : deps.approvals,
     ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
     ...(extra.book ? { book: extra.book } : {}),
+    ...(extra.key === undefined ? {} : { key: extra.key }),
     facts: [],
   };
   try {
@@ -4727,11 +5324,21 @@ export function decideRun(
           ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
           initiator: body.initiator,
           ...(config.teamPolicy === undefined ? {} : { teamPolicy: config.teamPolicy }),
+          // A spawned child: the run that planned it, and the tier it starts no lower than.
+          ...(body.spawn === undefined ? {} : { parentRunId: body.spawn.parentRunId }),
+          ...(body.spawn?.riskFloor === undefined ? {} : { riskFloor: body.spawn.riskFloor }),
           // The groups owning the repository now: the same groups admission checks.
           ...groupsField(m),
         });
+        // The parent's tier is the child's from the start: its guards and reviews read it.
+        if (body.spawn?.riskFloor !== undefined)
+          emit(m, "run.risk_classified", {
+            runId: body.runId,
+            tier: body.spawn.riskFloor,
+            rule: "default",
+          });
         if (admits(m) && !admitRun(m, holdFor(m, body.estimateUsd))) break;
-        advance(m, "");
+        startRun(m);
         break;
       }
       case "lease_granted": {
@@ -4745,7 +5352,7 @@ export function decideRun(
         if (cur.phase === "leased") {
           const old = cur.lease;
           if (!old || old.leaseId !== body.replaces) break;
-          emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+          expireLease(m, old);
         }
         const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
         const pool = cur.pool ?? r.pool;
@@ -4786,12 +5393,7 @@ export function decideRun(
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
           // A branch's worker is gone: the branch is offered again; the others go on.
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.expired", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) expireLease(m, at.b.lease);
           break;
         }
         const cur = m.s?.current;
@@ -4802,11 +5404,7 @@ export function decideRun(
           TERMINAL.has(m.s.status)
         )
           break;
-        emit(m, "lease.expired", {
-          leaseId: cur.lease.leaseId,
-          runId: m.s.runId,
-          epoch: cur.lease.epoch,
-        });
+        expireLease(m, cur.lease);
         // The worker is gone: infrastructure, so the factory's owner owns the wait.
         wait(m, "stalled", ownerOf(m), {
           reason: "lease_expired",
@@ -4818,23 +5416,12 @@ export function decideRun(
       case "lease_released": {
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.released", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-              reason: "handed_over",
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) releaseLease(m, at.b.lease, "handed_over");
           break;
         }
         const cur = m.s?.current;
         if (cur?.kind === "agent" && cur.lease?.leaseId === body.leaseId)
-          emit(m, "lease.released", {
-            leaseId: body.leaseId,
-            runId: m.s.runId,
-            epoch: cur.lease.epoch,
-            reason: "handed_over",
-          });
+          releaseLease(m, cur.lease, "handed_over");
         break;
       }
       case "agent_outcome":
@@ -4935,6 +5522,27 @@ export function decideRun(
         break;
       case "integrate_result":
         if (m.s) onIntegrated(m, body);
+        break;
+      case "guidance_delivered":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onGuidanceDelivered(m, body);
+        break;
+      case "preview_opened":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewOpened(m, body);
+        break;
+      case "preview_closed":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewClosed(m, body);
+        break;
+      case "reservation_conflict":
+        if (m.s) onReservationConflict(m, body);
+        break;
+      case "spawn_result":
+        if (m.s && !TERMINAL.has(m.s.status)) onSpawned(m, body);
+        break;
+      case "dependency_check":
+        if (m.s && !TERMINAL.has(m.s.status) && waitsOnDependency(m)) startRun(m);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
