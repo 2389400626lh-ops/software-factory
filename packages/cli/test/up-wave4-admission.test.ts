@@ -121,6 +121,38 @@ describe("team policy and budgets in a team's factory up", () => {
 });
 
 describe("budget admission in solo factory up", () => {
+  it("logs a built-in the team policy refuses as left out, rather than failing the compile (P2-F82)", async () => {
+    const c = await checkout({ short: true, files: { "factory.yaml": yaml() } });
+    made.push(c);
+    const started = await c.start({ team: true });
+    const socket = join(c.stateDir, "owner.sock");
+    await postOwner(socket, TEAM_API_ROUTES.users, {
+      kind: "initialize",
+      id: "tester.owner",
+      github: { kind: "github", login: OWNER, id: 4242 },
+    });
+    // Only Anthropic: the built-in dev.issue-to-pr's ai_review judge names an OpenAI model.
+    const set = await owner(socket, "PUT", TEAM_API_ROUTES.teamPolicy, {
+      expect: 0,
+      policy: {
+        apiVersion: "factory/v1beta1",
+        kind: "TeamPolicy",
+        spec: { allow: { providers: ["anthropic"] } },
+      },
+    });
+    expect(set).toMatchObject({ status: 200, json: { version: 1 } });
+    // The next submit compiles under the new policy.
+    await submit(started, "p2-f82-team-1", "tester.owner").catch(() => undefined);
+    const warned = await until(
+      async () => c.warnings,
+      (all) => all.some((w) => w.includes("is left out under")),
+      "the left-out warning",
+    );
+    expect(warned.find((w) => w.includes("is left out under"))).toMatch(
+      /^factory up: the built-in workflow dev\.issue-to-pr\S* is left out under team policy v1/,
+    );
+  }, 90_000);
+
   it("blocks a run over the daily budget, and the owner's over-budget retry starts it", async () => {
     const c = await checkout({
       files: { "factory.yaml": yaml("  budgets: { daily: { max_cost_usd: 1 } }\n") },

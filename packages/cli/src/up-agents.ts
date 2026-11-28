@@ -1163,7 +1163,13 @@ export async function prepareAgents(input: {
     // P2-40a (ADR-0019 §3): `.factory/` compiled again under the team policy whenever it
     // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
     // submit after the first `team_policy.set` would be refused `stale_policy`.
-    ...wireAdmission({ documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames }),
+    // A built-in the team policy refuses is left out with a warning, not a failed compile (P2-F82).
+    ...wireAdmission({
+      documents,
+      loadAgent: agentLoader(factoryDir),
+      effectors: effectorNames,
+      warn,
+    }),
   });
 
   // The team's directory, as the store holds it now: intake's requester, reviews, Slack.

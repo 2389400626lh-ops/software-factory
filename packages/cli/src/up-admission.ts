@@ -88,7 +88,8 @@ export function compileUnderPolicy(
     input.warn === undefined && report.onLeftOut === undefined
       ? undefined
       : (left: LeftOutBuiltin) => {
-          input.warn?.(`factory: ${left.message}`);
+          // The caller's sink names the command (`factory up: …`); the message is the sentence.
+          input.warn?.(left.message);
           report.onLeftOut?.(left);
         };
   return compileFactory(input.documents, {

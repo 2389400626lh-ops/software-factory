@@ -209,7 +209,7 @@ describe("factory validate --team-policy", () => {
     expect(left.map((l) => [l.file, l.refusals.map((e) => e.code)])).toEqual([
       ["builtin:dev.issue-to-pr@1", ["team_policy_approval_before"]],
     ]);
-    expect(warnings).toEqual([`factory: ${left[0]?.message}`]);
+    expect(warnings).toEqual([left[0]?.message]);
     expect(left[0]?.message).toContain("dev.issue-to-pr@1");
     expect(left[0]?.message).toContain("github.open_pull_request");
     // factory validate says the same: a warning, not an error, on the built-in.
