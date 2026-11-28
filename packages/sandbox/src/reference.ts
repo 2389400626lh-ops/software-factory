@@ -17,6 +17,7 @@ import { fileTool, supervisor } from "./workspace-tools.ts";
 type Backend = {
   root: string;
   invoke: Transport;
+  expose?(port: number): Promise<URL>;
   stop?(): Promise<void>;
   destroy(): Promise<void>;
 };
@@ -63,6 +64,10 @@ function validate(spec: SandboxSpec, caps: SandboxCapabilities) {
   validateEnv(spec.env ?? {});
   if (spec.snapshot && !caps.snapshots) unsupported("snapshots");
   if (spec.ports?.length && !caps.exposedPorts) unsupported("exposed ports");
+  if (spec.ports?.some((port) => !Number.isInteger(port) || port < 1024 || port > 65535))
+    throw new SandboxError("invalid", "Preview ports must be integers from 1024 to 65535");
+  if (spec.ports && new Set(spec.ports).size !== spec.ports.length)
+    throw new SandboxError("invalid", "Preview ports must be unique");
   if (spec.resources?.gpu && !caps.gpu) unsupported("GPU");
   if (spec.volumes?.length && !caps.persistentVolumes) unsupported("persistent volumes");
   if (spec.secretBindings?.length && !caps.secretInjection) unsupported("secret injection");
@@ -173,9 +178,12 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
   return {
     id: ref.id,
     exec,
-    async expose() {
+    async expose(port) {
       assertRunning();
-      return unsupported("exposed ports");
+      if (!backend.expose) return unsupported("exposed ports");
+      if (!spec.ports?.includes(port))
+        throw new SandboxError("invalid", "Preview port was not declared");
+      return backend.expose(port);
     },
     files: {
       async read(path, maxBytes) {

@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
@@ -85,17 +85,52 @@ export function createSshProvider(options: SshOptions): SandboxProvider {
   return referenceProvider({
     id: "ssh",
     isolation: "direct",
-    capabilities: noCapabilities,
+    capabilities: { ...noCapabilities, exposedPorts: true },
     async provision(id, spec) {
       rejectHostResources(spec);
       const root = posix.join(parent, `sf-p0-06-${id}`);
       await capture(invoke(["python3", "-c", "import sys; assert sys.version_info >= (3, 12)"]));
       await capture(invoke(["mkdir", "-m", "700", "--", root]));
+      const ports = new Map<number, Promise<URL>>();
+      const controller = new AbortController();
+      const shared = spec.ports?.length ? reverseMasters.get(options) : undefined;
+      const own =
+        spec.ports?.length && !shared ? openSshMaster(options, [], controller.signal) : undefined;
+      try {
+        await own;
+      } catch (error) {
+        await capture(invoke(["rm", "-rf", "--", root]));
+        throw error;
+      }
       return {
         root,
         invoke,
+        async expose(port) {
+          const master = shared ?? (await own);
+          if (!master) throw new SandboxError("unsupported", "No SSH preview control connection");
+          let opened = ports.get(port);
+          if (!opened) {
+            opened = master.localForward(id, port);
+            ports.set(port, opened);
+            void opened.catch(() => ports.delete(port));
+          }
+          return opened;
+        },
         async destroy() {
-          await capture(invoke(["rm", "-rf", "--", root]));
+          try {
+            if (shared) {
+              const opened = await Promise.allSettled(ports.values());
+              await Promise.all(
+                opened.flatMap((result) =>
+                  result.status === "fulfilled" ? [shared.cancelForward(result.value)] : [],
+                ),
+              );
+            }
+          } finally {
+            controller.abort();
+            await (await own)?.close();
+            await capture(invoke(["rm", "-rf", "--", root]));
+          }
         },
       };
     },
@@ -128,15 +163,33 @@ export async function openSshReverseTunnel(
   ports: readonly number[],
   signal: AbortSignal,
 ): Promise<{ close(): Promise<void> }> {
-  const base = sshConnectionArgs(options);
   if (
     !ports.length ||
     new Set(ports).size !== ports.length ||
     ports.some((port) => !Number.isInteger(port) || port < 1024 || port > 65535)
   )
     throw new SandboxError("invalid", "Invalid SSH reverse tunnel ports");
-  signal.throwIfAborted();
+  const master = await openSshMaster(options, ports, signal);
+  reverseMasters.set(options, master);
+  const forget = () => {
+    if (reverseMasters.get(options) === master) reverseMasters.delete(options);
+  };
+  signal.addEventListener("abort", forget, { once: true });
+  return {
+    async close() {
+      signal.removeEventListener("abort", forget);
+      forget();
+      await master.close();
+    },
+  };
+}
 
+type SshMaster = Awaited<ReturnType<typeof openSshMaster>>;
+const reverseMasters = new WeakMap<SshOptions, SshMaster>();
+
+async function openSshMaster(options: SshOptions, ports: readonly number[], signal: AbortSignal) {
+  const base = sshConnectionArgs(options);
+  signal.throwIfAborted();
   const dir = await mkdtemp(join(tmpdir(), "sf-ssh-"));
   const socket = join(dir, "control");
   const destination = ["--", options.host];
@@ -200,14 +253,43 @@ export async function openSshReverseTunnel(
     }
     // The master reports -O forward success after sshd acknowledges every bind.
     const forwards = ports.flatMap((port) => ["-R", `127.0.0.1:${port}:127.0.0.1:${port}`]);
-    await exec("ssh", [...base, "-S", socket, "-O", "forward", ...forwards, ...destination], {
-      env,
-      signal,
-      timeout: SSH_START_TIMEOUT_MS,
-      killSignal: "SIGKILL",
-    });
+    const command = (operation: "forward" | "cancel", args: readonly string[]) =>
+      exec("ssh", [...base, "-S", socket, "-O", operation, ...args, ...destination], {
+        env,
+        signal,
+        timeout: SSH_START_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+      });
+    if (forwards.length) await command("forward", forwards);
     signal.throwIfAborted();
-    return { close };
+    const local = new Map<string, string>();
+    return {
+      close,
+      async localForward(id: string, port: number) {
+        const path = join(dir, `${id.slice(0, 8)}-${port}.sock`);
+        const mapping = `${path}:127.0.0.1:${port}`;
+        try {
+          await command("forward", ["-L", mapping]);
+          if (!lstatSync(path).isSocket()) throw new Error("No SSH preview socket");
+          local.set(path, mapping);
+          return new URL(`unix:${path}`);
+        } catch {
+          await command("cancel", ["-L", mapping]).catch(() => {});
+          await rm(path, { force: true });
+          throw new SandboxError("unavailable", "Could not establish the SSH preview forward");
+        }
+      },
+      async cancelForward(url: URL) {
+        const mapping = local.get(url.pathname);
+        if (!mapping) return;
+        try {
+          if (!signal.aborted && !stopped) await command("cancel", ["-L", mapping]);
+        } finally {
+          local.delete(url.pathname);
+          await rm(url.pathname, { force: true });
+        }
+      },
+    };
   } catch {
     await close();
     throw new SandboxError("unavailable", "Could not establish the SSH reverse tunnel");

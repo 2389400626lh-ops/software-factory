@@ -1,8 +1,19 @@
+import { noCapabilities } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { sandboxConformance } from "@agentrail/sandbox/testkit";
 import { describe, expect, it } from "vitest";
 
-sandboxConformance({ describe, it }, "local", createLocalProvider);
+sandboxConformance({ describe, it }, "local", createLocalProvider, {
+  capabilities: { ...noCapabilities, exposedPorts: true },
+  capabilityChecks: {
+    exposedPorts: {
+      spec: { ports: [34781] },
+      async verify(box) {
+        expect((await box.expose(34781)).href).toBe("http://127.0.0.1:34781/");
+      },
+    },
+  },
+});
 
 it("reads at most the requested prefix and refuses oversized listings", async () => {
   const box = await createLocalProvider().create({ ttlMs: 30_000 });
@@ -17,4 +28,15 @@ it("reads at most the requested prefix and refuses oversized listings", async ()
   } finally {
     await box.destroy();
   }
+});
+
+it("exposes only declared preview ports on host loopback", async () => {
+  const box = await createLocalProvider().create({ ttlMs: 30_000, ports: [34781] });
+  try {
+    expect((await box.expose(34781)).href).toBe("http://127.0.0.1:34781/");
+    await expect(box.expose(34782)).rejects.toMatchObject({ code: "invalid" });
+  } finally {
+    await box.destroy();
+  }
+  await expect(box.expose(34781)).rejects.toMatchObject({ code: "closed" });
 });
