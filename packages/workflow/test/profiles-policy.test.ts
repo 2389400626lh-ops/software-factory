@@ -95,6 +95,47 @@ describe("profile selection (ADR-0019 §7)", () => {
     expect(implement?.profile?.name).toBe("bugfix");
   });
 
+  it("records each fanout branch's profile and how it was chosen", async () => {
+    const fanout: FactoryDocument = {
+      file: ".factory/workflows/fanout.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "WorkflowTemplate",
+        metadata: { name: "acme.fanout", version: 1 },
+        spec: {
+          artifacts: { change: { type: "git/change" } },
+          stages: [
+            {
+              id: "generate",
+              kind: "fanout",
+              width: 2,
+              select: { strategy: "best_by", by: "diff.lines" },
+              stage: {
+                kind: "agent",
+                agent: "implementer",
+                permissions: "workspace_write",
+                outputs: ["change"],
+              },
+            },
+          ],
+        },
+      },
+    };
+    const factory = await compile([profile("any", "true"), fanout]);
+    const t = await setup({ factory, specsFrom: "acme.fanout" });
+    const runId = await t.submit({ workflow: "acme.fanout" });
+    await t.drain();
+    const branches = (await t.events(runId)).flatMap((e) =>
+      e.type === "stage.started" && e.payload.stage.branch !== undefined
+        ? [[e.payload.stage.branch, e.payload.profile, e.payload.profileBy]]
+        : [],
+    );
+    expect(branches).toEqual([
+      ["b1", "any", "match"],
+      ["b2", "any", "match"],
+    ]);
+  });
+
   it("gives no profile before triage when a match can't be evaluated without the class", async () => {
     const factory = await compile([profile("bugfix", "work.class == 'bugfix'")]);
     const t = await setup({ factory });
