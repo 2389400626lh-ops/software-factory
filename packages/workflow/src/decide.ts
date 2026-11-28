@@ -477,7 +477,10 @@ export const LIVE_GUIDANCE_CHARS = 4000;
  */
 export const LIVE_GUIDANCE_PENDING = 16;
 
-/** The most previews one lease may have open: a runner declares one port (ADR-0020 §1). */
+/**
+ * The most previews one lease may ever name, open or reported failed: a runner declares one port
+ * (ADR-0020 §1), so a lease records a bounded number of `preview.*` events.
+ */
 export const LEASE_PREVIEWS = 4;
 
 export type DomainDeps = {
@@ -4844,9 +4847,11 @@ function onPreviewOpened(m: M, cmd: Extract<RunCommand, { type: "preview_opened"
   const open = openPreviews(m.s, cmd.leaseId);
   if (open.some((p) => p.previewId === previewId)) return;
   // Its worker reported it failed already: an opening that arrives after that opens nothing.
-  if (m.s.failedPreviews?.[cmd.leaseId]?.includes(previewId))
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (failed.includes(previewId))
     refuse("not_applicable", "That preview was reported failed; it isn't opened again.");
-  if (open.length >= LEASE_PREVIEWS)
+  // Open or failed, a lease has only so many: what it may record is bounded.
+  if (open.length + failed.length >= LEASE_PREVIEWS)
     refuse("not_applicable", `An attempt serves at most ${LEASE_PREVIEWS} previews.`);
   emit(m, "preview.opened", {
     runId: m.s.runId,
@@ -4870,7 +4875,14 @@ function onPreviewClosed(m: M, cmd: Extract<RunCommand, { type: "preview_closed"
   const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
   if (parsePreviewId(cmd.previewId)?.leaseId !== cmd.leaseId || failed.includes(cmd.previewId))
     return;
-  if (failed.length >= LEASE_PREVIEWS) return;
+  // An open preview's failure is always recorded; one that never opened counts against the
+  // lease's few, like an opening.
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (
+    !open.some((p) => p.previewId === cmd.previewId) &&
+    open.length + failed.length >= LEASE_PREVIEWS
+  )
+    return;
   const detail = typeof cmd.detail === "string" ? cmd.detail.trim().slice(0, 500) : "";
   emit(m, "preview.closed", {
     runId: m.s.runId,

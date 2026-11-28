@@ -131,6 +131,33 @@ describe("previewOpened: preview.opened, once per pv:<leaseId>:<port>, under a l
     expect(await opened()).toHaveLength(LEASE_PREVIEWS);
   });
 
+  it("bounds what one lease records: an open preview's failure always, a fifth preview never", async () => {
+    const { a, previews, opened, closed, listed } = await running();
+    const id = (port: number) => `pv:${a.lease.leaseId}:${port}`;
+    // Open and failed count alike: four in all, however they end.
+    for (const port of [3000, 3001, 3002])
+      expect((await previews.open(a.lease.fence, port)).ok).toBe(true);
+    expect((await previews.close(a.lease.fence, id(3000), "The app died.")).ok).toBe(true);
+    expect((await previews.close(a.lease.fence, id(4000), "Never published.")).ok).toBe(true);
+    expect(await previews.open(a.lease.fence, 3003)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_report" },
+    });
+    // A failure of one that never opened, past the four, records nothing; the two still open
+    // can always be reported failed.
+    expect((await previews.close(a.lease.fence, id(4001), "Never published.")).ok).toBe(true);
+    expect((await previews.close(a.lease.fence, id(3001), "The app died.")).ok).toBe(true);
+    expect((await previews.close(a.lease.fence, id(3002), "The app died.")).ok).toBe(true);
+    expect((await opened()).map((p) => p.port)).toEqual([3000, 3001, 3002]);
+    expect((await closed()).map((p) => p.previewId)).toEqual([
+      id(3000),
+      id(4000),
+      id(3001),
+      id(3002),
+    ]);
+    expect(await listed()).toEqual([]);
+  });
+
   it("refuses a port or a URL that isn't a plain origin: no credential, path or query", async () => {
     const { a, previews, opened } = await running();
     for (const port of [80, 1023, 65536, 3000.5, Number.NaN, "3000"])
