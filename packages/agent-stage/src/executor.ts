@@ -67,6 +67,7 @@ import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
   checkQuestion,
+  checkTasks,
   checkTriage,
   MAX_OUTPUT_BYTES,
   NO_OP_FILE,
@@ -74,6 +75,7 @@ import {
   planOutputs,
   QUESTION_FILE,
   type QuestionOutput,
+  tasksJson,
   triageJson,
 } from "./outputs.ts";
 import { permissionPolicy } from "./permissions.ts";
@@ -1688,6 +1690,22 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           continue;
         }
         contents.push({ output, content: triageJson(checked.value) });
+      } else if (output.format === "tasks") {
+        // A spawn stage's task list (P2-40b, P2-49): checked whole before it is submitted, so a
+        // list the coordinator would refuse is fixed in the follow-up turn instead.
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch (error) {
+          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
+          continue;
+        }
+        const checked = checkTasks(parsed);
+        if (!checked.ok) {
+          problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
+          continue;
+        }
+        contents.push({ output, content: tasksJson(checked.value) });
       } else {
         if (text.trim() === "") {
           problems.push(`\`${output.name}\`: \`${file}\` is empty.`);

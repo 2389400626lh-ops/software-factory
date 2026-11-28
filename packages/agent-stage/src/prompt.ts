@@ -7,7 +7,7 @@
  * this stage, so they are fenced and marked as data.
  */
 import type { Permissions } from "@agentrail/contracts";
-import type { AgentStageRequest, ProducedArtifact } from "@agentrail/workflow";
+import { type AgentStageRequest, type ProducedArtifact, SPAWN_LIMITS } from "@agentrail/workflow";
 import {
   CONTEXT_HEADING,
   fence,
@@ -176,6 +176,17 @@ function outputLine(output: PlannedOutput): string {
         "  No other fields.",
       ].join("\n");
     case "text":
+      if (output.format === "tasks")
+        return [
+          `- \`${output.name}\` (${output.type}): the follow-up tasks to start, as one JSON object in \`${output.file}\` (not Markdown): \`{"tasks": [...]}\`, 1 to ${SPAWN_LIMITS.maxChildren} tasks, each with these fields:`,
+          "  - `id` (string, required): a lowercase identifier such as `add_tests`, unique in the list",
+          "  - `title` (string, required): at most 200 characters",
+          "  - `body` (string, optional): what the task is, at most 20,000 characters",
+          "  - `dependsOn` (array of task ids, optional): tasks in this list whose change must merge before this one starts; no cycles",
+          "  - `params` (object, optional): run parameters for the task's workflow",
+          "  - `labels` (array of strings, optional)",
+          "  No other fields.",
+        ].join("\n");
       if (output.type === "text/review_response")
         return `- Write \`${output.file}\` (up to ${output.maxBytes} bytes). Answer every review remark, including its location, with the change you made or the reason you kept the code as written. The factory posts this on the pull request.`;
       return `- \`${output.name}\` (${output.type}): write it as Markdown to \`${output.file}\`.`;
