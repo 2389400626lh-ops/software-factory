@@ -1,0 +1,148 @@
+import {
+  type AccessAction,
+  type DirectoryAuthentication,
+  TEAM_API_ROUTES as routes,
+  type SessionEvent,
+  type TeamPolicyPut,
+  type TeamPolicyResponse,
+} from "@agentrail/contracts";
+import { findingsReportItem } from "@agentrail/ledger";
+import type { Context, Hono } from "hono";
+import { PolicyError } from "../../directory/src/policy.ts";
+import type { error, jsonBody } from "./app.ts";
+import { type BudgetSnapshot, budgetWindows } from "./budget-windows.ts";
+import { isRecord } from "./requests.ts";
+import type { ReadModelSource } from "./source.ts";
+import { denied, type ServerEnv } from "./team.ts";
+
+export interface PolicyService {
+  read(): Promise<TeamPolicyResponse>;
+  set(
+    put: TeamPolicyPut,
+    actor: { kind: "user"; id: string },
+    proof: DirectoryAuthentication,
+  ): Promise<TeamPolicyResponse>;
+}
+export interface PolicyRoutesOptions {
+  policy?: PolicyService;
+  budgets?: () => Promise<BudgetSnapshot>;
+  /** Atomically subscribes to the retained tail and live events. Closes at lease end. */
+  session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent>;
+  now?: () => number;
+}
+export const policyRoutePermissions = [
+  ["GET", routes.teamPolicy, "read"],
+  ["PUT", routes.teamPolicy, "team_policy.manage"],
+  ["GET", routes.budgets, "read"],
+  ["GET", routes.runPreviews, "read"],
+  ["GET", routes.runSession, "read"],
+  ["GET", routes.findingsReports, "read"],
+] as const satisfies ReadonlyArray<readonly [string, string, AccessAction]>;
+
+export function policyRoutes(
+  app: Hono<ServerEnv>,
+  opts: PolicyRoutesOptions = {},
+  source: ReadModelSource,
+  helpers: {
+    error: typeof error;
+    jsonBody: typeof jsonBody;
+    mayRead: (c: Context<ServerEnv>) => Promise<boolean>;
+    replica: boolean;
+  },
+) {
+  const { error, jsonBody } = helpers;
+  for (const [method, path, action] of policyRoutePermissions) {
+    app.on(method, path, (c, next) => {
+      const who = c.get("caller");
+      if (path === routes.teamPolicy && !who?.snapshot) return error(c, 404, "no team policy");
+      if (who && !who.view.can(who.actor, action)) return denied(c, "role_required", action);
+      return next();
+    });
+  }
+  app.get(routes.teamPolicy, async (c) =>
+    opts.policy ? c.json(await opts.policy.read()) : error(c, 503, "policy unavailable"),
+  );
+  app.put(routes.teamPolicy, async (c) => {
+    const who = c.get("caller");
+    if (who?.actor.kind !== "user") return denied(c, "role_required", "team_policy.manage");
+    if (!opts.policy) return error(c, 503, "policy unavailable");
+    const parsed = await jsonBody(c, 256 * 1024);
+    if (!parsed.ok) return parsed.response;
+    const b = parsed.value;
+    if (
+      !isRecord(b) ||
+      !("policy" in b) ||
+      typeof b.expect !== "number" ||
+      !Number.isSafeInteger(b.expect) ||
+      b.expect < 0 ||
+      (b.reason !== undefined && typeof b.reason !== "string")
+    )
+      return error(
+        c,
+        400,
+        "expected a policy document, a nonnegative integer expect and an optional reason",
+      );
+    try {
+      return c.json(
+        await opts.policy.set(
+          {
+            policy: b.policy as TeamPolicyPut["policy"],
+            expect: b.expect,
+            ...(b.reason === undefined ? {} : { reason: b.reason }),
+          },
+          { kind: "user", id: who.actor.id },
+          who.proof,
+        ),
+      );
+    } catch (e) {
+      if (!(e instanceof PolicyError)) throw e;
+      if (e.code === "role_required") return denied(c, e.code, "team_policy.manage");
+      return c.json(
+        { ok: false, error: e.message, code: e.code, current: e.current, problems: e.problems },
+        e.code === "stale_policy" ? 409 : 422,
+      );
+    }
+  });
+  app.get(routes.budgets, async (c) =>
+    opts.budgets
+      ? c.json(budgetWindows(await opts.budgets(), (opts.now ?? Date.now)()))
+      : error(c, 503, "budget book unavailable"),
+  );
+  app.get(routes.runPreviews, async (c) => {
+    const run = await source.getRun(c.req.param("id"), c.get("caller")?.actor);
+    return run ? c.json({ previews: run.run.previews ?? [] }) : error(c, 404, "unknown run");
+  });
+  app.get(routes.findingsReports, async (c) => {
+    const who = c.get("caller");
+    if (!source.findingsReports) return error(c, 503, "findings unavailable");
+    const mine = !who || who.view.can(who.actor, "runs.act_any");
+    return c.json((await source.findingsReports()).map((row) => findingsReportItem(row, { mine })));
+  });
+  const shutdown = new AbortController();
+  app.get(routes.runSession, async (c) => {
+    const id = c.req.param("id");
+    if (!(await source.hasRun(id))) return error(c, 404, "unknown run");
+    if (helpers.replica || !opts.session) return error(c, 404, "live sessions unavailable");
+    const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
+    const body = opts.session(id, signal).pipeThrough(
+      new TransformStream<SessionEvent, Uint8Array>({
+        async transform(event, controller) {
+          if (event.runId !== id || !(await helpers.mayRead(c))) {
+            controller.terminate();
+            return;
+          }
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+        },
+      }),
+      { signal },
+    );
+    return new Response(body, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        "x-accel-buffering": "no",
+      },
+    });
+  });
+  return () => shutdown.abort();
+}

@@ -18,6 +18,7 @@ import type {
   EventId,
   EvidenceCard,
   FactoryEvent,
+  FindingsReportedPayload,
   GateRow,
   InboxAction,
   InboxItem,
@@ -246,6 +247,7 @@ export function createProjection(options: ProjectionOptions) {
   let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
   const log: FactoryEvent[] = [];
+  const reports: (FindingsReportedPayload & { at: string })[] = [];
   const positions = new Map<string, number>();
   const runs = new Map<string, RunState>();
   const workItems = new Map<string, WorkItem>();
@@ -311,6 +313,18 @@ export function createProjection(options: ProjectionOptions) {
   function applyToRun(run: RunState, e: FactoryEvent) {
     const s = run.summary;
     switch (e.type) {
+      case "preview.opened": {
+        const { previewId, stage, port, url } = e.payload;
+        s.previews = [
+          ...(s.previews ?? []).filter((p) => p.previewId !== previewId),
+          { previewId, stage, port, url, openedAt: e.occurredAt },
+        ];
+        break;
+      }
+      case "preview.closed": {
+        s.previews = s.previews?.filter((p) => p.previewId !== e.payload.previewId) ?? [];
+        break;
+      }
       case "run.status_changed": {
         const p = e.payload;
         s.status = p.to;
@@ -783,6 +797,14 @@ export function createProjection(options: ProjectionOptions) {
       blobReferences.add(event.payload.feedback);
     } else if (event.type === "intake.event_received" && event.payload.payloadHash) {
       blobReferences.add(event.payload.payloadHash);
+    } else if (event.type === "findings.reported" && event.stream === "findings") {
+      reports.push({ ...event.payload, at: event.occurredAt });
+      reports.sort(
+        (a, b) => Date.parse(b.at) - Date.parse(a.at) || b.reportId.localeCompare(a.reportId),
+      );
+      if (reports.length > 12) reports.pop();
+      blobReferences.add(event.payload.markdown);
+      blobReferences.add(event.payload.json);
     } else if (event.type === "artifact.tombstoned") {
       tombstones.add(event.payload.hash);
     }
@@ -1256,6 +1278,7 @@ export function createProjection(options: ProjectionOptions) {
         .map((workItem) => ({ workItem: clone(workItem), runIds: byItem.get(workItem.id) ?? [] }));
     },
     restrictedBlob: (hash: string) => restricted.has(hash),
+    findingsReports: () => clone(reports),
     referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
     enableSlack() {
       slackEnabled = true;
