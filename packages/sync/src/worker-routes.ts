@@ -91,6 +91,10 @@ export function grantOf(peer: PeerIdentity): WorkerGrant {
     relay: peer.transport !== "unix",
     trusted: false,
     person: peer.owner !== undefined,
+    // The names the tailnet proved for it (P2-49): where its previews may be recorded.
+    ...(peer.tailnetNames && peer.tailnetNames.length > 0
+      ? { tailnetNames: [...peer.tailnetNames] }
+      : {}),
   };
 }
 

@@ -30,6 +30,8 @@
  * | team policy | up-policy.ts: the `team_policy` domain in the engine; its read and set for the server (P2-47) |
  * | live sessions | up-wave4-sessions.ts: one ring of each lease's harness events, `runSession`'s stream (ADR-0020 §5) |
  * | task profiles' resources | up-wave4-resources.ts over up-resources.ts: resolved from `.factory/resources` at HEAD when the request is built (ADR-0019 §7, P2-46) |
+ * | path reservations | `contextReservations` (@agentrail/workflow) over the context service, given to the dispatcher (`reserveThrough`, P2-40b, P2-49) |
+ * | the context prompt's paths, the preview range | up-wave4-wiring.ts: a branch's partition paths (`pathsFor`), `--preview-ports` for the dispatcher (`previewsOn`) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
@@ -112,6 +114,7 @@ import {
   type CompiledWorkflow,
   type Coordinator,
   compileFactory,
+  contextReservations,
   createCoordinator,
   createScheduler,
   type Effector,
@@ -186,6 +189,7 @@ import { upConnection } from "./up-verify.ts";
 import { budgetSnapshot, factoryBudgets, teamPolicyView } from "./up-wave4-budgets.ts";
 import { mcpScoped, wireProfileResources } from "./up-wave4-resources.ts";
 import { type LiveSessions, liveSessions } from "./up-wave4-sessions.ts";
+import { partitionPaths, previewRange } from "./up-wave4-wiring.ts";
 import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
@@ -307,6 +311,12 @@ export type AgentsStarted = {
    * P2-40b's `sessionEvents` handler appends to it.
    */
   sessions: LiveSessions;
+  /**
+   * What each attempt's request is given as its context pack and intent briefing (P2-42), built
+   * with a fanout branch's partition paths (P2-49): the one the scheduler's request builder calls
+   * (tests). Undefined without a context service.
+   */
+  contextPrompt: ReturnType<typeof wireContextPrompt>;
   /** The webhook listener (`--hooks-port`), once started. */
   hooks: { port: number } | undefined;
   /**
@@ -835,8 +845,14 @@ export async function prepareAgents(input: {
   const sessions = liveSessions(now);
   // P2-42, P2-46 (ADR-0019 §8): each attempt's context pack and intent briefing, built when the
   // coordinator builds its request, so a remote worker's prompt has them too. Another run's title
-  // isn't passed (`runTitle`): its requester may not be allowed to see it.
-  const contextPrompt = wireContextPrompt({ service: contextService, clock: now, onWarning: warn });
+  // isn't passed (`runTitle`): its requester may not be allowed to see it. A fanout branch's
+  // paths are its partition's (P2-F74, P2-49); no contract names a work item's seeds, so none.
+  const contextPrompt = wireContextPrompt({
+    service: contextService,
+    clock: now,
+    pathsFor: partitionPaths(engine),
+    onWarning: warn,
+  });
 
   // MCP (P2-30): the broker over the durable vault, and the supervised gateway. Its connection
   // routes are mounted once, by the server (`connections`), behind its authentication.
@@ -1227,6 +1243,14 @@ export async function prepareAgents(input: {
     ...(rt.telemetryFetch ? { fetch: rt.telemetryFetch } : {}),
     onWarning: warn,
   });
+  // Path reservations (P2-40b): a partitioned fanout's branch takes its partition's paths in the
+  // context domain before its lease is recorded, and holds them with the lease. Given before the
+  // startup sweep, so the sweep releases what a lease that ended while this process was down held.
+  scheduler.workers.reserveThrough(contextReservations(contextService, { clock: now }));
+  // The preview range (`--preview-ports`), in solo mode too: a preview's URL is recorded only on a
+  // port of it. The default range is the dispatcher's own.
+  const previewPorts = previewRange(args.previewPorts);
+  if (previewPorts) scheduler.workers.previewsOn(previewPorts);
 
   // 11. `--serve-workers`: sweep the lease table, then open the data plane and the listeners
   // (ADR-0018's startup steps 2 and 3). The loops start after them, in `start`.
@@ -1546,6 +1570,7 @@ export async function prepareAgents(input: {
     integrations,
     findings,
     sessions,
+    contextPrompt,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
     factoryMcp: () => factoryMcp,
     start(url) {

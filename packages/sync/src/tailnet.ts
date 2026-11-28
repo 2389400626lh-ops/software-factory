@@ -179,6 +179,24 @@ export type TailnetAuthenticatorOptions = {
  * - **The node id** a caller declares must be its WhoIs host name, and that id stays bound to
  *   the first stable node key seen under it.
  */
+/** A DNS name as a tailnet gives one: labels of letters, digits and hyphens, 253 bytes at most. */
+const DNS_NAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/**
+ * The names WhoIs proves a node answers to (P2-49): its host name, then its MagicDNS name
+ * (`node.name`, which factory-net gives as the node's fully qualified name without the trailing
+ * dot), each lowercased and kept only when it is a DNS name, once each.
+ */
+export function tailnetNames(who: Pick<WhoIs, "node">): string[] {
+  const out: string[] = [];
+  for (const raw of [who.node.hostName, who.node.name]) {
+    const name = raw.trim().toLowerCase().replace(/\.$/, "");
+    if (DNS_NAME.test(name) && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
 export function tailnetAuthenticator(options: TailnetAuthenticatorOptions): PeerAuthenticator {
   const refuse = (error: SyncError) => ({ ok: false, error }) as const;
   return {
@@ -251,6 +269,7 @@ export function tailnetAuthenticator(options: TailnetAuthenticatorOptions): Peer
             }
           : {}),
         ...(owner ? { owner } : {}),
+        tailnetNames: tailnetNames(who),
       };
       return { ok: true, value: identity };
     },

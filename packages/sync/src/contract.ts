@@ -335,6 +335,13 @@ export type PeerIdentity = {
   tags?: string[];
   /** A person's own machine: the directory user its owner resolved to. Tagged nodes have none. */
   owner?: Principal;
+  /**
+   * On the tailnet: the names WhoIs proved the node answers to (P2-49), lowercased, with no
+   * trailing dot: its host name (`node`) and, when the tailnet gives one, its MagicDNS name
+   * (`WhoIs.node.name`, the node's fully qualified name). A worker's preview URL is recorded only
+   * on one of them (`WorkerGrant.tailnetNames`). Absent on other transports.
+   */
+  tailnetNames?: string[];
 };
 
 /** What a transport knows about a caller before authentication. */

@@ -478,6 +478,130 @@ describe("triage", () => {
   });
 });
 
+describe("a factory/tasks output (P2-49)", () => {
+  const TASKS = {
+    tasks: [
+      { title: "Add the settings table", id: "schema" },
+      { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+    ],
+  };
+  const tasksRequest = () => triageRequest({ outputs: [{ name: "tasks", type: "factory/tasks" }] });
+
+  test("asks for the list as JSON, checks it, and stores it in the schema's order", async () => {
+    const good = await hostFile("tasks.json", JSON.stringify(TASKS));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    expect(outcome.artifacts).toHaveLength(1);
+    expect(outcome.artifacts[0]).toMatchObject({
+      name: "tasks",
+      type: "factory/tasks",
+      mediaType: "application/json",
+    });
+    const stored = text(blobs, outcome.artifacts[0]?.hash ?? "");
+    expect(stored).toBe(
+      `${JSON.stringify(
+        {
+          tasks: [
+            { id: "schema", title: "Add the settings table" },
+            { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const [turn] = await fake.recorded();
+    expect(turn?.prompt).toContain(
+      '- `tasks` (factory/tasks): the follow-up tasks to start, as one JSON object in `.factory-out/tasks.json` (not Markdown): `{"tasks": [...]}`, 1 to 50 tasks',
+    );
+    expect(turn?.prompt).toContain("`dependsOn` (array of task ids, optional)");
+    expect(turn?.prompt).not.toContain("write it as Markdown to `.factory-out/tasks.json`");
+    expectCleanedUp();
+  });
+
+  test("asks the agent to fix a list the coordinator would refuse, and submits the fixed one", async () => {
+    const cycle = await hostFile(
+      "cycle.json",
+      JSON.stringify({
+        tasks: [
+          { id: "a", title: "One", dependsOn: ["b"] },
+          { id: "b", title: "Two", dependsOn: ["a"] },
+        ],
+      }),
+    );
+    const good = await hostFile("tasks.json", JSON.stringify(TASKS));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(cycle, "tasks.json"),
+        },
+        {
+          prompt: HEADINGS.followUp,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual({
+      tasks: [
+        { id: "schema", title: "Add the settings table" },
+        { id: "api", title: "Serve the settings", dependsOn: ["schema"], labels: ["api"] },
+      ],
+    });
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.prompt).toContain(
+      "`tasks`: the tasks depend on each other in a cycle: a → b → a.",
+    );
+    expect(turns[1]?.args).toEqual(expect.arrayContaining(["--resume", CLAUDE_SIMPLE]));
+    expectCleanedUp();
+  });
+
+  test("asks again for a list written as Markdown, and fails without retry when it stays Markdown", async () => {
+    const markdown = await hostFile("tasks.md", "# Tasks\n\n- Add the settings table\n");
+    const turn = { stdout: "claude/simple.jsonl", run: writeOutput(markdown, "tasks.json") };
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        { prompt: HEADINGS.workItem, ...turn },
+        { prompt: HEADINGS.followUp, ...turn },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "output_invalid" } });
+    expect(outcome.error.message).toContain("`tasks`: `.factory-out/tasks.json` is not valid JSON");
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(3);
+    expect(turns[1]?.prompt).toContain("`tasks`: `.factory-out/tasks.json` is not valid JSON");
+    expectCleanedUp();
+  });
+});
+
 describe("skills", () => {
   const ref = `https://example.test/catalog.git#skills/tdd@${"a".repeat(40)}`;
   const fetcher: SkillFetcher = {

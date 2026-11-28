@@ -352,6 +352,9 @@ export function createProjection(options: ProjectionOptions) {
           if (b.pool !== undefined) info.pool = b.pool;
           if (b.dependsOn !== undefined) info.dependsOn = b.dependsOn;
           if (b.conflictsWith !== undefined) info.conflictsWith = b.conflictsWith;
+          // The spend window a run refused at admission didn't fit (P2-40a, P2-R3 H2): the Budgets
+          // screen's "Refused at admission" and the run's "Start over budget" read it.
+          if (b.budget !== undefined) info.budget = clone(b.budget);
           s.blocked = info;
         } else delete s.blocked;
         if (p.stage) {
@@ -828,7 +831,15 @@ export function createProjection(options: ProjectionOptions) {
         };
         if (item) summary.requester = item.requester;
         if (item?.riskTier) summary.riskTier = item.riskTier;
-        if (p.parentRunId !== undefined) summary.parentRunId = p.parentRunId;
+        if (p.parentRunId !== undefined) {
+          summary.parentRunId = p.parentRunId;
+          // The parent lists each child it spawned once the child exists (P2-R3 M5), in the order
+          // the children were created: the order the spawn stage planned them, as its outbox job
+          // creates them one by one. A replay of the same log lists the same children.
+          const parent = runs.get(p.parentRunId)?.summary;
+          if (parent && !parent.childRunIds?.includes(p.runId))
+            parent.childRunIds = [...(parent.childRunIds ?? []), p.runId];
+        }
         if (p.retryOf !== undefined) summary.retryOf = p.retryOf;
         const estimate = readEstimate(p.params?.estimate);
         const limits = readLimits(p.limits ?? p.params?.limits);
