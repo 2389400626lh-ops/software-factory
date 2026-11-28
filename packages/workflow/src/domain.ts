@@ -38,6 +38,12 @@
  *   live guidance (`guidance_delivered`), and its preview's opening and early close
  *   (`preview_opened`, `preview_closed`). The decider is given the command's key, which a live
  *   guidance's id is made from.
+ * - Wave 4 (P2-40b, spawn.ts): a fired spawn timer enqueues the creation of a spawn stage's
+ *   planned children as an outbox row (a `SpawnJob`), which the workflow engine delivers itself
+ *   through the coordinator; its result comes back as a `spawn_result` command. A change that
+ *   merged (`change.resolved`, or the merge effector's result) enqueues a `MergedJob`, which has
+ *   the run's dependents, if it is a spawned child with any, look at their dependencies again;
+ *   it records nothing of its own.
  * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
  *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
  *   throws `LeaseLapsed` (P2-R3a H9, P2-R3d H3), which undoes that transaction: nothing is
@@ -61,6 +67,13 @@ import {
 } from "./decide.ts";
 import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
+import {
+  isMergedJob,
+  isSpawnJob,
+  type MergedJob,
+  parseSpawnTimer,
+  type SpawnJob,
+} from "./spawn.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
 export type RunViews = { run: Json; active: Json; budget: Json };
@@ -103,6 +116,26 @@ export const LEASE_COMMANDS: ReadonlySet<string> = new Set([
   "preview_opened",
   "preview_closed",
 ]);
+
+/**
+ * Whether an event says the run's change landed on its base branch: the merge queue's verdict
+ * (`change.resolved`, `merged`), or the merge effector's result naming the commit it made (a
+ * queued merge names none yet).
+ */
+function landed(e: { type: string; payload: unknown }): boolean {
+  if (e.type === "change.resolved")
+    return (e.payload as { resolution?: unknown }).resolution === "merged";
+  if (e.type !== "effect.succeeded") return false;
+  const p = e.payload as { idempotencyKey?: unknown; result?: Record<string, unknown> };
+  if (
+    typeof p.idempotencyKey !== "string" ||
+    !p.idempotencyKey.endsWith(":github.merge_pull_request")
+  )
+    return false;
+  const r = p.result ?? {};
+  const sha = r.mergeSha ?? r.sha;
+  return r.status !== "queued" && typeof sha === "string" && sha !== "";
+}
 
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
@@ -193,6 +226,15 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           const job: IntegrateJob = { integrate: true, runId: e.stream.slice(4), timerId };
           return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
         }
+        if (parseSpawnTimer(timerId)) {
+          const job: SpawnJob = { spawn: "create", runId: e.stream.slice(4), timerId };
+          return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+        }
+      }
+      // A change landed: a spawned child's dependents may start (spawn.ts).
+      if (landed(e)) {
+        const job: MergedJob = { spawn: "merged", runId: e.stream.slice(4) };
+        return { effects: [{ key: `merged@${e.id}`, request: job }] };
       }
       if (e.type === "effect.requested") {
         const p = e.payload as {
@@ -245,6 +287,19 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             result: result ?? null,
           } as Json,
         };
+      if (isSpawnJob(effect.request))
+        return {
+          key: `spawn-result:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.coordinator,
+          body: {
+            type: "spawn_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
+      // Telling a merged child's dependents records nothing on the child's own stream.
+      if (isMergedJob(effect.request)) return undefined;
       if (isPreflightJob(effect.request))
         return {
           key: `preflight-result:${effect.key}`,

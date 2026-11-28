@@ -16,7 +16,14 @@
  * Its branches are checked as an agent stage is; its gates, its selection's metrics and judge,
  * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
  * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
- * `loop`, `spawn` and `wait` are still refused.
+ * `loop` and `wait` are still refused.
+ *
+ * Wave 4 (P2-40b): `spawn` stages compile (spawn.ts). The workflow a stage spawns must be one of
+ * this factory's, its `from` an earlier agent stage's `factory/tasks` output, and its `params`
+ * ones the child workflow declares; the child's declared params are pinned in `RunConfig.spawns`,
+ * so a task list's params are checked before any child is created. Workflows that spawn each other
+ * in a cycle don't compile, whichever of them is asked for. A spawn's `inputs` are refused: no
+ * contract hands an artifact to a child yet.
  *
  * Wave 4 (P2-40a, ADR-0019): compiled on the coordinator under a team policy
  * (`CompileOptions.teamPolicy`), each workflow is brought up to the policy's floors (floors.ts):
@@ -62,6 +69,7 @@ export * from "./floors.ts";
 
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
+import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE } from "./spawn.ts";
 import { builtinTemplates } from "./templates.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
@@ -111,6 +119,12 @@ export type RunConfig = {
   policy?: TeamPolicySpec;
   /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
   floors?: FloorRaise[];
+  /**
+   * Wave 4 (P2-40b): for each spawn stage, the workflow its children run as this factory resolved
+   * it (`name@version`), and the JSON type of each param that workflow declares, so a task list's
+   * params are checked whole before any child is created. Absent without a spawn stage.
+   */
+  spawns?: Record<string, { workflow: string; params: ParamTypes }>;
 };
 
 export type CompiledWorkflow = RunConfig & { configDigest: string };
@@ -272,6 +286,8 @@ export async function compileFactory(
     ...(s.filter === undefined ? {} : { filter: s.filter }),
   }));
 
+  // Every effective definition that is a valid workflow: what a spawn stage may name.
+  const defined: Defined[] = [];
   for (const entry of workflows) {
     const eff = effective.get(entry);
     if (!eff?.complete) continue;
@@ -282,7 +298,6 @@ export async function compileFactory(
       metadata: data.metadata,
       spec: eff.spec,
     } as WorkflowDefinition;
-    const before = errors.length;
     const checked = validate("WorkflowTemplate", definition);
     if (!checked.ok) {
       for (const issue of checked.errors)
@@ -294,7 +309,14 @@ export async function compileFactory(
         );
       continue;
     }
+    defined.push({ entry, definition });
+  }
+  checkSpawnCycles(defined, err);
+
+  for (const { entry, definition } of defined) {
+    const before = errors.length;
     const result = await compileOne(entry, definition, {
+      workflows: defined,
       gates,
       approvals,
       profiles,
@@ -341,7 +363,68 @@ function dedupe(errors: CompileError[]): CompileError[] {
   });
 }
 
+/** A workflow as `.factory/` defines it, `extends:` applied and its schema checked. */
+type Defined = { entry: WorkflowEntry; definition: WorkflowDefinition };
+
+const refOf = (d: Defined) => `${d.definition.metadata.name}@${d.definition.metadata.version}`;
+
+/** The workflow a `WorkflowRef` names: that version, or the highest one of the name. */
+function resolveWorkflow(defined: readonly Defined[], ref: string): Defined | undefined {
+  const [name, version] = ref.split("@") as [string, string | undefined];
+  return defined
+    .filter(
+      (d) =>
+        d.definition.metadata.name === name &&
+        (version === undefined || d.definition.metadata.version === Number(version)),
+    )
+    .sort((a, b) => b.definition.metadata.version - a.definition.metadata.version)[0];
+}
+
+/**
+ * Workflows that spawn each other in a cycle don't compile (`SpawnLimits`): a child would spawn
+ * its own ancestor's workflow, without end but for the depth limit. Each spawn stage on a cycle is
+ * reported, with the cycle it closes.
+ */
+function checkSpawnCycles(
+  defined: readonly Defined[],
+  err: (file: string, path: ReadonlyArray<string | number>, code: string, message: string) => void,
+) {
+  const edges = new Map<Defined, { to: Defined; index: number; id: string }[]>();
+  for (const d of defined)
+    edges.set(
+      d,
+      expandStages(d.definition.spec.stages).flatMap((s, index) => {
+        const to = s.kind === "spawn" ? resolveWorkflow(defined, s.template) : undefined;
+        return to ? [{ to, index, id: s.id }] : [];
+      }),
+    );
+  /** The way from `from` back to `target`, when there is one. */
+  const wayBack = (from: Defined, target: Defined, seen: Set<Defined>): Defined[] | undefined => {
+    if (from === target) return [from];
+    if (seen.has(from)) return undefined;
+    seen.add(from);
+    for (const edge of edges.get(from) ?? []) {
+      const rest = wayBack(edge.to, target, seen);
+      if (rest) return [from, ...rest];
+    }
+    return undefined;
+  };
+  for (const d of defined)
+    for (const edge of edges.get(d) ?? []) {
+      const back = wayBack(edge.to, d, new Set());
+      if (!back) continue;
+      err(
+        d.entry.file,
+        ["spec", "stages", edge.index, "template"],
+        "spawn-cycle",
+        `stage ${edge.id} spawns ${refOf(edge.to)}, which leads back to this workflow: ${[d, ...back].map(refOf).join(" → ")}`,
+      );
+    }
+}
+
 type Context = {
+  /** Every valid workflow of the factory: what a spawn stage's `template` may name. */
+  workflows: readonly Defined[];
   gates: Map<string, { file: string; spec: GateSpec }>;
   approvals: Map<string, { file: string; spec: ApprovalPolicySpec }>;
   profiles: Map<string, TaskProfileSpec>;
@@ -395,6 +478,7 @@ async function compileOne(
   const profiles: Record<string, TaskProfileSpec> = {};
   const runners: Record<string, RunnerSpec> = {};
   const pools: Record<string, PoolSpec> = Object.fromEntries(ctx.pools);
+  const spawns: NonNullable<RunConfig["spawns"]> = {};
   const at = (i: number, ...rest: Array<string | number>) => ["spec", "stages", i, ...rest];
 
   // Stage ids are unique (expanded approval stages included).
@@ -402,7 +486,7 @@ async function compileOne(
   const fanouts = stages.filter((s) => s.kind === "fanout").length;
   let fanoutsSeen = 0;
   stages.forEach((s, i) => {
-    if (["loop", "spawn", "wait"].includes(s.kind))
+    if (["loop", "wait"].includes(s.kind))
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
@@ -638,6 +722,56 @@ async function compileOne(
       checkFanout(stage, (...rest) => at(i, ...rest));
     } else if (stage.kind === "gate") {
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+    } else if (stage.kind === "spawn") {
+      const target = resolveWorkflow(ctx.workflows, stage.template);
+      if (!target)
+        ctx.err(
+          at(i, "template"),
+          "unknown-workflow",
+          `stage ${stage.id} spawns ${stage.template}, which isn't a workflow of this factory`,
+        );
+      else {
+        const params = paramTypes(target.definition.spec.params);
+        const bad = paramProblem(stage.params, params);
+        if (bad)
+          ctx.err(
+            at(i, "params"),
+            "spawn-params",
+            `${refOf(target)} is spawned with params: ${bad}`,
+          );
+        spawns[stage.id] = { workflow: refOf(target), params };
+      }
+      if (stage.from !== undefined) {
+        // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits.
+        const [first, second] = stage.from.split(".") as [string, string | undefined];
+        const name = second ?? first;
+        const producers = stages
+          .slice(0, i)
+          .filter(
+            (s): s is AgentStage =>
+              s.kind === "agent" &&
+              s.outputs.includes(name) &&
+              (second === undefined || s.id === first),
+          );
+        if (artifacts[name]?.type !== TASKS_TYPE)
+          ctx.err(
+            at(i, "from"),
+            "spawn-from",
+            `stage ${stage.id} spawns from ${stage.from}, which isn't a ${TASKS_TYPE} artifact of spec.artifacts`,
+          );
+        else if (producers.length === 0)
+          ctx.err(
+            at(i, "from"),
+            "spawn-from",
+            `stage ${stage.id} spawns from ${stage.from}, which no earlier agent stage outputs`,
+          );
+      }
+      if (stage.inputs !== undefined)
+        ctx.err(
+          at(i, "inputs"),
+          "unsupported-spawn-inputs",
+          `stage ${stage.id}'s inputs can't be handed to its children yet; put what a child needs in its task`,
+        );
     } else if (stage.kind === "approval") {
       if (isTemplate(stage.policy)) {
         // Any policy the template can name: every policy the workflow and .factory/ define.
@@ -813,6 +947,7 @@ async function compileOne(
     factoryDefaults: ctx.factoryDefaults,
     ...(ctx.budgets === undefined ? {} : { budgets: ctx.budgets }),
     ...floored,
+    ...(Object.keys(spawns).length === 0 ? {} : { spawns }),
   };
   return { ...config, configDigest: configDigestOf(config) };
 }

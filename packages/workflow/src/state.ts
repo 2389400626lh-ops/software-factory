@@ -32,6 +32,7 @@ import type {
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
 import { parseConflictTimer } from "./reservations.ts";
+import { parseSpawnTimer } from "./spawn.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -303,6 +304,30 @@ export function parsePreviewId(previewId: string): { leaseId: string; port: numb
     : undefined;
 }
 
+/**
+ * A spawn stage's plan (P2-40b), from `spawn.planned`: every child, checked whole before any was
+ * created, with the ids its dedupe key gives it. Kept by stage id for the run's life: a stage
+ * plans once, and whatever asks for its children again creates none twice.
+ */
+export type SpawnPlan = {
+  stage: StageInstance;
+  /** The workflow every child runs (`name` or `name@version`). */
+  template: string;
+  /** The `factory/tasks` artifact the children came from, when the stage has `from`. */
+  tasks?: string;
+  children: {
+    task: string;
+    title: string;
+    workItemId: string;
+    runId: string;
+    dependsOn: string[];
+  }[];
+  /** The latest creation asked of the outbox: its timer, and how many were asked. */
+  request?: { timer: string; n: number };
+  /** Every child was created (the stage completed). */
+  created?: true;
+};
+
 /** The requester's answer to an agent's question, with the question it answers. */
 export type Answer = { questionId: string; text: string; question?: string };
 
@@ -347,6 +372,8 @@ export type Current =
   | { kind: "inconclusive"; stage: StageInstance; passId: string }
   /** A fanout runs its branches, then selects or integrates (`RunView.fanout`). */
   | { kind: "fanout"; stage: StageInstance }
+  /** A spawn stage planned its children and waits for them to be created (`RunView.spawned`). */
+  | { kind: "spawn"; stage: StageInstance }
   | {
       kind: "blocked";
       stage?: StageInstance;
@@ -364,6 +391,8 @@ export type Current =
        * didn't fit and the estimate it is admitted again with.
        */
       budget?: BudgetBlock;
+      /** For `waiting_on_dependency`: the work item whose change must merge first. */
+      dependsOn?: string;
     }
   | { kind: "none" };
 
@@ -468,6 +497,14 @@ export type RunView = {
    * oldest first. Absent when none waits.
    */
   guidance?: GuidanceRecord[];
+  /**
+   * Wave 4 (P2-40b): the run whose spawn stage created this one (`run.created.parentRunId`), and
+   * the lowest tier it may be classified at (`riskFloor`: the parent's tier when it spawned).
+   */
+  parentRunId?: string;
+  riskFloor?: RiskTier;
+  /** Wave 4 (P2-40b): this run's spawn stages' plans, by stage id. */
+  spawned?: Record<string, SpawnPlan>;
   /** Wave 4 (ADR-0020 §4): the previews open now, oldest first. Absent when none is. */
   previews?: PreviewRecord[];
   /**
@@ -691,6 +728,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
             ? {}
             : { connectionScope: p.blocked.connectionScope }),
           ...(p.blocked?.budget === undefined ? {} : { budget: p.blocked.budget }),
+          ...(p.blocked?.dependsOn === undefined ? {} : { dependsOn: p.blocked.dependsOn }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.
@@ -795,6 +833,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       } else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
       else if (p.kind === "effect") s.current = { kind: "effect", stage: p.stage };
       else if (p.kind === "fanout") s.current = { kind: "fanout", stage: p.stage };
+      else if (p.kind === "spawn") s.current = { kind: "spawn", stage: p.stage };
       break;
     }
     case "stage.skipped":
@@ -802,7 +841,35 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (e.payload.kind) s.kinds[e.payload.stage.id] = e.payload.kind;
       if (!s.detour.includes(e.payload.stage.id)) s.cursor = e.payload.stage.id;
       break;
-    case "stage.completed":
+    case "spawn.planned": {
+      const p = e.payload;
+      s.spawned = {
+        ...s.spawned,
+        [p.stage.id]: {
+          stage: p.stage,
+          template: p.template,
+          ...(p.tasks === undefined ? {} : { tasks: p.tasks }),
+          children: p.children.map((c) => ({
+            task: c.task,
+            title: c.title,
+            workItemId: c.workItemId,
+            runId: c.runId,
+            dependsOn: [...c.dependsOn],
+          })),
+        },
+      };
+      break;
+    }
+    case "stage.completed": {
+      // A spawn stage that completed created every child it planned.
+      const plan = s.spawned?.[e.payload.stage.id];
+      if (
+        plan &&
+        e.payload.outcome === "succeeded" &&
+        s.current.kind === "spawn" &&
+        same(s.current.stage, e.payload.stage)
+      )
+        plan.created = true;
       // Every branch's spend counts against the run's budget.
       if (e.payload.usage) s.usage.push(e.payload.usage);
       if (e.payload.stage.branch !== undefined) {
@@ -810,6 +877,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         if (b && e.payload.resume !== undefined) b.resume = e.payload.resume;
       } else if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       break;
+    }
     case "stage.retry_scheduled": {
       const p = e.payload;
       if (p.stage.branch !== undefined) {
@@ -1196,7 +1264,12 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       const check = parsePreflightTimer(p.timerId);
       const merge = check ? undefined : parseIntegrateTimer(p.timerId);
       const paths = check || merge ? undefined : parseConflictTimer(p.timerId);
-      if (paths) {
+      const spawn = check || merge || paths ? undefined : parseSpawnTimer(p.timerId);
+      if (spawn) {
+        // A spawn stage's children, asked of the outbox; it bounds no wait.
+        const plan = s.spawned?.[spawn.stage.id];
+        if (plan) plan.request = { timer: p.timerId, n: spawn.n };
+      } else if (paths) {
         // A branch waits for the reservation in its way to end; the timer bounds no wait of the
         // run's.
         const b = s.fanout?.branches.find((x) => x.branch === paths.branch);
@@ -1435,6 +1508,8 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     createdAt: e.occurredAt,
     ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
     ...(e.payload.groups === undefined ? {} : { groups: [...e.payload.groups] }),
+    ...(e.payload.parentRunId === undefined ? {} : { parentRunId: e.payload.parentRunId }),
+    ...(e.payload.riskFloor === undefined ? {} : { riskFloor: e.payload.riskFloor }),
   };
 }
 

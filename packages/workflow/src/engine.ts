@@ -17,6 +17,14 @@
  *   `domains`), read by the decider in the transaction that starts a run, and by the
  *   coordinator, which compiles under it (`teamPolicy()`).
  * - `budgetBook()`: the budget book as the store holds it now, for the budgets route.
+ *
+ * Wave 4 (P2-40b, spawn.ts):
+ * - A spawned run's lineage (how deep it is, and where each run it depends on stands) is read
+ *   from the other runs' rows before each command for it, as its configuration is: the decider
+ *   reads no stream but its own.
+ * - The engine delivers the two spawn jobs itself, inside `core.dispatch`: a planned stage's
+ *   children are created through the coordinator attached with `spawnThrough`
+ *   (`createCoordinator` attaches itself), and a merged child's dependents are told.
  */
 import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
 import {
@@ -45,6 +53,8 @@ import type {
   ProducedArtifact,
   Result,
   TeamPolicyView,
+  WorkItemAccepted,
+  WorkItemRequest,
 } from "./contract.ts";
 import {
   ConfigUnavailable,
@@ -66,6 +76,16 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
+import {
+  createChildren,
+  isMergedJob,
+  isSpawnJob,
+  type Lineage,
+  loadLineage,
+  notifyDependents,
+  type SpawnerDeps,
+  TASKS_TYPE,
+} from "./spawn.ts";
 import {
   type ArtifactRecord,
   currentChange,
@@ -203,9 +223,14 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const configs = new Map<string, CompiledWorkflow>();
   const contents = new Map<string, unknown>();
   const stats = new Map<string, ChangeStats>();
+  /** Each spawned run's lineage as last read (P2-40b), until the run ends. */
+  const lineage = new Map<string, Lineage>();
+  /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
+  let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
     configs,
     contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
+    lineage: { get: (runId) => lineage.get(runId) },
     approvals: options.approvals,
     budget: options.budget,
     effectors: {
@@ -268,11 +293,13 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const core: typeof raw = {
     ...raw,
     dispatch: (deliver, visibilityMs) =>
-      raw.dispatch(
-        (effect: Delivered) =>
-          isPreflightJob(effect.request) ? deliverPreflight(effect.request) : deliver(effect),
-        visibilityMs,
-      ),
+      raw.dispatch((effect: Delivered) => {
+        const job = effect.request;
+        if (isPreflightJob(job)) return deliverPreflight(job);
+        if (isSpawnJob(job)) return deliverSpawn(job);
+        if (isMergedJob(job)) return notifyDependents(spawner, job);
+        return deliver(effect);
+      }, visibilityMs),
   };
 
   async function view(runId: string): Promise<RunView | null> {
@@ -309,7 +336,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   ) {
     for (const a of artifacts) {
       if (contents.has(a.hash)) continue;
-      const json = a.type === "factory/triage" || a.mediaType === "application/json";
+      const json =
+        a.type === "factory/triage" || a.type === TASKS_TYPE || a.mediaType === "application/json";
       if (!json || (a.sizeBytes ?? 0) > MAX_JSON_BYTES) continue;
       const blob = await options.blobs.get(a.hash);
       if (!blob || blob.content.byteLength > MAX_JSON_BYTES) continue;
@@ -349,7 +377,52 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     for (const b of v.fanout?.branches ?? [])
       for (const a of Object.values(b.artifacts))
         if (a.type === "git/change") await describe(gitChangeOf(v, a.hash, a));
+    await readLineage(v);
     return v;
+  }
+
+  /**
+   * A spawned run's lineage, for its next decision (P2-40b): read once for its depth, and again
+   * each time while it waits on what it depends on, so a retry or a poke decides on the siblings'
+   * rows as they are now. Dropped once the run has ended.
+   */
+  async function readLineage(v: RunView) {
+    const parent = v.parentRunId ?? v.workItem.parent?.runId;
+    if (parent === undefined) return;
+    if (TERMINAL.has(v.status)) {
+      lineage.delete(v.runId);
+      return;
+    }
+    const waiting = v.current.kind === "blocked" && v.current.reason === "waiting_on_dependency";
+    if (waiting || !lineage.has(v.runId))
+      lineage.set(v.runId, await loadLineage(view, v.runId, parent));
+  }
+
+  /** What the spawn jobs use of this engine (spawn.ts). */
+  const spawner: SpawnerDeps = {
+    view,
+    async config(run) {
+      await loadConfig(run.configDigest);
+      return configs.get(run.configDigest);
+    },
+    blobs: options.blobs,
+    get submit() {
+      return submitChild;
+    },
+    poke: (runId, cause) =>
+      handle({
+        key: `dependency:${runId}:${cause}`,
+        stream: runStream(runId),
+        actor: SYSTEM.coordinator,
+        body: { type: "dependency_check" },
+      }),
+  };
+
+  /** Creates a planned spawn stage's children; its answer is decided as `spawn_result`. */
+  async function deliverSpawn(job: Parameters<typeof createChildren>[1]): Promise<Json> {
+    // What the answer's decision reads (the stage after the spawn may start in it).
+    await prepare(job.runId);
+    return JSON.parse(JSON.stringify(await createChildren(spawner, job))) as Json;
   }
 
   /**
@@ -418,6 +491,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
+    // A spawned child's start reads where its dependencies stand before its run exists.
+    const origin =
+      type === "submit" ? (command.body as { spawn?: { parentRunId?: unknown } }).spawn : undefined;
+    if (runId !== undefined && typeof origin?.parentRunId === "string")
+      lineage.set(runId, await loadLineage(view, runId, origin.parentRunId));
     return lapsed(() =>
       fence ? core.handleWorker(command, fence, request) : core.handle(command, undefined, request),
     );
@@ -490,6 +568,16 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     handle,
     handleBranch,
     config: (digest: string) => configs.get(digest),
+    /**
+     * Wave 4 (P2-40b): how spawn stages' children are created: through `submit`, the
+     * coordinator's `submitWorkItem` (`createCoordinator` attaches itself). Until one is attached
+     * a spawn stage blocks, saying so.
+     */
+    spawnThrough(
+      submit: ((request: WorkItemRequest) => Promise<Result<WorkItemAccepted>>) | undefined,
+    ) {
+      submitChild = submit;
+    },
     async active(): Promise<string[]> {
       return ((await core.projections("")).active as string[] | null) ?? [];
     },

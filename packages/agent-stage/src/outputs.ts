@@ -9,9 +9,27 @@
  *    attempt redoes them with the answer).
  * 2. `.factory-out/no-op.md` wins over stage outputs.
  * 3. The stage's declared outputs.
+ *
+ * Wave 4 (P2-40b): a `factory/tasks` output is a task list for a `spawn` stage (`SpawnTaskList`
+ * in work-item.schema.json), written as one JSON object to `.factory-out/<name>.json`. It is
+ * collected like a text output (the file's bytes, redacted), marked `format: "tasks"`;
+ * `checkTasks` says what is wrong with a parsed list in sentences the agent can act on, and
+ * `tasksJson` is the list as the artifact stores it. The coordinator checks the list again when
+ * the attempt reports and when the spawn stage plans from it, so a list nobody checked here still
+ * creates nothing it shouldn't.
  */
-import type { Identifier, RiskTier } from "@agentrail/contracts";
-import { REVIEW_RESPONSE, REVIEW_RESPONSE_BYTES, type TriageResult } from "@agentrail/workflow";
+import type { Identifier, RiskTier, SpawnTask } from "@agentrail/contracts";
+import {
+  checkTaskList,
+  REVIEW_RESPONSE,
+  REVIEW_RESPONSE_BYTES,
+  SPAWN_LIMITS,
+  TASKS_BYTES,
+  TASKS_MEDIA_TYPE,
+  TASKS_TYPE,
+  type TriageResult,
+  taskListJson,
+} from "@agentrail/workflow";
 import { fail, ok, type Step } from "./errors.ts";
 import { OUTPUT_DIR } from "./git.ts";
 
@@ -25,6 +43,11 @@ export type PlannedOutput = {
   file?: string;
   mediaType?: string;
   maxBytes?: number;
+  /**
+   * What a content output holds when it isn't Markdown: `tasks`, a `factory/tasks` list as JSON
+   * (`checkTasks`). Absent for every other output.
+   */
+  format?: "tasks";
 };
 
 /** Written by the agent when it needs an answer from the requester before continuing. */
@@ -68,6 +91,16 @@ export function planOutputs(
         file: `${OUTPUT_DIR}/${name}.json`,
         mediaType: TRIAGE_MEDIA_TYPE,
       });
+    } else if (type === TASKS_TYPE) {
+      planned.push({
+        name,
+        type,
+        kind: "text",
+        format: "tasks",
+        file: `${OUTPUT_DIR}/${name}.json`,
+        mediaType: TASKS_MEDIA_TYPE,
+        maxBytes: TASKS_BYTES,
+      });
     } else if (type === "git/change") {
       planned.push({ name, type, kind: "change" });
     } else if (type.startsWith("text/")) {
@@ -85,7 +118,7 @@ export function planOutputs(
     } else {
       return fail(
         "unsupported_output",
-        `output ${name} has type ${type}; an agent stage produces factory/triage, text/* or git/change`,
+        `output ${name} has type ${type}; an agent stage produces factory/triage, factory/tasks, text/* or git/change`,
         false,
       );
     }
@@ -155,6 +188,26 @@ export function triageJson(result: TriageResult): string {
   if (result.duplicateOf !== undefined) ordered.duplicateOf = result.duplicateOf;
   if (result.question !== undefined) ordered.question = result.question;
   return `${JSON.stringify(ordered, null, 2)}\n`;
+}
+
+/**
+ * Checks a parsed `factory/tasks` list whole: its fields, each task's id used once, every
+ * `dependsOn` naming another task, no cycle, and no more tasks than a spawn stage may ever
+ * create. Problems are sentences the agent can act on. The spawn stage's own cap and the child
+ * workflow's params are checked by the coordinator, which knows them.
+ */
+export function checkTasks(
+  value: unknown,
+): { ok: true; value: SpawnTask[] } | { ok: false; problems: string[] } {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return { ok: false, problems: ['the file must hold one JSON object with a "tasks" array'] };
+  const checked = checkTaskList(value, SPAWN_LIMITS.maxChildren);
+  return checked.ok ? { ok: true, value: checked.tasks } : checked;
+}
+
+/** The JSON the task list artifact stores: the schema's fields in a fixed order. */
+export function tasksJson(tasks: readonly SpawnTask[]): string {
+  return taskListJson(tasks);
 }
 
 const QUESTION_KEYS = new Set(["question", "options"]);

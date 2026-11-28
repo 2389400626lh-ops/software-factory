@@ -23,6 +23,7 @@ export * from "./scheduler.ts";
 export * from "./scripted.ts";
 export * from "./simple.ts";
 export * from "./simulate.ts";
+export * from "./spawn.ts";
 export * from "./state.ts";
 export * from "./templates.ts";
 export * from "./worker.ts";

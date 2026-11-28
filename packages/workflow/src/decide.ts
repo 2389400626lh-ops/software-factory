@@ -78,6 +78,7 @@ import type {
   Role,
   RunActionRequest,
   RunStatus,
+  SpawnStage,
   Stage,
   StageInstance,
   TemplatePin,
@@ -99,6 +100,7 @@ import {
   renderTemplate,
   renderValue,
   scopeOf,
+  tierAbove,
   UNKNOWN_CHANGE,
 } from "./cel.ts";
 import type { CompiledWorkflow } from "./compile.ts";
@@ -119,6 +121,7 @@ import type {
   MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
+  SpawnOrigin,
   TeamPolicyView,
   TriageResult,
 } from "./contract.ts";
@@ -167,6 +170,21 @@ import {
 } from "./preflight.ts";
 import { conflictTimerId, parseConflictTimer } from "./reservations.ts";
 import { durationMs } from "./simple.ts";
+import {
+  checkTaskList,
+  childCap,
+  type Lineage,
+  parseSpawnTimer,
+  SPAWN_LIMITS,
+  SPAWN_RETRY_MS,
+  SPAWN_TRIES,
+  type SpawnResultBody,
+  singleTask,
+  spawnedIds,
+  spawnKey,
+  spawnTimerId,
+  TASKS_TYPE,
+} from "./spawn.ts";
 import {
   type ApprovalRecord,
   type ArtifactRecord,
@@ -270,6 +288,12 @@ export type RunCommand =
        * limit. Absent when there is no estimate: the run's limit is reserved instead, or nothing.
        */
       estimateUsd?: number;
+      /**
+       * Wave 4 (P2-40b): where a spawned child came from, as the coordinator read it from the
+       * parent's own row (`spawnedBy`): `run.created` records `parentRunId` and `riskFloor`, and
+       * the run waits blocked as `waiting_on_dependency` until what it depends on has merged.
+       */
+      spawn?: SpawnOrigin;
     }
   | { type: "intake"; payload: IntakeEventReceivedPayload }
   | {
@@ -399,6 +423,17 @@ export type RunCommand =
       detail?: string;
     }
   /**
+   * Wave 4 (P2-40b): the creation of a spawn stage's planned children, through the outbox
+   * (spawn.ts). `null`: the job returned something JSON can't carry, which counts as a creation
+   * that couldn't run.
+   */
+  | { type: "spawn_result"; timerId: string; result: SpawnResultBody | null }
+  /**
+   * Wave 4 (P2-40b): a spawned child looks at what it depends on again (one of them merged, or
+   * its siblings were just created). It starts once every dependency has merged.
+   */
+  | { type: "dependency_check" }
+  /**
    * Wave 4 (P2-40b): the dispatcher went to reserve a partitioned fanout branch's paths before
    * granting its lease, and another holder's live reservation overlaps them (`PathReservations`).
    * No lease was recorded. The branch waits, the run is `blocked` as `conflict`, and a timer
@@ -506,6 +541,12 @@ export type DomainDeps = {
   teamPolicy?: {
     view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
   };
+  /**
+   * Wave 4 (P2-40b): what the engine read of other runs for a spawned run before this command
+   * (spawn.ts, `loadLineage`): how deep its lineage is, and where each run it depends on stands.
+   * Undefined for a run it read nothing for; a run intake started needs none.
+   */
+  lineage?: { get(runId: string): Lineage | undefined };
 };
 
 /**
@@ -1205,7 +1246,7 @@ function admissionBlock(m: M): BudgetBlock | undefined {
 
 /** Admits a run refused at admission again, by the same rule, then starts its first stage. */
 function readmit(m: M, budget: BudgetBlock) {
-  if (admitRun(m, heldBefore(m, budget))) advance(m, "");
+  if (admitRun(m, heldBefore(m, budget))) startRun(m);
 }
 
 /** Releases what the run reserved, once: in the transaction of its final status. */
@@ -1276,7 +1317,7 @@ function overBudget(
       // Every window the retry passed is recorded, not only the one the block named.
       const further = passed.slice(1).map((w) => ({ scope: w.scope, window: w.window }));
       reserve(m, hold, result, further.length === 0 ? named : { ...named, passed: further });
-      advance(m, "");
+      startRun(m);
       return;
     }
     const next = { scope: result.scope, window: result.window };
@@ -1398,6 +1439,8 @@ function enter(
       return startLive(m, stage, attempt);
     case "fanout":
       return startFanout(m, stage, attempt);
+    case "spawn":
+      return startSpawn(m, stage, attempt);
     default:
       block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
         stage: instance,
@@ -2008,6 +2051,11 @@ function invalidOutputs(
     }
     if (a.type === "factory/triage" && !triageOf(m.deps.contents.get(a.hash)))
       return `${a.name} isn't a readable triage result`;
+    if (a.type === TASKS_TYPE) {
+      // What a spawn stage will plan from: refused here, while the agent can still fix it.
+      const list = checkTaskList(m.deps.contents.get(a.hash));
+      if (!list.ok) return `${a.name} isn't a valid task list (${list.problems[0]})`;
+    }
   }
   return undefined;
 }
@@ -2179,7 +2227,15 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       const triage = o.artifacts.find((a) => a.type === "factory/triage");
       if (triage) {
         const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
-        const c = classify(m.config.definition.spec.risk, scope(m), result.risk, "triage");
+        // A spawned child is classified at least as high as its parent was (P2-40b).
+        const floor = m.s.riskFloor;
+        const raised = floor !== undefined && tierAbove(floor, result.risk);
+        const c = classify(
+          m.config.definition.spec.risk,
+          scope(m),
+          raised ? floor : result.risk,
+          raised ? (m.s.risk?.rule ?? "default") : "triage",
+        );
         const dup =
           result.duplicateOf !== undefined && /^w_[A-Za-z0-9]{1,40}$/.test(result.duplicateOf)
             ? result.duplicateOf
@@ -3447,6 +3503,172 @@ function retryEffect(m: M, key: string) {
   requestAgain(m, effect);
 }
 
+// ─── Spawn (P2-40b) ───────────────────────────────────────────────────────────────────────────
+
+/** Whether the run is a spawned child waiting for what it depends on, not yet started. */
+function waitsOnDependency(m: M): boolean {
+  const cur = m.s.current;
+  return cur.kind === "blocked" && cur.reason === "waiting_on_dependency";
+}
+
+/**
+ * The first run a spawned child depends on whose change hasn't merged, with the sentence its
+ * block says; undefined when none is in its way. A child whose lineage the engine couldn't read
+ * waits: it never starts ahead of a dependency it can't see.
+ */
+function unmetDependency(m: M): { workItemId?: string; sentence: string } | undefined {
+  if (m.s.parentRunId === undefined) return undefined;
+  const lineage = m.deps.lineage?.get(m.s.runId);
+  if (!lineage)
+    return {
+      sentence: "What this spawned run depends on couldn't be read yet; it is looked at again.",
+    };
+  const first = lineage.dependencies.find((d) => d.state !== "merged");
+  if (!first) return undefined;
+  const name = `${first.title.slice(0, 120)} (${first.workItemId})`;
+  return {
+    workItemId: first.workItemId,
+    sentence:
+      first.state === "ended"
+        ? `It depends on ${name}, whose run ended without merging its change.`
+        : `It starts once ${name} has merged its change.`,
+  };
+}
+
+/**
+ * Starts a run's first stage, once nothing it depends on is in its way: a spawned child waits
+ * blocked as `waiting_on_dependency`, naming the first dependency that hasn't merged, and is
+ * looked at again whenever one of them merges or a person retries.
+ */
+function startRun(m: M) {
+  const waiting = unmetDependency(m);
+  if (!waiting) return advance(m, "");
+  const cur = m.s.current;
+  // Waiting on the same one as before: nothing new to say.
+  if (
+    cur.kind === "blocked" &&
+    cur.reason === "waiting_on_dependency" &&
+    cur.dependsOn === waiting.workItemId
+  )
+    return;
+  block(m, "waiting_on_dependency", waiting.sentence.slice(0, 500), {
+    blocked: waiting.workItemId === undefined ? {} : { dependsOn: waiting.workItemId },
+  });
+}
+
+/** Asks for a planned stage's children to be created, `inMs` from now (domain.ts). */
+function requestChildren(m: M, instance: StageInstance, n: number, inMs: number) {
+  setTimer(m, spawnTimerId(m.s.runId, instance, n), "wait", m.now + inMs, { stage: instance });
+}
+
+/**
+ * Enters a spawn stage: its children are planned, whole, before any is created. The task list is
+ * checked in this transaction (its schema, its ids, every `dependsOn`, cycles, the stage's cap,
+ * each task's params against the child workflow's) with the lineage's depth; a list that fails
+ * any of it creates nothing and blocks the run, saying why. A list that passes is recorded once
+ * (`spawn.planned`), with the ids each child's dedupe key gives it, and its children are asked
+ * of the outbox. A stage entered again (a retry after its children couldn't be created) asks for
+ * the same plan's children again: it never plans twice.
+ */
+function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "spawn" });
+  const refused = (detail: string): "blocked" => {
+    const message = detail.slice(0, 500);
+    stageCompleted(m, instance, "failed", undefined, { code: "spawn_refused", message });
+    block(m, "policy_denied", message, { stage: instance });
+    return "blocked";
+  };
+  const name = stage.from?.split(".").pop();
+  const list = name === undefined ? undefined : m.s.artifacts[name];
+  const planned = m.s.spawned?.[stage.id];
+  if (planned) {
+    if (planned.tasks !== list?.hash)
+      return refused(
+        `${stage.id} planned its children from another version of ${name ?? "its work item"}; a stage plans once.`,
+      );
+    requestChildren(m, instance, 1, 0);
+    return "started";
+  }
+  // How deep the lineage is already: a run intake started is at 0.
+  const depth = m.s.parentRunId === undefined ? 0 : m.deps.lineage?.get(m.s.runId)?.depth;
+  if (depth === undefined)
+    return refused(`${stage.id} can't spawn: this run's lineage couldn't be read. Retry.`);
+  if (depth >= SPAWN_LIMITS.maxDepth)
+    return refused(
+      `${stage.id} can't spawn: this run is ${depth} spawns deep, and a lineage goes at most ${SPAWN_LIMITS.maxDepth} deep.`,
+    );
+  let tasks: ReturnType<typeof singleTask>[];
+  if (name === undefined) tasks = [singleTask(m.s, stage)];
+  else {
+    if (!list || list.type !== TASKS_TYPE)
+      return refused(`${stage.id} spawns from ${name}, and the run has no such task list.`);
+    const checked = checkTaskList(
+      m.deps.contents.get(list.hash),
+      childCap(stage),
+      m.config.spawns?.[stage.id]?.params,
+    );
+    if (!checked.ok)
+      return refused(
+        `${stage.id} creates no child: ${checked.problems.slice(0, 3).join("; ")}${checked.problems.length > 3 ? `; and ${checked.problems.length - 3} more` : ""}.`,
+      );
+    tasks = checked.tasks;
+  }
+  emit(m, "spawn.planned", {
+    runId: m.s.runId,
+    stage: instance,
+    template: stage.template,
+    ...(list === undefined ? {} : { tasks: list.hash }),
+    children: tasks.map((t) => ({
+      task: t.id,
+      title: t.title.slice(0, 200) || t.id,
+      ...spawnedIds(spawnKey(m.s.runId, stage.id, t.id)),
+      dependsOn: [...(t.dependsOn ?? [])],
+    })),
+  });
+  requestChildren(m, instance, 1, 0);
+  return "started";
+}
+
+/**
+ * The creation's answer: every planned child exists (the stage completes, and the run goes on:
+ * it doesn't wait for its children), or it couldn't run and is asked for again, or it can't be
+ * done as planned and the run blocks, saying why.
+ */
+function onSpawned(m: M, cmd: Extract<RunCommand, { type: "spawn_result" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "spawn") return;
+  const plan = m.s.spawned?.[cur.stage.id];
+  const request = plan?.request;
+  if (!plan || !request || request.timer !== cmd.timerId) return;
+  const r: SpawnResultBody = cmd.result ?? {
+    ok: false,
+    error: { code: "invalid_result", message: "the creation gave no answer" },
+    retryable: true,
+  };
+  if ("skipped" in r) return;
+  const made = r.ok ? new Set(r.children.map((c) => c.runId)) : undefined;
+  const missing = made ? plan.children.filter((c) => !made.has(c.runId)) : [];
+  if (r.ok && missing.length === 0) {
+    stageCompleted(m, cur.stage, "succeeded");
+    return advance(m, cur.stage.id);
+  }
+  const error = r.ok
+    ? { code: "spawn_incomplete", message: `${missing.length} planned children weren't created` }
+    : r.error;
+  const again = r.ok || r.retryable;
+  if (again && request.n < SPAWN_TRIES)
+    return requestChildren(m, cur.stage, request.n + 1, SPAWN_RETRY_MS * 2 ** (request.n - 1));
+  const detail =
+    `The children of ${cur.stage.id} couldn't be created: ${error.message}. Retry asks for them again.`.slice(
+      0,
+      500,
+    );
+  stageCompleted(m, cur.stage, "failed", undefined, { code: error.code, message: detail });
+  block(m, "policy_denied", detail, { stage: cur.stage });
+}
+
 // ─── Fanout (P2-37) ───────────────────────────────────────────────────────────────────────────
 
 /** The run's fanout while it is the run's current stage, with its definition. */
@@ -4301,6 +4523,8 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (parseIntegrateTimer(cmd.timerId)) return;
   // A path conflict's timer: its firing alone offers the branch again (the fold, P2-40b).
   if (parseConflictTimer(cmd.timerId)) return;
+  // A spawn stage's timer: its children are created through the outbox (domain.ts, P2-40b).
+  if (parseSpawnTimer(cmd.timerId)) return;
   // The end of the window that refused the run's admission: admitted again by the same rule.
   if (isAdmitTimer(cmd.timerId)) {
     const refused = admissionBlock(m);
@@ -4779,6 +5003,13 @@ function act(
       if (refused) return readmit(m, refused);
       // A fanout whose branch waits on someone else's paths: offered again now (P2-40b).
       if (retryPaths(m)) return;
+      // A spawned child waiting for what it depends on: looked at again now (P2-40b).
+      if (waitsOnDependency(m)) {
+        const waiting = unmetDependency(m);
+        if (waiting)
+          refuse("not_applicable", `${waiting.sentence} Cancel the run if it never will.`);
+        return startRun(m);
+      }
       // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
       m.reread = true;
       const cur = s.current;
@@ -5081,11 +5312,21 @@ export function decideRun(
           ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
           initiator: body.initiator,
           ...(config.teamPolicy === undefined ? {} : { teamPolicy: config.teamPolicy }),
+          // A spawned child: the run that planned it, and the tier it starts no lower than.
+          ...(body.spawn === undefined ? {} : { parentRunId: body.spawn.parentRunId }),
+          ...(body.spawn?.riskFloor === undefined ? {} : { riskFloor: body.spawn.riskFloor }),
           // The groups owning the repository now: the same groups admission checks.
           ...groupsField(m),
         });
+        // The parent's tier is the child's from the start: its guards and reviews read it.
+        if (body.spawn?.riskFloor !== undefined)
+          emit(m, "run.risk_classified", {
+            runId: body.runId,
+            tier: body.spawn.riskFloor,
+            rule: "default",
+          });
         if (admits(m) && !admitRun(m, holdFor(m, body.estimateUsd))) break;
-        advance(m, "");
+        startRun(m);
         break;
       }
       case "lease_granted": {
@@ -5284,6 +5525,12 @@ export function decideRun(
         break;
       case "reservation_conflict":
         if (m.s) onReservationConflict(m, body);
+        break;
+      case "spawn_result":
+        if (m.s && !TERMINAL.has(m.s.status)) onSpawned(m, body);
+        break;
+      case "dependency_check":
+        if (m.s && !TERMINAL.has(m.s.status) && waitsOnDependency(m)) startRun(m);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
