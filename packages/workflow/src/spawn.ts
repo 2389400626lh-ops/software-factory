@@ -14,7 +14,9 @@
  *   child, by an outbox job the workflow engine delivers itself (`createChildren`), so a restart
  *   between two children picks up where it stopped. The coordinator honours `spawn` only for a
  *   child its parent's log planned (`spawnedBy`), and takes the child's requester, initiator and
- *   risk floor from the parent's own row, never from the request.
+ *   risk floor from the parent's own row, never from the request. It builds the child's request
+ *   again from the plan and the task list the plan pins (`plannedRequest`, P2-F77): a request
+ *   whose workflow or task content differs is refused, and no child is created.
  * - **A child waits for what it depends on**: blocked as `waiting_on_dependency` until each
  *   dependency's change has merged (not merely closed). The engine reads the siblings' rows
  *   before it decides for the child (`loadLineage`); a dependency's merge pokes its dependents
@@ -32,7 +34,7 @@ import {
   validateRef,
 } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
-import { sha256Hex } from "./canonical.ts";
+import { canonical, sha256Hex } from "./canonical.ts";
 import type { CompiledWorkflow } from "./compile.ts";
 import type {
   BlobStore,
@@ -42,7 +44,7 @@ import type {
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
-import type { RunView, SpawnPlan } from "./state.ts";
+import type { ArtifactRecord, RunView, SpawnPlan } from "./state.ts";
 
 export const SPAWN_LIMITS: SpawnLimits = { maxChildren: 50, defaultChildren: 10, maxDepth: 3 };
 
@@ -73,6 +75,30 @@ export const childCap = (stage: Pick<SpawnStage, "max_children">) =>
   );
 
 // ─── The task list ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * What a spawn stage's `from` names (`OutputRef`): the output, and the stage that writes it when
+ * the reference is qualified (`<stage>.<output>`). Compile checks the reference and the decider
+ * resolves it through this one reading, so the two can't differ.
+ */
+export function taskSource(from: string): { name: string; producer?: string } {
+  const [first, second] = from.split(".") as [string, string | undefined];
+  return second === undefined ? { name: first } : { name: second, producer: first };
+}
+
+/**
+ * The task list a spawn stage plans from (P2-F77, M4): the run's current version of the output
+ * or, for a qualified reference, the latest version the stage it names wrote, whatever another
+ * stage has written under that name since. Undefined: the run has none.
+ */
+export function taskListOf(
+  run: Pick<RunView, "artifacts" | "versions">,
+  from: string,
+): ArtifactRecord | undefined {
+  const { name, producer } = taskSource(from);
+  if (producer === undefined) return run.artifacts[name];
+  return run.versions.filter((a) => a.name === name && a.stage.id === producer).at(-1);
+}
 
 const jsonType = (v: unknown) => (Array.isArray(v) ? "array" : v === null ? "null" : typeof v);
 
@@ -422,6 +448,7 @@ const FINAL: ReadonlySet<string> = new Set([
   "unknown_workflow",
   "invalid_params",
   "invalid_work_item",
+  "invalid_tasks",
   "team_policy_refused",
   "spawn_refused",
 ]);
@@ -482,6 +509,96 @@ export function childRequest(
   };
 }
 
+/** What reading a plan's tasks uses of the engine: the run's pinned configuration, and the blobs. */
+export type PlanReader = Pick<SpawnerDeps, "config" | "blobs">;
+
+/**
+ * What a planned stage's children are made from, as its plan pins it: the stage's definition in
+ * the run's pinned configuration, and its tasks: the list `spawn.planned` recorded, read from the
+ * blob store by that hash (never the run's artifact of that name as it is now) and checked again,
+ * or the parent's own work item for a stage without `from`. The job that creates the children and
+ * the coordinator that checks each request (`plannedRequest`) both read it here.
+ */
+export async function plannedTasks(
+  deps: PlanReader,
+  parent: RunView,
+  plan: SpawnPlan,
+): Promise<
+  | { ok: true; stage: SpawnStage; tasks: SpawnTask[] }
+  | { ok: false; error: { code: string; message: string }; retryable: boolean }
+> {
+  const no = (code: string, message: string, retryable: boolean) => ({
+    ok: false as const,
+    error: { code, message },
+    retryable,
+  });
+  const config = await deps.config(parent);
+  const stage = config?.definition.spec.stages.find((s) => s.id === plan.stage.id);
+  if (stage?.kind !== "spawn")
+    return no("no_configuration", "the run's configuration isn't loaded", true);
+  if (plan.tasks === undefined) return { ok: true, stage, tasks: [singleTask(parent, stage)] };
+  const blob = await deps.blobs.get(plan.tasks);
+  if (!blob) return no("tasks_missing", `the task list ${plan.tasks} isn't stored`, true);
+  let content: unknown;
+  try {
+    content = JSON.parse(new TextDecoder().decode(blob.content));
+  } catch {
+    content = undefined;
+  }
+  const checked = checkTaskList(content);
+  if (!checked.ok) return no("invalid_tasks", checked.problems.join("; "), false);
+  return { ok: true, stage, tasks: checked.tasks };
+}
+
+/**
+ * What of a child's request says which work it is: everything the coordinator would otherwise
+ * take from the request as given. The rest (the requester, the risk floor, the dependencies, the
+ * depth) is the parent's own, read from its row whatever the request says (`spawnedBy`).
+ */
+const WORK = ["workflow", "title", "body", "params", "labels", "repo", "source"] as const;
+
+/**
+ * The request a planned child is created with (P2-F77, M3): built again here from the parent's
+ * recorded plan and the task list it pins (`plannedTasks`, `childRequest`), for the child
+ * `spawnedBy` found. The request as submitted must say the same work: the same workflow (the
+ * version the plan recorded), title, body, params, labels, repository and source. One that
+ * differs is refused (`spawn_refused`, naming what differs), so a planned child's ids, and with
+ * them the parent's requester and risk floor, are never given to other work. Answers the request
+ * as planned; those fields are all the coordinator reads of the one submitted.
+ */
+export async function plannedRequest(
+  deps: PlanReader,
+  parent: RunView,
+  by: SpawnedBy,
+  request: WorkItemRequest,
+): Promise<Result<WorkItemRequest>> {
+  const no = (code: string, message: string): Result<WorkItemRequest> => ({
+    ok: false,
+    error: { code, message },
+  });
+  const { stage: at, task: id, depth, riskFloor } = by.origin;
+  const plan = parent.spawned?.[at.id];
+  const child = plan?.children.find((c) => c.task === id);
+  if (!plan || !child)
+    return no("spawn_refused", `Run ${parent.runId} planned no such child of ${at.id}.`);
+  const made = await plannedTasks(deps, parent, plan);
+  if (!made.ok)
+    return no(
+      made.error.code,
+      `The plan of ${at.id} in run ${parent.runId} can't be read: ${made.error.message}.`,
+    );
+  const task = made.tasks.find((t) => t.id === child.task);
+  if (!task) return no("invalid_tasks", `The planned list has no task ${child.task}.`);
+  const planned = childRequest(parent, made.stage, plan, child, task, depth, riskFloor);
+  const differs = WORK.filter((key) => canonical(request[key]) !== canonical(planned[key]));
+  if (differs.length > 0)
+    return no(
+      "spawn_refused",
+      `The request isn't the one run ${parent.runId} planned for ${child.task}: its ${differs.join(", ")} ${differs.length === 1 ? "differs" : "differ"} from the plan and its task list.`,
+    );
+  return { ok: true, value: planned };
+}
+
 /**
  * Creates a planned stage's children, each through the coordinator, dependencies first. Every
  * child's ids come from its dedupe key, so a job delivered again (a restart between two children)
@@ -506,25 +623,9 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
       "this factory was started without a coordinator to create work items through",
       false,
     );
-  const config = await deps.config(parent);
-  const stage = config?.definition.spec.stages.find((s) => s.id === plan.stage.id);
-  if (stage?.kind !== "spawn")
-    return failure("no_configuration", "the run's configuration isn't loaded", true);
-  let tasks: SpawnTask[];
-  if (plan.tasks === undefined) tasks = [singleTask(parent, stage)];
-  else {
-    const blob = await deps.blobs.get(plan.tasks);
-    if (!blob) return failure("tasks_missing", `the task list ${plan.tasks} isn't stored`, true);
-    let content: unknown;
-    try {
-      content = JSON.parse(new TextDecoder().decode(blob.content));
-    } catch {
-      content = undefined;
-    }
-    const checked = checkTaskList(content);
-    if (!checked.ok) return failure("invalid_tasks", checked.problems.join("; "), false);
-    tasks = checked.tasks;
-  }
+  const made = await plannedTasks(deps, parent, plan);
+  if (!made.ok) return failure(made.error.code, made.error.message, made.retryable);
+  const { stage, tasks } = made;
   const depth =
     parent.workItem.parent === undefined
       ? 0

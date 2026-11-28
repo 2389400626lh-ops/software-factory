@@ -120,7 +120,7 @@ type Port = PathReservations & { calls: string[]; down: boolean };
  * dispatcher as `factory up` gives them. `calls` lists every call to the port; `down` makes the
  * context service unreachable.
  */
-async function coordinator() {
+async function coordinator(ttlMs = TTL) {
   const compiled = await compileFactory(
     [
       // Room for two runs' branches at once: the pool's cap is not what these tests are about.
@@ -152,7 +152,7 @@ async function coordinator() {
   const c = await coordinatorFor({
     factory: compiled.value,
     workflow: "acme.split",
-    ttlMs: TTL,
+    ttlMs,
     engine: { domains: [{ prefix: CONTEXT_PREFIX, domain: contextDomain() }] },
     afterStart(t) {
       // `factory up`: the context service over the engine's own `handle`, then its reservations
@@ -638,6 +638,201 @@ describe("an overlap blocks the run as conflict, and the branch is tried again",
     const a = await alice.assigned("a-2");
     expect(a.request.stage.branch).toBe("b1");
     expect((await c.dispatcher.lease(a.lease.leaseId))?.reservation?.paths).toEqual(["web/**"]);
+  });
+});
+
+describe("a lease gets no more time than its reservation is confirmed for (P2-F77, M2)", () => {
+  /** The leases still open that hold paths, as their records say: who, and which paths. */
+  async function openHolders(c: Coordinator) {
+    const out: { holder: ContextReservationHolder; paths: string[] }[] = [];
+    for (const e of ofType(await c.t.events(), "lease.granted")) {
+      const record = await c.dispatcher.lease((e.payload as { leaseId: string }).leaseId);
+      if (record?.reservation && !record.closed)
+        out.push({ holder: record.reservation.holder, paths: record.reservation.paths });
+    }
+    return out;
+  }
+
+  it("an outage past the reservation's deadline ends the lease, so no two live leases hold overlapping paths", async () => {
+    const { c, port, start, held } = await coordinator();
+    const [alice, erin, bob, carol] = ["alice-mbp", "erin-mbp", "bob-mbp", "carol-mbp"].map((n) =>
+      c.worker(n),
+    ) as [Worker, Worker, Worker, Worker];
+    for (const w of [alice, erin, bob, carol]) await w.hello();
+    const first = await start("acme.split");
+    const a = await alice.assigned("a-1");
+    const e = await erin.assigned("e-1");
+    expect([a.request.stage.branch, e.request.stage.branch]).toEqual(["b1", "b2"]);
+    const t0 = c.clock.now;
+    // Another run whose `admin` partition is `web/admin/**`, under the first run's `web/**`.
+    const second = await start("acme.admin");
+    // The context service is down for longer than a lease: no heartbeat of either reservation
+    // lands. The workers go on renewing their leases every third of it.
+    port.down = true;
+    for (const at of [2_000, 4_000]) {
+      c.clock.now = t0 + at;
+      expect((await alice.renew(a.lease.fence)).ok).toBe(true);
+      expect((await erin.renew(e.lease.fence)).ok).toBe(true);
+    }
+    // Past the last deadline anything confirmed: the leases are over, and their workers are told.
+    c.clock.now = t0 + TTL + 500;
+    for (const [w, lease] of [
+      [alice, a.lease],
+      [erin, e.lease],
+    ] as const)
+      expect(await w.renew(lease.fence)).toMatchObject({
+        ok: false,
+        error: { code: "stale_fence", reason: "expired" },
+      });
+    // The service is back. The reservations lapsed by its own clock, so the other run's branch
+    // takes paths that overlap the first run's.
+    port.down = false;
+    expect(await held()).toEqual([]);
+    const b = await bob.assigned("b-1");
+    expect(b.request.runId).toBe(second);
+    expect(b.request.stage).toEqual({ id: "build", attempt: 1, branch: "b1" });
+    // One live holder: the first run's leases ended with their reservations, and stay ended.
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closed?.why).toBe("expired");
+    expect((await alice.renew(a.lease.fence)).ok).toBe(false);
+    expect(await openHolders(c)).toEqual([{ holder: run(second, "b1"), paths: ["web/admin/**"] }]);
+    expect((await held()).map((r) => [r.holder, r.paths])).toEqual([
+      [run(second, "b1"), ["web/admin/**"]],
+    ]);
+    // The first run's attempts are offered again: the one whose paths are now held waits as any
+    // conflict does, and the other starts under a reservation of its own.
+    await c.sweep();
+    expect(await phases(c, first)).toEqual(["ready", "ready"]);
+    const again = await carol.assigned("c-1");
+    expect(again.request.runId).toBe(first);
+    expect(again.request.stage).toEqual({ id: "build", attempt: 1, branch: "b2" });
+    expect(await phases(c, first)).toEqual(["blocked", "leased"]);
+    expect(
+      statuses(await c.t.events(first))
+        .filter((p) => p.to === "blocked")
+        .map((p) => p.blocked),
+    ).toEqual([{ paths: ["web/**"], conflictsWith: second }]);
+    expect(await openHolders(c)).toEqual([
+      { holder: run(second, "b1"), paths: ["web/admin/**"] },
+      { holder: run(first, "b2"), paths: ["api/**"] },
+    ]);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("a renewal nothing confirmed gives no time past the last confirmed deadline, and one confirmed again does", async () => {
+    const { c, port, start, held } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await start("acme.split");
+    const a = await alice.assigned("a-1");
+    const t0 = c.clock.now;
+    port.down = true;
+    c.clock.now = t0 + 2_000;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: t0 + TTL, ttlMs: 4_000 },
+    });
+    // The lease's record keeps the deadline the reservation was last confirmed for.
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.reservationUntil).toBe(t0 + TTL);
+    c.clock.now = t0 + 4_000;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: t0 + TTL, ttlMs: 2_000 },
+    });
+    // Back within the deadline: the heartbeat lands, and the lease moves with it again.
+    port.down = false;
+    c.clock.now = t0 + 5_000;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: t0 + 5_000 + TTL, ttlMs: TTL },
+    });
+    expect((await held())[0]?.expiresAt).toBe(iso(t0 + 5_000 + TTL));
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.reservationUntil).toBe(t0 + 5_000 + TTL);
+    // The lease is live past the deadline it had when the service went down.
+    c.clock.now = t0 + TTL + 1_000;
+    expect((await alice.renew(a.lease.fence)).ok).toBe(true);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    expect((await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).ok).toBe(true);
+    expect(await held()).toEqual([]);
+  });
+
+  it("a reservation confirmed for less than the lease bounds the renewal, and ends the lease where it lapses", async () => {
+    // A lease of two hours: the context domain holds a reservation for an hour between
+    // heartbeats at most, so each is confirmed for less than the lease has.
+    const HOUR = 3_600_000;
+    const { c, port, start, held } = await coordinator(2 * HOUR);
+    const alice = c.worker("alice-mbp");
+    const bob = c.worker("bob-mbp");
+    await alice.hello();
+    await bob.hello();
+    const runId = await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    expect((await held())[0]?.expiresAt).toBe(iso(t0 + HOUR));
+    // Handed out with the reservation's deadline, not the lease's two hours.
+    expect(a.lease).toMatchObject({ expiresAt: t0 + HOUR, ttlMs: 2 * HOUR, remainingMs: HOUR });
+    c.clock.now = t0 + HOUR / 3;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: t0 + HOUR / 3 + HOUR, ttlMs: HOUR },
+    });
+    // Nothing confirms it again, and its deadline passes while core's lease has time left: the
+    // lease is over all the same, and its attempt is offered again.
+    port.down = true;
+    c.clock.now = t0 + HOUR / 3 + HOUR + 1_000;
+    expect(await alice.renew(a.lease.fence)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence", reason: "expired" },
+    });
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closed?.why).toBe("expired");
+    expect(c.git.works(a.access.git?.id ?? "")).toBe(false);
+    await c.sweep();
+    expect(
+      ofType(await c.t.events(runId), "lease.expired").map(
+        (e) => (e.payload as { leaseId: string }).leaseId,
+      ),
+    ).toEqual([a.lease.leaseId]);
+    expect(await phases(c, runId)).toEqual(["ready", "ready"]);
+    port.down = false;
+    const again = await bob.assigned("b-1");
+    expect(again.request.stage).toEqual({ id: "build", attempt: 1, branch: "b1" });
+    expect(again.lease.leaseId).not.toBe(a.lease.leaseId);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("hands nothing out on paths the context domain didn't confirm for the lease as it stands", async () => {
+    const { c, port, start, held } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await start("acme.split");
+    // The reservation is taken, the request takes a while to prepare, and the service is down
+    // when the assignment would go out: the lease has moved on, and nothing renewed the paths.
+    const reserve = port.reserve.bind(port);
+    port.reserve = async (request, signal) => {
+      const taken = await reserve(request, signal);
+      c.clock.now += 2_000;
+      port.down = true;
+      return taken;
+    };
+    expect(await alice.claim("a-1")).toMatchObject({
+      ok: false,
+      error: { code: "unavailable", retryAfterMs: expect.any(Number) },
+    });
+    // Handed back, with its access gone: the branch is offered again.
+    expect(await phases(c, runId)).toEqual(["ready", "ready"]);
+    expect(
+      ofType(await c.t.events(runId), "lease.released").map(
+        (e) => (e.payload as { leaseId: string }).leaseId,
+      ),
+    ).toHaveLength(1);
+    port.reserve = reserve;
+    port.down = false;
+    const a = await alice.assigned("a-2");
+    expect(a.request.stage.branch).toBe("b1");
+    // Handed out with the deadline its reservation was confirmed for.
+    const record = await c.dispatcher.lease(a.lease.leaseId);
+    expect(record?.reservationUntil).toBe(a.lease.expiresAt);
+    expect((await held()).filter((r) => r.expiresAt === iso(a.lease.expiresAt))).toHaveLength(1);
+    expect((await c.t.checkLog()).matches).toBe(true);
   });
 });
 

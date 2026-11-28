@@ -14,7 +14,8 @@
  * - whether the worker took its assignment up (`renewed`, written with the renewal), and a
  *   replayed claim's hand-back in progress (`handingBack`), each in one transaction with what it
  *   checks (P2-20 blocker 1);
- * - the path reservation it holds (P2-40b), so the node that closes the lease releases it;
+ * - the path reservation it holds (P2-40b), so the node that closes the lease releases it, and
+ *   the deadline it was last confirmed for, which bounds every renewal of the lease (P2-F77);
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7), for a hand-back the log took
@@ -88,6 +89,15 @@ export type AccessRecord = {
    * closed, after a restart too; one nothing released lapses on its own.
    */
   reservation?: HeldReservation;
+  /**
+   * The deadline the context domain last confirmed for `reservation`, in ms (P2-F77, M2): when it
+   * was taken, when its assignment was handed out, and at each renewal whose heartbeat answered.
+   * A renewal gives the lease no time past it, so a lease never outlives the paths it was granted
+   * with. Written in the transaction that renews or confirms core's lease. Absent on a record
+   * from before it was kept: the lease's own expiry stands for it, so only a heartbeat that
+   * answers moves such a lease.
+   */
+  reservationUntil?: number;
   git?: { sessionId: string; frozen: boolean };
   model?: { id: string };
   dataPlane?: { grantId: string };

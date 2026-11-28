@@ -69,7 +69,7 @@ export * from "./floors.ts";
 
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
-import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE } from "./spawn.ts";
+import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE, taskSource } from "./spawn.ts";
 import { builtinTemplates } from "./templates.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
@@ -742,16 +742,16 @@ async function compileOne(
         spawns[stage.id] = { workflow: refOf(target), params };
       }
       if (stage.from !== undefined) {
-        // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits.
-        const [first, second] = stage.from.split(".") as [string, string | undefined];
-        const name = second ?? first;
+        // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits. Read as
+        // the decider reads it when the stage plans (`taskSource`, P2-F77 M4).
+        const { name, producer } = taskSource(stage.from);
         const producers = stages
           .slice(0, i)
           .filter(
             (s): s is AgentStage =>
               s.kind === "agent" &&
               s.outputs.includes(name) &&
-              (second === undefined || s.id === first),
+              (producer === undefined || s.id === producer),
           );
         if (artifacts[name]?.type !== TASKS_TYPE)
           ctx.err(

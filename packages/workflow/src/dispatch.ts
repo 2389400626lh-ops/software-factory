@@ -171,6 +171,16 @@
  *   branch is offered again when the other reservation ends), and the claim looks on. A context
  *   service that can't be reached refuses the claim `unavailable`. Every call to the port is
  *   given up after one heartbeat; a reservation nothing released lapses on its own.
+ *   **A lease never outlives its reservation** (P2-F77, M2): the record keeps the deadline the
+ *   context domain last confirmed (`reservationUntil`), and the lease is bounded by it. An
+ *   assignment goes out only once a heartbeat confirmed the paths for the lease as it stands,
+ *   and names the sooner of the two deadlines. A worker's renewal renews the paths first and
+ *   gives the lease the TTL or the time to the confirmed deadline, whichever is less, in core's
+ *   lease and in its answer: while the context service can't be reached the lease isn't moved,
+ *   and it runs out with the reservation. A renewal after that deadline, with nothing confirmed
+ *   since, ends the lease as an expiry (`stale_fence`, `expired`), core's lease given up with it;
+ *   the sweep records the stall and the attempt is offered again, to take its paths afresh or
+ *   wait for whoever holds them now.
  * - **MCP** (Wave 3b, `WorkerHello.mcp`): an attempt whose task profile names MCP servers goes
  *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
  *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
@@ -540,6 +550,11 @@ type Confirmed = {
    * it holds none (`no_token`) (P2-F27).
    */
   broker?: { expiresAt: number };
+  /**
+   * The deadline the context domain confirmed for the lease's path reservation, in ms (P2-F77,
+   * M2): absent for a lease that holds none.
+   */
+  paths?: { expiresAt: number };
 };
 const refuse = (
   code: WorkerRefusal["code"],
@@ -1011,21 +1026,44 @@ export function createDispatcher(options: DispatcherOptions) {
    * `renewed` marker is written in the transaction that renews core's lease (P2-20 blocker 1), so
    * a replayed claim's cleanup, which checks the marker in a transaction of its own, sees either
    * the renewal or none of it. A lease closed or being handed back is refused (`refused`), and
-   * left to whoever is closing it. Never past the attempt's hard cap (`renewCapped`). `granted`:
-   * the time the lease has left after it, the TTL or less near the cap, which the renewal's answer
-   * names so the worker's own deadline stays within it.
+   * left to whoever is closing it. Never past the attempt's hard cap (`renewCapped`).
+   *
+   * `pathsUntil`: the deadline the lease's path reservation is confirmed for (P2-F77, M2). The
+   * renewal gives the lease the TTL or the time to that deadline, whichever is less, and the
+   * deadline is kept in the lease's record in the same transaction, so a lease is never moved
+   * past paths nothing confirmed it holds. `lapsed`: that deadline has passed, and nothing is
+   * renewed.
+   *
+   * `expires`: the deadline the worker is given, the lease's or its reservation's when that is
+   * sooner. `granted`: the time to it, the TTL or less (near the cap, or with a reservation
+   * confirmed for less), which the renewal's answer names so the worker's own deadline stays
+   * within it.
    */
-  async function takeUp(rec: AccessRecord) {
-    const renewed = await renewCapped(rec.fence, rec.cap, async (tx) => {
-      const r = await accessIn(tx, rec.leaseId);
-      if (!r) return undefined;
-      if (r.closed || r.handingBack) return "ended";
-      if (!r.renewed) await updateIn(tx, rec.leaseId, (x) => ({ ...x, renewed: true }));
-      return undefined;
-    });
+  async function takeUp(rec: AccessRecord, pathsUntil?: number) {
+    const span = pathsUntil === undefined ? ttl : Math.min(ttl, Math.floor(pathsUntil - clock()));
+    if (span <= 0) return { ok: false, error: "lapsed" } as const;
+    const renewed = await core.leases.renew(
+      rec.fence,
+      span,
+      async (tx) => {
+        const r = await accessIn(tx, rec.leaseId);
+        if (!r) return undefined;
+        if (r.closed || r.handingBack) return "ended";
+        const kept = pathsUntil === undefined || r.reservationUntil === pathsUntil;
+        if (!r.renewed || !kept)
+          await updateIn(tx, rec.leaseId, (x) => ({
+            ...x,
+            renewed: true,
+            ...(pathsUntil === undefined ? {} : { reservationUntil: pathsUntil }),
+          }));
+        return undefined;
+      },
+      until(rec.cap),
+    );
     if (!renewed.ok) return renewed;
-    const granted = Math.max(0, Math.min(ttl, renewed.lease.expires - clock()));
-    return { ...renewed, granted };
+    const expires = Math.min(renewed.lease.expires, pathsUntil ?? Number.POSITIVE_INFINITY);
+    const granted = Math.max(0, Math.min(ttl, expires - clock()));
+    return { ...renewed, expires, granted };
   }
 
   /**
@@ -1219,8 +1257,9 @@ export function createDispatcher(options: DispatcherOptions) {
    * the assignment names. The broker says what it did (P2-F27): `renewed` with the deadline in
    * force, which counts in the time left; `no_token` when it holds none for the lease yet, which
    * the handover may pass; `ended` fails it. A grant whose adapter can't move it keeps the expiry
-   * it was opened with. The caller checked writer authority just before (principle 5).
-   * Undefined: the handover ended.
+   * it was opened with. The lease's path reservation moves with them (P2-F77, M2): a heartbeat
+   * the context domain confirms, or nothing is handed out. The caller checked writer authority
+   * just before (principle 5). Undefined: the handover ended.
    */
   async function follow(
     h: Handover,
@@ -1273,6 +1312,16 @@ export function createDispatcher(options: DispatcherOptions) {
         return r?.status === "ended"
           ? "the broker's lease has ended"
           : "the broker's lease deadline wasn't moved";
+      });
+    // Its path reservation, where the context domain hasn't confirmed it as far as the lease
+    // stands (P2-F77, M2): renewed now, and nothing is handed out on paths nothing confirmed.
+    const held = record.reservation;
+    if (held && (c.paths?.expiresAt ?? 0) < until)
+      moves.push(async () => {
+        const kept = await keepPaths(held);
+        if (kept === undefined) return "the path reservation wasn't renewed";
+        next.paths = { expiresAt: Math.max(kept, c.paths?.expiresAt ?? 0) };
+        return undefined;
       });
     const results = await Promise.all(
       moves.map((move) =>
@@ -2315,8 +2364,20 @@ export function createDispatcher(options: DispatcherOptions) {
         replay,
       );
     h.quiet();
+    const paths = moved.value.paths;
     const final = await h.step(() =>
-      confirmCapped(record.fence, record.cap, handable(record, !fresh)),
+      confirmCapped(record.fence, record.cap, async (tx) => {
+        const no = await handable(record, !fresh)(tx);
+        if (no !== undefined) return no;
+        // The deadline its paths are confirmed for goes out with the assignment, and bounds the
+        // lease's renewals from here (P2-F77, M2).
+        if (paths)
+          await updateIn(tx, record.leaseId, (r) => ({
+            ...r,
+            reservationUntil: Math.max(r.reservationUntil ?? 0, paths.expiresAt),
+          }));
+        return undefined;
+      }),
     );
     if (final === undefined) return ended(h, lease, replay);
     if (!final.value.ok) {
@@ -2348,12 +2409,17 @@ export function createDispatcher(options: DispatcherOptions) {
       );
     }
     const now = clock();
-    const expiresAt = final.value.lease.expires;
-    if (expiresAt <= now) {
+    const c = moved.value;
+    // The lease's deadline as the worker is given it: core's, or its reservation's when the
+    // context domain confirmed less (P2-F77, M2).
+    const expiresAt = Math.min(
+      final.value.lease.expires,
+      c.paths?.expiresAt ?? Number.POSITIVE_INFINITY,
+    );
+    if (final.value.lease.expires <= now) {
       h.end("stale");
       return ended(h, lease, replay);
     }
-    const c = moved.value;
     const ends = [
       expiresAt,
       c.git?.expiresAt,
@@ -2579,7 +2645,9 @@ export function createDispatcher(options: DispatcherOptions) {
         trusted: grant.trusted,
         renewed: false,
         broker: access.broker !== undefined,
-        ...(held ? { reservation: held } : {}),
+        // Its paths, and the deadline they were taken with: no renewal passes the last one the
+        // context domain confirmed (P2-F77, M2).
+        ...(held ? { reservation: held, reservationUntil: paths.until } : {}),
       };
       // The record, and core's lease bounded by the cap it names, in one transaction under writer
       // authority and the fence (P2-F38): a lease claimed for longer than its attempt may run
@@ -2605,7 +2673,12 @@ export function createDispatcher(options: DispatcherOptions) {
             { retryAfterMs: heartbeatMs },
           ),
         });
-      const done = await commit(h, record, opened.value, true);
+      // The reservation is confirmed as far as it was taken for; the commit renews it to the
+      // lease as it stands then, as it moves each grant.
+      const confirmed: Confirmed = held
+        ? { ...opened.value, paths: { expiresAt: paths.until } }
+        : opened.value;
+      const done = await commit(h, record, confirmed, true);
       // A hold placed while this was prepared took the attempt (R3e N1): this claim gets none.
       if (!done.ok) return yielded.has(done) ? undefined : done;
       handedOut.set(leaseId, done.value.confirmed);
@@ -3118,18 +3191,20 @@ export function createDispatcher(options: DispatcherOptions) {
    * `held` is undefined for an attempt that declares none, and without a port. A conflict is
    * recorded on the run (`reservation_conflict`) and answers no refusal: the claim looks on, and
    * the branch is offered again when the other reservation ends. A port that can't be reached
-   * refuses the claim `unavailable`.
+   * refuses the claim `unavailable`. `until`: the deadline the context domain gave the
+   * reservation, in ms (0 when it named none that can be read: nothing is confirmed yet).
    */
   async function reservePaths(
     v: RunView,
     stage: StageInstance,
     leaseId: LeaseId,
   ): Promise<
-    { ok: true; held: HeldReservation | undefined } | { ok: false; refusal: Refused | undefined }
+    | { ok: true; held: HeldReservation | undefined; until: number }
+    | { ok: false; refusal: Refused | undefined }
   > {
     const port = reservations;
     const wanted = port ? pathsToReserve(v, engine.config(v.configDigest), stage) : undefined;
-    if (!port || !wanted) return { ok: true, held: undefined };
+    if (!port || !wanted) return { ok: true, held: undefined, until: 0 };
     const { repository, paths, holder, partition } = wanted;
     const result = await askPaths((signal) =>
       port.reserve(
@@ -3148,6 +3223,7 @@ export function createDispatcher(options: DispatcherOptions) {
       return {
         ok: true,
         held: { reservationId: result.value.reservationId, repository, holder, paths },
+        until: deadlineOf(result.value.expiresAt) ?? 0,
       };
     if (result && result.error.code === "conflict" && result.error.conflicts.length > 0) {
       const c = conflictBlock(result.error.conflicts, v.runId, clock());
@@ -3177,16 +3253,49 @@ export function createDispatcher(options: DispatcherOptions) {
     };
   }
 
-  /** Renews a lease's reservation with the lease. One it no longer holds is reported only. */
-  async function keepPaths(held: HeldReservation) {
+  /** A deadline the port names (an ISO time), in ms; undefined when it isn't one. */
+  const deadlineOf = (expiresAt: unknown) => {
+    const at = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
+    return Number.isFinite(at) ? at : undefined;
+  };
+
+  /**
+   * Renews a lease's reservation (a heartbeat). Answers the deadline the context domain confirms
+   * for it, in ms. Undefined: nothing confirmed it (no port, a refusal, no answer within a
+   * heartbeat, or an answer that names no deadline), which is reported. The caller gives the lease
+   * no time past the last deadline confirmed (P2-F77, M2).
+   */
+  async function keepPaths(held: HeldReservation): Promise<number | undefined> {
     const port = reservations;
-    if (!port) return;
     const { reservationId, repository, holder } = held;
-    const kept = await askPaths((signal) =>
-      port.heartbeat({ reservationId, repository, holder }, signal),
-    );
-    if (kept && !kept.ok)
-      onError(new Error(`path reservation ${reservationId} wasn't renewed: ${kept.error.message}`));
+    const kept = port
+      ? await askPaths((signal) => port.heartbeat({ reservationId, repository, holder }, signal))
+      : undefined;
+    const until = kept?.ok ? deadlineOf(kept.value.expiresAt) : undefined;
+    if (until === undefined) {
+      const why = !port
+        ? "no context service is attached"
+        : !kept
+          ? "the context service didn't answer"
+          : kept.ok
+            ? "its answer names no deadline"
+            : kept.error.message;
+      onError(new Error(`path reservation ${reservationId} wasn't renewed: ${why}`));
+    }
+    return until;
+  }
+
+  /**
+   * The deadline a lease's paths are confirmed held until, after a heartbeat now (P2-F77, M2): the
+   * later of what the heartbeat confirms and what the lease's record keeps, since the context
+   * domain never moves a deadline earlier. A record from before the deadline was kept counts as
+   * confirmed for the lease's own time and no more. Undefined: the lease holds no paths.
+   */
+  async function pathsUntil(rec: AccessRecord): Promise<number | undefined> {
+    if (!rec.reservation) return undefined;
+    const confirmed = await keepPaths(rec.reservation);
+    const known = rec.reservationUntil ?? (await live(rec.fence)).expires;
+    return Math.max(known, confirmed ?? 0);
   }
 
   /**
@@ -3451,12 +3560,36 @@ export function createDispatcher(options: DispatcherOptions) {
           ttlMs: ttl,
         });
       }
+      // Its paths first (P2-F77, M2): the lease gets no time past the deadline its reservation
+      // is confirmed for, so a context service that can't be reached lets the lease run out with
+      // the reservation, never past it.
+      const held = await pathsUntil(rec);
       // The renewal and the `renewed` marker in one transaction (P2-20 blocker 1), never past
       // the attempt's hard cap.
-      const renewed = await takeUp(rec);
+      const renewed = await takeUp(rec, held);
       if (!renewed.ok) {
         if (renewed.error === "not-authority")
           return refuse("not_coordinator", "This node no longer renews leases.");
+        // Its reservation lapsed, with nothing confirming it since: the paths may be another
+        // holder's by now, so the lease is over where an expired one is, whatever core's lease has
+        // left. Core's lease is given up with the record's close; the sweep records the stall
+        // (`lease.expired`), and the attempt is offered again, to take its paths afresh.
+        if (renewed.error === "lapsed") {
+          // A report being recorded holds the lease for its own checks, as it does from the
+          // sweep: the attempt's work is over, and the report's close frees the paths.
+          if (reporting.has(rec.leaseId))
+            return refuse(
+              "unavailable",
+              "The lease's paths aren't confirmed, and its report is being recorded.",
+              { retryAfterMs: heartbeatMs },
+            );
+          if ((await close(rec, "expired", { release: true })) === "not-authority")
+            return refuse("not_coordinator", "This node no longer renews leases.");
+          return stale(
+            (await records.get(rec.leaseId)) ?? rec,
+            "The lease ended with its path reservation, which nothing confirmed in time.",
+          );
+        }
         // Closed or being handed back meanwhile: whoever is doing it owns the cleanup.
         if (renewed.error === "refused")
           return stale((await records.get(rec.leaseId)) ?? rec, "The lease has ended.");
@@ -3471,13 +3604,13 @@ export function createDispatcher(options: DispatcherOptions) {
         return notTheRuns();
       }
       await extendAccess(rec, renewed.lease.expires);
-      if (rec.reservation) await keepPaths(rec.reservation);
       const guidance = await guidanceFor(v, rec);
       const renewal: LeaseRenewal = {
         leaseId: rec.leaseId,
-        expiresAt: renewed.lease.expires,
-        // The time this renewal gave: the TTL, or less near the hard cap, so the worker's own
-        // deadline never passes it.
+        // The lease's deadline, or its reservation's when that is sooner (P2-F77, M2).
+        expiresAt: renewed.expires,
+        // The time this renewal gave: the TTL, or less near the hard cap or the deadline its paths
+        // are confirmed for, so the worker's own deadline never passes either.
         ttlMs: renewed.granted,
         // What people sent this attempt and no report has said delivered (ADR-0020 §5).
         ...(guidance.length > 0 ? { guidance } : {}),

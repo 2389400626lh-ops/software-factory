@@ -46,10 +46,10 @@ import {
   validCommit,
   validDigest,
 } from "./commit.ts";
-import type { Command, Domain, Effect, Fact, Fence, Json, Views } from "./domain.ts";
+import type { Command, Domain, Effect, Fact, Fence, Json, Lease, Views } from "./domain.ts";
 import { validEnvelope } from "./envelope.ts";
 import { encode } from "./json.ts";
-import { deadline, leases, permits } from "./leases.ts";
+import { deadline, heldNow, leases, permits } from "./leases.ts";
 import {
   appendCommit,
   CommitTooLarge,
@@ -490,7 +490,15 @@ export function engine<C extends Json, S extends Views>(
     cause?: EventId,
   ) {
     const ids: EventId[] = [];
-    for (const fact of domain.decide(cmd, await state(tx, cmd.stream), now))
+    const views = await state(tx, cmd.stream);
+    // The leases the decision reads (P2-R1 M7): their rows as this transaction holds them.
+    const keys = domain.leasesRead?.(cmd, views) ?? [];
+    const held: Record<string, Lease> = {};
+    for (const key of keys) {
+      const lease = await heldNow(tx, key, now);
+      if (lease) held[key] = lease;
+    }
+    for (const fact of domain.decide(cmd, views, now, keys.length > 0 ? held : undefined))
       ids.push(
         await emit(
           tx,

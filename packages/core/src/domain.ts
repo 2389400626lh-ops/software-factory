@@ -26,7 +26,24 @@ export type Projections<S extends Views> = {
 };
 export interface Domain<C extends Json, S extends Views> {
   projections: Projections<S>;
-  decide(command: Readonly<Command<C>>, state: Readonly<S>, now: number): readonly Fact[];
+  /**
+   * `leases`: the leases `leasesRead` named that are live at `now`, by key, as this transaction
+   * read their rows. Absent when the domain names none.
+   */
+  decide(
+    command: Readonly<Command<C>>,
+    state: Readonly<S>,
+    now: number,
+    leases?: Readonly<Record<string, Lease>>,
+  ): readonly Fact[];
+  /**
+   * The lease keys a command's decision reads beside its state (P2-R1 M7): a decision that
+   * depends on whether a lease is live now, which no projection records (a renewal is no event).
+   * The engine reads each key's row in the transaction that decides the command, as a fence check
+   * reads it (its holder, epoch and generation, and its current expiry at that transaction's
+   * clock), and hands `decide` the ones that are live.
+   */
+  leasesRead?(command: Readonly<Command<C>>, state: Readonly<S>): readonly string[];
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
     /**

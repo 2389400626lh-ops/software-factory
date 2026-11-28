@@ -24,7 +24,10 @@
  * Wave 4 (P2-40b, spawn.ts): a request with `spawn` is honoured only for a child its parent's
  * log planned (`spawnedBy`). The child's requester, initiator, risk floor and dependencies are
  * read from the parent's own row, never taken from the request, and its work item names the
- * parent. The coordinator attaches itself to the engine as the way spawn stages create children
+ * parent. Its work is the planned task's (P2-F77, `plannedRequest`): the request is built again
+ * from the parent's `spawn.planned` and the task list it pins, and one whose workflow, title,
+ * body, params, labels, repository or source differs is refused (`spawn_refused`) with no child
+ * created. The coordinator attaches itself to the engine as the way spawn stages create children
  * (`engine.spawnThrough`).
  */
 import {
@@ -53,7 +56,7 @@ import type {
 import type { RunCommand } from "./decide.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, userActor, type WorkflowEngine } from "./engine.ts";
-import { loadLineage, type SpawnedBy, spawnedBy } from "./spawn.ts";
+import { loadLineage, plannedRequest, type SpawnedBy, spawnedBy } from "./spawn.ts";
 
 export type CoordinatorOptions = {
   engine: WorkflowEngine;
@@ -249,6 +252,23 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
         above === undefined ? 1 : (await loadLineage(engine.view, parentRunId, above)).depth + 1;
       const origin = spawnedBy(parent, request, depth);
       if (!origin.ok) return origin;
+      // And only as the plan and its task list give it (P2-F77, M3): the request is built again
+      // from the parent's recorded plan, and one that says other work (another workflow, another
+      // title, body, params, labels, repository or source) is refused before anything is made.
+      // What it is checked equal in is all this submit reads of it.
+      const planned = await plannedRequest(
+        {
+          async config(run) {
+            await engine.loadConfig(run.configDigest);
+            return engine.config(run.configDigest);
+          },
+          blobs: engine.options.blobs,
+        },
+        parent as NonNullable<typeof parent>,
+        origin.value,
+        request,
+      );
+      if (!planned.ok) return planned;
       spawned = origin.value;
     }
     const workItemId = workItemIdFor(request.dedupeKey);
