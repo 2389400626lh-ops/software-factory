@@ -185,6 +185,23 @@ describe("factory up --serve-workers with workers in other processes", () => {
     const issue = h.issue("Survive a crash");
     const runId = await h.runOf(issue.number);
     await a.waitFor((l) => l.event === "session" && l.runId === runId, "worker a's session");
+    const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+      kind: "initialize",
+      id: "tester.owner",
+      github: { kind: "github", login: "tester", id: 4242 },
+    });
+    expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+    h.readAsOwner();
+    const nodes = await ownerGet<NodesResponse>(h, TEAM_API_ROUTES.nodes);
+    const active = nodes.nodes.find((node) => node.id === "worker-a")?.running;
+    expect(active).toEqual([
+      {
+        runId,
+        stage: { id: "implement", attempt: 1 },
+        leaseExpiresAt: expect.any(String),
+      },
+    ]);
+    expect(Date.parse(active?.[0]?.leaseExpiresAt ?? "")).toBeGreaterThan(Date.now());
     await a.kill();
     await h.worker("b");
     const done = await runFinished(h, runId);
@@ -192,6 +209,8 @@ describe("factory up --serve-workers with workers in other processes", () => {
     expect(eventsOf(done, "lease.expired")).toHaveLength(1);
     expect(statuses(done)).toContain("stalled");
     expect(statuses(done).at(-1)).toBe("succeeded");
+    const after = await ownerGet<NodesResponse>(h, TEAM_API_ROUTES.nodes);
+    expect(after.nodes.flatMap((node) => node.running ?? [])).toEqual([]);
     expect(h.pullsOf(runId)).toHaveLength(1);
     expect(h.doneComments(issue.number)).toHaveLength(1);
   }, 180_000);

@@ -88,6 +88,7 @@ import {
   type DirectoryView,
   type GitProxy,
   type LeaseAccess,
+  leaseRecords,
   leaseState,
   type Scheduler,
   userActor,
@@ -777,7 +778,7 @@ export type ServingWorkers = {
   /** Where workers and replicas reach this coordinator. */
   addresses: PeerAddress[];
   /** The nodes it has heard from. */
-  nodes(): NodeSummary[];
+  nodes(): Promise<NodeSummary[]>;
   close(): Promise<void>;
 };
 
@@ -807,6 +808,7 @@ export async function startServeWorkers(input: {
   const { plan, engine } = input;
   const node: NodeId = plan.identity.coordinator;
   const known = nodeList(input.heartbeatMs);
+  const records = leaseRecords(input.store);
   // 2. Every lease that ran out while the coordinator was down loses its access first.
   await input.scheduler.workers.sweep();
 
@@ -941,7 +943,32 @@ export async function startServeWorkers(input: {
     return {
       identity: plan.identity,
       addresses,
-      nodes: () => known.nodes(),
+      async nodes() {
+        const open = await records.open();
+        const running = await input.store.transaction(async (tx) => {
+          const at = Date.now();
+          const byWorker = new Map<NodeId, NonNullable<NodeSummary["running"]>>();
+          for (const { leaseId } of open) {
+            const record = await accessIn(tx, leaseId);
+            if (!record || record.closed) continue;
+            const lease = await leaseState(tx, record.fence, at);
+            if (!lease.live) continue;
+
+            const entries = byWorker.get(record.worker) ?? [];
+            entries.push({
+              runId: record.runId,
+              stage: record.stage,
+              leaseExpiresAt: new Date(lease.expires).toISOString(),
+            });
+            byWorker.set(record.worker, entries);
+          }
+          return byWorker;
+        });
+        return known.nodes().map((node) => ({
+          ...node,
+          ...(node.roles.includes("worker") ? { running: running.get(node.id) ?? [] } : {}),
+        }));
+      },
       close: () => {
         closed ??= closeAll();
         return closed;
