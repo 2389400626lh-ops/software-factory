@@ -713,7 +713,7 @@ export function nodeList(heartbeatMs: number, now: () => number = Date.now) {
 export function teamOptions(input: {
   node: NodeId;
   engine: WorkflowEngine;
-  nodes: () => NodeSummary[];
+  nodes: NonNullable<TeamOptions["nodes"]>;
 }): TeamOptions {
   const { engine } = input;
   return {
