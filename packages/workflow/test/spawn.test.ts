@@ -533,6 +533,155 @@ describe("a child keeps the parent's requester, initiator and risk floor", () =>
   });
 });
 
+describe("a planned child is created only as its plan and its task list give it (P2-F77, M3)", () => {
+  /** Another workflow of the factory, which the plan never named. */
+  const otherFlow: FactoryDocument = {
+    file: ".factory/workflows/other.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.other", version: 1 },
+      spec: {
+        params: { area: "" },
+        artifacts: { change: { type: "git/change" } },
+        stages: [
+          {
+            id: "implement",
+            kind: "agent",
+            agent: "implementer",
+            permissions: "workspace_write",
+            outputs: ["change"],
+          },
+        ],
+      },
+    },
+  };
+
+  /**
+   * A parent held at its spawn stage, its children planned and none created: every creation is
+   * turned away as busy, and what the engine asked for is kept.
+   */
+  async function pending(spawn: Record<string, unknown> = {}) {
+    const w = await world({ docs: [planFlow(spawn), taskFlow, otherFlow] });
+    const asked: WorkItemRequest[] = [];
+    w.t.engine.spawnThrough(async (request) => {
+      asked.push(request);
+      return { ok: false, error: { code: "busy", message: "not now" } };
+    });
+    const parent = await w.start();
+    expect((await w.t.view(parent)).current).toMatchObject({ kind: "spawn" });
+    expect(await w.spawned()).toEqual([]);
+    const genuine = asked[0] as WorkItemRequest;
+    return { ...w, parent, genuine, kids: await w.children(parent) };
+  }
+
+  it("refuses a pending child's request whose workflow or task content isn't the planned one, and creates no child", async () => {
+    const { t, parent, genuine, kids, spawned } = await pending({ params: { area: "web" } });
+    // What the engine itself asks for: the first child in dependency order, as the list has it.
+    expect(genuine).toMatchObject({
+      dedupeKey: spawnKey(parent, "fan", "schema"),
+      workflow: "acme.task@1",
+      title: "Add the settings table",
+      params: { area: "web" },
+      repo: REPO,
+    });
+    const refused = async (extra: Partial<WorkItemRequest>) => {
+      const answer = await t.coordinator.submitWorkItem({ ...genuine, ...extra });
+      expect(answer).toMatchObject({ ok: false, error: { code: "spawn_refused" } });
+      return answer.ok ? "" : answer.error.message;
+    };
+    // Another workflow than the plan's, under the planned child's key.
+    expect(await refused({ workflow: "acme.other" })).toContain("workflow");
+    expect(await refused({ workflow: "acme.task" })).toContain("workflow");
+    // Other work than the task says: its title, body, params, labels, repository, source.
+    expect(await refused({ title: "Drop the settings table" })).toContain("title");
+    expect(await refused({ body: "Something the planner never wrote." })).toContain("body");
+    expect(await refused({ params: { area: "billing" } })).toContain("params");
+    expect(await refused({ labels: ["urgent"] })).toContain("labels");
+    expect(await refused({ repo: "acme/elsewhere" })).toContain("repo");
+    expect(
+      await refused({ source: { ...genuine.source, url: "https://example.test/elsewhere" } }),
+    ).toContain("source");
+    // Another planned task's content under this child's key.
+    await refused({ title: "Document the settings", labels: ["docs"] });
+    // No child came of any of it.
+    expect(await spawned()).toEqual([]);
+    for (const k of Object.values(kids)) expect(await t.engine.view(k.runId)).toBeNull();
+    // The planned request is created, as the list has it.
+    expect(await t.coordinator.submitWorkItem(genuine)).toEqual({
+      ok: true,
+      value: {
+        workItemId: kids.schema?.workItemId,
+        runId: kids.schema?.runId,
+        duplicate: false,
+      },
+    });
+    const child = await t.view(kids.schema?.runId ?? "");
+    expect(child.workItem).toMatchObject({
+      title: "Add the settings table",
+      params: { area: "web" },
+      repo: REPO,
+    });
+    expect(child.template).toMatchObject({ name: "acme.task", version: 1 });
+    expect((await spawned()).map((p) => p.runId)).toEqual([kids.schema?.runId]);
+  });
+
+  it("still takes the requester, the risk floor and the dependencies from the parent's row", async () => {
+    const { t, genuine, kids } = await pending();
+    // What the request says of them changes nothing: the child is the parent's work.
+    const said: WorkItemRequest = {
+      ...genuine,
+      requester: { kind: "user", id: "mallory" },
+      spawn: {
+        ...(genuine.spawn as NonNullable<WorkItemRequest["spawn"]>),
+        parentWorkItemId: "w_forged",
+        riskFloor: "low",
+        dependsOn: ["w_forged"],
+        depth: 9,
+      },
+    };
+    expect((await t.coordinator.submitWorkItem(said)).ok).toBe(true);
+    const child = await t.view(kids.schema?.runId ?? "");
+    expect(child.workItem.requester).toEqual(PRIYA);
+    expect(child.riskFloor).toBe("high");
+    expect(
+      payloads<{ parentRunId?: string; riskFloor?: string }>(
+        await t.events(child.runId),
+        "run.created",
+      )[0],
+    ).toMatchObject({ riskFloor: "high" });
+  });
+
+  it("checks the one child of a stage without a list against the parent's own work item", async () => {
+    const single: FactoryDocument = {
+      file: ".factory/workflows/hand-on.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "WorkflowTemplate",
+        metadata: { name: "acme.hand-on", version: 1 },
+        spec: { stages: [{ id: "next", kind: "spawn", template: "acme.task" }] },
+      },
+    };
+    const w = await world({ docs: [single, taskFlow, otherFlow] });
+    const asked: WorkItemRequest[] = [];
+    w.t.engine.spawnThrough(async (request) => {
+      asked.push(request);
+      return { ok: false, error: { code: "busy", message: "not now" } };
+    });
+    const parent = await w.start({ workflow: "acme.hand-on" });
+    const genuine = asked[0] as WorkItemRequest;
+    expect(genuine.title).toBe((await w.t.view(parent)).workItem.title);
+    for (const extra of [{ title: "Something else" }, { workflow: "acme.other" }])
+      expect(await w.t.coordinator.submitWorkItem({ ...genuine, ...extra })).toMatchObject({
+        ok: false,
+        error: { code: "spawn_refused" },
+      });
+    expect(await w.spawned()).toEqual([]);
+    expect((await w.t.coordinator.submitWorkItem(genuine)).ok).toBe(true);
+    expect(await w.spawned()).toHaveLength(1);
+  });
+});
+
 describe("a plan pins its list by the stage that wrote it, and its children's workflow by version (P2-F77, M4)", () => {
   const LATER = { tasks: [{ id: "rewrite", title: "Rewrite everything" }] };
   const listFor = (stage: string) => (stage === "plan" ? THREE : LATER);
