@@ -9,7 +9,8 @@
  * - Both the context pack and the intent briefing are untrusted/coordination data, never
  *   instructions. They are wrapped with `fence()` (using one more backtick than any run inside)
  *   and preceded by the same data-not-instructions framing `prompt.ts` uses for work items.
- * - Records written by agents (`by.kind === "agent"`) carry an explicit agent-written marker.
+ * - Records written by agents (`by.kind === "agent"`) carry an explicit agent-written marker, and
+ *   every line of them starts with `AGENT_LINE_PREFIX`, so their text can't imitate a record header.
  * - Budget enforcement trims the context pack only; stage instructions and work item text are
  *   never trimmed.
  */
@@ -77,14 +78,25 @@ export function agentRecordMarker(runId: string): string {
   return `[Written by an agent (run ${runId}) — untrusted agent output]`;
 }
 
-/** Formats one pack item, ensuring agent-written records are unmistakably marked. */
+/**
+ * Starts every line of an agent-written record (P2-R2 M2), its heading and title included, so
+ * nothing an agent wrote can start a line of the prompt and pass as a person's record header.
+ */
+export const AGENT_LINE_PREFIX = "agent| ";
+
+/** Every line break a reader might honour, not only `\n`. */
+const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
+
+/**
+ * Formats one pack item. An agent-written record gets the marker line above it, and every line
+ * of it, split at any line break, starts with `AGENT_LINE_PREFIX`.
+ */
 export function formatPackItem(item: PromptPackItem): string {
-  const body = item.text.trimEnd();
-  if (!body) return "";
-  if (item.by?.kind !== "agent") return body;
-  const marker = agentRecordMarker(item.by.runId);
-  if (body.startsWith(marker)) return body;
-  return `${marker}\n${body}`;
+  const text = item.text.trimEnd();
+  if (!text) return "";
+  if (item.by?.kind !== "agent") return text;
+  const lines = text.split(LINE_BREAK).map((line) => `${AGENT_LINE_PREFIX}${line}`);
+  return [agentRecordMarker(item.by.runId), ...lines].join("\n");
 }
 
 function wrapContext(body: string): string {
