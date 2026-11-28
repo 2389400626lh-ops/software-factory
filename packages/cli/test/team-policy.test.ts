@@ -58,18 +58,34 @@ it("sets YAML and shows the document as JSON over the owner's socket using the c
       "apiVersion: factory/v1beta1\nkind: TeamPolicy\nspec: {}\n",
     );
     expect(await run("show")).toBe(0);
-    expect(out).toContain("No team policy");
-    expect(await run("set", "policy.yaml", "--reason", "test change")).toBe(0);
+    expect(out).toContain("Team policy v0");
     expect(await run("show", "--json")).toBe(0);
     expect(JSON.parse(out)).toEqual({
       apiVersion: "factory/v1beta1",
       kind: "TeamPolicy",
       spec: {},
     });
-    expect(await run("set", "policy.yaml")).toBe(0);
+    for (const extra of [
+      [],
+      ["--expect", "-1"],
+      ["--expect", "1.2"],
+      ["--expect", "9007199254740992"],
+    ])
+      expect(parseTeamPolicyArgs(["set", "policy.yaml", ...extra])).toMatchObject({ ok: false });
+    expect(parseTeamPolicyArgs(["show", "--expect", "1"])).toMatchObject({ ok: false });
+    expect(await run("set", "policy.yaml", "--expect", "0", "--reason", "test change")).toBe(0);
+    expect(await run("show", "--json")).toBe(0);
+    expect(JSON.parse(out)).toEqual({
+      apiVersion: "factory/v1beta1",
+      kind: "TeamPolicy",
+      spec: {},
+    });
+    expect(await run("set", "policy.yaml", "--expect", "0")).toBe(1);
+    expect(err).toContain("changed to version 1");
+    expect(await run("set", "policy.yaml", "--expect", "1")).toBe(0);
     expect((await policy.read()).version).toBe(1);
     await writeFile(join(dir, "bad.json"), "{}");
-    expect(await run("set", "bad.json")).toBe(1);
+    expect(await run("set", "bad.json", "--expect", "1")).toBe(1);
     expect(err).toContain("required");
     expect(parseTeamPolicyArgs(["show", "--reason", "oops"])).toMatchObject({ ok: false });
   } finally {

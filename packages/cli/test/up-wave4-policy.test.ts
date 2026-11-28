@@ -68,6 +68,7 @@ async function coordinator() {
 
 describe("the team policy in factory up", () => {
   it("lists factory team policy in the help, as team-policy.ts spells it", () => {
+    expect(TEAM_POLICY_USAGE).toContain("set <file> --expect <version>");
     expect(TEAM_POLICY_USAGE_LINES.join("\n")).toBe(TEAM_POLICY_USAGE);
     for (const line of TEAM_POLICY_USAGE_LINES) expect(USAGE).toContain(line);
   });
@@ -115,13 +116,22 @@ describe("the team policy in factory up", () => {
     };
     expect(await run(["show", "--state-dir", c.stateDir])).toEqual({
       code: 0,
-      out: "No team policy has been set.\n",
+      out: "Team policy v0\nNo team policy has been set.\n",
       err: "",
     });
     const file = join(c.checkout, "policy.json");
     await writeFile(file, JSON.stringify(POLICY));
     expect(
-      await run(["set", "policy.json", "--reason", "floors", "--state-dir", c.stateDir]),
+      await run([
+        "set",
+        "policy.json",
+        "--expect",
+        "0",
+        "--reason",
+        "floors",
+        "--state-dir",
+        c.stateDir,
+      ]),
     ).toEqual({ code: 0, out: "Team policy v1\n", err: "" });
     const shown = await run(["show", "--json", "--state-dir", c.stateDir]);
     expect(shown.code).toBe(0);
