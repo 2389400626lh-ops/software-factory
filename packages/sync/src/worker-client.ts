@@ -129,6 +129,14 @@ export function workerClient(
     pushes: (_worker, fence) => call(WORKER_ROUTES.pushes, { fence }),
     report: (_worker, fence, report) => call(WORKER_ROUTES.report, { fence, report }),
     release: (_worker, fence, reason) => call(WORKER_ROUTES.release, { fence, reason }),
+    previewOpened: (_worker, fence, preview) =>
+      call(WORKER_ROUTES.previewOpened, { fence, preview }),
+    previewClosed: (_worker, fence, closed) => call(WORKER_ROUTES.previewClosed, { fence, closed }),
+    previewViewer: (_worker, fence, request) =>
+      call(WORKER_ROUTES.previewViewer, { fence, request }),
+    sessionEvents: (_worker, fence, events) => call(WORKER_ROUTES.sessionEvents, { fence, events }),
+    guidanceDelivered: (_worker, fence, delivered) =>
+      call(WORKER_ROUTES.guidanceDelivered, { fence, delivered }),
     /** The run's blackboard under a branch's lease; a retried note lands once. */
     blackboard: {
       read: (_worker, fence, page = {}) => call(WORKER_ROUTES.blackboardRead, { fence, ...page }),

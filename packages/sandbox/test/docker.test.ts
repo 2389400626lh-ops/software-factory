@@ -12,6 +12,8 @@ import {
   testToken,
 } from "./gateway-fixtures.ts";
 
+import { previewBytes } from "./preview-fixture.ts";
+
 let model: Awaited<ReturnType<typeof modelFixture>> | undefined;
 afterEach(async () => {
   if (model) await model.close();
@@ -32,6 +34,7 @@ sandboxConformance(
     return createDockerProvider({
       image: runnerImage,
       gatewayImage,
+      previewGatewayImage: runnerImage,
       containerNamePrefix: "sf-p2-10-conformance",
       resolveSecret: async ({ name, host }) =>
         name === "model" && host === model?.host ? testToken : undefined,
@@ -42,6 +45,12 @@ sandboxConformance(
     caseTimeoutMs: 480_000,
     capabilities: { ...dockerCapabilities, secretInjection: true },
     capabilityChecks: {
+      exposedPorts: {
+        spec: { ports: [38101], network: { mode: "deny-all" } },
+        async verify(box) {
+          await previewBytes(box, 38101);
+        },
+      },
       secretInjection: {
         async spec() {
           model = await modelFixture();

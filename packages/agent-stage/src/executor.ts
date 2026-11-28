@@ -102,6 +102,7 @@ import {
   sandboxTtl,
 } from "./sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "./secrets.ts";
+import { liveGuidance, startPreview } from "./session.ts";
 import {
   DEFAULT_SETUP_MS,
   excludeSetupFiles,
@@ -401,6 +402,8 @@ class Attempt {
   configDir = "";
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
+  guiding?: ReturnType<typeof liveGuidance>;
+  closePreview?: () => Promise<void>;
 
   constructor(
     deps: AgentStageDeps,
@@ -508,6 +511,8 @@ class Attempt {
   async dispose(): Promise<Step<void>> {
     this.setStep("cleanup");
     clearTimeout(this.budgetTimer);
+    this.guiding?.close();
+    if (this.closePreview) await this.cleanup("close preview", this.closePreview);
     if (this.abortListener) this.hooks.signal.removeEventListener("abort", this.abortListener);
     // During shutdown, briefly join provisioning so the caller can close the provider and
     // proxy after in-flight allocations are revoked. The finalizers still handle late arrivals.
@@ -765,6 +770,25 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!setup.ok) return this.failed(setup.error);
 
+    const preview = request.runner.spec.preview;
+    if (preview) {
+      if (!provider.entry.provider.capabilities().exposedPorts) {
+        this.notes.push("This sandbox provider can't expose ports, so the run has no preview.");
+      } else if (!this.hooks.session?.preview || !this.sandbox) {
+        this.notes.push("This worker has no preview listener for its connection mode.");
+      } else {
+        this.closePreview = startPreview({
+          sandbox: this.sandbox,
+          preview,
+          session: this.hooks.session,
+          signal: this.halt.signal,
+          cwd: REPO_DIR,
+          env: prepared.value,
+          note: (message) => this.notes.push(message),
+        });
+      }
+    }
+
     // 5. The driver, the run-owned harness config and skills, and the session.
     this.setStep("build harness driver");
     const driver = await this.buildDriver(factory, sandbox);
@@ -798,7 +822,16 @@ class Attempt {
       start: this.checkedOut?.start ?? request.repo.baseSha,
       ...(this.checkedOut?.continued ? { continued: this.checkedOut.continued } : {}),
     };
-    const prompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+    if (this.session && this.hooks.session)
+      this.guiding = liveGuidance(this.hooks.session, this.session, driver.value.capabilities());
+    const basePrompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+    const prompt =
+      preview && this.closePreview
+        ? `${basePrompt}
+
+## Preview
+Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
+        : basePrompt;
 
     // 6–7. Turns, outputs, push.
     return this.turns(prompt);
@@ -963,6 +996,9 @@ class Attempt {
         "io.agentrail.attempt": String(request.stage.attempt),
       },
     });
+    const preview = request.runner.spec.preview;
+    if (preview && this.hooks.session?.preview && entry.provider.capabilities().exposedPorts)
+      spec.ports = [preview.port];
     try {
       const box = await this.wait("sandbox_timeout", "create sandbox", () =>
         this.provision(
@@ -1345,6 +1381,7 @@ class Attempt {
       return;
     }
     this.events.push(clean);
+    if (event.type === "session.started") this.guiding?.sessionStarted();
     try {
       this.hooks.onEvent?.(clean);
     } catch {
@@ -1352,7 +1389,7 @@ class Attempt {
     }
   }
 
-  async runTurn(prompt: string): Promise<Step<TurnResult>> {
+  async runTurn(prompt: string, started: () => void): Promise<Step<TurnResult>> {
     const session = this.session;
     if (!session) return fail("internal_error", "no harness session", false);
     if (this.guard.leaks(prompt)) {
@@ -1364,6 +1401,7 @@ class Attempt {
     }
     const sent = session.sendTurn({ prompt });
     if (!sent.ok) return fail(sent.error.code, sent.error.message, sent.error.retryable);
+    started();
     const pump = (async () => {
       for await (const event of sent.value.events) this.forward(event);
     })();
@@ -1378,17 +1416,27 @@ class Attempt {
     const maxFollowUps = this.deps.maxFollowUps ?? 2;
     const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
     let prompt = firstPrompt;
+    let guide: ReturnType<NonNullable<typeof this.guiding>["next"]>;
     let followUps = 0;
     let questionFollowUps = 0;
     let sent = 0;
+    const canFollow = (turns: number) =>
+      (maxTurns === undefined || turns < maxTurns) &&
+      (request.limits.maxCostUsd === undefined || this.usage().costUsd < request.limits.maxCostUsd);
     for (;;) {
       this.setStep(`turn ${sent + 1}`);
       const turn = await this.wait(
         "turn_timeout",
         this.progress.step,
-        () => this.runTurn(prompt),
+        () =>
+          this.runTurn(guide?.prompt ?? prompt, () => {
+            if (guide) this.guiding?.delivered(guide.delivery);
+            this.guiding?.begin(canFollow(sent + 1));
+          }),
         this.deps.timeouts?.turnMs ?? wallMs(request) + 30_000,
       );
+      const requested = this.guiding?.end();
+      guide = undefined;
       sent += 1;
       if (this.reason) return this.stopped();
       if (this.transcriptFull)
@@ -1399,6 +1447,11 @@ class Attempt {
         });
       if (!turn.ok) return this.failedWithEvidence(turn.error);
       const result = turn.value;
+      if (result.status === "interrupted" && requested) {
+        if (!canFollow(sent)) return this.budgetExceeded();
+        guide = this.guiding?.next(requested);
+        if (guide) continue;
+      }
       if (result.status === "interrupted") {
         return this.failedWithEvidence(
           { code: "harness_interrupted", message: "the harness stopped the turn", retryable: true },
@@ -1421,6 +1474,8 @@ class Attempt {
       }
       if (result.result !== undefined)
         this.summary = this.guard.redact(result.result.trim()).slice(0, 4000);
+      guide = canFollow(sent) ? this.guiding?.next() : undefined;
+      if (guide) continue;
       if (result.question) {
         const options = questionOptions(this.events, result.question.questionId);
         return this.question({ ...result.question, ...(options ? { options } : {}) });
@@ -1429,6 +1484,8 @@ class Attempt {
       this.setStep("collect outputs");
       const collected = await this.wait("sandbox_timeout", "collect outputs", () => this.collect());
       if (!collected.ok) return this.failedWithEvidence(collected.error, true);
+      guide = canFollow(sent) ? this.guiding?.next() : undefined;
+      if (guide) continue;
       if (collected.value.question) {
         const asked = collected.value.question;
         return this.question({

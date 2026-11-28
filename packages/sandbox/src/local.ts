@@ -10,7 +10,7 @@ export function createLocalProvider(): SandboxProvider {
   return referenceProvider({
     id: "local",
     isolation: "direct",
-    capabilities: noCapabilities,
+    capabilities: { ...noCapabilities, exposedPorts: true },
     async provision(_id, spec) {
       rejectHostResources(spec);
       await capture({
@@ -20,6 +20,9 @@ export function createLocalProvider(): SandboxProvider {
       const root = await mkdtemp(join(await realpath(tmpdir()), "sf-p0-06-local-"));
       return {
         root,
+        async expose(port) {
+          return new URL(`http://127.0.0.1:${port}`);
+        },
         invoke: ([command, ...args]) => {
           if (command === undefined) throw new Error("Missing local command");
           // The child receives no ambient HOME, agent socket, or provider API credentials.

@@ -14,11 +14,16 @@ import {
   removeGatewayVolume,
 } from "./gateway.ts";
 import { noCapabilities, SandboxError, type SandboxProvider, type SandboxSpec } from "./index.ts";
+import { type DockerPreview, prepareDockerPreview } from "./preview.ts";
 import { positiveNumber, referenceProvider, unsupported } from "./reference.ts";
 import { capture, TRANSPORT_TIMEOUT_MS } from "./transport.ts";
 
 /** Baseline flags. A provider with a resolver also advertises secretInjection. */
-export const dockerCapabilities = Object.freeze({ ...noCapabilities, egressControl: true });
+export const dockerCapabilities = Object.freeze({
+  ...noCapabilities,
+  egressControl: true,
+  exposedPorts: true,
+});
 
 const host = createHash("sha256")
   .update(`${hostname()}:${process.getuid?.()}`)
@@ -57,6 +62,8 @@ export function createDockerProvider(options: {
   untrusted?: boolean;
   /** Locally built, trusted factory-net gateway image. Used only for non-empty allowlists. */
   gatewayImage?: string;
+  /** Trusted Node image for Docker Desktop's isolated preview gateway. */
+  previewGatewayImage?: string;
   /** Resolves a run-scoped binding outside the sandbox. */
   resolveSecret?: ResolveSandboxSecret;
   /** Trusted host-local MCP listener, exposed as gateway.factory.internal:<port>.
@@ -237,6 +244,7 @@ export function createDockerProvider(options: {
       const { routes, connect } = policy;
       const hasGateway = routes.length > 0 || !!connect;
       const seconds = Math.ceil(spec.ttlMs / 1000) + 5;
+      let preview: DockerPreview | undefined;
       let released = false;
       const destroy = async () => {
         if (released) return;
@@ -245,12 +253,29 @@ export function createDockerProvider(options: {
           await remove(gatewayName, `name=^/${gatewayName}$`);
           await removeGatewayVolume(gatewayName);
         }
+        await preview?.close();
         released = true;
       };
       try {
         // The reference timer starts after provision returns. Leave a grace period for provision
         // so very short leases still start, then let Docker enforce crash-time expiration.
         let activate: (() => Promise<void>) | undefined;
+        if (spec.ports?.length) {
+          const os = (
+            await capture(docker(["info", "--format", "{{.OperatingSystem}}"]))
+          ).toString();
+          preview = await prepareDockerPreview({
+            name: `${name}-preview`,
+            ports: spec.ports,
+            desktop: process.platform !== "linux" || os.includes("Docker Desktop"),
+            seconds: seconds + 120,
+            labels: dockerOwnerLabels(prefix),
+            ...(options.previewGatewayImage ? { gatewayImage: options.previewGatewayImage } : {}),
+            remove,
+            removeVolume: removeGatewayVolume,
+          });
+          args.push("--mount", preview.mount);
+        }
         if (hasGateway) {
           const ownerLabels = Object.entries(dockerOwnerLabels(prefix)).flatMap(([key, value]) => [
             "--label",
@@ -271,12 +296,16 @@ export function createDockerProvider(options: {
           }
           if (routes.some((route) => route.host.startsWith("gateway.factory.internal:")))
             args.push("--add-host", "gateway.factory.internal:127.0.0.1");
-          const ready = `${root}-listening`;
           args.push(
             "--add-host",
             "host.docker.internal:127.0.0.1",
             "--mount",
             `type=volume,src=${gatewayName},dst=${gatewaySocketDir},readonly,volume-nocopy`,
+          );
+        }
+        if (hasGateway || preview) {
+          const ready = `${root}-listening`;
+          args.push(
             "--entrypoint",
             "python3",
             image,
@@ -285,6 +314,7 @@ export function createDockerProvider(options: {
             gatewayRelay,
             String(seconds),
             ready,
+            spec.ports?.join(",") ?? "",
             ...routes.map((route) => String(route.port)),
             ...(connect ? [String(connect.port)] : []),
           );
@@ -315,8 +345,9 @@ export function createDockerProvider(options: {
       return {
         root,
         invoke,
+        ...(preview ? { expose: preview.expose } : {}),
         async stop() {
-          if (hasGateway) return destroy();
+          if (hasGateway || preview) return destroy();
           await capture(docker(["stop", "--time", "0", name]));
         },
         destroy,

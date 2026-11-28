@@ -242,9 +242,29 @@ async def relay(client, reply):
             upstream.close()
         reply.close()
 
+async def preview(client, reply):
+    upstream = None
+    try:
+        port = int(pathlib.Path(reply.get_extra_info("sockname")).stem)
+        response, upstream = await asyncio.open_connection("127.0.0.1", port)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(copy(client, upstream))
+            tasks.create_task(copy(response, reply))
+    except (OSError, ExceptionGroup):
+        pass
+    finally:
+        if upstream:
+            upstream.close()
+        reply.close()
+
 async def main():
-    ttl, ready, *ports = sys.argv[1:]
+    ttl, ready, previews, *ports = sys.argv[1:]
     servers = [await asyncio.start_server(relay, "127.0.0.1", int(port)) for port in ports]
+    for port in previews.split(",") if previews else []:
+        path = f"/preview/{port}.sock"
+        server = await asyncio.start_unix_server(preview, path)
+        pathlib.Path(path).chmod(0o666)
+        servers.append(server)
     pathlib.Path(ready).touch()
     # Provisioning starts the gateway after the workload image is ready. A lost
     # worker also leaves a bounded lease if it dies before activating the gateway.
