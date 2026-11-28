@@ -1800,6 +1800,13 @@ export type BudgetReservedPayload = {
    * estimate, so the run's max_cost_usd. 'none': neither, so nothing is held.
    */
   basis: "estimate" | "run_limit" | "none";
+  /**
+   * Every directory group owning the run's repository when this admission decided, with a limit or
+   * not (P2-R1b): the membership its hold and spend count under, so a limit a group gains later in
+   * the window still sees this run. Absent in solo mode and on reservations recorded before it
+   * existed, whose group scopes stand in.
+   */
+  groups?: GroupId[];
   /** The scopes that have a limit for this run. */
   scopes: SpendScope[];
   /**
