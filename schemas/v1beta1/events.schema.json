@@ -6094,7 +6094,7 @@
           }
         },
         "override": {
-          "description": "Set when a person admitted the run past one window with an over-budget retry. The event's actor is that person.",
+          "description": "Set when a person admitted the run past a window with an over-budget retry: the window the block named, and in 'passed' any further window the same retry passed because the same person owns it too. The event's actor is that person.",
           "type": "object",
           "additionalProperties": false,
           "required": ["scope", "window", "reason"],
@@ -6110,6 +6110,25 @@
               "type": "string",
               "minLength": 10,
               "maxLength": 2000
+            },
+            "passed": {
+              "description": "Further windows this retry passed, in admission's order, each owned by the event's actor (ADR-0019 §6). Absent when the retry passed only the named window.",
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "window"],
+                "properties": {
+                  "scope": {
+                    "$ref": "user.schema.json#/$defs/SpendScope"
+                  },
+                  "window": {
+                    "type": "string",
+                    "enum": ["daily", "monthly"]
+                  }
+                }
+              }
             }
           }
         }

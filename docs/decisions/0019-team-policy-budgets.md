@@ -183,8 +183,9 @@ Write transactions on the coordinator are serial: each is one commit, chained to
 **Overriding** is a retry with a reason: `RunActionRequest` `retry` gains an optional `overBudget: { reason }` (at least 10 characters, as a waiver's).
 
 - **Who:** the refusing scope's owner. `team_policy.manage` (admins) for `group` and `team`; `runs.act_any` (maintainers) for `workflow` and `factory`. In solo mode, the owner. Checked with `canActAs` in the action's transaction.
-- **What it does:** admits the run past that one window only. The run still reserves its estimate, which counts against every window, the overridden one included. Any other window that would refuse it still does, and needs its own override.
-- **Recorded:** `budget.reserved` with `override: { scope, window, reason }`, by the person who overrode it.
+- **What it does:** admits the run past that window, and past each further refusing window the same person owns, in admission's order. It stops at the first refusing window they don't own, which blocks the run for that window's owner. The run still reserves its estimate, which counts against every window, the overridden ones included.
+  - *Changed in P2-40a:* passing only one window per retry would never let a run over two windows of one owner start: the block records no earlier override, so a second retry would undo the first. An admin owns every window, so one admin retry passes all of them.
+- **Recorded:** `budget.reserved` with `override: { scope, window, reason, passed? }`, by the person who overrode it: the window the block named, and in `passed` every further window the retry passed (added by the lead after P2-40a, so the record names each one).
 
 ### 7. Task profiles within policy
 
@@ -226,7 +227,7 @@ A remote worker (`factory worker`) runs the same executor as the coordinator's o
 3. **Two at once.** Two runs submitted concurrently, each fitting alone but not together, on SQLite and on Postgres: exactly one is admitted, the other blocks `budget_exceeded` naming the window.
 4. **A stale pin is refused.** A policy set between compile and submit makes the submit refuse `stale_policy`, and the retry starts the run under the new policy.
 5. **Release is exact.** Every run that reserved has exactly one `budget.released`, in the transaction of its final status, after a coordinator restart too.
-6. **Override is scoped.** An override admits past exactly one window, by its owner only; a requester's override is refused.
+6. **Override is scoped.** An override admits past only windows its actor owns, each recorded on `budget.reserved`; another owner's window still refuses, and a requester's override is refused.
 
 ## Not verified
 

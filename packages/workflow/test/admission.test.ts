@@ -514,12 +514,14 @@ describe("an over-budget retry (ADR-0019 condition 6)", () => {
       budget: { scope: { kind: "group", id: "platform" }, window: "monthly" },
     });
     expect(await reserved(t, second)).toEqual([]);
-    // The admin owns both, and passes both.
+    // The admin owns both, and passes both; the reservation records both, not only the one the
+    // block named (the workflow's, passed again because the maintainer's retry recorded nothing).
     expect(await act(second, action, OLIVIA, PROOF.olivia)).toBe("ok");
     expect((await reserved(t, second))[0]?.override).toEqual({
       scope: { kind: "group", id: "platform" },
       window: "monthly",
       reason: "The release needs this fix today.",
+      passed: [{ scope: { kind: "workflow", name: "dev.issue-to-pr" }, window: "daily" }],
     });
   });
 

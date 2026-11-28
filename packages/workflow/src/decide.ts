@@ -979,7 +979,8 @@ function budgetSentence(m: M, b: BudgetBlock, hold: Hold): string {
 }
 
 type Window = { scope: BudgetScope; window: "daily" | "monthly" };
-type Override = Window & { reason: string };
+/** An over-budget retry: the window its block named, its reason, and any further window it passed. */
+type Override = Window & { reason: string; passed?: Window[] };
 
 const sameWindow = (a: Window, b: Window) =>
   a.window === b.window &&
@@ -1110,7 +1111,7 @@ function ownsWindow(
  * order, and stops at the first one they don't, which blocks the run for that window's owner
  * (an admin owns every window). Each window is passed only by someone who owns it, and a run
  * over two windows of one owner needs one retry, not two that undo each other (the block
- * records no earlier override). `budget.reserved` records the window the block named.
+ * records no earlier override). `budget.reserved` records the window the block named, and in `override.passed` each further one.
  */
 function overBudget(
   m: M,
@@ -1140,7 +1141,9 @@ function overBudget(
   for (;;) {
     const result = admission(m, hold, passed);
     if (result.ok) {
-      reserve(m, hold, result, named);
+      // Every window the retry passed is recorded, not only the one the block named.
+      const further = passed.slice(1).map((w) => ({ scope: w.scope, window: w.window }));
+      reserve(m, hold, result, further.length === 0 ? named : { ...named, passed: further });
       advance(m, "");
       return;
     }

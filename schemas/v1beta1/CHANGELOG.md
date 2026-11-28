@@ -10,7 +10,7 @@ All additive. ADR-0019 and ADR-0020 say why.
 - **`user.schema.json`:** `SpendScope` (a union on `kind`: `workflow` with `name`, `group` with `id`, `factory`, `team`, with `WorkflowSpendScope`, `GroupSpendScope`, `FactorySpendScope` and `TeamSpendScope`) and `BudgetBlock` (`scope`, `window`, `limitUsd`, `spentUsd`, `reservedUsd`, `expectedUsd`, `endsAt?`).
 - **Nine event types** in `events.schema.json`, each at `typeVersion` 1:
   - `team_policy.set` (`version`, `digest`, `policy`, `previousDigest?`, `reason?`), in the stream `team_policy`, by a `user`;
-  - `budget.reserved` (`runId`, `usd`, `basis`, `scopes`, `override?` with `scope`, `window` and a `reason` of at least 10 characters) and `budget.released` (`runId`, `usd`, `spentUsd`), never by an agent;
+  - `budget.reserved` (`runId`, `usd`, `basis`, `scopes`, `override?` with `scope`, `window`, a `reason` of at least 10 characters, and `passed?`, the further windows the same retry passed, added by the lead after P2-40a) and `budget.released` (`runId`, `usd`, `spentUsd`), never by an agent;
   - `preview.opened` (`runId`, `stage`, `leaseId`, `previewId`, `port`, `url`, `node`) and `preview.closed` (`runId`, `stage`, `previewId`, `reason`, `detail?`), never by an agent;
   - `session.guidance_sent` (`runId`, `stage`, `guidanceId`, `message`, `mode`), by a `user` only, and `session.guidance_delivered` (`runId`, `stage`, `guidanceId`, `outcome`, `leaseId?`), never by an agent;
   - `spawn.planned` (`runId`, `stage`, `template`, `tasks?`, `children[]` with `task`, `title`, `workItemId`, `runId` and `dependsOn`), never by an agent;
