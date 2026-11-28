@@ -67,8 +67,15 @@ export type FindingsSchedule = {
 
 const noop = () => {};
 
-/** The store's answer to a second report under the same key with other content. */
-const KEY_CONFLICT = /: key-conflict$/;
+/**
+ * Was this the store refusing the findings append itself, under its own key, because the window
+ * already has a report with other content? `coreSource.append` reports a refused command as
+ * `append <key>: <error>`, and has no structured error, so this matches that whole message for
+ * this key exactly. Any other error, including one from mining or storing a blob whose message
+ * merely ends the same way, is a failure, and the next tick retries.
+ */
+const isOwnKeyConflict = (error: unknown, key: string): boolean =>
+  error instanceof Error && error.message === `append ${key}: key-conflict`;
 
 export function wireFindings(options: FindingsOptions): FindingsSchedule {
   const { source, blobs, onWarning } = options;
@@ -81,28 +88,37 @@ export function wireFindings(options: FindingsOptions): FindingsSchedule {
   // Ticks run one at a time, so two ticks in one window never both record.
   let chain: Promise<unknown> = Promise.resolve();
 
-  async function record(window: FindingsWindow, reportId: string): Promise<void> {
+  /** Records the window's report; resolves false when the window has one with other content. */
+  async function record(window: FindingsWindow, reportId: string): Promise<boolean> {
     const entries = await source.ledger({ from: window.from, to: window.to });
     const report = mineFindings(entries, window, options.thresholds);
     const markdown = await blobs.put(renderFindingsMarkdown(report), "text/markdown");
     const json = await blobs.put(renderFindingsJson(report), "application/json");
-    await source.append([
-      {
-        type: "findings.reported",
-        typeVersion: 1,
-        payload: {
-          reportId,
-          window: { from: window.from, to: window.to },
-          markdown,
-          json,
-          findings: report.findings.length,
+    const key = `findings:${reportId}`;
+    try {
+      await source.append([
+        {
+          type: "findings.reported",
+          typeVersion: 1,
+          payload: {
+            reportId,
+            window: { from: window.from, to: window.to },
+            markdown,
+            json,
+            findings: report.findings.length,
+          },
+          stream: "findings",
+          actor: { kind: "system", component: "scheduler" },
+          at: now(),
+          key,
         },
-        stream: "findings",
-        actor: { kind: "system", component: "scheduler" },
-        at: now(),
-        key: `findings:${reportId}`,
-      },
-    ]);
+      ]);
+      return true;
+    } catch (error) {
+      // Only this append's own conflict: everything before it (mining, the blobs) is a failure.
+      if (isOwnKeyConflict(error, key)) return false;
+      throw error;
+    }
   }
 
   async function once(): Promise<FindingsTick> {
@@ -111,17 +127,13 @@ export function wireFindings(options: FindingsOptions): FindingsSchedule {
     const reportId = findingsReportId(window);
     if (seen.has(reportId)) return { status: "reported", reportId, window };
     try {
+      // Recorded now, or the window has a report recorded with other content, by an earlier run
+      // whose mining saw a different ledger. That report stands.
       await record(window, reportId);
       seen.add(reportId);
       return { status: "reported", reportId, window };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // The window has a report recorded with other content, by an earlier run whose mining saw a
-      // different ledger. That report stands.
-      if (KEY_CONFLICT.test(message)) {
-        seen.add(reportId);
-        return { status: "reported", reportId, window };
-      }
       onWarning(`Could not record the findings report ${reportId}: ${message}`);
       return { status: "failed", reportId, window, error: message };
     }
