@@ -13,6 +13,7 @@ import { command, toy } from "./toy.ts";
 
 for (const backend of backends) {
   describe(`leases on ${backend}`, () => {
+    // Property tests: dozens of engines each, so on Postgres they need more than 5 s (P2-F81).
     it("never moves a live lease's expiry earlier, whatever ttl a renewal asks for", async () => {
       await withStores(backend, async (open) => {
         const db = await open();
@@ -53,7 +54,7 @@ for (const backend of backends) {
           await db.close();
         }
       });
-    });
+    }, 60_000);
 
     it("keeps a heartbeat's later expiry when a replayed claim's earlier one arrives after it", async () => {
       await withStores(backend, async (open) => {
@@ -174,7 +175,7 @@ for (const backend of backends) {
           await db.close();
         }
       });
-    });
+    }, 60_000);
 
     it("bounds a lease granted for longer than its deadline as soon as the deadline is named", async () => {
       await withStores(backend, async (open) => {
@@ -304,7 +305,7 @@ for (const backend of backends) {
           await db.close();
         }
       });
-    });
+    }, 60_000);
 
     it("cuts a lease to the limit as soon as it is named, moves with it, and ends where it stops moving", async () => {
       await withStores(backend, async (open) => {
