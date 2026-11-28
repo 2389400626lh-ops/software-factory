@@ -107,9 +107,10 @@ describe("resources on an attempt request", () => {
     expect(archive.skills[0]?.files[0]?.path).toBe("SKILL.md");
 
     const remote: AgentStageRequest = JSON.parse(JSON.stringify(built.value));
-    const rendered = await loadAttemptResources(remote, t.blobs, []);
+    const leaseGateway = { gateway: "http://gateway.example.test:1234/mcp" };
+    const rendered = await loadAttemptResources(remote, t.blobs, [], leaseGateway);
     if (!rendered.ok) throw Error(rendered.error.message);
-    expect(rendered.value.mcpServers).toEqual({ github: GATEWAY });
+    expect(rendered.value.mcpServers).toEqual(leaseGateway);
     expect(rendered.value.skills.map(({ skill }) => skill.name)).toEqual([
       "tdd",
       "changelog",
@@ -118,10 +119,9 @@ describe("resources on an attempt request", () => {
     expect(new TextDecoder().decode(rendered.value.skills[0]?.files[0]?.content)).toContain(
       "Write the failing test first",
     );
-    const leaseGateway = { gateway: "http://gateway.example.test:1234/mcp" };
-    expect(await loadAttemptResources(remote, t.blobs, [], leaseGateway)).toMatchObject({
-      ok: true,
-      value: { mcpServers: leaseGateway },
+    expect(await loadAttemptResources(remote, t.blobs, [], {})).toMatchObject({
+      ok: false,
+      error: { code: "mcp_unavailable" },
     });
   }, 30_000);
 

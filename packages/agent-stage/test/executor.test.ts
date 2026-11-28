@@ -589,8 +589,19 @@ describe("profile resources (ADR-0019 §7)", () => {
     };
   }
 
-  test("installs the archive's skills and configures its MCP servers", async () => {
+  test("refuses bundle MCP without a lease gateway before creating a sandbox", async () => {
+    const fake = await triageHarness();
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(
+      triageRequest({ resources: await archived() }),
+      hooks(),
+    );
+    expect(outcome).toMatchObject({ kind: "failed", error: { code: "mcp_unavailable" } });
+    expect(provider.boxes).toHaveLength(0);
+  });
+
+  test("installs the archive's skills and configures the lease gateway", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const leaseUrl = "http://lease.example.test/mcp";
     const skills = '"$CLAUDE_CONFIG_DIR/skills"';
     const mcp = '"$CLAUDE_CONFIG_DIR/../mcp.json"';
     const fake = await fakeHarness({
@@ -600,14 +611,13 @@ describe("profile resources (ADR-0019 §7)", () => {
         {
           prompt: HEADINGS.workItem,
           stdout: "claude/simple.jsonl",
-          run: `grep -q "Archived test first." ${skills}/tdd/SKILL.md && grep -q ${JSON.stringify(GATEWAY)} ${mcp} && ${writeOutput(triage, "triage.json")}`,
+          run: `grep -q "Archived test first." ${skills}/tdd/SKILL.md && grep -q ${JSON.stringify(leaseUrl)} ${mcp} && ${writeOutput(triage, "triage.json")}`,
         },
       ],
     });
-    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(
-      triageRequest({ resources: await archived() }),
-      hooks(),
-    );
+    const outcome = await createAgentStageExecutor(
+      deps(fake.factory, { mcpServers: { gateway: leaseUrl } }),
+    ).run(triageRequest({ resources: await archived() }), hooks());
     kind(outcome, "submitted");
     expectCleanedUp();
   });
