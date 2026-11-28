@@ -9,6 +9,7 @@ import { expect, it } from "vitest";
 import { PolicyError } from "../../directory/src/policy.ts";
 import { memorySource, type PolicyRoutesOptions, toEvents } from "../src/index.ts";
 import { policyRoutePermissions } from "../src/policy-routes.ts";
+import { sessionFromRing } from "../src/session-ring.ts";
 import { demoEvents, NOW } from "./helpers.ts";
 import { soloApp, teamApp, teamDirectory } from "./team-app.ts";
 
@@ -253,4 +254,37 @@ it("closes an open live session before sending a frame after the viewer loses re
     await reader.cancel();
     h.close();
   }
+});
+
+it("subscribes to the current lease, sends its retained tail before live events and detaches on lease end", async () => {
+  let push: ((event: SessionEvent) => void) | undefined;
+  let end: (() => void) | undefined;
+  let closed = 0;
+  const stream = sessionFromRing(
+    {
+      subscribe(lease, event, done) {
+        expect(lease).toBe(sample.leaseId);
+        push = event;
+        end = done;
+        return {
+          tail: [sample],
+          close: () => {
+            closed++;
+          },
+        };
+      },
+    },
+    (id) => (id === runId ? sample.leaseId : undefined),
+  );
+  const signal = new AbortController().signal;
+  const reader = stream(runId, signal).getReader();
+  push?.({ ...sample, seq: 2 });
+  end?.();
+  expect(closed).toBe(1);
+  expect((await reader.read()).value?.seq).toBe(1);
+  expect((await reader.read()).value?.seq).toBe(2);
+  expect((await reader.read()).done).toBe(true);
+  expect((await stream("r_other", signal).getReader().read()).done).toBe(true);
+  await stream(runId, signal).cancel();
+  expect(closed).toBe(2);
 });

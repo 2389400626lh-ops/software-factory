@@ -53,6 +53,7 @@ export {
 export { type PushOptions, parseSubscription, pushRoutes } from "./push-routes.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";
+export { type LiveSessionRing, sessionFromRing } from "./session-ring.ts";
 export {
   type EventsQuery,
   type EventsResult,
