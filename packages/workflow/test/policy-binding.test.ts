@@ -240,6 +240,24 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
     });
   }
 
+  it("waits for a person when a pinned pattern can't be parsed: a restriction never reads as none (M8)", async () => {
+    const base = await compile([reviewOf("a")]);
+    const pattern = `${"{one,two}/".repeat(10)}*.md`;
+    const factory = patched(base, "acme.review", {
+      teamPolicy: { version: 8, digest: `sha256:${"8".repeat(64)}` },
+      policy: { floors: { never_auto: { paths: [pattern] } } },
+    });
+    const t = await setup({
+      factory,
+      approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+    });
+    const runId = await t.submit({ workflow: "acme.review" });
+    await t.drain();
+    expect((await t.view(runId)).status).toBe("awaiting_approval");
+    expect((await t.types(runId)).includes("approval.auto_approved")).toBe(false);
+    expect(lastDetail(await t.events(runId))).toContain(`its pattern ${pattern} can't be read`);
+  });
+
   it("waits for a person when a bound change's paths can't be read", async () => {
     const factory = await compile([reviewOf("a")], {
       floors: { never_auto: { paths: ["infra/**"] } },
