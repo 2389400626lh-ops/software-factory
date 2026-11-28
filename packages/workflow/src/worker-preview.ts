@@ -121,10 +121,10 @@ export function previewTarget(target: URL) {
 function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   const upstream = previewTarget(options.target);
   const cache = new Map<string, { allowed: boolean; until: number }>();
-  let enabled = false;
-  const live = () => enabled && !options.signal.aborted && options.alive();
+  let host: string | undefined;
+  const live = () => host !== undefined && !options.signal.aborted && options.alive();
   async function admits(req: IncomingMessage) {
-    if (!live()) return false;
+    if (!live() || req.headers.host?.toLowerCase() !== host) return false;
     if (mode.kind === "solo") return true;
     // The Unix socket is private and factory-net overwrites this header on its public listener.
     const addr = req.headers[remoteAddrHeader];
@@ -184,10 +184,17 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   });
 
   async function upgrade(req: IncomingMessage, client: Socket, head: Buffer) {
-    if (req.headers.upgrade?.toLowerCase() !== "websocket" || !(await admits(req))) {
-      client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    // Node hands the upgraded socket over without an error listener.
+    client.on("error", () => client.destroy());
+    if (
+      !req.url?.startsWith("/") ||
+      req.headers.upgrade?.toLowerCase() !== "websocket" ||
+      !(await admits(req))
+    ) {
+      if (client.writable) client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
+    if (!client.writable) return;
     const origin = request({
       ...upstream,
       agent: false,
@@ -199,16 +206,16 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     origin.on("error", () => client.destroy());
     origin.on("response", (response) => {
       response.destroy();
-      client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      if (client.writable) client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
     });
     origin.on("upgrade", (response, app, first) => {
-      if (client.destroyed || !live()) {
+      app.on("error", () => client.destroy());
+      if (!client.writable || !live()) {
         app.destroy();
         client.destroy();
         return;
       }
       client.on("close", () => app.destroy());
-      app.on("error", () => client.destroy());
       app.on("close", () => client.destroy());
       const headers = Object.entries(forwarded(response.headers, true, true)).flatMap(
         ([key, value]) =>
@@ -231,11 +238,11 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   });
   return {
     server,
-    enable() {
-      enabled = true;
+    enable(url: string) {
+      host = new URL(url).host.toLowerCase();
     },
     close() {
-      enabled = false;
+      host = undefined;
       for (const socket of sockets) socket.destroy();
       return new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -326,7 +333,7 @@ export function createPreviewPublisher(config: {
           url = `http://127.0.0.1:${port}`;
         }
         options.signal.throwIfAborted();
-        proxy.enable();
+        proxy.enable(url);
         options.signal.addEventListener("abort", stop, { once: true });
         return { url, close };
       }
