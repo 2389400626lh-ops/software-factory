@@ -155,7 +155,7 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
     // The worker hasn't heard of the lease's end: only the coordinator knows.
     alive: () => true,
     async viewer(identity) {
-      asked.push(identity.id);
+      asked.push(String(identity.id));
       return leaseLive && identity.id !== "stranger";
     },
   });
