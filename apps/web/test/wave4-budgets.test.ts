@@ -47,9 +47,10 @@ describe("blocked.budget, from the run and the Inbox", () => {
       reason: "budget_exceeded",
       budget: { scope: { kind: "group", id: "demo/web" }, window: "monthly", expectedUsd: 4.4 },
     });
-    expect(blockedActions(run, new Set(["retry", "guide", "cancel"]))[0]?.hint).toContain(
-      "if its window has room now",
-    );
+    const offered = blockedActions(run, new Set(["retry", "guide", "cancel"]));
+    expect(offered[0]?.hint).toContain("if its window has room now");
+    // No agent has started: nobody to guide
+    expect(offered.map((a) => a.id)).toEqual(["retry", "cancel"]);
   });
 
   it("so does its Inbox row", () => {
@@ -77,11 +78,23 @@ describe("Start over budget: the refusing window's owner only", () => {
   const team: BudgetBlock = { ...group, scope: { kind: "team" } };
   const workflow: BudgetBlock = { ...group, scope: { kind: "workflow", name: "dev.docs" } };
 
-  it("shows the window's numbers and the sentence to everyone", () => {
-    const html = render(group, as(["viewer"]));
+  it("shows the window's numbers to everyone, and its sentence only where asked", () => {
+    expect(textOf(render(group, as(["viewer"])))).not.toContain("doesn't fit");
+    const html = renderToStaticMarkup(
+      createElement(OverBudget, {
+        block: group,
+        viewer: as(["viewer"]),
+        node: undefined,
+        now: NOW,
+        sentence: true,
+        groups: new Map([["demo/web", "Web"]]),
+        onStart: async () => true,
+      }),
+    );
+    expect(textOf(html)).toContain("so this run's estimate of $4.40 doesn't fit");
     expect(html).toContain("data-budget-block");
     expect(textOf(html)).toContain("the group Web (demo/web), monthly");
-    expect(textOf(html)).toContain("$588.40 · $9.20");
+    expect(textOf(html)).toContain("$588.40 · $9.20 ($2.40 left)");
     expect(textOf(html)).toContain("This run needs $4.40");
   });
 

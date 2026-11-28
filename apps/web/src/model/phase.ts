@@ -295,7 +295,9 @@ export function blockedActions(
   if (
     actions.has("guide") &&
     run.blocked.reason !== "needs_connection" &&
-    run.blocked.reason !== "waiting_on_dependency"
+    run.blocked.reason !== "waiting_on_dependency" &&
+    // Refused at admission: no agent has started, so there is nobody to guide
+    !(run.blocked.reason === "budget_exceeded" && run.blocked.budget)
   )
     out.push({
       id: "guide",

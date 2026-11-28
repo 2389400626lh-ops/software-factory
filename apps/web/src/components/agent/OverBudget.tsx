@@ -30,9 +30,12 @@ export function OverBudget({
   now,
   busy = false,
   groups,
+  sentence = false,
   onStart,
 }: {
   block: BudgetBlock;
+  /** Say why in a sentence: only where the server's own sentence isn't already shown */
+  sentence?: boolean;
   viewer: Viewer;
   node: NodeView | undefined;
   now: number;
@@ -69,7 +72,7 @@ export function OverBudget({
         </dd>
         <dt>Limit</dt>
         <dd className="sf-mono">{usd(block.limitUsd)}</dd>
-        <dt>Spent · held</dt>
+        <dt>Spent, held</dt>
         <dd className="sf-mono">
           {usd(block.spentUsd)} · {usd(block.reservedUsd)}{" "}
           <span className="sf-muted">({usd(budgetLeft(block))} left)</span>
@@ -77,7 +80,7 @@ export function OverBudget({
         <dt>This run needs</dt>
         <dd className="sf-mono">{usd(block.expectedUsd)}</dd>
       </dl>
-      <p className="sf-muted">{budgetSentence(block, groups)}</p>
+      {sentence && <p className="sf-muted">{budgetSentence(block, groups)}</p>}
       {may ? (
         <div className="sf-row-actions">
           <Button

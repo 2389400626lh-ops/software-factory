@@ -294,6 +294,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           {run.blocked.reason === "budget_exceeded" && run.blocked.budget && (
             <OverBudget
               block={run.blocked.budget}
+              sentence={run.blocked.detail === run.blocked.reason}
               viewer={viewer}
               node={node}
               now={now}
