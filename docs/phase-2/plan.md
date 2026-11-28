@@ -1076,6 +1076,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
   - `5e2d33c`: `factory worker`'s Docker preflight;
   - `7a203bb`: the request names the checked model; a policy write refuses an unmatchable `never_auto` path;
   - `8fce595`: `factory up` logs a built-in left out under policy.
+  - `8741a83`: the secret guard also matches each secret's non-ASCII-escaped spellings (P2-R1d).
 - **Docs:** `d2f53bc` (the README for Phase 2); `62557f7` (ADR-0014 and ADR-0018: a lease ends at its reservation's deadline).
 - **Taken from P2-F77's proposal branch:** core's `Domain.leasesRead`, and the engine loading earlier task lists.
 
@@ -1097,12 +1098,14 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 | P2-F80 | Opus 5.5 | `92e6042` | R1b 1, 4, 5 |
 | P2-F81 | Fable 5.2 | `a760254` | R1b 2, 3, 6 |
 | P2-F82 | Opus 5.5 | `e2801e5` | RT4-01 to RT4-03; a refused built-in left out under policy |
+| P2-F83 | Opus 5.5 | `4252e3e` | R1c 2 (a waiver's credit across passes), R1c 5 (JSON-escaped secrets) |
 
 | Re-check | At | Verdict |
 |---|---|---|
 | P2-R2b (Fable 5.2), the GPT-written fixes | `7a203bb` | Go for 2d: 22 of 22 fixed, no new High or Medium. The Linux cross-uid preview test runs only in CI |
 | P2-R1b (GPT-6.2 Astra), the Claude-written fixes | `7a203bb` | No-go: 28 checked, 2 new highs and 4 mediums. Fixed in P2-F80 and P2-F81 |
 | P2-R1c (GPT-6.2 Astra), the last round | `8fce595` | No-go: 1 high, 4 medium. Two are reachable on a fresh install (a waiver's credit across passes; a JSON-escaped secret), fixed in P2-F83. Three need a store from an unreleased Wave 4 build, and are accepted as upgrade limits (below) |
+| P2-R1d (GPT-6.2 Astra), P2-F83's two fixes | `4252e3e` | Both fixed, and their tests fail without them. One new medium: a secret written by a serializer that escapes non-ASCII (Python's `json`) wasn't recognised. Fixed by lead `8741a83`, whose test fails without it |
 
 **Behaviour changes.**
 - **Budgets:**
