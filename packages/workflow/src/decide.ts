@@ -1225,7 +1225,13 @@ function admission(m: M, hold: Hold, overridden: readonly Window[]): BudgetAdmis
   });
 }
 
-/** Records an admitted run's reservation (`budget.reserved`), by the command's actor. */
+/**
+ * Records an admitted run's reservation (`budget.reserved`), by the command's actor. In team mode
+ * it names every group owning the repository at this admission (`groups`, P2-R1b 4), with a limit
+ * or not: the membership the book counts its hold and spend under, as `admission` checked it. The
+ * scopes name only those with a limit, so a group that gains one later in the window would miss
+ * the run.
+ */
 function reserve(
   m: M,
   hold: Hold,
@@ -1237,6 +1243,7 @@ function reserve(
     usd: finiteUsd(hold.usd),
     basis: hold.basis,
     scopes: admitted.reservation.scopes,
+    ...(m.directory ? { groups: [...new Set(owningGroups(m).map((g) => g.id))] } : {}),
     ...(override ? { override } : {}),
   });
 }

@@ -173,6 +173,11 @@ function spentMicrosIn(
 /**
  * Admits or refuses a run starting at `input.now`. Returns the first window (scope order, then
  * daily before monthly) the run would take over its limit, or the reservation to record.
+ *
+ * The reservation's `scopes` are the scopes with a limit for this run, not its membership: the
+ * groups its hold and spend count under are `input.groups`, every group owning the repository,
+ * limited or not, which the caller records beside it (`budget.reserved.groups`, P2-R1b 4) and
+ * `openReservation` keeps. A group without a limit now may gain one while the run is open.
  */
 export function admit(input: BudgetAdmissionInput): BudgetAdmission {
   const expectedUsd = atLeastZero(input.expectedUsd ?? 0);

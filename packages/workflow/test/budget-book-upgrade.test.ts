@@ -4,10 +4,11 @@
  * projection, so the coordinator's first transaction folds it from the whole log, and admission
  * never reads a book missing this month's spend; an open run's later usage is counted too.
  */
+import type { EventEnvelope } from "@agentrail/contracts";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
 import { admit } from "../../budgets/src/admission.ts";
-import { EMPTY_BOOK, reduceBook } from "../src/budget-book.ts";
+import { budgetBookOf, EMPTY_BOOK, reduceBook } from "../src/budget-book.ts";
 import {
   type BudgetPolicy,
   compileFactory,
@@ -98,5 +99,55 @@ describe("the budget book on an upgraded store (H6)", () => {
     expect(JSON.parse((await row()) ?? "null")).toEqual(JSON.parse(JSON.stringify(full)));
     expect(await store.transaction((tx) => tx.get("clock", MARKER))).toBe("1");
     expect((await now.checkLog()).matches).toBe(true);
+  });
+});
+
+/** A run event as the book folds it: its stream, type, payload and time. */
+const runEvent = (runId: string, type: string, payload: Record<string, unknown>, at: number) =>
+  ({
+    stream: `run:${runId}`,
+    type,
+    payload,
+    occurredAt: new Date(at).toISOString(),
+  }) as unknown as EventEnvelope;
+
+/** A run created owning `created`, refused at admission, then admitted by `reserved`. */
+function retried(created: string[], reserved: Record<string, unknown>) {
+  const events = [
+    runEvent("r1", "work_item.created", { workItem: { repo: "acme/app" } }, START),
+    runEvent(
+      "r1",
+      "run.created",
+      { template: { name: "dev.issue-to-pr" }, groups: created },
+      START,
+    ),
+    runEvent("r1", "run.status_changed", { to: "blocked", reason: "budget_exceeded" }, START),
+    runEvent("r1", "budget.reserved", { usd: 2, basis: "estimate", ...reserved }, START + 1),
+    runEvent("r1", "stage.completed", { usage: { costUsd: 0.25 } }, START + 2),
+  ];
+  const book = budgetBookOf(events.reduce(reduceBook, EMPTY_BOOK));
+  return {
+    reservation: book.reservations()[0]?.groups,
+    spend: book.spend({ start: 0, end: Number.MAX_SAFE_INTEGER })[0]?.groups,
+  };
+}
+
+describe("a retried run's groups in the book (P2-R1b 4)", () => {
+  it("takes every owning group the admission recorded, limited or not", () => {
+    // `web` had a limit at the admission and `platform` didn't: both own the repository.
+    expect(
+      retried(["platform"], {
+        scopes: [{ kind: "group", id: "web" }],
+        groups: ["web", "platform"],
+      }),
+    ).toEqual({ reservation: ["web", "platform"], spend: ["web", "platform"] });
+  });
+
+  it("falls back to the limited group scopes for a reservation recorded before `groups`", () => {
+    // What history holds for such a reservation: the groups with a limit at that admission. An
+    // owning group with none then isn't in the run's stream, so it isn't recovered.
+    expect(
+      retried(["platform"], { scopes: [{ kind: "group", id: "web" }, { kind: "factory" }] }),
+    ).toEqual({ reservation: ["web"], spend: ["web"] });
   });
 });
