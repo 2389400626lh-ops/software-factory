@@ -1535,6 +1535,13 @@ export function resolveAgent(
   };
 }
 
+/**
+ * The bundle a stage's profile pins (ADR-0019 §7, P2-R1 L1): its `resources.arr` digest, which
+ * `stage.started.bundleDigest` records. Undefined for no profile, or one with no bundle.
+ */
+const bundleOf = (config: CompiledWorkflow, profile: string | undefined) =>
+  profile === undefined ? undefined : config.profiles[profile]?.resources?.arr?.digest;
+
 /** How an agent stage's task profile was chosen (ADR-0019 §7), or why it couldn't be. */
 export type ProfileChoice = { profile?: string; by?: "named" | "match"; error?: string };
 
@@ -1572,9 +1579,21 @@ export function chooseProfile(
   const eligible = eligibleProfiles(config);
   let named = stage.profile ?? agent?.meta.profile;
   if (named !== undefined && isTemplate(named)) {
+    // A profile the stage asked for by name is never dropped (P2-R1 M5): an expression that
+    // doesn't render to a name blocks the stage, which never runs without it.
     const r = renderTemplate(named, sc);
-    named = r.ok && typeof r.value === "string" && r.value !== "" ? r.value : undefined;
-    if (named === undefined) return {};
+    const what = `Stage ${stage.id}'s task profile ${named}`;
+    if (!r.ok) return { error: `${what} couldn't be rendered: ${r.error}`.slice(0, 500) };
+    if (typeof r.value !== "string")
+      return {
+        error:
+          `${what} rendered ${JSON.stringify(r.value) ?? String(r.value)}, which isn't a profile's name.`.slice(
+            0,
+            500,
+          ),
+      };
+    if (r.value === "") return { error: `${what} rendered an empty name.`.slice(0, 500) };
+    named = r.value;
   }
   if (named !== undefined) {
     if (eligible.includes(named)) return { profile: named, by: "named" };
@@ -3938,6 +3957,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
   } else if (b.phase !== "ready") return;
   const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
   const pool = b.pool ?? r.pool;
+  const bundle = bundleOf(m.config, r.profile);
   if (b.started !== body.stage.attempt)
     emit(m, "stage.started", {
       runId: m.s.runId,
@@ -3945,6 +3965,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
       kind: "agent",
       ...(r.profile === undefined ? {} : { profile: r.profile }),
       ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+      ...(bundle === undefined ? {} : { bundleDigest: bundle }),
       harness: r.harness,
       ...(r.model === undefined ? {} : { model: r.model }),
       pool,
@@ -5521,6 +5542,7 @@ export function decideRun(
         const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
         const pool = cur.pool ?? r.pool;
         if (m.s.status === "queued") {
+          const bundle = bundleOf(m.config, r.profile);
           status(m, "running", { reason: "stage_started", stage: body.stage });
           emit(m, "stage.started", {
             runId: m.s.runId,
@@ -5528,6 +5550,7 @@ export function decideRun(
             kind: "agent",
             ...(r.profile === undefined ? {} : { profile: r.profile }),
             ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+            ...(bundle === undefined ? {} : { bundleDigest: bundle }),
             harness: r.harness,
             ...(r.model === undefined ? {} : { model: r.model }),
             pool,
