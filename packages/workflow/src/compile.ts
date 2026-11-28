@@ -17,11 +17,20 @@
  * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
  * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
  * `loop`, `spawn` and `wait` are still refused.
+ *
+ * Wave 4 (P2-40a, ADR-0019): compiled on the coordinator under a team policy
+ * (`CompileOptions.teamPolicy`), each workflow is brought up to the policy's floors (floors.ts):
+ * what has an order is raised and recorded in `RunConfig.floors`, and what doesn't is refused
+ * with the place it is at. The pin (`RunConfig.teamPolicy`) and the rules a run reads while it
+ * runs (`RunConfig.policy`) are part of the config, so `configDigest` covers them. A workflow's
+ * `spec.profiles` names the profiles its stages may be given; a stage or agent naming another
+ * doesn't compile.
  */
 import {
   type AgentStage,
   type ApprovalPolicySpec,
   type ArtifactDecl,
+  type Budgets,
   type Defaults,
   type Factory,
   type FanoutStage,
@@ -34,6 +43,8 @@ import {
   type Stage,
   type TaskProfile,
   type TaskProfileSpec,
+  type TeamPolicyPin,
+  type TeamPolicySpec,
   type TemplatePin,
   validate,
   type WorkflowDefinition,
@@ -42,8 +53,13 @@ import {
 import { parseGlobs } from "@agentrail/gates";
 import { canonical, digestOf, hashBytes } from "./canonical.ts";
 import { checkCel, isTemplate, scopeOf } from "./cel.ts";
-import type { AgentDefinition, Result } from "./contract.ts";
+import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
+import { applyFloors, type FloorRaise } from "./floors.ts";
+
+// The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
+export * from "./floors.ts";
+
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
 import { builtinTemplates } from "./templates.ts";
@@ -76,6 +92,25 @@ export type RunConfig = {
   pools: Record<string, PoolSpec>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
+  /**
+   * Wave 4 (ADR-0019): the repository's factory.yaml `budgets`, which admission checks when a
+   * run starts (its `workflow` and `factory` windows). Absent when factory.yaml sets none.
+   */
+  budgets?: Budgets;
+  /**
+   * Wave 4 (ADR-0019 §3): the team policy this config was compiled under. Absent in solo mode
+   * and before a team sets one (version 0). The transaction that starts a run refuses it
+   * (`stale_policy`) when the coordinator's policy is no longer this one.
+   */
+  teamPolicy?: TeamPolicyPin;
+  /**
+   * The pinned policy's rules a run reads while it runs: what it allows (a templated harness,
+   * model or profile, checked when its stage starts), what is never auto-approved, the effectors
+   * that need an approval, and the team budget admission checks. Present with `teamPolicy`.
+   */
+  policy?: TeamPolicySpec;
+  /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
+  floors?: FloorRaise[];
 };
 
 export type CompiledWorkflow = RunConfig & { configDigest: string };
@@ -97,6 +132,16 @@ export type CompileOptions = {
   effectors?: readonly string[];
   /** Include the built-in templates (dev.issue-to-pr) as bases and as workflows. Default true. */
   builtins?: boolean;
+  /**
+   * Wave 4 (ADR-0019): the coordinator's team policy. Version 0 (or absent, or no `policy`):
+   * nothing is raised or refused and no pin is written, exactly as before.
+   */
+  teamPolicy?: TeamPolicyView;
+  /**
+   * Called with each raise as compile makes it, whether or not the factory compiles in the end,
+   * so `factory validate --team-policy` reports every raise beside the refusals.
+   */
+  onFloor?: (raise: FloorRaise) => void;
 };
 
 const pointer = (path: ReadonlyArray<string | number>) =>
@@ -141,6 +186,7 @@ export async function compileFactory(
   const gates = new Map<string, { file: string; spec: GateSpec }>();
   const approvals = new Map<string, { file: string; spec: ApprovalPolicySpec }>();
   const profiles = new Map<string, TaskProfileSpec>();
+  const profileFiles = new Map<string, string>();
   const runners = new Map<string, RunnerSpec>();
   const pools = new Map<string, PoolSpec>();
   let factory: { file: string; doc: Factory } | undefined;
@@ -171,8 +217,10 @@ export async function compileFactory(
     else if (kind === "Gate") gates.set(name, { file, spec: spec as GateSpec });
     else if (kind === "ApprovalPolicy")
       approvals.set(name, { file, spec: spec as ApprovalPolicySpec });
-    else if (kind === "TaskProfile") profiles.set(name, (data as TaskProfile).spec);
-    else if (kind === "Runner") runners.set(name, (data as Runner).spec);
+    else if (kind === "TaskProfile") {
+      profiles.set(name, (data as TaskProfile).spec);
+      profileFiles.set(name, file);
+    } else if (kind === "Runner") runners.set(name, (data as Runner).spec);
     else if (kind === "Pool") pools.set(name, (data as Pool).spec);
     else if (factory)
       err(file, [], "duplicate-factory", `a second factory.yaml (first: ${factory.file})`);
@@ -213,6 +261,7 @@ export async function compileFactory(
 
   const factoryDefaults: Defaults = factory?.doc.spec.defaults ?? {};
   const routing: RoutingEntry[] = factory?.doc.spec.routing ?? [];
+  const budgets: Budgets | undefined = factory?.doc.spec.budgets;
   const compiled: CompiledWorkflow[] = [];
   const intake: IntakeMapping[] = (factory?.doc.spec.intake?.sources ?? []).map((s) => ({
     type: s.type,
@@ -247,19 +296,23 @@ export async function compileFactory(
       gates,
       approvals,
       profiles,
+      profileFiles,
       runners,
       pools,
       routing,
       factoryDefaults,
+      ...(budgets === undefined ? {} : { budgets }),
+      ...(factory === undefined ? {} : { factoryFile: factory.file }),
       options,
       err: (path, code, message) => err(entry.file, path, code, message),
+      errAt: err,
     });
     if (result && errors.length === before) compiled.push(result);
     for (const source of definition.spec.intake?.sources ?? [])
       intake.push({ type: source.type, workflow: definition.metadata.name });
   }
 
-  if (errors.length > 0) return { ok: false, error: errors };
+  if (errors.length > 0) return { ok: false, error: dedupe(errors) };
   return {
     ok: true,
     value: {
@@ -275,16 +328,37 @@ export async function compileFactory(
   };
 }
 
+/** The same error reported twice (a factory.yaml default refused for every workflow): once. */
+function dedupe(errors: CompileError[]): CompileError[] {
+  const seen = new Set<string>();
+  return errors.filter((e) => {
+    const key = `${e.file}\n${e.path}\n${e.code}\n${e.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 type Context = {
   gates: Map<string, { file: string; spec: GateSpec }>;
   approvals: Map<string, { file: string; spec: ApprovalPolicySpec }>;
   profiles: Map<string, TaskProfileSpec>;
+  profileFiles: Map<string, string>;
   runners: Map<string, RunnerSpec>;
   pools: Map<string, PoolSpec>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
+  budgets?: Budgets;
+  factoryFile?: string;
   options: CompileOptions;
   err: (path: ReadonlyArray<string | number>, code: string, message: string) => void;
+  /** An error in another file (factory.yaml, a gate's file). */
+  errAt: (
+    file: string,
+    path: ReadonlyArray<string | number>,
+    code: string,
+    message: string,
+  ) => void;
 };
 
 /** An agent stage's inline `approval:` becomes an approval stage right after it. */
@@ -605,6 +679,7 @@ async function compileOne(
   }
   // Every task profile is a candidate for a stage that names none (its `match` picks it).
   for (const [name, p] of ctx.profiles) profiles[name] ??= p;
+  checkWorkflowProfiles(spec.profiles, stages, agents, ctx, at);
   if (
     stages.some((s) => s.kind === "agent" || s.kind === "fanout") &&
     Object.keys(pools).length === 0
@@ -643,6 +718,79 @@ async function compileOne(
     version: raw.metadata.version,
     digest: digestOf(definition),
   };
+
+  // Team policy floors (ADR-0019 §4): raised in copies of what the run reads, or refused.
+  const view = ctx.options.teamPolicy;
+  let floored: Pick<RunConfig, "teamPolicy" | "policy" | "floors"> = {};
+  let effectiveDefinition = definition;
+  let effectiveGates = gates;
+  let effectiveApprovals = approvals;
+  let effectiveProfiles = profiles;
+  if (view !== undefined && view.version > 0 && view.policy !== undefined && view.digest) {
+    const teamPolicy = { version: view.version, digest: view.digest };
+    const out = applyFloors({
+      pin: teamPolicy,
+      spec: view.policy.spec,
+      workflowFile: entry.file,
+      stages,
+      stagePath: at,
+      artifacts,
+      ...(spec.defaults === undefined ? {} : { workflowDefaults: spec.defaults }),
+      factoryDefaults: ctx.factoryDefaults,
+      ...(ctx.factoryFile === undefined ? {} : { factoryFile: ctx.factoryFile }),
+      ...(spec.autonomy === undefined ? {} : { autonomy: spec.autonomy }),
+      gates,
+      gateAt: (name) =>
+        spec.gates?.[name] !== undefined
+          ? { file: entry.file, path: ["spec", "gates", name] }
+          : { file: ctx.gates.get(name)?.file ?? entry.file, path: ["spec"] },
+      approvals,
+      approvalAt: (name) =>
+        spec.approvals?.[name] !== undefined
+          ? { file: entry.file, path: ["spec", "approvals", name] }
+          : { file: ctx.approvals.get(name)?.file ?? entry.file, path: ["spec"] },
+      agents,
+      profiles,
+      profileAt: (name) => ({
+        file: ctx.profileFiles.get(name) ?? entry.file,
+        path: ["metadata", "name"],
+      }),
+    });
+    for (const r of out.raises) ctx.options.onFloor?.(r);
+    for (const r of out.refusals) ctx.errAt(r.file, r.path, r.code, r.message);
+    effectiveGates = out.gates;
+    effectiveApprovals = out.approvals;
+    effectiveProfiles = out.profiles;
+    // The definition the run reads carries the raised values too (its inline gates and
+    // approvals, and its autonomy). The template pin stays the repository's template.
+    const ownSpec = definition.spec;
+    effectiveDefinition = {
+      ...definition,
+      spec: {
+        ...ownSpec,
+        ...(ownSpec.gates === undefined
+          ? {}
+          : {
+              gates: Object.fromEntries(
+                Object.entries(ownSpec.gates).map(([n, g]) => [n, out.gates[n] ?? g]),
+              ),
+            }),
+        ...(ownSpec.approvals === undefined
+          ? {}
+          : {
+              approvals: Object.fromEntries(
+                Object.entries(ownSpec.approvals).map(([n, a]) => [n, out.approvals[n] ?? a]),
+              ),
+            }),
+        ...(out.autonomy === undefined ? {} : { autonomy: out.autonomy }),
+      },
+    };
+    floored = {
+      teamPolicy,
+      policy: view.policy.spec,
+      ...(out.raises.length === 0 ? {} : { floors: out.raises }),
+    };
+  }
   const config: RunConfig = {
     pin,
     source: {
@@ -651,17 +799,58 @@ async function compileOne(
         ? { extends: (entry.data as Rec).extends as string }
         : {}),
     },
-    definition,
-    gates,
-    approvals,
+    definition: effectiveDefinition,
+    gates: effectiveGates,
+    approvals: effectiveApprovals,
     agents,
-    profiles,
+    profiles: effectiveProfiles,
     runners,
     pools,
     routing: ctx.routing,
     factoryDefaults: ctx.factoryDefaults,
+    ...(ctx.budgets === undefined ? {} : { budgets: ctx.budgets }),
+    ...floored,
   };
   return { ...config, configDigest: configDigestOf(config) };
+}
+
+/**
+ * A workflow's `spec.profiles` (ADR-0019 §7): each name is a defined profile, and a stage or
+ * agent that names a profile as a literal names one of them.
+ */
+function checkWorkflowProfiles(
+  listed: readonly string[] | undefined,
+  stages: readonly Stage[],
+  agents: Readonly<Record<string, AgentDefinition>>,
+  ctx: Context,
+  at: (i: number, ...rest: Array<string | number>) => Array<string | number>,
+) {
+  if (listed === undefined) return;
+  for (const [j, name] of listed.entries())
+    if (!ctx.profiles.has(name))
+      ctx.err(
+        ["spec", "profiles", j],
+        "unknown-profile",
+        `spec.profiles names ${name}, which isn't defined in .factory/profiles/`,
+      );
+  for (const [i, stage] of stages.entries()) {
+    const body =
+      stage.kind === "agent"
+        ? stage
+        : stage.kind === "fanout"
+          ? { ...stage.stage, id: stage.id }
+          : undefined;
+    if (body === undefined) continue;
+    const prefix = stage.kind === "fanout" ? ["stage"] : [];
+    const agentName = body.agent ?? stage.id;
+    const named = body.profile ?? agents[agentName]?.meta.profile;
+    if (named === undefined || isTemplate(named) || listed.includes(named)) continue;
+    ctx.err(
+      at(i, ...prefix, body.profile === undefined ? "id" : "profile"),
+      "profile-not-listed",
+      `${body.profile === undefined ? `agent ${agentName}'s` : `stage ${stage.id}'s`} task profile ${named} isn't one of the workflow's spec.profiles (${listed.join(", ")})`,
+    );
+  }
 }
 
 /** The digest of a run configuration: SHA-256 of its canonical JSON, as the blob store hashes it. */
