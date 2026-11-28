@@ -16,6 +16,7 @@ import {
   type NodeKeys,
   nodeGrants,
   tailnetAuthenticator,
+  tailnetNames,
   unixAuthenticator,
 } from "../src/index.ts";
 
@@ -89,6 +90,8 @@ describe("the tailnet authenticator, on WhoIs golden files", () => {
         roles: ["worker"],
         pools: ["laptop", "gpu"],
         tags: ["macos", "arm64"],
+        // Its host name and its MagicDNS name, as WhoIs gives them (P2-49).
+        tailnetNames: ["worker-2", "worker-2.factory.internal"],
       },
     });
     // WhoIs was asked about the address factory-net reported, nothing the caller said.
@@ -142,6 +145,7 @@ describe("the tailnet authenticator, on WhoIs golden files", () => {
         key: "nAlice",
         roles: ["replica"],
         owner: { kind: "user", id: `person.${who.user.id}` },
+        tailnetNames: ["alice-laptop", "alice-laptop.factory.internal"],
       },
     });
     const viewer = authenticator({ [ADDR]: who }, { [who.user.id]: "viewer" });
@@ -362,5 +366,33 @@ describe("node key bindings on disk", () => {
     // Once the file is right again, the same instance reads it.
     writeFileSync(path, JSON.stringify({ "worker-2": "nWorker2" }));
     expect(await keys.bind("worker-2", "nImpostor")).toBe("nWorker2");
+  });
+});
+
+describe("tailnetNames (P2-49)", () => {
+  const node = (hostName: string, name: string) => ({
+    node: { id: "n1", hostName, name, tailscaleIPs: [] },
+  });
+
+  it("is the host name, then the MagicDNS name, from the golden files", () => {
+    expect(tailnetNames(golden("whois-tagged.json"))).toEqual([
+      "worker-2",
+      "worker-2.factory.internal",
+    ]);
+    expect(tailnetNames(golden("whois-user.json"))).toEqual([
+      "alice-laptop",
+      "alice-laptop.factory.internal",
+    ]);
+  });
+
+  it("lowercases, drops a trailing dot, keeps each once, and drops what isn't a DNS name", () => {
+    expect(tailnetNames(node("Worker-2", "Worker-2.Tail0.ts.net."))).toEqual([
+      "worker-2",
+      "worker-2.tail0.ts.net",
+    ]);
+    expect(tailnetNames(node("worker-2", "worker-2"))).toEqual(["worker-2"]);
+    expect(tailnetNames(node("worker-2", ""))).toEqual(["worker-2"]);
+    for (const bad of ["evil.example/x", "a b", "-x", "x-", "a..b", "x:7400", `${"a".repeat(64)}`])
+      expect(tailnetNames(node("worker-2", bad))).toEqual(["worker-2"]);
   });
 });

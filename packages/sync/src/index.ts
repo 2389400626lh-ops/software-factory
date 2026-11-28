@@ -73,6 +73,7 @@ export {
   type TailnetTransportOptions,
   tailnetAuthenticator,
   tailnetListener,
+  tailnetNames,
   tailnetTransport,
 } from "./tailnet.ts";
 export { peerTransport } from "./transport.ts";
