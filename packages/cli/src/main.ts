@@ -13,6 +13,7 @@ import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import { simulateCommand } from "./simulate.ts";
 import { teamCommand } from "./team.ts";
+import { teamPolicyCommand } from "./team-policy.ts";
 import { validateAndCompile, validateFactory } from "./validate.ts";
 
 export const VERSION = cliPackage.version;
@@ -84,6 +85,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "replay":
     case "findings":
     case "team":
+    case "team-policy":
     case "login":
       // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain(), and
       // runAsync() runs simulate, replay, findings, team and login.
@@ -182,6 +184,15 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     case "team":
       return {
         code: await teamCommand(parsed.args, {
+          ...rt,
+          ...(io.ownerTimeoutMs !== undefined && { timeoutMs: io.ownerTimeoutMs }),
+        }),
+        stdout,
+        stderr,
+      };
+    case "team-policy":
+      return {
+        code: await teamPolicyCommand(parsed.args, {
           ...rt,
           ...(io.ownerTimeoutMs !== undefined && { timeoutMs: io.ownerTimeoutMs }),
         }),

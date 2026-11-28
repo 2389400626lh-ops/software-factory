@@ -65,13 +65,14 @@ import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
 import { defaultStateDir } from "./up.ts";
 import { replicaContext, replicaContextDomain } from "./up-context.ts";
+import { wirePolicy } from "./up-policy.ts";
 import { showAddress } from "./up-serve-workers.ts";
 
 /**
  * The domains a team's log is made of, for a replica's engine: the run domain (every catalog
  * event, as the coordinator's run engine accepts them), the directory (`directory` stream) and
- * the team's context records (`context:` streams; without it a replica refuses them as
- * `invalid-event`).
+ * the team's context records (`context:` streams) and its policy (`team_policy`); without one, a
+ * replica refuses its events as `invalid-event`.
  * A replica decides nothing, so the run domain's policies are never consulted; its projections
  * fold what it ingests.
  */
@@ -94,6 +95,7 @@ export function replicaRoutes() {
     { prefix: "", domain: run },
     { prefix: "directory", domain: directoryDomain() },
     replicaContextDomain(),
+    ...wirePolicy().domains,
   ];
 }
 
@@ -216,6 +218,8 @@ export function replicaServer(options: {
         ownerSocket: input.ownerSocket,
         // One context reader for the process, over the store the server reads.
         context: { service: replicaContext(input.store) },
+        // The team policy, read from the copy (ADR-0019 §2); a write is refused by its engine.
+        wave4: { policy: wirePolicy().attach(input.log.core() as never) },
         team: {
           node: input.node,
           directory: async () => (await views.projections("directory")).directory ?? null,

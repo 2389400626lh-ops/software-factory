@@ -27,6 +27,8 @@
  * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
  * | findings | up-findings.ts: the weekly findings report on this coordinator's timer (P2-44) |
  * | previews | up-previews.ts: the in-process worker's preview gate, on 127.0.0.1 in solo mode (ADR-0020, P2-41) |
+ * | team policy | up-policy.ts: the `team_policy` domain in the engine; its read and set for the server (P2-47) |
+ * | live sessions | up-wave4-sessions.ts: one ring of each lease's harness events, `runSession`'s stream (ADR-0020 §5) |
  * | task profiles' resources | up-wave4-resources.ts over up-resources.ts: resolved from `.factory/resources` at HEAD when the request is built (ADR-0019 §7, P2-46) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
@@ -159,6 +161,7 @@ import {
   warnUnpricedModels,
 } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain, wirePeople } from "./up-people.ts";
+import { wirePolicy } from "./up-policy.ts";
 import { wirePreviews } from "./up-previews.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
@@ -180,6 +183,7 @@ import {
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
 import { mcpScoped, wireProfileResources } from "./up-wave4-resources.ts";
+import { type LiveSessions, liveSessions } from "./up-wave4-sessions.ts";
 import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
@@ -259,6 +263,7 @@ export interface AgentsRuntime {
 export type AgentsServerOptions = Pick<
   StartOptions,
   | "context"
+  | "wave4"
   | "connections"
   | "push"
   | "link"
@@ -290,6 +295,11 @@ export type AgentsStarted = {
   server: AgentsServerOptions;
   /** The integrations as configured (P2-39). */
   integrations: IntegrationSettings;
+  /**
+   * The coordinator's one ring of live harness events (ADR-0020 §5), which `runSession` reads.
+   * P2-40b's `sessionEvents` handler appends to it.
+   */
+  sessions: LiveSessions;
   /** The webhook listener (`--hooks-port`), once started. */
   hooks: { port: number } | undefined;
   /**
@@ -744,6 +754,9 @@ export async function prepareAgents(input: {
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
   const context = wireContext({ store: input.store, clock: now });
+  // The team policy (P2-47, ADR-0019 §2): its domain on the `team_policy` stream, solo mode too
+  // (the server answers 404 there).
+  const policy = wirePolicy();
   const mcpSettings = integrations.mcp;
   // The servers are known now; the check is the broker's once it runs (below, after the store's
   // authority is settled). A check asked before that is one that couldn't run, never an empty one.
@@ -787,7 +800,7 @@ export async function prepareAgents(input: {
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
-    domains: context.domains,
+    domains: [...context.domains, ...policy.domains],
     ...(preflight ? { preflight } : {}),
     // A team's coordinator runs the directory in the same engine as the runs (P2-24), with the
     // Slack link command only trusted local code submits (P2-31).
@@ -809,6 +822,9 @@ export async function prepareAgents(input: {
     throw error;
   }
   const contextService = context.attach(engine.core.handle);
+  const policyService = policy.attach(engine.core);
+  // Live sessions (ADR-0020 §5): one ring for this coordinator.
+  const sessions = liveSessions(now);
   // P2-42, P2-46 (ADR-0019 §8): each attempt's context pack and intent briefing, built when the
   // coordinator builds its request, so a remote worker's prompt has them too. Another run's title
   // isn't passed (`runTitle`): its requester may not be allowed to see it.
@@ -1448,6 +1464,13 @@ export async function prepareAgents(input: {
     // in solo mode as in a team's (P2-R3a H1), whenever MCP runs.
     server: {
       context: { service: gated(gate, contextService) },
+      wave4: {
+        policy: gated(gate, policyService),
+        // TODO(P2-40a): `budgets: () => ({ book, repositories, groups, team })` over its BudgetBook.
+        // Without it the route answers 503 "budget book unavailable".
+        session: sessions.session,
+        now,
+      },
       ...(mcp
         ? {
             connections: {
@@ -1496,6 +1519,7 @@ export async function prepareAgents(input: {
         ),
     },
     integrations,
+    sessions,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
     factoryMcp: () => factoryMcp,
     start(url) {
