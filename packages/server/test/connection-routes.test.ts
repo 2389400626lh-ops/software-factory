@@ -4,6 +4,7 @@ import { type ConnectionsResponse, TEAM_API_ROUTES } from "@agentrail/contracts"
 import { afterEach, describe, expect, it } from "vitest";
 import { oauthFixture } from "../../broker/test/oauth-fixture.ts";
 import type { ConnectionsOptions } from "../src/index.ts";
+import { PORT } from "./helpers.ts";
 import { ALICE, OWNER_ID, soloApp, type TeamApp, teamApp, teamDirectory } from "./team-app.ts";
 
 const TEAM_BOT = "bot:factory";
@@ -79,6 +80,38 @@ describe("connection routes", () => {
     apps.push(off);
     expect((await off.peer(TEAM_API_ROUTES.connections)).status).toBe(404);
     expect((await off.peer(connect("own"), { method: "POST" })).status).toBe(404);
+  });
+
+  it("offers solo Connect on the coordinator host before the directory exists", async () => {
+    const f = await oauthFixture(cleanup);
+    const connections: ConnectionsOptions = {
+      host: { ...f.rt, servers: new Map([["tracker", f.config]]) },
+      broker: f.broker,
+      teamSubject: TEAM_BOT,
+    };
+    const h = await teamApp({ connections }, null);
+    apps.push(h);
+    const local = (path: string, method = "GET") =>
+      h.app.fetch(
+        new Request(`http://localhost:${PORT}${path}`, {
+          method,
+          headers: { host: `localhost:${PORT}`, origin: `http://localhost:${PORT}` },
+        }),
+      );
+    for (const response of [
+      await local(TEAM_API_ROUTES.connections),
+      await h.owner(TEAM_API_ROUTES.connections),
+    ]) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        servers: [{ name: "tracker" }],
+        flows: ["browser", "device"],
+      });
+    }
+    expect((await h.peer(TEAM_API_ROUTES.connections)).status).toBe(401);
+    expect(await lines(await local(connect("own"), "POST"))).toContainEqual({ connected: true });
+    h.directory(teamDirectory());
+    expect((await local(TEAM_API_ROUTES.connections)).status).toBe(401);
   });
 
   it("refuses browser consent over the tailnet and allows the person's own device flow", async () => {

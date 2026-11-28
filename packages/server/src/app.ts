@@ -689,8 +689,6 @@ export function createApp(options: AppOptions) {
     return new Response(new Uint8Array(blob.content), { headers });
   });
 
-  // Phase 2 Wave 3 (P2-38): context, connections and push. Each answers 404 without a team
-  // caller: in solo mode, and before the directory exists.
   /** The caller in team mode: a coordinator with a directory, or a replica's owner. */
   function teamCaller(c: Context<ServerEnv>): Caller | undefined {
     const caller = c.get("caller");
@@ -724,7 +722,8 @@ export function createApp(options: AppOptions) {
   connectionRoutes(app, options.connections, {
     error,
     caller: coordinatorCaller,
-    solo: (c) => !team && (c.env?.listener ?? "loopback") === "loopback",
+    // In team mode the middleware sets the caller on every request that reaches these routes.
+    solo: (c) => !team?.replica && !c.get("caller") && c.env?.listener !== "tailnet",
     stillMay,
   });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
