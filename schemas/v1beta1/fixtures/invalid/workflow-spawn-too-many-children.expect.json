@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A spawn stage allowed more than 50 children. The cap is checked before any child is created, and 50 is the most.",
+  "error": {
+    "pointer": "/spec/stages/1/max_children",
+    "keyword": "maximum"
+  }
+}

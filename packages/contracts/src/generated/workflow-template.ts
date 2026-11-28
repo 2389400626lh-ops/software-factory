@@ -150,6 +150,7 @@ export type WorkflowSpec = {
   /** Approval policies local to this workflow, by name. */
   approvals?: { [key: string]: ApprovalPolicySpec };
   autonomy?: Autonomy;
+  profiles?: WorkflowProfiles;
 };
 
 /**
@@ -174,4 +175,13 @@ export type WorkflowOverlaySpec = {
   gates?: { [key: string]: GateOverlayEntry };
   approvals?: { [key: string]: ApprovalPolicyPatch };
   autonomy?: AutonomyFields;
+  profiles?: WorkflowProfiles;
 };
+
+/**
+ * The task profiles this workflow's agent stages may be given, by name (ADR-0019). A stage that
+ * names no profile gets the first of these whose 'match' holds; a stage or agent naming one
+ * outside the list doesn't compile. Omitted: every profile in .factory/profiles/. The team
+ * policy's allowed profiles cut either set further. An overlay's list replaces the inherited one.
+ */
+export type WorkflowProfiles = Name[];

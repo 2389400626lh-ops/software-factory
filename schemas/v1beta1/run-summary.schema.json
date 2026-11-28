@@ -111,6 +111,13 @@
     "fanout": {
       "$ref": "#/$defs/FanoutView"
     },
+    "previews": {
+      "description": "The run's open previews (ADR-0020): one per running attempt whose runner declares a preview port.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PreviewView"
+      }
+    },
     "createdAt": {
       "$ref": "common.schema.json#/$defs/Timestamp"
     },
@@ -258,6 +265,10 @@
         },
         "conflictsWith": {
           "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "budget": {
+          "description": "For a run refused at admission (budget_exceeded): the window it didn't fit.",
+          "$ref": "user.schema.json#/$defs/BudgetBlock"
         }
       }
     },
@@ -724,6 +735,33 @@
           "description": "What happens after this fanout, in plain language.",
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "PreviewView": {
+      "description": "A preview being served: the URL a person opens, on the tailnet node of the worker running the attempt. Open while the attempt's lease lives.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["previewId", "stage", "port", "url", "openedAt"],
+      "properties": {
+        "previewId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "port": {
+          "description": "The port inside the sandbox.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "openedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
         }
       }
     }

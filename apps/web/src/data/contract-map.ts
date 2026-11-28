@@ -27,6 +27,8 @@ import type {
   GateSummary,
   QuorumProgress,
   RunDetailResponse,
+  SessionGuidanceDeliveredPayload,
+  SpendScope,
   StageKind,
   StageRailItem,
 } from "@agentrail/contracts";
@@ -605,6 +607,15 @@ export const NARRATED_EVENT_TYPES = [
   "context.reservation_renewed",
   "context.reservation_released",
   "context.reservation_expired",
+  "team_policy.set",
+  "budget.reserved",
+  "budget.released",
+  "preview.opened",
+  "preview.closed",
+  "session.guidance_sent",
+  "session.guidance_delivered",
+  "spawn.planned",
+  "findings.reported",
   "ledger.entry_imported",
 ] as const satisfies readonly EventType[];
 
@@ -612,6 +623,36 @@ export const NARRATED_EVENT_TYPES = [
 type Unlisted = Exclude<EventType, (typeof NARRATED_EVENT_TYPES)[number]>;
 const allListed: [Unlisted] extends [never] ? true : Unlisted = true;
 void allListed;
+
+const usd = (n: number) => `$${n.toFixed(2)}`;
+
+const spendScope = (scope: SpendScope): string => {
+  switch (scope.kind) {
+    case "workflow":
+      return `workflow ${scope.name}`;
+    case "group":
+      return `group ${scope.id}`;
+    case "factory":
+      return "repository";
+    case "team":
+      return "team";
+  }
+};
+
+const GUIDANCE_OUTCOME: Record<SessionGuidanceDeliveredPayload["outcome"], string> = {
+  interrupted: "Stopped its turn and took the guidance",
+  next_turn: "Took the guidance in its next turn",
+  injected: "Took the guidance in its running turn",
+  unsupported: "Couldn't take the guidance: its harness can't continue a session",
+  not_delivered: "The attempt ended before the guidance reached it",
+};
+
+const PREVIEW_CLOSED: Record<string, string> = {
+  attempt_ended: "the attempt ended",
+  lease_lost: "the lease was lost",
+  canceled: "canceled",
+  failed: "failed",
+};
 
 /**
  * One sentence per catalog event, for the Timeline. The switch is exhaustive over the catalog, so a
@@ -890,6 +931,61 @@ export function narrate(e: FactoryEvent): Narrative {
         kind: "system",
         text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} expired`,
         detail: `No heartbeat arrived before ${e.payload.expiresAt}`,
+      };
+    case "team_policy.set":
+      return {
+        kind: "human",
+        text: `Set the team policy to version ${e.payload.version}`,
+        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+      };
+    case "budget.reserved":
+      return e.payload.override
+        ? {
+            kind: "human",
+            text: `Started over the ${spendScope(e.payload.override.scope)} ${e.payload.override.window} budget, holding ${usd(e.payload.usd)}`,
+            detail: e.payload.override.reason,
+          }
+        : { kind: "system", text: `Admitted under its budgets, holding ${usd(e.payload.usd)}` };
+    case "budget.released":
+      return {
+        kind: "system",
+        text: `Released its budget hold of ${usd(e.payload.usd)}`,
+        detail: `Spent ${usd(e.payload.spentUsd)} in all`,
+      };
+    case "preview.opened":
+      return {
+        kind: "system",
+        text: `Preview of ${stage(e.payload.stage)} opened`,
+        detail: e.payload.url,
+      };
+    case "preview.closed":
+      return {
+        kind: "system",
+        text: `Preview of ${stage(e.payload.stage)} closed: ${PREVIEW_CLOSED[e.payload.reason] ?? e.payload.reason}`,
+        ...(e.payload.detail ? { detail: e.payload.detail } : {}),
+      };
+    case "session.guidance_sent":
+      return {
+        kind: "human",
+        text: `Sent guidance to ${stage(e.payload.stage)}${e.payload.mode === "interrupt" ? ", interrupting its turn" : ""}`,
+        detail: e.payload.message,
+      };
+    case "session.guidance_delivered":
+      return { kind: "agent", text: GUIDANCE_OUTCOME[e.payload.outcome] };
+    case "spawn.planned":
+      return {
+        kind: "stage",
+        text: `Spawning ${e.payload.children.length} ${e.payload.children.length === 1 ? "child run" : "child runs"} of ${e.payload.template}`,
+        detail: e.payload.children
+          .map((c) => c.title)
+          .join("; ")
+          .slice(0, 500),
+      };
+    case "findings.reported":
+      return {
+        kind: "system",
+        text: `Findings report: ${e.payload.findings} ${e.payload.findings === 1 ? "finding" : "findings"}`,
+        detail: `${e.payload.window.from} to ${e.payload.window.to}`,
       };
     case "ledger.entry_imported":
       return {

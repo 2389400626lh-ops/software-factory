@@ -91,5 +91,63 @@
     "createdAt": {
       "$ref": "common.schema.json#/$defs/Timestamp"
     }
+  },
+  "$defs": {
+    "SpawnTaskList": {
+      "description": "Child work an agent proposes, the content of a factory/tasks artifact: tasks with dependencies, which a spawn stage checks whole before it creates any (architecture plan §8). Written by an agent, so it is a runtime record.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tasks"],
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpawnTask"
+          },
+          "minItems": 1,
+          "maxItems": 50
+        }
+      }
+    },
+    "SpawnTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": {
+          "description": "Unique in the list; what dependsOn names.",
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "dependsOn": {
+          "description": "Tasks in the same list whose change must have merged before this one starts.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "uniqueItems": true
+        },
+        "params": {
+          "description": "Run parameters for the child, checked against the child workflow's params.",
+          "type": "object"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    }
   }
 }

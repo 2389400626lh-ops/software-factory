@@ -12,6 +12,7 @@ import type {
   WorkItemId,
 } from "./common.ts";
 import type { Enforcement, GateKind, GateResult } from "./gate.ts";
+import type { GroupId } from "./user.ts";
 
 /**
  * Record: one finished run or verification in the run ledger (architecture plan §5.2, §5.5, §5.10
@@ -31,6 +32,12 @@ export type LedgerEntry = {
   workItem: LedgerWorkItem;
   workflow: LedgerWorkflow;
   taskKind: TaskKind;
+  /**
+   * The directory groups owning the run's repository when the run finished (team mode), for
+   * Insights by group. A later regrouping doesn't move it. Absent in solo mode and on entries
+   * written before Phase 2 Wave 4.
+   */
+  groups?: GroupId[];
   source: ChangeSource;
   /**
    * True when the run only verified a change someone else authored (gate passes triggered by

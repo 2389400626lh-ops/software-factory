@@ -126,6 +126,24 @@ export const WORKER_ROUTES = {
    * it says, so a retry lands once and gets the first answer, whatever was written since.
    */
   blackboardAppend: `${SYNC_PREFIX}/worker/blackboard/append`,
+  /**
+   * Wave 4-0 (ADR-0020), the optional `WorkerService` methods, each `{ fence, … }` for a live lease
+   * the caller holds; a route the coordinator doesn't serve yet answers 404, and the worker then
+   * offers no preview and forwards no events. `{ fence, preview }` (`PreviewOpenedReport`) →
+   * `{ previewId }`.
+   */
+  previewOpened: `${SYNC_PREFIX}/worker/previews/opened`,
+  /** `{ fence, closed: { previewId, detail? } }` → `{ previewId }`. */
+  previewClosed: `${SYNC_PREFIX}/worker/previews/closed`,
+  /** `{ fence, request }` (`PreviewViewerRequest`) → `PreviewViewer`. */
+  previewViewer: `${SYNC_PREFIX}/worker/previews/viewer`,
+  /**
+   * `{ fence, events }` (redacted `HarnessEvent`s, at most 64 per batch) → `{ accepted }`. Best
+   * effort: never stored, never retried by the worker.
+   */
+  sessionEvents: `${SYNC_PREFIX}/worker/session/events`,
+  /** `{ fence, delivered }` (`GuidanceDelivery[]`) → `{ recorded }`. */
+  guidanceDelivered: `${SYNC_PREFIX}/worker/session/guidance`,
 } as const;
 
 /**

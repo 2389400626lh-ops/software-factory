@@ -140,6 +140,9 @@
             "minLength": 1
           }
         },
+        "preview": {
+          "$ref": "#/$defs/RunnerPreview"
+        },
         "egress": {
           "description": "Network egress is denied by default. Only these hosts are reachable.",
           "type": "object",
@@ -185,6 +188,29 @@
         "cpu_governor": {
           "type": "string",
           "enum": ["performance", "powersave", "ondemand", "conservative", "schedutil", "userspace"]
+        }
+      }
+    },
+    "RunnerPreview": {
+      "description": "A port the run's app listens on inside the sandbox, served to the team while the attempt's lease lives (ADR-0020). Needs a sandbox provider that can expose ports.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["port"],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "command": {
+          "description": "Started in the background in the workspace once setup has finished, and stopped with the sandbox. Without it the agent starts the app itself.",
+          "type": "string",
+          "minLength": 1
+        },
+        "ready_path": {
+          "description": "Fetched until it answers before the preview opens.",
+          "type": "string",
+          "pattern": "^/"
         }
       }
     }

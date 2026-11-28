@@ -22,3 +22,5 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | 0016 | Intake adapters for push sources (Sentry, PagerDuty, Linear, Slack) | P2-00, P2-00b, P2-00c | proposed: go |
 | 0017 | Webhook relay: trusted store-and-forward, signed pulls and acks, recorded losses | P2-00, P2-00b, P2-00c | proposed: go (hosting waits for the owner) |
 | 0018 | Coordinator identity and restart: one writer, the migration, effect guarantees (promotion deferred to Phase 3) | P2-00b, P2-00c | proposed: go with conditions |
+| 0019 | Team policy floors and group budgets: a versioned policy on the coordinator, floors raised or refused at compile, admission reserved at run start | P2-00d | proposed: go with conditions |
+| 0020 | Previews and joining a running session: a preview gate on the worker per attempt, guidance as a new turn on the session; take control deferred to Phase 3 | P2-00d | proposed: go with conditions |

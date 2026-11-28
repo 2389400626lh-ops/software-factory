@@ -2,6 +2,30 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Wave 4-0, P2-00d: team policy, budgets, previews, guidance, spawn, findings)
+
+All additive. ADR-0019 and ADR-0020 say why.
+
+- **Added `team-policy.schema.json`** (`TeamPolicy`, a new `validate` kind; a configuration document, so snake_case): `spec.floors` (`gates[]` with `kind`, `enforcement` and `required`; `approvals` with `exclude`, `min_count` and `before_effectors`; `never_auto` with `tiers`, `classes` and `paths`), `spec.allow` (`harnesses`, `providers`, `models`, `profiles`) and `spec.budgets` (`daily`, `monthly`, the team-wide total). New definitions `TeamPolicySpec`, `PolicyFloors`, `GateFloor`, `ApprovalFloors`, `NeverAuto`, `PolicyAllow`, `TeamBudgets` and `TeamPolicyPin`. A floor on `llm_judge` can't be above `soft_mandatory`. It is kept on the coordinator, never in `.factory/`; its example is `examples/team-policy/team-policy.json`, checked by `packages/contracts/test/team-policy.test.ts`.
+- **`user.schema.json`:** `SpendScope` (a union on `kind`: `workflow` with `name`, `group` with `id`, `factory`, `team`, with `WorkflowSpendScope`, `GroupSpendScope`, `FactorySpendScope` and `TeamSpendScope`) and `BudgetBlock` (`scope`, `window`, `limitUsd`, `spentUsd`, `reservedUsd`, `expectedUsd`, `endsAt?`).
+- **Nine event types** in `events.schema.json`, each at `typeVersion` 1:
+  - `team_policy.set` (`version`, `digest`, `policy`, `previousDigest?`, `reason?`), in the stream `team_policy`, by a `user`;
+  - `budget.reserved` (`runId`, `usd`, `basis`, `scopes`, `override?` with `scope`, `window` and a `reason` of at least 10 characters) and `budget.released` (`runId`, `usd`, `spentUsd`), never by an agent;
+  - `preview.opened` (`runId`, `stage`, `leaseId`, `previewId`, `port`, `url`, `node`) and `preview.closed` (`runId`, `stage`, `previewId`, `reason`, `detail?`), never by an agent;
+  - `session.guidance_sent` (`runId`, `stage`, `guidanceId`, `message`, `mode`), by a `user` only, and `session.guidance_delivered` (`runId`, `stage`, `guidanceId`, `outcome`, `leaseId?`), never by an agent;
+  - `spawn.planned` (`runId`, `stage`, `template`, `tasks?`, `children[]` with `task`, `title`, `workItemId`, `runId` and `dependsOn`), never by an agent;
+  - `findings.reported` (`reportId`, `window`, `markdown`, `json`, `findings`), in the stream `findings`, by a `system` actor.
+- **Optional fields on existing payloads:** `RunCreatedPayload.teamPolicy` (`TeamPolicyPin`) and `riskFloor`; `StageStartedPayload.profileBy` (`named` or `match`); `BlockedDetail.budget` (`BudgetBlock`).
+- **`run-summary.schema.json`:** `BlockedInfo.budget` and `RunSummary.previews`, with the new `PreviewView`.
+- **`inbox-item.schema.json`:** `FindingsReportInboxItem` and `FindingsReportRef`, standalone. The findings report names no run, so it is not a member of `InboxItem` (every member of that union names one, and adding one would break each reader of `item.run`); it is served by its own route.
+- **`runner.schema.json`:** `RunnerSpec.preview` (`RunnerPreview`: `port` 1024–65535, `command?`, `ready_path?`).
+- **`stage.schema.json`:** `SpawnStage.from` (an earlier `factory/tasks` output) and `max_children` (1–50, default 10).
+- **`work-item.schema.json`:** `SpawnTaskList` and `SpawnTask`, the content of a `factory/tasks` artifact (camelCase: an agent writes it).
+- **`workflow-template.schema.json`:** `WorkflowSpec.profiles` and `WorkflowOverlaySpec.profiles` (`WorkflowProfiles`), the task profiles a workflow's stages may be given.
+- **`ledger-entry.schema.json`:** `LedgerEntry.groups`, the directory groups owning the run's repository when it finished.
+
+Examples: `examples/events/policy-budgets-sessions.yaml`. Their Timeline sentences are in `apps/web/src/data/contract-map.ts`. New invalid fixtures: `team-policy-judge-hard-floor`, `team-policy-empty-allow`, `event-guidance-by-agent`, `event-budget-override-no-reason`, `runner-preview-privileged-port`, `workflow-spawn-too-many-children`.
+
 ## Unreleased (Wave 3c-0)
 
 Additive: `FanoutIntegratedPayload.stats` (`events.schema.json`), what a merge changed (`paths`,
