@@ -15,14 +15,14 @@ All additive. ADR-0019 and ADR-0020 say why.
   - `session.guidance_sent` (`runId`, `stage`, `guidanceId`, `message`, `mode`), by a `user` only, and `session.guidance_delivered` (`runId`, `stage`, `guidanceId`, `outcome`, `leaseId?`), never by an agent;
   - `spawn.planned` (`runId`, `stage`, `template`, `tasks?`, `children[]` with `task`, `title`, `workItemId`, `runId` and `dependsOn`), never by an agent;
   - `findings.reported` (`reportId`, `window`, `markdown`, `json`, `findings`), in the stream `findings`, by a `system` actor.
-- **Optional fields on existing payloads:** `RunCreatedPayload.teamPolicy` (`TeamPolicyPin`) and `riskFloor`; `StageStartedPayload.profileBy` (`named` or `match`); `BlockedDetail.budget` (`BudgetBlock`).
+- **Optional fields on existing payloads:** `RunCreatedPayload.teamPolicy` (`TeamPolicyPin`), `riskFloor` and `groups` (the directory groups owning the repository at the start transaction, which budget admission checks; added by the lead after P2-44); `StageStartedPayload.profileBy` (`named` or `match`); `BlockedDetail.budget` (`BudgetBlock`).
 - **`run-summary.schema.json`:** `BlockedInfo.budget` and `RunSummary.previews`, with the new `PreviewView`.
 - **`inbox-item.schema.json`:** `FindingsReportInboxItem` and `FindingsReportRef`, standalone. The findings report names no run, so it is not a member of `InboxItem` (every member of that union names one, and adding one would break each reader of `item.run`); it is served by its own route.
 - **`runner.schema.json`:** `RunnerSpec.preview` (`RunnerPreview`: `port` 1024–65535, `command?`, `ready_path?`).
 - **`stage.schema.json`:** `SpawnStage.from` (an earlier `factory/tasks` output) and `max_children` (1–50, default 10).
 - **`work-item.schema.json`:** `SpawnTaskList` and `SpawnTask`, the content of a `factory/tasks` artifact (camelCase: an agent writes it).
 - **`workflow-template.schema.json`:** `WorkflowSpec.profiles` and `WorkflowOverlaySpec.profiles` (`WorkflowProfiles`), the task profiles a workflow's stages may be given.
-- **`ledger-entry.schema.json`:** `LedgerEntry.groups`, the directory groups owning the run's repository when it finished.
+- **`ledger-entry.schema.json`:** `LedgerEntry.groups`, the directory groups owning the run's repository when it was created (`run.created.groups`).
 
 Examples: `examples/events/policy-budgets-sessions.yaml`. Their Timeline sentences are in `apps/web/src/data/contract-map.ts`. New invalid fixtures: `team-policy-judge-hard-floor`, `team-policy-empty-allow`, `event-guidance-by-agent`, `event-budget-override-no-reason`, `runner-preview-privileged-port`, `workflow-spawn-too-many-children`.
 
