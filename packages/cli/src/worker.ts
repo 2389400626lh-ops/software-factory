@@ -460,6 +460,10 @@ export async function startWorker(
         "this worker has no sandbox provider: install Docker with the egress gateway image, configure an SSH pool, or (development only) pass --dev-unsafe-local-sandbox",
     };
   }
+  // Docker and its gateway images, checked now rather than at the first attempt, as `factory up`
+  // does (P2-F73: a missing preview gateway image is named here, not at the first preview).
+  if (rt.gateway?.preflight && providers.some((p) => rt.gateway?.types.includes(p)))
+    for (const problem of rt.gateway.preflight()) rt.err(`factory worker: ${problem}\n`);
   if (args.devUnsafeLocalSandbox)
     rt.err(
       "factory worker: --dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.\n",
