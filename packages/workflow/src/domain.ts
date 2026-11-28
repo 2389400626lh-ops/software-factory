@@ -35,7 +35,8 @@
  *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
  *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).
  * - Wave 4 (P2-40b, ADR-0020): a worker also sends, under its lease, what its executor did with
- *   live guidance (`guidance_delivered`). The decider is given the command's key, which a live
+ *   live guidance (`guidance_delivered`), and its preview's opening and early close
+ *   (`preview_opened`, `preview_closed`). The decider is given the command's key, which a live
  *   guidance's id is made from.
  * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
  *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
@@ -97,7 +98,11 @@ export function effectActor(p: { kind: string; effect: string; approvalId?: stri
  * each under that lease's row, receipt first, in the transaction that decides it, and the decider
  * records it only while the run's attempt still names the lease.
  */
-export const LEASE_COMMANDS: ReadonlySet<string> = new Set(["guidance_delivered"]);
+export const LEASE_COMMANDS: ReadonlySet<string> = new Set([
+  "guidance_delivered",
+  "preview_opened",
+  "preview_closed",
+]);
 
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
@@ -269,8 +274,8 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         body: { type: "timer_fired", timerId: p.timerId, purpose: p.purpose },
       };
     },
-    // An attempt's outcome and what it did with its live guidance (ADR-0020), and a fanout
-    // branch's note, which only a branch's lease writes.
+    // An attempt's outcome, what it did with its live guidance and its preview (ADR-0020), and a
+    // fanout branch's note, which only a branch's lease writes.
     workerCommand(command) {
       const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
       return (

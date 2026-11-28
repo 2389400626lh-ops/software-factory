@@ -184,8 +184,11 @@ import {
   type LeaseRecord,
   type LineComment,
   latestPull,
+  openPreviews,
   type PassRecord,
+  parsePreviewId,
   pendingGuidance,
+  previewIdOf,
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
   type RunView,
@@ -373,6 +376,27 @@ export type RunCommand =
       leaseId: string;
       delivered: { id: string; outcome: GuidanceOutcome }[];
     }
+  /**
+   * Wave 4 (ADR-0020 §4, P2-40b): a worker's report that its attempt's preview port is published,
+   * under the lease it holds. Recorded as `preview.opened`, once per `pv:<leaseId>:<port>`.
+   */
+  | {
+      type: "preview_opened";
+      stage: StageInstance;
+      leaseId: string;
+      port: number;
+      url: string;
+      /** The worker that serves it: the lease's holder. */
+      node: string;
+    }
+  /** The preview stopped before its lease ended (its app died, its port couldn't be published). */
+  | {
+      type: "preview_closed";
+      stage: StageInstance;
+      leaseId: string;
+      previewId: string;
+      detail?: string;
+    }
   | {
       type: "action";
       action: RunActionRequest;
@@ -399,6 +423,9 @@ export const LIVE_GUIDANCE_CHARS = 4000;
  * some delivered: every renewal's answer carries all of it, and the run's row keeps it.
  */
 export const LIVE_GUIDANCE_PENDING = 16;
+
+/** The most previews one lease may have open: a runner declares one port (ADR-0020 §1). */
+export const LEASE_PREVIEWS = 4;
 
 export type DomainDeps = {
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
@@ -824,7 +851,12 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
   // A run's reservation ends in the transaction of its final status, and nowhere else.
   if (TERMINAL.has(to)) releaseBudget(m);
   // Nothing of a live session outlasts the run: each lease's end closed its own already.
-  if (TERMINAL.has(to)) for (const g of [...(m.s.guidance ?? [])]) endSession(m, g.leaseId);
+  if (TERMINAL.has(to))
+    for (const leaseId of [
+      ...(m.s.previews ?? []).map((p) => p.leaseId),
+      ...(m.s.guidance ?? []).map((g) => g.leaseId),
+    ])
+      endSession(m, leaseId, to === "canceled" ? "canceled" : "attempt_ended");
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
@@ -912,12 +944,24 @@ function block(
 
 // ─── Leases, and what ends with them (ADR-0020) ───────────────────────────────────────────────
 
+/** How a lease ended, for what was served under it (`preview.closed`'s reasons but `failed`). */
+type LeaseEnd = "attempt_ended" | "lease_lost" | "canceled";
+
 /**
- * What ends with an attempt's lease, in the transaction that ends it (ADR-0020 §5): guidance still
- * waiting under it is recorded `not_delivered`, so the timeline says so and the person can send it
- * again. Every path that ends a lease goes through `releaseLease` or `expireLease`.
+ * What ends with an attempt's lease, in the transaction that ends it (ADR-0020 §4–§5): each
+ * preview still open under it is closed (`preview.closed`: nothing is served past the lease), and
+ * guidance still waiting under it is recorded `not_delivered`, so the timeline says so and the
+ * person can send it again. Every path that ends a lease goes through `releaseLease` or
+ * `expireLease`.
  */
-function endSession(m: M, leaseId: string) {
+function endSession(m: M, leaseId: string, why: LeaseEnd) {
+  for (const p of openPreviews(m.s, leaseId))
+    emit(m, "preview.closed", {
+      runId: m.s.runId,
+      stage: p.stage,
+      previewId: p.previewId,
+      reason: why,
+    });
   for (const g of pendingGuidance(m.s, leaseId))
     emit(m, "session.guidance_delivered", {
       runId: m.s.runId,
@@ -940,13 +984,13 @@ function releaseLease(
     epoch: lease.epoch,
     reason,
   });
-  endSession(m, lease.leaseId);
+  endSession(m, lease.leaseId, reason === "canceled" ? "canceled" : "attempt_ended");
 }
 
 /** `lease.expired` (its worker stopped renewing it, or another lease replaced it), likewise. */
 function expireLease(m: M, lease: Pick<LeaseRecord, "leaseId" | "epoch">) {
   emit(m, "lease.expired", { leaseId: lease.leaseId, runId: m.s.runId, epoch: lease.epoch });
-  endSession(m, lease.leaseId);
+  endSession(m, lease.leaseId, "lease_lost");
 }
 
 // ─── Budget admission (ADR-0019 §6) ───────────────────────────────────────────────────────────
@@ -4463,6 +4507,53 @@ function onGuidanceDelivered(m: M, cmd: Extract<RunCommand, { type: "guidance_de
   }
 }
 
+/**
+ * A worker published its attempt's preview port (ADR-0020 §4): `preview.opened`, once per
+ * `pv:<leaseId>:<port>`. One already open changes nothing.
+ */
+function onPreviewOpened(m: M, cmd: Extract<RunCommand, { type: "preview_opened" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview");
+  const previewId = previewIdOf(cmd.leaseId, cmd.port);
+  const open = openPreviews(m.s, cmd.leaseId);
+  if (open.some((p) => p.previewId === previewId)) return;
+  // Its worker reported it failed already: an opening that arrives after that opens nothing.
+  if (m.s.failedPreviews?.[cmd.leaseId]?.includes(previewId))
+    refuse("not_applicable", "That preview was reported failed; it isn't opened again.");
+  if (open.length >= LEASE_PREVIEWS)
+    refuse("not_applicable", `An attempt serves at most ${LEASE_PREVIEWS} previews.`);
+  emit(m, "preview.opened", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    leaseId: cmd.leaseId,
+    previewId,
+    port: cmd.port,
+    url: cmd.url,
+    node: cmd.node,
+  });
+}
+
+/**
+ * A preview stopped before its lease ended, or never opened (its app died, its port couldn't be
+ * published): `preview.closed` with reason `failed`, once per preview of the lease. It is
+ * recorded for one whose opening never landed too, so the timeline says why the run has no
+ * preview, and that opening, should it arrive after all, opens nothing.
+ */
+function onPreviewClosed(m: M, cmd: Extract<RunCommand, { type: "preview_closed" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its preview's close");
+  const failed = m.s.failedPreviews?.[cmd.leaseId] ?? [];
+  if (parsePreviewId(cmd.previewId)?.leaseId !== cmd.leaseId || failed.includes(cmd.previewId))
+    return;
+  if (failed.length >= LEASE_PREVIEWS) return;
+  const detail = typeof cmd.detail === "string" ? cmd.detail.trim().slice(0, 500) : "";
+  emit(m, "preview.closed", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    previewId: cmd.previewId,
+    reason: "failed",
+    ...(detail === "" ? {} : { detail }),
+  });
+}
+
 function startPassAgain(m: M, reason: string) {
   const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
   if (!pass) refuse("not_applicable", "There is no gate pass to run again.");
@@ -4825,7 +4916,9 @@ export function decideRun(
     const worker =
       body.type === "agent_outcome" ||
       body.type === "blackboard_append" ||
-      body.type === "guidance_delivered";
+      body.type === "guidance_delivered" ||
+      body.type === "preview_opened" ||
+      body.type === "preview_closed";
     return {
       refusal: {
         code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
@@ -5075,6 +5168,14 @@ export function decideRun(
       case "guidance_delivered":
         if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
         onGuidanceDelivered(m, body);
+        break;
+      case "preview_opened":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewOpened(m, body);
+        break;
+      case "preview_closed":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onPreviewClosed(m, body);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };

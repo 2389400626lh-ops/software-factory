@@ -262,6 +262,36 @@ export type GuidanceRecord = {
   at: string;
 };
 
+/**
+ * An attempt's preview while it is served (ADR-0020 §4): from `preview.opened` until
+ * `preview.closed`, which the transaction that ends its lease records when nothing closed it
+ * sooner.
+ */
+export type PreviewRecord = {
+  /** `pv:<leaseId>:<port>`. */
+  previewId: string;
+  stage: StageInstance;
+  leaseId: string;
+  /** The port inside the sandbox. */
+  port: number;
+  url: string;
+  /** The worker that serves it. */
+  node: string;
+  openedAt: string;
+};
+
+/** The id of the preview a lease serves on a sandbox port (ADR-0020 §4). */
+export const previewIdOf = (leaseId: string, port: number) => `pv:${leaseId}:${port}`;
+
+/** The lease and sandbox port a preview id names; undefined when it names none. */
+export function parsePreviewId(previewId: string): { leaseId: string; port: number } | undefined {
+  const m = /^pv:(.+):([1-9]\d{3,4})$/.exec(previewId);
+  const port = Number(m?.[2]);
+  return m?.[1] !== undefined && port >= 1024 && port <= 65535
+    ? { leaseId: m[1], port }
+    : undefined;
+}
+
 /** The requester's answer to an agent's question, with the question it answers. */
 export type Answer = { questionId: string; text: string; question?: string };
 
@@ -427,6 +457,14 @@ export type RunView = {
    * oldest first. Absent when none waits.
    */
   guidance?: GuidanceRecord[];
+  /** Wave 4 (ADR-0020 §4): the previews open now, oldest first. Absent when none is. */
+  previews?: PreviewRecord[];
+  /**
+   * The previews a worker reported failed (`preview.closed` with `failed`), by the lease that
+   * served them, while that lease lasts: one of them is never opened again, so an opening that
+   * arrives after its own failure opens nothing.
+   */
+  failedPreviews?: Record<string, string[]>;
 };
 
 /** A change's statistics as the log records them: its paths and size, or `unknown`. */
@@ -515,6 +553,10 @@ export function agentAttempts(v: RunView | null): AgentAttempt[] {
 /** The run's open agent attempt for exactly `stage` (its branch included), if it has one. */
 export const agentAttempt = (v: RunView | null, stage: StageInstance) =>
   agentAttempts(v).find((a) => sameStageInstance(a.stage, stage));
+
+/** The previews open under a lease (ADR-0020 §4). */
+export const openPreviews = (v: RunView | null, leaseId: string): PreviewRecord[] =>
+  (v?.previews ?? []).filter((p) => p.leaseId === leaseId);
 
 /** The live guidance waiting under a lease, oldest first (ADR-0020 §5). */
 export const pendingGuidance = (v: RunView | null, leaseId: string): GuidanceRecord[] =>
@@ -894,6 +936,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "lease.released":
     case "lease.expired": {
+      if (s.failedPreviews?.[e.payload.leaseId]) {
+        const { [e.payload.leaseId]: _over, ...rest } = s.failedPreviews;
+        if (Object.keys(rest).length > 0) s.failedPreviews = rest;
+        else delete s.failedPreviews;
+      }
       if (s.current.kind === "agent" && s.current.lease?.leaseId === e.payload.leaseId) {
         delete s.current.lease;
         s.current.phase = "ready";
@@ -1231,6 +1278,36 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ],
         digest: p.digest,
       };
+      break;
+    }
+    case "preview.opened": {
+      const p = e.payload;
+      if (s.previews?.some((x) => x.previewId === p.previewId)) break;
+      s.previews = [
+        ...(s.previews ?? []),
+        {
+          previewId: p.previewId,
+          stage: p.stage,
+          leaseId: p.leaseId,
+          port: p.port,
+          url: p.url,
+          node: p.node,
+          openedAt: e.occurredAt,
+        },
+      ];
+      break;
+    }
+    case "preview.closed": {
+      const { previewId, reason } = e.payload;
+      const left = (s.previews ?? []).filter((p) => p.previewId !== previewId);
+      if (left.length > 0) s.previews = left;
+      else delete s.previews;
+      const leaseId = reason === "failed" ? parsePreviewId(previewId)?.leaseId : undefined;
+      if (leaseId !== undefined && !s.failedPreviews?.[leaseId]?.includes(previewId))
+        s.failedPreviews = {
+          ...s.failedPreviews,
+          [leaseId]: [...(s.failedPreviews?.[leaseId] ?? []), previewId],
+        };
       break;
     }
     case "session.guidance_sent": {

@@ -147,11 +147,21 @@
  *   that is still the run's, and the ring's stream for a lease ends where the lease's record is
  *   closed (`close`): a report, a release, an expiry, a reclaim, a cancel, and the sweep after a
  *   restart. An append reads the record last, so none lands after its stream ended.
+ * - **Previews** (ADR-0020 §3–§4, P2-40b). `previewOpened` records `preview.opened` under the
+ *   lease's fence, once per `pv:<leaseId>:<port>`, for a port and a plain `http(s)` origin that
+ *   carries no credential, path or query; `previewClosed` records a preview's failure
+ *   (`preview.closed`, `failed`), once. The decider closes whatever is still open in the
+ *   transaction that ends the lease. `previewViewer` answers a worker's preview gate: allowed
+ *   only for a person's tailnet identity that the team's directory, read with the run in one
+ *   transaction, resolves to a principal who may `read`, while the preview is open under the
+ *   caller's live lease, which is checked last. A tagged node, an identity the directory gives no
+ *   role, a closed preview and solo mode (no directory: the gate asks nothing there) are refused;
+ *   an ended lease is `stale_fence`.
  * - **MCP** (Wave 3b, `WorkerHello.mcp`): an attempt whose task profile names MCP servers goes
  *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
  *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
  */
-import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
+import type { Identity, NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
 import type { HarnessEvent } from "@agentrail/harness";
 import type { StoreTransaction } from "@agentrail/store";
@@ -171,6 +181,7 @@ import type {
   LeaseId,
   LeaseRenewal,
   LiveGuidance,
+  PreviewViewer,
   ProducedArtifact,
   PushEvidence,
   ReleaseAccepted,
@@ -230,7 +241,10 @@ import {
   type AgentAttempt,
   agentAttempt,
   agentAttempts,
+  openPreviews,
+  parsePreviewId,
   pendingGuidance,
+  previewIdOf,
   type RunView,
   sameStageInstance,
   TERMINAL,
@@ -3046,6 +3060,46 @@ export function createDispatcher(options: DispatcherOptions) {
     return unrecorded(error, `${what} isn't recorded`);
   }
 
+  // ── Previews (ADR-0020 §3–§4) ──────────────────────────────────────────────────────────────
+
+  /** A port a runner may declare for its preview (`RunnerSpec.preview.port`). */
+  const previewPort = (port: unknown): port is number =>
+    typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
+
+  /**
+   * Where people open a preview: the worker's tailnet name and preview port, or 127.0.0.1 in solo
+   * mode. A plain origin, so the log and every reader of it get no credential, path or query
+   * with it (the factory never puts secrets in URLs people share, ADR-0020).
+   */
+  function previewOrigin(given: unknown): given is string {
+    if (typeof given !== "string" || given.length > 2048) return false;
+    const url = URL.parse(given);
+    return (
+      url !== null &&
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  }
+
+  /**
+   * Whether `identity` can be a person reaching a worker's preview gate: a tailnet user, as WhoIs
+   * names the owner of a user node. A tagged node carries no user (its WhoIs login is
+   * `tagged-devices`, its names are tags), so it is never one, whatever role the directory would
+   * give an identity it doesn't know.
+   */
+  function personOnTailnet(identity: unknown): identity is Extract<Identity, { kind: "tailnet" }> {
+    const i = identity as { kind?: unknown; login?: unknown; id?: unknown } | null;
+    if (typeof i !== "object" || i === null || i.kind !== "tailnet") return false;
+    if (typeof i.login !== "string" || i.login.trim() === "" || i.login.length > 320) return false;
+    if (i.id !== undefined && (typeof i.id !== "string" || i.id === "")) return false;
+    const login = i.login.trim().toLowerCase();
+    return login !== "tagged-devices" && !login.startsWith("tag:");
+  }
+
   // ── The service ────────────────────────────────────────────────────────────────────────────
 
   const service: WorkerService = {
@@ -3312,6 +3366,129 @@ export function createDispatcher(options: DispatcherOptions) {
       );
       if (!handled.ok) return unrecordedUnder(rec, handled.error, "the guidance report");
       return ok({ recorded: handled.ids.length });
+    },
+
+    /**
+     * An attempt's preview port is published (ADR-0020 §4): `preview.opened`, once per
+     * `pv:<leaseId>:<port>`, under the lease's fence in the transaction that records it, receipt
+     * first. A second report of a preview that is open (the same one retried, or one naming
+     * another URL) is answered with its id and records nothing: the first report stands.
+     */
+    async previewOpened(worker, fence, preview) {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec)
+        return refuse("stale_fence", "This coordinator granted no such lease.", {
+          reason: "expired",
+        });
+      const { port, url } = (preview ?? {}) as { port?: unknown; url?: unknown };
+      if (!previewPort(port) || !previewOrigin(url))
+        return refuse(
+          "invalid_report",
+          "A preview names a port from 1024 to 65535 and a plain http or https origin, with no credential, path or query.",
+        );
+      const previewId = previewIdOf(rec.leaseId, port);
+      const handled = await recordOutcome(
+        {
+          key: `preview-opened:${previewId}`,
+          stream: runStream(rec.runId),
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "preview_opened",
+            stage: rec.stage,
+            leaseId: rec.leaseId,
+            port,
+            url,
+            node: worker,
+          } as unknown as Json,
+        },
+        fence,
+      );
+      if (handled.ok && handled.ids.length > 0) return ok({ previewId });
+      if (!handled.ok && handled.error !== "key-conflict")
+        return unrecordedUnder(rec, handled.error, "the preview");
+      // Nothing recorded now: it is open already, or it may not be opened.
+      const open = openPreviews(await engine.view(rec.runId), rec.leaseId);
+      if (open.some((p) => p.previewId === previewId)) return ok({ previewId });
+      return refuse(
+        "invalid_report",
+        "That preview isn't opened: it was reported failed, or the attempt serves too many.",
+      );
+    },
+
+    /**
+     * A preview stopped before its lease ended, or never opened (ADR-0020 §4): `preview.closed`
+     * with reason `failed`, once, under the lease's fence. Only a preview of the caller's own
+     * lease; the close at the lease's end is the decider's, in the transaction that ends it.
+     */
+    async previewClosed(worker, fence, closed) {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec)
+        return refuse("stale_fence", "This coordinator granted no such lease.", {
+          reason: "expired",
+        });
+      const { previewId, detail } = (closed ?? {}) as { previewId?: unknown; detail?: unknown };
+      if (
+        typeof previewId !== "string" ||
+        parsePreviewId(previewId)?.leaseId !== rec.leaseId ||
+        (detail !== undefined && typeof detail !== "string")
+      )
+        return refuse("invalid_report", "A lease closes only a preview of its own.");
+      const handled = await recordOutcome(
+        {
+          key: `preview-closed:${previewId}`,
+          stream: runStream(rec.runId),
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "preview_closed",
+            stage: rec.stage,
+            leaseId: rec.leaseId,
+            previewId,
+            ...(typeof detail === "string" ? { detail: detail.slice(0, 500) } : {}),
+          } as unknown as Json,
+        },
+        fence,
+      );
+      // A retry that says something else of it: it was closed once, and stays so.
+      if (!handled.ok && handled.error !== "key-conflict")
+        return unrecordedUnder(rec, handled.error, "the preview's close");
+      return ok({ previewId });
+    },
+
+    /**
+     * Whether a person may open the lease's preview (ADR-0020 §3): the worker's preview gate asks
+     * once per viewer. The run and the team's directory are read in one transaction, and the
+     * lease last, so the answer is never for a lease that had ended when it was given.
+     */
+    async previewViewer(worker, fence, request) {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec || rec.closed || rec.handingBack) return stale(rec, "The lease has ended.");
+      const no = (reason: string) => ok<PreviewViewer>({ allowed: false, reason });
+      const { previewId, identity } = (request ?? {}) as {
+        previewId?: unknown;
+        identity?: unknown;
+      };
+      if (typeof previewId !== "string")
+        return refuse("invalid_report", "A viewer check names the preview.");
+      const { directory, run } = await engine.directoryAnd(rec.runId);
+      if (!current(run, rec) || !(await live(fence)).live)
+        return stale((await records.get(rec.leaseId)) ?? rec, "The lease has ended.");
+      if (!openPreviews(run, rec.leaseId).some((p) => p.previewId === previewId))
+        return no("That preview isn't open under this lease.");
+      // Solo mode's gate serves its owner on loopback and asks nothing: no directory, no answer.
+      if (directory?.mode !== "team")
+        return no("This factory has no team directory, so nobody is let in over the tailnet.");
+      if (!personOnTailnet(identity))
+        return no("Only a person's own tailnet node opens a preview, never a tagged node.");
+      const principal = directory.resolve(identity);
+      if (principal.kind !== "user" || !directory.can(principal, "read"))
+        return no("The directory gives that identity no role that may read this run.");
+      return ok<PreviewViewer>({ allowed: true, principal });
     },
   };
 
