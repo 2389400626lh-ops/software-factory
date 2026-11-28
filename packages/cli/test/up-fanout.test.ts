@@ -43,16 +43,18 @@ const RUNNER = `apiVersion: factory/v1beta1
 kind: Runner
 metadata: { name: default }
 spec:
-  verify_commands: { test: "test -s README.md" }
+  # Fails only on a tree whose settings.txt says "broken" (P2-R2 M4: a branch that must lose).
+  verify_commands: { test: "test -s README.md && ! grep -qsx broken settings.txt" }
 `;
 
 const BEST_BY = `      width: 3
       select: { strategy: best_by, by: "-diff.lines" }
 `;
+// Only the merged tree has both partitions' files (P2-R2 M4): neither branch nor the base passes.
 const PARTITIONED = `      partitions:
         - { id: frontend, paths: ["web/**"] }
         - { id: backend, paths: ["api/**"] }
-      integrate: { gates: [tests] }
+      integrate: { gates: [merged] }
 `;
 // Git detects the rename of legacy/ and conflicts on the second partition's new file there.
 const CONFLICTING = `      partitions:
@@ -69,6 +71,7 @@ spec:
   artifacts: { change: { type: git/change } }
   gates:
     tests: { kind: command, run: "{{ runner.verify_commands.test }}", enforcement: hard_mandatory }
+    merged: { kind: command, run: "test -f web/theme.txt && test -f api/settings.txt", enforcement: hard_mandatory }
   stages:
     - id: generate
       kind: fanout
@@ -297,7 +300,8 @@ it("selects the smallest passing change out of three and opens a PR from its bra
     BEST_BY,
     {
       b1: "printf 'one\\ntwo\\nthree\\n' > settings.txt",
-      b2: "printf 'winner\\n' > settings.txt",
+      // The smallest change fails its gate (P2-R2 M4): selection must skip it for b3.
+      b2: "printf 'broken\\n' > settings.txt",
       b3: "printf 'one\\ntwo\\n' > settings.txt",
     },
     async (setup) => {
@@ -307,20 +311,28 @@ it("selects the smallest passing change out of three and opens a PR from its bra
       expect(candidates(events).toSorted((a, b) => a.branch.localeCompare(b.branch))).toMatchObject(
         [
           { branch: "b1", outcome: "candidate", metrics: { "diff.lines": 3 } },
-          { branch: "b2", outcome: "candidate", metrics: { "diff.lines": 1 } },
+          { branch: "b2", outcome: "disqualified", disqualifiedBy: "tests" },
           { branch: "b3", outcome: "candidate", metrics: { "diff.lines": 2 } },
         ],
       );
+      const b2 = candidates(events).find((c) => c.branch === "b2");
+      expect(
+        events
+          .filter((e) => e.type === "gate.result_recorded")
+          .map((e) => e.payload)
+          .find((r) => r.stage.branch === "b2"),
+      ).toMatchObject({ gate: "tests", result: "fail", artifactHash: b2?.artifactHash });
       const selected = events.filter((e) => e.type === "fanout.selected");
       expect(selected).toHaveLength(1);
-      expect(selected[0]?.payload).toMatchObject({ strategy: "best_by", kept: [{ branch: "b2" }] });
-      const branch = `factory/${runId}/b2`;
+      expect(selected[0]?.payload).toMatchObject({ strategy: "best_by", kept: [{ branch: "b3" }] });
+      expect(selected[0]?.payload.dropped).toContainEqual({ branch: "b2", reason: "disqualified" });
+      const branch = `factory/${runId}/b3`;
       expectPullHead(
         setup,
         branch,
         artifactCommit(events, selected[0]?.payload.kept[0]?.artifactHash),
       );
-      expect(await git(setup.forge.bare, ["show", `${branch}:settings.txt`])).toBe("winner");
+      expect(await git(setup.forge.bare, ["show", `${branch}:settings.txt`])).toBe("one\ntwo");
     },
   );
 }, 120_000);
@@ -357,10 +369,11 @@ it("merges both partitions, reruns the gate on the merge and opens the PR under 
           }),
         );
       }
+      // The integrate gate passes only on a tree with both partitions' files: the merge.
       expect(gateResults[2]).toMatchObject({
         stage: { id: "generate", attempt: 1 },
         artifactHash: integration?.artifactHash,
-        gate: "tests",
+        gate: "merged",
         result: "pass",
         cached: false,
       });
