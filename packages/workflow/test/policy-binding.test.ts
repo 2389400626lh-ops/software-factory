@@ -11,14 +11,16 @@
 import type { FactoryEvent, TeamPolicySpec } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
+  type ChangeStats,
   type CompiledFactory,
   type CompiledWorkflow,
   compileFactory,
   configDigestOf,
   type FactoryDocument,
   type RunConfig,
+  simpleApprovalPolicies,
 } from "../src/index.ts";
-import { factoryYaml, loadAgent, runnerYaml, setup } from "./fixture.ts";
+import { factoryYaml, loadAgent, reviewer, runnerYaml, setup } from "./fixture.ts";
 import { policyView } from "./policy-fixture.ts";
 
 const workflow = (name: string, spec: Record<string, unknown>): FactoryDocument => ({
@@ -131,5 +133,134 @@ describe("a required gate checks what is applied (H1)", () => {
     );
     // Only the issue's status comment went out: nothing applied the change.
     expect(t.effectors.calls.map((c) => c.effect)).toEqual(["github.comment"]);
+  });
+});
+
+// ─── H2 ─────────────────────────────────────────────────────────────────────────────────────
+
+/** The built-in workflow with earned autonomy for low-risk work. */
+const autonomous = (): FactoryDocument => ({
+  file: ".factory/workflows/web.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "WorkflowTemplate",
+    metadata: { name: "web.issue-to-pr", version: 1 },
+    extends: "dev.issue-to-pr@1",
+    spec: { autonomy: { mode: "auto", scope: { tiers: ["low"] } } },
+  },
+});
+
+describe("an effector the policy guards needs a person's approval (H2)", () => {
+  it("never auto-approves what a guarded effector applies, and calls it only after a person approves", async () => {
+    for (const effector of ["github.merge_pull_request", "github.mark_ready"]) {
+      const factory = await compile([autonomous()], {
+        floors: { approvals: { before_effectors: [effector] } },
+      });
+      const t = await setup({
+        factory,
+        approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+      });
+      const runId = await t.submit({ workflow: "web.issue-to-pr" });
+      await t.drain();
+      const v = await t.view(runId);
+      // The review waits for a person, with the reason; autonomy would have approved it.
+      expect(v.status, effector).toBe("awaiting_approval");
+      expect((await t.types(runId)).includes("approval.auto_approved"), effector).toBe(false);
+      expect(lastDetail(await t.events(runId)), effector).toContain(
+        `Autonomy would have approved it, but team policy v4 lets ${effector} run only after a person approves change.`,
+      );
+      expect(
+        t.effectors.calls.some((c) => c.effect === effector),
+        effector,
+      ).toBe(false);
+      // A person approves the exact change: the guarded effector runs.
+      expect((await t.decide(runId, "approve", reviewer)).ok, effector).toBe(true);
+      await t.drain();
+      expect(t.effectors.calls.filter((c) => c.effect === effector).length, effector).toBe(1);
+    }
+  });
+});
+
+// ─── H3 ─────────────────────────────────────────────────────────────────────────────────────
+
+/** Two changes; the review binds the earlier one (or both); autonomy may approve it. */
+const reviewOf = (binds: string | string[]) =>
+  workflow("acme.review", {
+    artifacts: { a: { type: "git/change" }, b: { type: "git/change" } },
+    stages: [
+      { id: "make_a", kind: "agent", outputs: ["a"] },
+      { id: "make_b", kind: "agent", outputs: ["b"] },
+      { id: "review", kind: "approval", policy: "review" },
+    ],
+    approvals: {
+      review: {
+        approvers: { resolver: "codeowners" },
+        count: 1,
+        exclude: ["requester", "run_initiator", "agent", "last_pusher"],
+        binds_to: binds,
+      },
+    },
+    autonomy: { mode: "auto", scope: { tiers: ["low"] } },
+  });
+
+describe("never_auto.paths reads what the approval binds (H3)", () => {
+  /** `a` touches infra/; `b`, the newer one, touches only src/. */
+  const paths = new Map<string, ChangeStats>();
+  const infra: ChangeStats = { paths: ["infra/main.tf"], linesChanged: 3, filesChanged: 1 };
+  const src: ChangeStats = { paths: ["src/app.ts"], linesChanged: 3, filesChanged: 1 };
+  const describeChange = async (git: { headSha: string }) => {
+    if (!paths.has(git.headSha)) paths.set(git.headSha, paths.size === 0 ? infra : src);
+    return paths.get(git.headSha);
+  };
+
+  for (const binds of ["a", ["a", "b"]] as const) {
+    it(`waits for a person when the bound ${Array.isArray(binds) ? "changes include" : "change is"} the one touching a listed path`, async () => {
+      paths.clear();
+      const run = async (policy?: TeamPolicySpec) => {
+        const factory = await compile([reviewOf(binds as string | string[])], policy);
+        const t = await setup({
+          factory,
+          approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+          engine: { describeChange },
+        });
+        const runId = await t.submit({ workflow: "acme.review" });
+        await t.drain();
+        return { t, runId };
+      };
+      // Without the policy, autonomy approves it.
+      const free = await run();
+      expect((await free.t.types(free.runId)).includes("approval.auto_approved")).toBe(true);
+      paths.clear();
+      const { t, runId } = await run({ floors: { never_auto: { paths: ["infra/**"] } } });
+      expect((await t.view(runId)).status).toBe("awaiting_approval");
+      expect((await t.types(runId)).includes("approval.auto_approved")).toBe(false);
+      expect(lastDetail(await t.events(runId))).toContain(
+        "team policy v4 never auto-approves a change touching infra/main.tf",
+      );
+    });
+  }
+
+  it("waits for a person when a bound change's paths can't be read", async () => {
+    const factory = await compile([reviewOf("a")], {
+      floors: { never_auto: { paths: ["infra/**"] } },
+    });
+    // The first change is never described; the newer one touches only src/.
+    const seen: string[] = [];
+    const t = await setup({
+      factory,
+      approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+      engine: {
+        describeChange: async (git) => {
+          if (!seen.includes(git.headSha)) seen.push(git.headSha);
+          return seen.indexOf(git.headSha) === 0
+            ? undefined
+            : { paths: ["src/app.ts"], linesChanged: 1, filesChanged: 1 };
+        },
+      },
+    });
+    const runId = await t.submit({ workflow: "acme.review" });
+    await t.drain();
+    expect((await t.view(runId)).status).toBe("awaiting_approval");
+    expect(lastDetail(await t.events(runId))).toContain("couldn't be read");
   });
 });

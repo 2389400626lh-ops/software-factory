@@ -1621,27 +1621,81 @@ function stageDenied(m: M, stage: AgentStage): string | undefined {
 }
 
 /**
- * Why the pinned team policy never lets this approval be automatic (`floors.never_auto`), or
- * undefined. The run's tier and class, and the paths its change touches; a change whose paths
- * couldn't be read is treated as touching them.
+ * The git changes an approval binds, as the run's versions record them by hash (P2-R1 H3): the
+ * exact versions it ties to, whichever is the run's newest change.
  */
-function neverAuto(m: M): string | undefined {
+function boundChanges(m: M, bindsTo: readonly Binding[]): ArtifactRecord[] {
+  return bindsTo.flatMap((b) => {
+    const v = m.s.versions.find((a) => a.hash === b.hash && a.type === "git/change");
+    return v === undefined ? [] : [v];
+  });
+}
+
+/**
+ * Why the pinned team policy never lets this approval be automatic, or undefined:
+ *
+ * - `floors.never_auto`: the run's tier and class, and the paths each git change the approval
+ *   binds touches, read by hash (P2-R1 H3). A bound change whose paths couldn't be read is treated
+ *   as touching them, and so is every change when a listed pattern can't be parsed (P2-R1 M8): a
+ *   restriction that can't be applied is never taken as no restriction.
+ * - `floors.approvals.before_effectors` (P2-R1 H2): a guarded effector later in the workflow
+ *   applies what this approval binds, so a person approves it. An effect stage that names no
+ *   input applies the latest approval's first binding, so it counts too.
+ */
+function neverAuto(m: M, bindsTo: readonly Binding[], stageId: string): string | undefined {
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const guard = personFirst(m, bindsTo, stageId);
+  if (guard !== undefined)
+    return `${label} lets ${guard.effector} run only after a person approves ${guard.name}`;
   const never = m.config.policy?.floors?.never_auto;
   if (never === undefined) return undefined;
-  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const tier = m.s.risk?.tier;
   if (tier !== undefined && never.tiers?.includes(tier))
     return `${label} never auto-approves ${tier}-risk work`;
   const cls = m.s.workClass;
   if (cls !== undefined && never.classes?.includes(cls))
     return `${label} never auto-approves work of class ${cls}`;
-  if (never.paths !== undefined && never.paths.length > 0 && currentChange(m.s)) {
-    const stats = changeStatsOf(m.s, m.deps, m.reread);
-    if (stats === UNKNOWN_CHANGE)
-      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and this change's paths couldn't be read`;
-    const globs = parseGlobs(never.paths).globs;
+  if (never.paths === undefined || never.paths.length === 0) return undefined;
+  const changes = boundChanges(m, bindsTo);
+  if (changes.length === 0) return undefined;
+  const { globs, invalid } = parseGlobs(never.paths);
+  if (invalid.length > 0)
+    return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and its pattern ${invalid[0]?.pattern} can't be read`.slice(
+      0,
+      400,
+    );
+  for (const change of changes) {
+    const stats = changeStats(m.s, m.deps, change.hash, m.reread);
+    if (stats === undefined || stats === UNKNOWN_CHANGE)
+      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and the paths of ${change.name} (${change.hash.slice(0, 19)}) couldn't be read`.slice(
+        0,
+        400,
+      );
     const hit = stats.paths.find((path) => globs.some((g) => g.matches(path)));
     if (hit !== undefined) return `${label} never auto-approves a change touching ${hit}`;
+  }
+  return undefined;
+}
+
+/**
+ * The first effector the pinned team policy wants a person's approval before
+ * (`floors.approvals.before_effectors`) that a later effect stage runs on one of `bindsTo`'s
+ * artifacts, with that artifact's name; undefined when none does (P2-R1 H2).
+ */
+function personFirst(
+  m: M,
+  bindsTo: readonly Binding[],
+  stageId: string,
+): { effector: string; name: string } | undefined {
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors ?? [];
+  if (guarded.length === 0) return undefined;
+  const list = stages(m);
+  const from = list.findIndex((s) => s.id === stageId);
+  for (const st of list.slice(from + 1)) {
+    if (st.kind !== "effect" || !guarded.includes(st.effector)) continue;
+    const name = st.input ?? bindsTo[0]?.name;
+    if (name !== undefined && bindsTo.some((b) => b.name === name))
+      return { effector: st.effector, name };
   }
   return undefined;
 }
@@ -1901,11 +1955,22 @@ function retryAgent(
   startAgent(m, target, attempt);
 }
 
-/** The latest satisfied approval bound to `name` at `hash`. */
-function satisfiedFor(m: M, name: string, hash: string): ApprovalRecord | undefined {
+/**
+ * The latest satisfied approval bound to `name` at `hash`. `byPerson`: only one a person gave,
+ * not earned autonomy (`approval.auto_approved`), as a guarded effector needs (P2-R1 H2).
+ */
+function satisfiedFor(
+  m: M,
+  name: string,
+  hash: string,
+  byPerson = false,
+): ApprovalRecord | undefined {
   return Object.values(m.s.approvals)
     .filter(
-      (a) => a.status === "satisfied" && a.bindsTo.some((b) => b.name === name && b.hash === hash),
+      (a) =>
+        a.status === "satisfied" &&
+        !(byPerson && a.auto === true) &&
+        a.bindsTo.some((b) => b.name === name && b.hash === hash),
     )
     .at(-1);
 }
@@ -1971,21 +2036,23 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
     return "blocked";
   }
   let approval: ApprovalRecord | undefined;
-  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4).
+  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4): one a
+  // person gave, bound to exactly what it applies; earned autonomy's doesn't count (P2-R1 H2).
   const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
-  if (guarded && !requires) {
-    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
+  if (guarded) {
+    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash, true) : undefined;
     if (!approved || !artifact) {
       block(
         m,
         "policy_denied",
-        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after an approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after a person's approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
         { stage: instance },
       );
       return "blocked";
     }
+    if (requires) approval = approved;
   }
-  if (requires) {
+  if (requires && approval === undefined) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
     if (!approval || !artifact) {
       block(
@@ -3026,8 +3093,8 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
   // The pinned team policy's never_auto is checked again here: a person approves it.
-  const notAuto = o.autoApprove ? neverAuto(m) : undefined;
-  if (o.autoApprove && notAuto === undefined && advisoryClean(m)) {
+  const notAuto = o.autoApprove ? neverAuto(m, bindsTo, stage.id) : undefined;
+  if (o.autoApprove && notAuto === undefined && advisoryClean(m, bindsTo)) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
@@ -3058,17 +3125,23 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   );
 }
 
-/** An advisory finding on the current change sends an auto-approval to a person (§2.2). */
-function advisoryClean(m: M) {
-  const change = currentChange(m.s);
-  if (!change) return true;
-  const pass = Object.values(m.s.passes)
-    .filter((p) => p.artifactHash === change.hash)
-    .at(-1);
-  return (
-    !pass ||
-    Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
-  );
+/**
+ * An advisory finding on a change the approval binds (the run's current change when it binds
+ * none) sends an auto-approval to a person (§2.2). Each bound change is read by hash (P2-R1 H3).
+ */
+function advisoryClean(m: M, bindsTo: readonly Binding[]) {
+  const bound = boundChanges(m, bindsTo);
+  const current = currentChange(m.s);
+  const changes = bound.length > 0 ? bound : current ? [current] : [];
+  return changes.every((change) => {
+    const pass = Object.values(m.s.passes)
+      .filter((p) => p.artifactHash === change.hash)
+      .at(-1);
+    return (
+      !pass ||
+      Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
+    );
+  });
 }
 
 function closeApproval(
