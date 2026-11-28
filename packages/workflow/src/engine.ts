@@ -372,7 +372,13 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     const v = await view(runId);
     if (!v) return v;
     await loadConfig(v.configDigest);
-    await learn(Object.values(v.artifacts));
+    // And the task lists earlier stages wrote (P2-R1 M4): a spawn stage that names the stage
+    // that wrote its list reads that version, which a later stage may have replaced as the run's
+    // current one.
+    await learn([
+      ...Object.values(v.artifacts),
+      ...v.versions.filter((a) => a.type === TASKS_TYPE),
+    ]);
     const head = gitChangeOf(v);
     const recorded = head ? recordedStats(v, head.hash) : undefined;
     if (recorded === undefined || recorded === "unknown") await describe(head);

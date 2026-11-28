@@ -803,13 +803,9 @@ describe("a plan pins its list by the stage that wrote it, and its children's wo
 });
 
 describe("a list an earlier stage wrote, read after a restart (P2-F77, M4)", () => {
-  // Needs a change outside P2-F77's lane, for the lead (see the P2-F77 report): the engine's
-  // `prepare` (engine.ts) loads the content of the run's current artifacts only, so in a new
-  // process the decider can't read a list a later stage has since replaced. Until `prepare` also
-  // loads the `factory/tasks` versions among `RunView.versions`, a spawn that names the earlier
-  // stage plans nothing after a restart and blocks ("couldn't be read as JSON"): it never takes
-  // the later stage's list instead. Change `it.skip` to `it` with that change.
-  it.skip("a retry in a new process still reads the list of the stage the spawn names", async () => {
+  // The engine loads the `factory/tasks` versions of `RunView.versions` before it decides
+  // (`prepare`), so a list a later stage replaced can still be read in a new process.
+  it("a retry in a new process still reads the list of the stage the spawn names", async () => {
     const blobs = memoryBlobStore();
     const store = memoryStore();
     const clock = { now: Date.parse("2026-11-27T12:00:00.000Z") };
