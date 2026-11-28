@@ -15,15 +15,12 @@ export function sessionFromRing(
   activeLease: (runId: string) => string | undefined,
 ) {
   return (runId: string, signal: AbortSignal) => {
+    const id = activeLease(runId);
+    if (id === undefined || signal.aborted) return undefined;
     let unsubscribe: (() => void) | undefined;
     return new ReadableStream<SessionEvent>(
       {
         start(controller) {
-          const id = activeLease(runId);
-          if (id === undefined || signal.aborted) {
-            controller.close();
-            return;
-          }
           const end = () => {
             unsubscribe?.();
             controller.close();
@@ -49,7 +46,7 @@ export function sessionFromRing(
           unsubscribe?.();
         },
       },
-      { highWaterMark: 1000 },
+      { highWaterMark: 2000 },
     );
   };
 }

@@ -271,14 +271,102 @@ it("subscribes to the current lease, sends its retained tail before live events 
     (id) => (id === runId ? sample.leaseId : undefined),
   );
   const signal = new AbortController().signal;
-  const reader = stream(runId, signal).getReader();
+  const active = stream(runId, signal);
+  if (!active) throw Error("missing live lease");
+  const reader = active.getReader();
   push?.({ ...sample, seq: 2 });
   end?.();
   expect(closed).toBe(1);
   expect((await reader.read()).value?.seq).toBe(1);
   expect((await reader.read()).value?.seq).toBe(2);
   expect((await reader.read()).done).toBe(true);
-  expect((await stream("r_other", signal).getReader().read()).done).toBe(true);
-  await stream(runId, signal).cancel();
+  expect(stream("r_other", signal)).toBeUndefined();
+  await stream(runId, signal)?.cancel();
   expect(closed).toBe(2);
+});
+
+it("buffers a full retained tail and the next thousand live events in order", async () => {
+  let publish = (_event: SessionEvent) => {};
+  const session = sessionFromRing(
+    {
+      subscribe(_id, event) {
+        publish = event;
+        return { tail: Array.from({ length: 1000 }, (_, seq) => ({ ...sample, seq })), close() {} };
+      },
+    },
+    () => sample.leaseId,
+  );
+  const reader = session(runId, new AbortController().signal)?.getReader();
+  if (!reader) throw Error("missing session");
+  for (let seq = 1000; seq < 2000; seq++) publish({ ...sample, seq });
+  for (let seq = 0; seq < 2000; seq++) expect((await reader.read()).value?.seq).toBe(seq);
+  await reader.cancel();
+});
+
+it("returns 204 when the run has no live lease", async () => {
+  const h = await teamApp({ wave4: { session: () => undefined } });
+  try {
+    expect((await h.peer(routes.runSession.replace(":id", runId))).status).toBe(204);
+  } finally {
+    h.close();
+  }
+});
+
+it("sends an SSE comment every 15 seconds and clears the timer on disconnect", async () => {
+  let tick: (() => void) | undefined;
+  let stopped = false;
+  const h = await teamApp({
+    wave4: {
+      session: () => new ReadableStream(),
+      heartbeat(callback, ms) {
+        expect(ms).toBe(15_000);
+        tick = callback;
+        return () => {
+          stopped = true;
+        };
+      },
+    },
+  });
+  try {
+    const response = await h.peer(routes.runSession.replace(":id", runId));
+    const reader = response.body?.getReader();
+    if (!reader || !tick) throw Error("missing heartbeat");
+    for (let i = 0; i < 2; i++) {
+      tick();
+      expect(new TextDecoder().decode((await reader.read()).value)).toMatch(/^:.*\n\n$/);
+    }
+    await reader.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stopped).toBe(true);
+  } finally {
+    h.close();
+  }
+});
+
+it("clears the heartbeat at shutdown even when a pending write is backpressured", async () => {
+  let stopped = false;
+  const h = await teamApp({
+    wave4: {
+      session: () =>
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(sample);
+            controller.enqueue(sample);
+          },
+        }),
+      heartbeat: () => () => {
+        stopped = true;
+      },
+    },
+  });
+  const response = await h.peer(routes.runSession.replace(":id", runId));
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    h.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(true);
+    await expect(response.text()).rejects.toThrow();
+  } finally {
+    h.close();
+  }
 });

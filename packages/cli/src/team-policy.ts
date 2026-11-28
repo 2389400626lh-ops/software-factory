@@ -14,10 +14,10 @@ import {
 } from "./team-client.ts";
 
 export const TEAM_POLICY_USAGE =
-  "factory team policy show [--json] [--state-dir <dir>]\nfactory team policy set <file> [--reason <text>] [--state-dir <dir>]";
+  "factory team policy show [--json] [--state-dir <dir>]\nfactory team policy set <file> --expect <version> [--reason <text>] [--state-dir <dir>]";
 export type TeamPolicyArgs = (
   | { sub: "show"; json: boolean }
-  | { sub: "set"; file: string; reason?: string }
+  | { sub: "set"; file: string; expect: number; reason?: string }
 ) & {
   stateDir?: string;
 };
@@ -33,22 +33,36 @@ export function parseTeamPolicyArgs(
       options: {
         "state-dir": { type: "string" },
         json: { type: "boolean" },
+        expect: { type: "string" },
         reason: { type: "string" },
       },
     });
     const common = values["state-dir"] !== undefined ? { stateDir: values["state-dir"] } : {};
-    if (mode === "show" && !positionals.length && values.reason === undefined)
+    if (
+      mode === "show" &&
+      !positionals.length &&
+      values.reason === undefined &&
+      values.expect === undefined
+    )
       return { ok: true, args: { ...common, sub: "show", json: values.json ?? false } };
-    if (mode === "set" && positionals.length === 1 && positionals[0] && !values.json)
+    if (mode === "set" && positionals.length === 1 && positionals[0] && !values.json) {
+      if (
+        values.expect === undefined ||
+        !/^\d+$/.test(values.expect) ||
+        !Number.isSafeInteger(Number(values.expect))
+      )
+        return { ok: false, message: "--expect requires a nonnegative integer version" };
       return {
         ok: true,
         args: {
           ...common,
           sub: "set",
           file: positionals[0],
+          expect: Number(values.expect),
           ...(values.reason === undefined ? {} : { reason: values.reason }),
         },
       };
+    }
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : TEAM_POLICY_USAGE };
   }
@@ -117,21 +131,24 @@ export async function teamPolicyCommand(args: TeamPolicyArgs, rt: TeamRuntime): 
   try {
     const socket = ownerSocketPath(rt.cwd, args.stateDir);
     const timeout = rt.timeoutMs ?? OWNER_SOCKET_TIMEOUT_MS;
-    const head = await request(socket, "GET", timeout);
     if (args.sub === "show") {
-      if (args.json) rt.out(`${JSON.stringify(head.policy ?? null, null, 2)}\n`);
+      const head = await request(socket, "GET", timeout);
+      if (args.json)
+        rt.out(
+          `${JSON.stringify(head.policy ?? { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec: {} }, null, 2)}\n`,
+        );
       else
         rt.out(
           head.policy
             ? `Team policy v${head.version}\n${JSON.stringify(head.policy, null, 2)}\n`
-            : "No team policy has been set.\n",
+            : "Team policy v0\nNo team policy has been set.\n",
         );
     } else {
       const policy: unknown = parse(await readFile(resolve(rt.cwd, args.file), "utf8"), {
         prettyErrors: false,
       });
       const result = await request(socket, "PUT", timeout, {
-        expect: head.version,
+        expect: args.expect,
         policy,
         ...(args.reason === undefined ? {} : { reason: args.reason }),
       });

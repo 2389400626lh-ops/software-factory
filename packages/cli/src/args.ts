@@ -60,7 +60,7 @@ import { parseTeamPolicyArgs, type TeamPolicyArgs } from "./team-policy.ts";
  */
 export const TEAM_POLICY_USAGE_LINES = [
   "factory team policy show [--json] [--state-dir <dir>]",
-  "factory team policy set <file> [--reason <text>] [--state-dir <dir>]",
+  "factory team policy set <file> --expect <version> [--reason <text>] [--state-dir <dir>]",
 ] as const;
 
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";

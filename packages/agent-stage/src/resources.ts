@@ -76,11 +76,11 @@ export async function loadAttemptResources(
 
   const skills = combineSkills(ownSkills, profileSkills);
   if (!skills.ok) return skills;
-  // When the worker opened a lease-bound gateway, use that authenticated route for tool calls.
-  const mcpServers =
-    leaseMcpServers ??
-    (ref.mcp.length > 0
-      ? Object.fromEntries(ref.mcp.map(({ server, url }) => [server, url]))
-      : undefined);
-  return ok({ skills: skills.value, ...(mcpServers ? { mcpServers } : {}) });
+  if (ref.mcp.length && (!leaseMcpServers || !Object.keys(leaseMcpServers).length))
+    return fail(
+      "mcp_unavailable",
+      "The profile requires MCP servers but the lease has no gateway.",
+      true,
+    );
+  return ok({ skills: skills.value, ...(leaseMcpServers ? { mcpServers: leaseMcpServers } : {}) });
 }

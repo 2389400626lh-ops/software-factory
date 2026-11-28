@@ -10,7 +10,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, TEAM_POLICY_USAGE_LINES, USAGE } from "../src/args.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
@@ -68,6 +68,7 @@ async function coordinator() {
 
 describe("the team policy in factory up", () => {
   it("lists factory team policy in the help, as team-policy.ts spells it", () => {
+    expect(TEAM_POLICY_USAGE).toContain("set <file> --expect <version>");
     expect(TEAM_POLICY_USAGE_LINES.join("\n")).toBe(TEAM_POLICY_USAGE);
     for (const line of TEAM_POLICY_USAGE_LINES) expect(USAGE).toContain(line);
   });
@@ -115,13 +116,22 @@ describe("the team policy in factory up", () => {
     };
     expect(await run(["show", "--state-dir", c.stateDir])).toEqual({
       code: 0,
-      out: "No team policy has been set.\n",
+      out: "Team policy v0\nNo team policy has been set.\n",
       err: "",
     });
     const file = join(c.checkout, "policy.json");
     await writeFile(file, JSON.stringify(POLICY));
     expect(
-      await run(["set", "policy.json", "--reason", "floors", "--state-dir", c.stateDir]),
+      await run([
+        "set",
+        "policy.json",
+        "--expect",
+        "0",
+        "--reason",
+        "floors",
+        "--state-dir",
+        c.stateDir,
+      ]),
     ).toEqual({ code: 0, out: "Team policy v1\n", err: "" });
     const shown = await run(["show", "--json", "--state-dir", c.stateDir]);
     expect(shown.code).toBe(0);
@@ -164,6 +174,39 @@ describe("the team policy in factory up", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     expect(last).toMatchObject({ status: 200, json: { version: 1, policy: POLICY } });
+    expect(await onSocket(replicaSocket, "PUT", { expect: 1, policy: POLICY })).toMatchObject({
+      status: 403,
+      json: { code: "read_only_replica" },
+    });
+
+    // Model the log handing out a replacement engine after a rebuild.
+    const current = started.started.log.core();
+    const reads: string[] = [];
+    const replacement = {
+      ...current,
+      projections: async (stream: string) => {
+        reads.push(stream);
+        if (stream === "team_policy")
+          return {
+            teamPolicy: {
+              version: 2,
+              policy: { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec: {} },
+            },
+          };
+        return current.projections(stream);
+      },
+    };
+    const core = vi.spyOn(started.started.log, "core").mockReturnValue(replacement);
+    try {
+      expect(await onSocket(replicaSocket, "GET")).toMatchObject({
+        status: 200,
+        json: { version: 2 },
+      });
+      expect(reads).toContain("directory");
+      expect(reads).toContain("team_policy");
+    } finally {
+      core.mockRestore();
+    }
   }, 90_000);
 });
 
@@ -179,11 +222,13 @@ describe("the live-session ring", () => {
     const sessions = liveSessions(() => 0);
     expect(sessions.activeLease("r_1")).toBeUndefined();
     // No live lease: the stream ends at once.
-    expect(await read(sessions.session("r_1", new AbortController().signal))).toEqual([]);
+    expect(sessions.session("r_1", new AbortController().signal)).toBeUndefined();
     sessions.ring.open(lease);
     sessions.ring.append(lease, [{ type: "text", text: "one" } as never]);
     expect(sessions.activeLease("r_1")).toBe("l_1");
-    const stream = read(sessions.session("r_1", new AbortController().signal));
+    const active = sessions.session("r_1", new AbortController().signal);
+    if (!active) throw Error("missing live lease");
+    const stream = read(active);
     sessions.ring.append(lease, [{ type: "text", text: "two" } as never]);
     sessions.ring.end("l_1");
     expect((await stream).map((e) => (e as { seq: number }).seq)).toEqual([1, 2]);
