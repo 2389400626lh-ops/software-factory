@@ -1,13 +1,12 @@
 import {
   type AccessAction,
   type DirectoryAuthentication,
-  type FindingsReportedPayload,
-  type FindingsReportInboxItem,
   TEAM_API_ROUTES as routes,
   type SessionEvent,
   type TeamPolicyPut,
   type TeamPolicyResponse,
 } from "@agentrail/contracts";
+import { findingsReportItem } from "@agentrail/ledger";
 import type { Context, Hono } from "hono";
 import { PolicyError } from "../../directory/src/policy.ts";
 import type { error, jsonBody } from "./app.ts";
@@ -29,11 +28,6 @@ export interface PolicyRoutesOptions {
   budgets?: () => Promise<BudgetSnapshot>;
   /** Atomically subscribes to the retained tail and live events. Closes at lease end. */
   session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent>;
-  /** P2-44 findingsReportItem. */
-  reportItem?: (
-    row: FindingsReportedPayload & { at: string },
-    options: { mine: boolean },
-  ) => FindingsReportInboxItem;
   now?: () => number;
 }
 export const policyRoutePermissions = [
@@ -120,10 +114,9 @@ export function policyRoutes(
   });
   app.get(routes.findingsReports, async (c) => {
     const who = c.get("caller");
-    const item = opts.reportItem;
-    if (!item || !source.findingsReports) return error(c, 503, "findings unavailable");
+    if (!source.findingsReports) return error(c, 503, "findings unavailable");
     const mine = !who || who.view.can(who.actor, "runs.act_any");
-    return c.json((await source.findingsReports()).map((row) => item(row, { mine })));
+    return c.json((await source.findingsReports()).map((row) => findingsReportItem(row, { mine })));
   });
   const shutdown = new AbortController();
   app.get(routes.runSession, async (c) => {

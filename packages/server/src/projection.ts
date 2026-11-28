@@ -797,7 +797,7 @@ export function createProjection(options: ProjectionOptions) {
       blobReferences.add(event.payload.feedback);
     } else if (event.type === "intake.event_received" && event.payload.payloadHash) {
       blobReferences.add(event.payload.payloadHash);
-    } else if (event.type === "findings.reported") {
+    } else if (event.type === "findings.reported" && event.stream === "findings") {
       reports.push({ ...event.payload, at: event.occurredAt });
       reports.sort(
         (a, b) => Date.parse(b.at) - Date.parse(a.at) || b.reportId.localeCompare(a.reportId),

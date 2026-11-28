@@ -54,17 +54,6 @@ const wave4: PolicyRoutesOptions = {
       reservations: () => [{ ...work, spentUsd: 0.2 }],
     },
   }),
-  reportItem: (row, { mine }) => ({
-    id: row.reportId,
-    kind: "findings_report",
-    since: row.at,
-    report: row,
-    mine,
-    title: "Weekly findings",
-    why: "Weekly report",
-    audience: ["maintainer", "admin"],
-    actions: [],
-  }),
   session: () =>
     new ReadableStream({
       start(c) {
@@ -144,7 +133,12 @@ it("reads current spend and holds, streams the ring without resume, and limits r
     await h.peer(routes.findingsReports)
   ).json()) as FindingsReportInboxItem[];
   expect(reports).toHaveLength(12);
-  expect(reports[0]).toMatchObject({ id: "13", mine: false });
+  expect(reports[0]).toMatchObject({
+    id: "13",
+    mine: false,
+    why: "13 findings in the week to 24 November",
+    actions: [{ id: "open", label: "Read the report", primary: true }],
+  });
   h.close();
 });
 it("projects preview lifetimes and serves only referenced report blobs; matches any ledger group", async () => {
