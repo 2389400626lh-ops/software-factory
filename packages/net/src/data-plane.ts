@@ -80,20 +80,20 @@ function isDataPlane(v: unknown): v is DataPlaneRequest {
   );
 }
 
+/** Validate before URL normalization can turn a hostname alias or path into a valid origin. */
+export function loopbackHttpOrigin(value: string): URL | undefined {
+  const match = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):(\d{1,5})\/?$/i.exec(value);
+  if (!match || match[0] !== value) return undefined;
+  const port = Number(match[2]);
+  if (port < 1 || port > 65_535) return undefined;
+  return new URL(value);
+}
+
 /** Change the origin and add /git while preserving the scoped session and secret. */
 export function relayGitRemote(remoteUrl: string, relayOrigin: string): string {
   const remote = new URL(remoteUrl);
-  const relay = new URL(relayOrigin);
-  if (
-    relay.protocol !== "http:" ||
-    relay.username ||
-    relay.password ||
-    relay.pathname !== "/" ||
-    relay.search ||
-    relay.hash
-  ) {
-    throw new Error("relay must be an HTTP origin");
-  }
+  const relay = loopbackHttpOrigin(relayOrigin);
+  if (!relay) throw new Error("relay must be a loopback HTTP origin with a port");
   if (
     remote.protocol !== "http:" ||
     remote.username ||

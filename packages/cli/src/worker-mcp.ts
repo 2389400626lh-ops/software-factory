@@ -28,6 +28,7 @@
  *   not. The token is forgotten when its lease ends here (a report, a release, a refused renewal,
  *   or the deadline).
  */
+
 import { execFile } from "node:child_process";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -46,6 +47,7 @@ import { type Instant, instant, type LeaseDeadline, type WorkerClocks } from "@a
 import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
 import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
 import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
+import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { DATA_PLANE, type LeaseMcpAccess } from "../../sync/src/contract.ts";
 
@@ -232,8 +234,12 @@ function loopbackTarget(access: LeaseMcpAccess) {
 export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMcp> {
   const clocks = options.clocks ?? { wall: Date.now, monotonic: () => performance.now() };
   const at = (): Instant => instant(clocks);
-  const relay = "relay" in options.route ? new URL(DATA_PLANE.mcp, options.route.relay) : undefined;
-  if (relay && relay.protocol !== "http:") throw new Error("the relay must be an HTTP origin");
+  let relay: URL | undefined;
+  if ("relay" in options.route) {
+    const origin = loopbackHttpOrigin(options.route.relay);
+    if (!origin) throw new Error("the relay must be a loopback HTTP origin with a port");
+    relay = new URL(DATA_PLANE.mcp, origin);
+  }
   const leases = new Map<string, Held>();
   const lanes = new Map<string, Lane>();
   const live = (held: Held) => leases.get(held.key) === held && !held.deadline.passed(at());

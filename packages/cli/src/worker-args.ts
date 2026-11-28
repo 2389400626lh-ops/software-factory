@@ -1,5 +1,6 @@
 /** Command-line options of `factory worker` (ADR-0014). */
 import { httpsOrigin, type PeerAddress } from "@agentrail/sync";
+import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import {
   DEFAULT_PREVIEW_PORTS,
   DEFAULT_SYNC_PORT,
@@ -133,18 +134,16 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
         args.capacity = Number(v);
         break;
       }
-      case "--relay": {
-        const v = value();
-        if (!v || !/^http:\/\/[^/?#]+\/?$/.test(v))
-          return { ok: false, message: "--relay needs the relay's origin, http://<host>:<port>" };
-        args.relay = v.replace(/\/$/, "");
-        break;
-      }
+      case "--relay":
       case "--model-proxy": {
         const v = value();
-        if (!v || !/^http:\/\/[^/?#]+\/?$/.test(v))
-          return { ok: false, message: "--model-proxy needs an origin, http://<host>:<port>" };
-        args.modelProxy = v.replace(/\/$/, "");
+        if (!v || !loopbackHttpOrigin(v))
+          return {
+            ok: false,
+            message: `${flagName} needs a loopback HTTP origin with a port, such as http://127.0.0.1:7310`,
+          };
+        const key = flagName === "--relay" ? "relay" : "modelProxy";
+        args[key] = v.replace(/\/$/, "");
         break;
       }
       case "--preview-ports": {

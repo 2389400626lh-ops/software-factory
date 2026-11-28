@@ -51,6 +51,12 @@ describe("worker data plane", () => {
     expect(() => relayGitRemote("http://127.0.0.1/sessions", "http://127.0.0.1")).toThrow();
   });
 
+  it("refuses a Git relay outside loopback", () => {
+    expect(() =>
+      relayGitRemote("http://127.0.0.1:1234/s_1/test-secret", "http://10.0.0.5:7400"),
+    ).toThrow(/loopback/);
+  });
+
   it("sends the immutable renewal cap on install and forwards cap refusals", async () => {
     const dir = await mkdtemp("/tmp/fn-");
     const requests: unknown[] = [];
