@@ -306,6 +306,7 @@ export function entryFor(
       ...(workItem && workItem.labels.length > 0 ? { labels: [...workItem.labels] } : {}),
     },
     workflow: { ...run.workflow },
+    ...(run.groups === undefined ? {} : { groups: [...run.groups] }),
     taskKind: classify({
       ...(workItem?.class === undefined ? {} : { class: workItem.class }),
       labels: workItem?.labels ?? [],

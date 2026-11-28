@@ -176,6 +176,7 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
         runId: p.runId,
         workItemId: p.workItemId,
         workflow: { name: p.template.name, version: p.template.version, digest: p.template.digest },
+        ...(p.groups === undefined ? {} : { groups: [...p.groups] }),
         node: event.node,
         createdMs: ms,
         updatedMs: ms,
