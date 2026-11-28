@@ -137,6 +137,7 @@ import {
   INTEGRATE_TRIES,
   integrateRef,
   integrateTimerId,
+  leaseStreamOf,
   mergedGates,
   metricsOf,
   noteDigest,
@@ -187,6 +188,7 @@ import {
   taskListOf,
 } from "./spawn.ts";
 import {
+  type AgentAttempt,
   type ApprovalRecord,
   type ArtifactRecord,
   agentAttempt,
@@ -565,6 +567,21 @@ export type Refusal = { code: string; message: string };
 export type Decision = { facts: Fact[] } | { refusal: Refusal };
 
 /**
+ * Core's lease rows as the transaction that decides a command read them (P2-F77, P2-R1 M7), by
+ * lease key (`leaseStreamOf`: the run's stream, or a fanout branch's key): the lease that holds
+ * the key at that transaction's clock, read as core's fence check reads it (its holder, epoch,
+ * generation and current expiry), or undefined when none does: it ran out, reached its cap, was
+ * released, or was never granted. The run's projection can't say this. It records a lease's
+ * grant, never its renewals, and keeps an attempt `leased` after its worker stopped, until the
+ * sweep reclaims it.
+ */
+export type LeaseRows = {
+  get(
+    key: string,
+  ): { holder: string; epoch: number; generation: number; expires: number } | undefined;
+};
+
+/**
  * A fanout branch's command whose branch no longer held that lease by the time of the transaction
  * deciding it (P2-R3a H9, P2-R3d H3): the branch was canceled, reclaimed, or given to another
  * lease. Core has already checked the lease's own row in that transaction (its exact fence and its
@@ -647,6 +664,8 @@ type M = {
   reread?: boolean;
   /** The key of the command being decided: what a live guidance's id is made from. */
   key?: string;
+  /** Core's lease rows as this command's transaction read them (P2-F77): live guidance reads them. */
+  leases?: LeaseRows;
   facts: Fact[];
 };
 
@@ -4763,12 +4782,37 @@ function guidanceIdOf(m: M) {
 }
 
 /**
+ * Whether an attempt's lease is live in core's lease table as this transaction read it
+ * (`LeaseRows`, P2-F77, M7): the row under the attempt's lease key is the lease the run's log
+ * granted it (its holder, and the generation and epoch its id names) and hasn't run out by this
+ * transaction's clock. A lease its worker renewed is live past the expiry its grant recorded; one
+ * that ran out isn't, though no sweep has reclaimed the attempt yet. Without a reading, the
+ * projection's word stands.
+ */
+function holdsLive(m: M, a: AgentAttempt): boolean {
+  if (a.phase !== "leased" || !a.lease) return false;
+  if (!m.leases) return true;
+  const row = m.leases.get(leaseStreamOf(m.s.runId, a.stage));
+  return (
+    row !== undefined &&
+    row.holder === a.lease.worker &&
+    a.lease.leaseId.endsWith(`:g${row.generation}e${row.epoch}`) &&
+    row.expires > m.now
+  );
+}
+
+/**
  * Live guidance (ADR-0020 §5): `session.guidance_sent` for each agent attempt of the run that
  * holds a lease now: the run's attempt, or each leased branch of its fanout, which all get the
  * same words, so one branch is never steered apart from its siblings. `authorize` and
  * `requireSteerer` have checked who sends it, against the directory this transaction read. It
  * changes nothing else: the attempt's report, its gates and the approval of what it submits go
  * through the same checks as any other attempt's (ADR-0020 §7).
+ *
+ * "Holds a lease now" is read from core's lease table as this transaction read it, for each
+ * attempt that would be told (`holdsLive`, P2-F77, M7): an attempt whose lease ran out, and that
+ * no sweep has reclaimed yet, can't be told anything, so it is sent none; with no attempt left,
+ * the action is `not_applicable` and records nothing.
  */
 function guideLive(m: M, message: string, mode: string, actor: Principal) {
   if (actor.kind !== "user" || m.actor.kind !== "user")
@@ -4782,7 +4826,7 @@ function guideLive(m: M, message: string, mode: string, actor: Principal) {
       "invalid_decision",
       `Live guidance is at most ${LIVE_GUIDANCE_CHARS.toLocaleString("en-US")} characters.`,
     );
-  const running = agentAttempts(m.s).filter((a) => a.phase === "leased" && a.lease !== undefined);
+  const running = agentAttempts(m.s).filter((a) => holdsLive(m, a));
   if (running.length === 0)
     refuse(
       "not_applicable",
@@ -5255,6 +5299,12 @@ export function decideRun(
     book?: BudgetBook;
     /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
     key?: string;
+    /**
+     * Core's lease rows as the command's transaction read them (P2-F77, M7), for the run's leased
+     * attempts: `guide` with `live` goes only to an attempt whose lease is live there. Absent (a
+     * preview, which records nothing): the projection's word is taken, as before.
+     */
+    leases?: LeaseRows;
   } = {},
 ): Decision {
   if (body.type === "intake")
@@ -5299,6 +5349,7 @@ export function decideRun(
     ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
     ...(extra.book ? { book: extra.book } : {}),
     ...(extra.key === undefined ? {} : { key: extra.key }),
+    ...(extra.leases === undefined ? {} : { leases: extra.leases }),
     facts: [],
   };
   try {
