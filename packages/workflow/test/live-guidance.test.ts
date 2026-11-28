@@ -13,15 +13,19 @@ import type { FactoryEvent, Principal, RunActionRequest, SessionEvent } from "@a
 import type { HarnessEvent } from "@agentrail/harness";
 import { describe, expect, it } from "vitest";
 import {
+  type AgentStageExecutor,
   createSessionEventRing,
   type LeaseRenewal,
   LIVE_GUIDANCE_CHARS,
   LIVE_GUIDANCE_PENDING,
+  type LiveGuidance,
+  memoryBlobStore,
   type Result,
+  scriptedExecutor,
   type WorkerRefusal,
 } from "../src/index.ts";
 import { coordinatorFor, ofType } from "./dispatch-harness.ts";
-import { owner, requester, reviewer } from "./fixture.ts";
+import { owner, requester, reviewer, setup } from "./fixture.ts";
 import {
   directoryOption,
   MAX,
@@ -371,6 +375,59 @@ describe("delivery: on renewals, reported once", () => {
       ),
     ).toEqual(["next_turn"]);
   });
+});
+
+describe("the coordinator's own worker", () => {
+  it("gets the same guidance through the in-process service, and its executor's outcome is recorded", async () => {
+    const blobs = memoryBlobStore();
+    const scripted = scriptedExecutor({ blobs });
+    const got: LiveGuidance[] = [];
+    let running!: () => void;
+    const started = new Promise<void>((resolve) => {
+      running = resolve;
+    });
+    // An executor that takes guidance as P2-41's does: a listener on the attempt's live
+    // session, told on a heartbeat's renewal, which reports what it did with each.
+    const executor: AgentStageExecutor = {
+      async run(request, hooks) {
+        if (request.stage.id !== "implement") return scripted.run(request, hooks);
+        hooks.session?.onGuidance((guidance) => {
+          got.push(guidance);
+          hooks.session?.delivered({ id: guidance.id, outcome: "interrupted" });
+        });
+        running();
+        const until = Date.now() + 10_000;
+        while (got.length === 0 && !hooks.signal.aborted && Date.now() < until) {
+          if (!(await hooks.heartbeat())) break;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return scripted.run(request, hooks);
+      },
+    };
+    const t = await setup({ blobs, scheduler: { executor } });
+    const runId = await t.submit();
+    const draining = t.drain();
+    await started;
+    expect((await t.act(runId, live("Keep the public API.", "interrupt"), requester)).ok).toBe(
+      true,
+    );
+    await draining;
+    expect(got).toEqual([
+      expect.objectContaining({
+        message: "Keep the public API.",
+        mode: "interrupt",
+        from: requester,
+      }),
+    ]);
+    const events = await t.events(runId);
+    expect(payloads<Sent>(events, "session.guidance_sent")).toHaveLength(1);
+    expect(payloads<Delivered>(events, "session.guidance_delivered")).toEqual([
+      expect.objectContaining({ guidanceId: got[0]?.id, outcome: "interrupted" }),
+    ]);
+    // The attempt went on to submit, and the run to its review, as an unguided one does.
+    expect((await t.view(runId)).status).toBe("awaiting_approval");
+    expect((await t.checkLog()).matches).toBe(true);
+  }, 20_000);
 });
 
 describe("not_delivered: recorded in the transaction that ends the lease", () => {
