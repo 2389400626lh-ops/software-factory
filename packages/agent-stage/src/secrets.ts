@@ -36,14 +36,30 @@ export type SecretGuard = {
   redact(text: string): string;
 };
 
+/** Every code unit outside printable ASCII as `\uXXXX`, in the hex case given (P2-R1d). */
+function asciiEscaped(json: string, upper: boolean): string {
+  let out = "";
+  for (let i = 0; i < json.length; i++) {
+    const code = json.charCodeAt(i);
+    if (code <= 0x7e) out += json[i];
+    else {
+      const hex = code.toString(16).padStart(4, "0");
+      out += `\\u${upper ? hex.toUpperCase() : hex}`;
+    }
+  }
+  return out;
+}
+
 /**
- * A secret as raw text and as it reads inside a JSON string: a quote, a backslash or a control
- * character is escaped there, so the raw text isn't in a serialized event that carries it (P2-R1c
- * 5). Both are searched for, so text carrying either form is caught.
+ * A secret as raw text and as it reads inside a JSON string (P2-R1c 5): a quote, a backslash or a
+ * control character is escaped there, so the raw text isn't in a serialized event that carries it.
+ * Text from another serializer may also escape everything outside printable ASCII, as Python's
+ * `json` does by default, with either hex case (P2-R1d). Every spelling is searched for, so text
+ * carrying any of them is caught.
  */
 function formsOf(secret: string): string[] {
   const escaped = JSON.stringify(secret).slice(1, -1);
-  return escaped === secret ? [secret] : [secret, escaped];
+  return [...new Set([secret, escaped, asciiEscaped(escaped, false), asciiEscaped(escaped, true)])];
 }
 
 export function createSecretGuard(): SecretGuard {

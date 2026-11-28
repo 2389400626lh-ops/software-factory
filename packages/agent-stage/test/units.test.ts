@@ -702,6 +702,24 @@ describe("secrets", () => {
         input: { "[redacted]": ["[redacted]"] },
       });
     }
+    // Text from another serializer that escapes everything outside printable ASCII (Python's
+    // json.dumps by default), in either hex case, is caught too (P2-R1d).
+    const unicode = "test-token-\u00e9t\u00e9-\u{1f511}-0000000000000000";
+    guard.addCredential(unicode);
+    for (const upper of [false, true]) {
+      const hex = (code: number) => {
+        const h = code.toString(16).padStart(4, "0");
+        return `\\u${upper ? h.toUpperCase() : h}`;
+      };
+      const python = `{"token": "test-token-${hex(0xe9)}t${hex(0xe9)}-${hex(0xd83d)}${hex(0xdd11)}-0000000000000000"}`;
+      expect(JSON.parse(python).token).toBe(unicode);
+      expect(guard.leaks(python)).toBe(true);
+      expect(guard.redact(python)).toBe('{"token": "[redacted]"}');
+      const out = redactDeep({ type: "tool.completed", seq: 2, turn: 1, output: python }, (t) =>
+        guard.redact(t),
+      );
+      expect(JSON.stringify(out)).not.toContain("0000000000000000");
+    }
     // A redaction is matched the same way.
     const url = 'http://127.0.0.1:7400/s/"0123456789abcdef"/repo.git';
     guard.addRedaction(url);
