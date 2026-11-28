@@ -76,6 +76,11 @@ export type RunFacts = {
   runId: string;
   workItemId: string;
   workflow: { name: string; version: number; digest: string };
+  /**
+   * The directory groups owning the repository when the run was created (`run.created.groups`,
+   * team mode). Optional: absent in solo mode and in state folded before Wave 4.
+   */
+  groups?: string[];
   node: string;
   createdMs: number;
   updatedMs: number;
