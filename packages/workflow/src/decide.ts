@@ -2076,26 +2076,53 @@ const requiredKinds = (m: M): string[] =>
  * enforcement it ran with: a mandatory gate passed, or failed and a person waived it; an advisory
  * one returned a verdict, whatever it was. A gate that never ran, or ran and couldn't decide
  * (`error`, a waived `error`), checked nothing.
+ *
+ * `waived`: a person waived this gate on the change the result is over (P2-R1c 2). The verifier
+ * honours a waiver on every later pass over that change and records the gate's raw result there,
+ * so a soft-mandatory gate's raw `fail` or `inconclusive` under a waiver checked the change, as
+ * the waiver's own record does; its `error` didn't.
  */
-function checkedBy(r: GateRecord | undefined): boolean {
+function checkedBy(r: GateRecord | undefined, waived = false): boolean {
   if (r === undefined) return false;
   if (r.result === "waived") return r.previous !== undefined && r.previous !== "error";
-  if (mandatory(r.enforcement)) return r.result === "pass";
+  if (r.result === "pass") return true;
+  if (mandatory(r.enforcement))
+    return (
+      waived &&
+      r.enforcement === "soft_mandatory" &&
+      (r.result === "fail" || r.result === "inconclusive")
+    );
   return r.result !== "error";
+}
+
+/**
+ * The gates a person waived on the change at `hash` (`gate.waived`, which the reducer records on
+ * the latest pass over that change): the verifier honours each on every pass over it.
+ */
+function waivedGates(m: M, hash: string): Set<string> {
+  const waived = new Set<string>();
+  for (const pass of Object.values(m.s.passes)) {
+    if (pass.artifactHash !== hash) continue;
+    for (const [g, r] of Object.entries(pass.results)) if (r.result === "waived") waived.add(g);
+  }
+  return waived;
 }
 
 /**
  * The kinds that checked the change at `hash`: results recorded on a cleared pass over it. A
  * result's kind is the one it recorded, and must be its gate's configured one (a waiver recorded
- * without an earlier result carries a placeholder kind, which checked nothing).
+ * without an earlier result carries a placeholder kind, which checked nothing). A gate's raw
+ * failure counts when a person waived that gate on this change (P2-R1c 2).
  */
 function checkedKinds(m: M, hash: string): Set<string> {
   const checked = new Set<string>();
+  const waived = waivedGates(m, hash);
   for (const pass of Object.values(m.s.passes)) {
     if (pass.artifactHash !== hash || !passCleared(m, pass)) continue;
     for (const [g, r] of Object.entries(pass.results)) {
       const configured = m.config.gates[g]?.kind;
-      if (checkedBy(r) && (configured === undefined || configured === r.kind)) checked.add(r.kind);
+      if (checkedBy(r, waived.has(g)) && (configured === undefined || configured === r.kind))
+        checked.add(r.kind);
     }
   }
   return checked;
