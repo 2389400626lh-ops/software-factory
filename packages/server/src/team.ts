@@ -31,6 +31,7 @@ import { discloseEvent, type ReplicaReads } from "../../sync/src/reads.ts";
 import type { DirectoryView } from "../../workflow/src/contract.ts";
 
 export const eventDisclosure = [
+  { type: "team_policy.set", withoutRestricted: "as_stored" },
   { type: "user.identity_bound", withoutRestricted: "omitted" },
   { type: "user.identity_unbound", withoutRestricted: "omitted" },
   { type: "directory.initialized", withoutRestricted: "identities_removed" },

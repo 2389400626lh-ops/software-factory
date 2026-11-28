@@ -9,6 +9,7 @@ export {
   parseAction,
   SECURITY_HEADERS,
 } from "./app.ts";
+export type { BudgetLimit, BudgetSnapshot } from "./budget-windows.ts";
 export {
   type ConnectionsOptions,
   connectionRoutes,
@@ -39,6 +40,7 @@ export {
   toEvents,
 } from "./demo.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
+export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
 export {
   createProjection,
   notRunReason,

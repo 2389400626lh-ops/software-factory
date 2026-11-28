@@ -311,6 +311,18 @@ export function createProjection(options: ProjectionOptions) {
   function applyToRun(run: RunState, e: FactoryEvent) {
     const s = run.summary;
     switch (e.type) {
+      case "preview.opened": {
+        const { previewId, stage, port, url } = e.payload;
+        s.previews = [
+          ...(s.previews ?? []).filter((p) => p.previewId !== previewId),
+          { previewId, stage, port, url, openedAt: e.occurredAt },
+        ];
+        break;
+      }
+      case "preview.closed": {
+        s.previews = s.previews?.filter((p) => p.previewId !== e.payload.previewId) ?? [];
+        break;
+      }
       case "run.status_changed": {
         const p = e.payload;
         s.status = p.to;
@@ -783,6 +795,9 @@ export function createProjection(options: ProjectionOptions) {
       blobReferences.add(event.payload.feedback);
     } else if (event.type === "intake.event_received" && event.payload.payloadHash) {
       blobReferences.add(event.payload.payloadHash);
+    } else if (event.type === "findings.reported") {
+      blobReferences.add(event.payload.markdown);
+      blobReferences.add(event.payload.json);
     } else if (event.type === "artifact.tombstoned") {
       tombstones.add(event.payload.hash);
     }
