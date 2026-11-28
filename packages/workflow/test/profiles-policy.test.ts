@@ -63,6 +63,12 @@ function patched(
   };
 }
 
+/** The detail of the run's latest status change. */
+const lastDetail = (events: FactoryEvent[]) => {
+  const last = events.filter((e) => e.type === "run.status_changed").at(-1);
+  return last?.type === "run.status_changed" ? last.payload.detail : undefined;
+};
+
 const started = (events: FactoryEvent[]) =>
   events.flatMap((e) =>
     e.type === "stage.started" && e.payload.kind === "agent"
@@ -146,8 +152,7 @@ describe("profile selection (ADR-0019 §7)", () => {
     await t.drain();
     const v = await t.view(runId);
     expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
-    const blocked = (await t.events(runId)).filter((e) => e.type === "run.status_changed").at(-1);
-    expect((blocked?.payload as { detail?: string }).detail).toBe(
+    expect(lastDetail(await t.events(runId))).toBe(
       "Stage implement's task profile iac isn't defined, or isn't allowed (team policy v4).",
     );
   });
@@ -165,8 +170,7 @@ describe("the pinned policy at run time (ADR-0019 §4)", () => {
     await t.drain();
     const v = await t.view(runId);
     expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
-    const blocked = (await t.events(runId)).filter((e) => e.type === "run.status_changed").at(-1);
-    expect((blocked?.payload as { detail?: string }).detail).toBe(
+    expect(lastDetail(await t.events(runId))).toBe(
       "Stage triage's harness claude-code isn't allowed by team policy v9 (allowed: codex).",
     );
     expect(started(await t.events(runId))).toEqual([]);
@@ -204,8 +208,7 @@ describe("the pinned policy at run time (ADR-0019 §4)", () => {
       const v = await t.view(runId);
       expect(v.status, why).toBe("awaiting_approval");
       expect((await t.types(runId)).includes("approval.auto_approved"), why).toBe(false);
-      const waiting = (await t.events(runId)).filter((e) => e.type === "run.status_changed").at(-1);
-      expect((waiting?.payload as { detail?: string }).detail).toContain(
+      expect(lastDetail(await t.events(runId))).toContain(
         `Autonomy would have approved it, but team policy v3 never auto-approves ${why}.`,
       );
       // A person approves it.
