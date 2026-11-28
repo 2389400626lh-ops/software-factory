@@ -2,12 +2,24 @@
  * Small building blocks of our own, composed from affectUI's Badge and Kbd. These live in the app
  * (not a package) by design: see the license notes in apps/web/affectui.json.
  */
-import { Badge } from "@/components/ui/badge";
-import { toast } from "@/components/ui/toaster";
-import { short } from "@/model/events";
-import { RUN_STATE_LABEL, semanticOfGate, semanticOfRun, semanticOfStage } from "@/model/states";
-import type { GateEvidence, RiskTier, RunState, SemanticState, StageSummary } from "@/model/types";
-import { GLYPH, TONE } from "@/theme/semantic";
+
+import { short } from "../model/events.ts";
+import {
+  RUN_STATE_LABEL,
+  semanticOfGate,
+  semanticOfRun,
+  semanticOfStage,
+} from "../model/states.ts";
+import type {
+  GateEvidence,
+  RiskTier,
+  RunState,
+  SemanticState,
+  StageSummary,
+} from "../model/types.ts";
+import { GLYPH, TONE } from "../theme/semantic.ts";
+import { Badge } from "./ui/badge.tsx";
+import { toast } from "./ui/toaster.tsx";
 
 export function StateBadge({
   state,

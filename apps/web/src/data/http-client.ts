@@ -36,6 +36,7 @@ import type {
 } from "@agentrail/contracts";
 import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
+import { asSessionEvent } from "../model/session.ts";
 import type { Principal, RunDetail } from "../model/types.ts";
 import {
   API_ACTIONS,
@@ -50,6 +51,7 @@ import type {
   Capabilities,
   ConnectionState,
   FactoryClient,
+  LedgerQuery,
   Result,
   RunAction,
   Unsubscribe,
@@ -126,6 +128,15 @@ export const TEAM_ROUTES = {
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
+
+/** The ledger's query string: `?group=a&group=b`, or nothing. */
+export function ledgerQuery(query: LedgerQuery | undefined): string {
+  const groups = query?.group ?? [];
+  if (groups.length === 0) return "";
+  const q = new URLSearchParams();
+  for (const g of groups) q.append("group", g);
+  return `?${q.toString()}`;
+}
 const withHash = (route: string, hash: string) => route.replace(":hash", encodeURIComponent(hash));
 
 /** A verify-only server (Milestone 1a): reads, the ledger and `rerun_gate`. */
@@ -685,8 +696,36 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         throw e;
       }
     },
-    listLedger: () =>
-      snapshot(ROUTES.events, getSnapshot(fetchFn, url(ROUTES.ledger), isLedgerResponse)),
+    listLedger: (query) =>
+      snapshot(
+        ROUTES.events,
+        getSnapshot(fetchFn, url(`${ROUTES.ledger}${ledgerQuery(query)}`), isLedgerResponse),
+      ),
+    watchSession(runId, handlers) {
+      // Its own stream, outside the app's live state: it ends with the attempt, not the app
+      if (lost) return () => {};
+      const stream = openEventStream({
+        url: url(withId(TEAM_ROUTES.runSession, runId)),
+        EventSource: opts.EventSource,
+        ...(opts.timers ? { timers: opts.timers } : {}),
+        ...(opts.backoff ? { backoff: opts.backoff } : {}),
+        onMessage: (m) => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(m.data);
+          } catch {
+            return;
+          }
+          const e = asSessionEvent(parsed);
+          // Another run's event is never shown here, whatever the server sent
+          if (!e || e.runId !== runId) return;
+          handlers.onEvent(e);
+        },
+        onState: (state) => handlers.onState?.(state),
+      });
+      handlers.onState?.(stream.state());
+      return () => stream.close();
+    },
     subscribe: (listener) => follow(ROUTES.events, "", ROUTES.runs, listener),
     subscribeRun: (runId, listener) =>
       follow(withId(ROUTES.runEvents, runId), runId, withId(ROUTES.run, runId), listener),

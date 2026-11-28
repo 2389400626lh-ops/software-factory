@@ -8,6 +8,7 @@ import type {
   AccessError,
   Principal as ContractPrincipal,
   NodeView,
+  SessionEvent,
   WorkItem,
 } from "@agentrail/contracts";
 import {
@@ -23,9 +24,11 @@ import {
   type Viewer,
 } from "../model/access.ts";
 import { checkApproval, frictionFor } from "../model/approval.ts";
+import { mayStartOverBudget, scopeOwner } from "../model/budgets.ts";
 import { checkBulkApprove } from "../model/bulk.ts";
 import { applyRunEvent, type ReduceContext, type RunEvent } from "../model/events.ts";
 import { deriveInbox } from "../model/inbox.ts";
+import { entriesInGroups } from "../model/insights.ts";
 import type { GateEvidence, Principal, RunDetail, RunSummary } from "../model/types.ts";
 import { refused, toActionRequest, toDecideRequest } from "./actions.ts";
 import {
@@ -35,13 +38,22 @@ import {
   NO_TEAM,
   type Result,
   type RunAction,
+  type SessionHandlers,
   type Unsubscribe,
   type WorkItemRow,
 } from "./client.ts";
 import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
-import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
+import { type ActionOutcome, createDemoBackend, runningStageOf } from "./demo/backend.ts";
 import { OWNER as DEMO_OWNER, demoRuns, type Log, phase2Runs } from "./demo/scenarios.ts";
 import { DEMO_DIRECTORY, demoDirectory, demoNodes, demoNodeView, demoRoles } from "./demo/team.ts";
+import { wave4Runs } from "./demo/wave4.ts";
+import {
+  DEMO_SESSION_SCRIPT,
+  guidanceScript,
+  type HarnessEvent,
+  sessionEvents,
+  withDemoGroups,
+} from "./demo/wave4-team.ts";
 import { createFixtureTeam } from "./fixture-team.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
@@ -78,6 +90,8 @@ export type FixtureControls = {
   fixtureNow(): number;
   /** Team mode: someone else revises a context record, so a write on the old revision is stale */
   simulateContextEdit(recordId: string): boolean;
+  /** Team mode: another admin sets a new team policy version, so a save on the old one is stale */
+  simulatePolicyEdit(): void;
 };
 
 export type FixtureClient = FactoryClient & FixtureControls;
@@ -152,7 +166,11 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     ? createDemoBackend({
         now: () => scheduler.now(),
         log,
-        runs: [...demoRuns(scheduler.now(), log), ...phase2Runs(scheduler.now(), log)],
+        runs: [
+          ...demoRuns(scheduler.now(), log),
+          ...phase2Runs(scheduler.now(), log),
+          ...wave4Runs(scheduler.now(), log),
+        ],
       })
     : createDemoBackend({ now: () => scheduler.now() });
   const nodeView = (): NodeView | undefined =>
@@ -226,6 +244,23 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       ok,
     );
   };
+  /** ADR-0019 §6: only the refusing window's owner starts a run over budget. */
+  const overBudgetRefusal = (runId: string, action: RunAction): Result | undefined => {
+    if (action.kind !== "retry" || !action.overBudget || !team) return undefined;
+    const block = agent.detail(runId, principal())?.run.blocked?.budget;
+    if (!block) return undefined;
+    const need = scopeOwner(block.scope);
+    if (mayStartOverBudget(currentViewer(), nodeView(), block)) return undefined;
+    return {
+      ok: false,
+      error: accessMessage({
+        ok: false,
+        error: "role required",
+        code: "role_required",
+        needs: [need === "team_policy.manage" ? "admin" : "maintainer"],
+      }),
+    };
+  };
   const decideRefusal = (runId: string): Result | undefined => {
     if (!team) return undefined;
     const v = currentViewer();
@@ -290,7 +325,91 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     node: nodeView,
     wait,
     ...(opts.connectFlows ? { connectFlows: opts.connectFlows } : {}),
+    previews: (runId) => agent.detail(runId, principal())?.run.previews ?? [],
   });
+  // Wave 4: the team demo's ledger names each entry's groups (P2-44)
+  const ledger = team ? withDemoGroups(fixtures.ledger) : fixtures.ledger;
+
+  /**
+   * A demo run's live session (ADR-0020 §5): its tail on joining, then a harness event every 2 s.
+   * Each event gets the lease's next `seq` when it is sent, as the coordinator's ring numbers them.
+   */
+  type Live = {
+    runId: string;
+    leaseId: string;
+    stage: { id: string; attempt: number };
+    sent: SessionEvent[];
+    /** What the agent does next, not sent yet */
+    pending: HarnessEvent[];
+    seq: number;
+    turn: number;
+    watchers: Set<SessionHandlers>;
+    stop?: () => void;
+  };
+  const sessions = new Map<string, Live>();
+  const sessionOf = (runId: string): Live | undefined => {
+    const known = sessions.get(runId);
+    if (known) return known;
+    const r = agent.peek(runId);
+    const stage = r ? runningStageOf(r) : undefined;
+    if (!r || !stage) return undefined;
+    const started = r.events.findLast(
+      (e) =>
+        e.type === "stage.started" &&
+        e.payload.stage.id === stage.id &&
+        e.payload.stage.attempt === stage.attempt,
+    );
+    const leaseId =
+      (started?.type === "stage.started" ? started.payload.leaseId : undefined) ??
+      `lease_${runId}_${stage.id}`;
+    const tail = DEMO_SESSION_SCRIPT.slice(0, 8);
+    const s: Live = {
+      runId,
+      leaseId,
+      stage,
+      sent: sessionEvents(runId, leaseId, stage, tail, 1, scheduler.now() - 60_000),
+      pending: DEMO_SESSION_SCRIPT.slice(8),
+      seq: tail.length + 1,
+      turn: 1,
+      watchers: new Set(),
+    };
+    sessions.set(runId, s);
+    return s;
+  };
+  /** Sends harness events now, each with the lease's next `seq`. */
+  const send = (s: Live, events: readonly HarnessEvent[]) => {
+    const out = sessionEvents(s.runId, s.leaseId, s.stage, events, s.seq, scheduler.now());
+    s.seq += out.length;
+    for (const e of out) {
+      s.sent.push(e);
+      for (const w of [...s.watchers]) w.onEvent(e);
+    }
+  };
+  const tick = (s: Live) => {
+    delete s.stop;
+    const next = s.pending.shift();
+    if (next) send(s, [next]);
+    if (s.pending.length > 0 && s.watchers.size > 0) s.stop = scheduler.after(2000, () => tick(s));
+  };
+  /**
+   * The worker's side of a live guidance: an interrupt stops the running turn at once, `next_turn`
+   * waits for it to end; either way a new turn on the same session takes the guidance, and the
+   * delivery is reported once.
+   */
+  const deliverGuidance = (runId: string, mode: "interrupt" | "next_turn", text: string) => {
+    const s = sessionOf(runId);
+    const sent = agent.peek(runId)?.events.findLast((e) => e.type === "session.guidance_sent");
+    if (!s || sent?.type !== "session.guidance_sent") return;
+    const guidanceId = sent.payload.guidanceId;
+    scheduler.after(mode === "interrupt" ? 1500 : 4000, () => {
+      s.turn++;
+      // The agent goes on from the guidance, not from where its script was
+      s.pending.length = 0;
+      send(s, guidanceScript(s.turn, text, mode === "interrupt"));
+      const outcome = mode === "interrupt" ? "interrupted" : "next_turn";
+      if (agent.guidanceDelivered(runId, guidanceId, outcome)) touched(runId);
+    });
+  };
   const clone = <T>(v: T): T => structuredClone(v);
 
   function emit(event: RunEvent) {
@@ -642,7 +761,26 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       if (detail) return wait(toRunDetail(detail, people));
       return wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null);
     },
-    listLedger: () => wait(clone(fixtures.ledger)),
+    listLedger: (query) => wait(clone(entriesInGroups(ledger, query?.group))),
+    watchSession(runId, handlers) {
+      const s = sessionOf(runId);
+      if (!s) {
+        // No running attempt: nothing to join; the screen says the session ended
+        handlers.onState?.("connecting");
+        return () => {};
+      }
+      handlers.onState?.("live");
+      for (const e of s.sent) handlers.onEvent(e);
+      s.watchers.add(handlers);
+      if (!s.stop && s.pending.length > 0) s.stop = scheduler.after(2000, () => tick(s));
+      return () => {
+        s.watchers.delete(handlers);
+        if (s.watchers.size === 0) {
+          s.stop?.();
+          delete s.stop;
+        }
+      };
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -709,13 +847,15 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       return wait({ ok: true as const, value: { approved } });
     },
     act(runId, action) {
-      const no = actRefusal(runId, action);
+      const no = actRefusal(runId, action) ?? overBudgetRefusal(runId, action);
       if (no) return wait(no);
       if (!agent.has(runId)) return wait(actNow(runId, action));
       const mapped = toActionRequest(action);
       if (!mapped.ok) return wait(mapped);
       const r = outcome(agent.act(runId, mapped.request, principal()));
       if (r.ok) touched(runId);
+      if (r.ok && action.kind === "guide" && action.live)
+        deliverGuidance(runId, action.live, action.text);
       return wait(r);
     },
     listWorkItems: () => wait([...agent.workItems(), ...legacyWorkItems()]),
@@ -736,7 +876,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     estimate: (request) => wait({ ok: true as const, value: agent.estimate(request) }),
     listWorkflows: () => wait(agent.workflows()),
     getBlob(hash) {
-      const blob = agent.blob(hash);
+      const blob = agent.blob(hash) ?? teamCalls.findingsBlob(hash);
       return wait(
         blob
           ? { ok: true as const, value: { hash, mediaType: blob.mediaType, text: blob.text } }

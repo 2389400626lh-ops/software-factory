@@ -1,17 +1,22 @@
 /**
- * Sandbox: where the run's agent works. Agent runs show the runner, isolation, pool and lease,
- * and spend against the run's limits (`RunDetailResponse.limits`) and the estimate; the older
- * demo runs keep take control and release (thin).
+ * Sandbox: where the run's agent works. Agent runs show the live session of the attempt running
+ * now and guidance into it, its preview (ADR-0020), the runner, isolation, pool and lease, and
+ * spend against the run's limits (`RunDetailResponse.limits`) and the estimate; the older demo
+ * runs keep take control and release (thin). Take control is Phase 3 (ADR-0020 §6).
  */
-import { LimitsView } from "@/components/agent/LimitsView";
-import { Section } from "@/components/bits";
-import { Button } from "@/components/ui/button";
-import { toast } from "@/components/ui/toaster";
-import { useCaps, useFactory, useNow } from "@/data/react";
-import { clock, minutes, money, relative } from "@/lib/format";
-import { spendAgainst } from "@/model/estimate";
-import { limitRows } from "@/model/limits";
-import type { RunDetail } from "@/model/types";
+import { LimitsView } from "../../components/agent/LimitsView.tsx";
+import { LiveSession } from "../../components/agent/LiveSession.tsx";
+import { Previews } from "../../components/agent/Previews.tsx";
+import { Section } from "../../components/bits.tsx";
+import { Button } from "../../components/ui/button.tsx";
+import { toast } from "../../components/ui/toaster.tsx";
+import { useCaps, useFactory, useNow, usePreviews } from "../../data/react.tsx";
+import { clock, minutes, money, relative } from "../../lib/format.ts";
+import { spendAgainst } from "../../model/estimate.ts";
+import { limitRows } from "../../model/limits.ts";
+import { runningAttempt } from "../../model/session.ts";
+import { attemptKey } from "../../model/transcript.ts";
+import type { RunDetail } from "../../model/types.ts";
 
 const ISOLATION: Record<string, string> = {
   container: "container (Docker)",
@@ -31,8 +36,17 @@ function AgentSandbox({ run }: { run: RunDetail }) {
   const attempts = run.stageRuns ?? [];
   const spend = run.estimate ? spendAgainst(run.costUsd, run.estimate) : undefined;
   const budgetHit = run.blocked?.reason === "budget_exceeded";
+  const running = runningAttempt(run) !== undefined;
+  const previews = usePreviews(run.id);
   return (
     <div className="sf-stack">
+      <LiveSession run={run} />
+      <Previews
+        previews={previews.data?.previews ?? []}
+        running={running}
+        now={now}
+        error={previews.data ? undefined : previews.error}
+      />
       <Section title="Sandbox">
         {sb ? (
           <dl className="sf-kv" data-sandbox>
@@ -122,7 +136,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
           </thead>
           <tbody>
             {attempts.map((a) => (
-              <tr key={`${a.stageId}:${a.attempt}`}>
+              <tr key={attemptKey(a)} data-attempt={attemptKey(a)}>
                 <th scope="row">
                   <code>{a.stageId}</code>
                   {a.attempt > 1 && <span className="sf-muted"> attempt {a.attempt}</span>}

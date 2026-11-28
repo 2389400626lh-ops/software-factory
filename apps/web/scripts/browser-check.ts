@@ -8,7 +8,11 @@
  * `outcome_unknown` retried from the Inbox under its effect's key), Wave 3's screens (the Connect
  * flow in the browser and with a code, from Connections and from the `needs_connection` Inbox item;
  * Notifications with the service worker; context search, a record with its revisions, a revision
- * refused as stale and saved again, and writes by role), and fails on any console error.
+ * refused as stale and saved again, and writes by role), Wave 4's (a live session joined and
+ * guided by the requester and only watched by a viewer, a preview link, a fanout's branches kept
+ * apart from the run's artifacts, a run started over budget by an admin only, spawned children
+ * and a child waiting on its dependency, the findings report from the Inbox, the team policy saved
+ * over a stale version, the budgets, and Insights by group), and fails on any console error.
  *
  * Not part of `bun run check` (it needs Chrome and a running dev server):
  *
@@ -693,6 +697,132 @@ await step("replica banner: stale, and still copying history", async () => {
   await until(
     "copying",
     "document.querySelector('[data-replica=copying]')?.innerText.includes('Still copying history')",
+  );
+});
+
+/* ------------------------------------------------------------------ Wave 4 (P2-43) */
+
+await step("live session: joined, guided by the requester, only watched by a viewer", async () => {
+  await go("/runs/r_a22?data=fixtures&team=1&tab=sandbox");
+  await actAs("u_marco");
+  await until(
+    "live, with the tail",
+    "!!document.querySelector('[data-session-state=live]') && document.querySelectorAll('.sf-session__line').length >= 8",
+  );
+  const a = "document.querySelector('[data-preview-link]')";
+  if (
+    !(await js(
+      `${a}?.getAttribute('target') === '_blank' && ${a}?.getAttribute('rel') === 'noopener noreferrer'`,
+    ))
+  )
+    throw new Error("the preview doesn't open in a new tab without an opener");
+  if (await js("!!document.querySelector('iframe, frame, embed, object')"))
+    throw new Error("a frame on the Sandbox tab");
+  await js(HELPERS);
+  await js(
+    "__type(document.querySelector('[data-guidance-form] textarea'), 'Keep the old colours behind a flag')",
+  );
+  await until("send enabled", "!document.querySelector('[data-send-guidance]').disabled");
+  await js("document.querySelector('[data-send-guidance]').click(); true");
+  await until(
+    "delivered into the session",
+    "[...document.querySelectorAll('.sf-session__line')].some((l) => l.innerText.includes('Taking the guidance: Keep the old colours'))",
+  );
+  await actAs("u_sam");
+  await until(
+    "a viewer watches only",
+    "!document.querySelector('[data-guidance-form]') && !!document.querySelector('[data-no-guidance]')",
+  );
+});
+
+await step("fanout: branches on their tab, not among the run's artifacts", async () => {
+  await go("/runs/r_a21?data=fixtures&team=1&tab=fanout");
+  await until(
+    "branches",
+    "!!document.querySelector('[data-fanout-kind=branches]') && document.querySelectorAll('[data-branch-artifacts] li').length === 3",
+  );
+  await go("/runs/r_a21?data=fixtures&team=1&tab=decision");
+  await until("decision", "!!document.querySelector('.sf-agentdecision')");
+  if (
+    await js(
+      "document.body.innerText.includes('refs/heads/factory/r_a21/b1') || !!document.querySelector('.sf-artifacts [data-artifact-type=\"git/change\"]')",
+    )
+  )
+    throw new Error("a branch's change shown as the run's");
+});
+
+await step("budget: only an admin starts a run over a group's budget", async () => {
+  await go("/runs/r_a23?data=fixtures&team=1");
+  await actAs("u_marco");
+  await until("block", "!!document.querySelector('[data-budget-block]')");
+  if (await js("!!document.querySelector('[data-start-over-budget]')"))
+    throw new Error("a requester may start it over budget");
+  await actAs("u_avery");
+  await until("button", "!!document.querySelector('[data-start-over-budget]')");
+  await js(HELPERS);
+  await js("document.querySelector('[data-start-over-budget]').click(); true");
+  await until("dialog", `!!${dialog}?.querySelector('textarea')`);
+  await js(`__type(${dialog}.querySelector('textarea'), 'Release blocker for Monday')`);
+  await until("enabled", `!__btn('Start over budget', ${dialog}).disabled`);
+  await js(`__click('Start over budget', ${dialog})`);
+  await until(
+    "admitted",
+    "!document.querySelector('dialog[open]') && !document.querySelector('[data-blocked-reason=budget_exceeded]')",
+  );
+});
+
+await step("spawn: a parent's children, and a child waiting on its dependency", async () => {
+  await go("/runs/r_a24?data=fixtures&team=1");
+  await until("children", "document.querySelectorAll('[data-child]').length === 3");
+  await go("/runs/r_a26?data=fixtures&team=1");
+  await until(
+    "waits",
+    "!!document.querySelector('[data-spawned-by=r_a24] [data-waiting-on=r_a25]') && !document.querySelector('[data-blocked-reason] [data-action=retry]')",
+  );
+});
+
+await step("findings: the report beside the Inbox's run rows, and read", async () => {
+  await go("/?data=fixtures&team=1");
+  await until("row", "!!document.querySelector('[data-findings-report] [data-read-report]')");
+  await js("document.querySelector('[data-read-report]').click(); true");
+  await until(
+    "report",
+    "location.pathname === '/findings/fr_2026-11-17' && document.body.innerText.includes('Failures that keep coming back')",
+  );
+});
+
+await step(
+  "team policy: read by a maintainer, saved by an admin over a stale version",
+  async () => {
+    await go("/policy?data=fixtures&team=1");
+    await actAs("u_jun");
+    await until("read-only", "!!document.querySelector('[data-policy-read-only]')");
+    await actAs("u_avery");
+    await until("editor", "!!document.querySelector('[data-policy-editor][data-expect=\"3\"]')");
+    await js("window.__sfDemo.simulatePolicyEdit(); true");
+    await js("document.querySelector('[data-save-policy]').click(); true");
+    await until(
+      "stale",
+      "!!document.querySelector('[data-policy-stale=\"4\"]') && document.querySelector('[data-save-policy]')?.innerText.includes('Replace version 4')",
+    );
+    await js("document.querySelector('[data-save-policy]').click(); true");
+    await until("saved as 5", "!!document.querySelector('[data-policy-version=\"5\"]')");
+  },
+);
+
+await step("budgets and Insights by group", async () => {
+  await go("/budgets?data=fixtures&team=1");
+  await until(
+    "windows",
+    "document.querySelectorAll('[data-budget-windows] tbody tr').length === 5",
+  );
+  await go("/insights?data=fixtures&team=1");
+  await until("picker", "!!document.querySelector('[data-group-picker=all]')");
+  await js(HELPERS);
+  await js("__click('SRE', document.querySelector('[data-group-picker]'))");
+  await until(
+    "SRE's",
+    "!!document.querySelector('[data-group-picker=sre]') && document.querySelector('.sf-page__head')?.innerText.includes('SRE')",
   );
 });
 

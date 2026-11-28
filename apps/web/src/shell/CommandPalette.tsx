@@ -89,6 +89,11 @@ export function CommandPalette({
                   label: "Simulate: Jun revises the merge-queue decision",
                   keywords: "context stale revision",
                 },
+                {
+                  id: "policy-edit:team",
+                  label: "Simulate: another admin sets a new team policy version",
+                  keywords: "team policy stale version",
+                },
               ]
             : []),
           ...[...people.values()]
@@ -130,6 +135,12 @@ export function CommandPalette({
         toast.info("Jun revised the record", {
           description: "A revision or retirement based on the old one is now refused as stale.",
         });
+    }
+    if (kind === "policy-edit" && controls) {
+      controls.simulatePolicyEdit();
+      toast.info("A new team policy version was set", {
+        description: "A save naming the version you opened is now refused as stale.",
+      });
     }
     if (kind === "as" && arg && controls) {
       controls.setActingAs(arg);
