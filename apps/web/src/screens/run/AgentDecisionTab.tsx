@@ -54,7 +54,7 @@ import {
   phaseOf,
   retryActionOf,
 } from "@/model/phase";
-import { runningAttempt } from "@/model/session";
+import { runningAttempts } from "@/model/session";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -465,7 +465,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           {run.state === "running" &&
             caps.actions.has("guide") &&
             // An attempt running now takes guidance into its session (ADR-0020): on the Sandbox tab
-            (runningAttempt(run) ? (
+            (runningAttempts(run).length > 0 ? (
               <Button variant="ghost" onClick={() => onTab("sandbox")} data-guide-live>
                 Join and guide it live
               </Button>

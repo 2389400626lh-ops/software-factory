@@ -268,7 +268,7 @@ it("subscribes to the current lease, sends its retained tail before live events 
         };
       },
     },
-    (id) => (id === runId ? sample.leaseId : undefined),
+    { leases: (id) => (id === runId ? [sample.leaseId] : []) },
   );
   const signal = new AbortController().signal;
   const active = stream(runId, signal);
@@ -294,13 +294,48 @@ it("buffers a full retained tail and the next thousand live events in order", as
         return { tail: Array.from({ length: 1000 }, (_, seq) => ({ ...sample, seq })), close() {} };
       },
     },
-    () => sample.leaseId,
+    { leases: () => [sample.leaseId] },
   );
   const reader = session(runId, new AbortController().signal)?.getReader();
   if (!reader) throw Error("missing session");
   for (let seq = 1000; seq < 2000; seq++) publish({ ...sample, seq });
   for (let seq = 0; seq < 2000; seq++) expect((await reader.read()).value?.seq).toBe(seq);
   await reader.cancel();
+});
+
+it("streams every live lease of a fanout, and stays open until the last one ends", async () => {
+  const subscribers = new Map<string, { event: (e: SessionEvent) => void; end: () => void }>();
+  const closed: string[] = [];
+  const at = (s: number) => new Date(NOW + s * 1000).toISOString();
+  const tails: Record<string, SessionEvent[]> = {
+    l_a: [
+      { ...sample, leaseId: "l_a", stage: { id: "implement", attempt: 1, branch: "a" }, at: at(2) },
+    ],
+    l_b: [
+      { ...sample, leaseId: "l_b", stage: { id: "implement", attempt: 1, branch: "b" }, at: at(1) },
+    ],
+  };
+  const session = sessionFromRing(
+    {
+      subscribe(lease, event, end) {
+        subscribers.set(lease, { event, end });
+        return { tail: tails[lease] ?? [], close: () => closed.push(lease) };
+      },
+    },
+    { leases: (id) => (id === runId ? ["l_a", "l_b"] : []) },
+  );
+  const reader = session(runId, new AbortController().signal)?.getReader();
+  if (!reader) throw Error("missing session");
+  // The tails, oldest first across the branches.
+  expect((await reader.read()).value?.leaseId).toBe("l_b");
+  expect((await reader.read()).value?.leaseId).toBe("l_a");
+  subscribers.get("l_b")?.end();
+  expect(closed).toEqual(["l_b"]);
+  subscribers.get("l_a")?.event({ ...sample, leaseId: "l_a", seq: 2 });
+  expect((await reader.read()).value).toMatchObject({ leaseId: "l_a", seq: 2 });
+  subscribers.get("l_a")?.end();
+  expect((await reader.read()).done).toBe(true);
+  expect(closed.sort()).toEqual(["l_a", "l_b"]);
 });
 
 it("returns 204 when the run has no live lease", async () => {

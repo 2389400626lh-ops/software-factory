@@ -31,6 +31,7 @@ import {
   GUIDANCE_MAX,
   guidanceProblem,
   liveGuidance,
+  runningAttempts,
   safePreviewUrl,
   sessionState,
 } from "../src/model/session.ts";
@@ -174,18 +175,51 @@ describe("who may guide live (ADR-0020 §5: the run's steerers)", () => {
     }
   });
 
-  it("needs the run's own attempt running now: not a branch's, a stalled or an ended one", () => {
+  it("needs an agent attempt running now: not a stalled or an ended one", () => {
     const owner = capsFor(SOLO);
     expect(liveGuidance(run({ state: "blocked" }), owner).enabled).toBe(false);
-    expect(liveGuidance(run({ stageRuns: [{ ...attempt, branch: "b1" }] }), owner).enabled).toBe(
-      false,
-    );
     expect(
       liveGuidance(run({ stageRuns: [{ ...attempt, leaseExpiredAt: 1 }] }), owner).enabled,
     ).toBe(false);
     expect(
       liveGuidance(run({ stageRuns: [{ ...attempt, state: "succeeded" }] }), owner).enabled,
     ).toBe(false);
+  });
+
+  it("joins a fanout's running branches, and guides all of them, as the coordinator does", () => {
+    const owner = capsFor(SOLO);
+    const branch = (b: string, over: Partial<StageRun> = {}): StageRun => ({
+      ...attempt,
+      branch: b,
+      leaseId: `L_${b}`,
+      ...over,
+    });
+    const both = run({ stageRuns: [branch("b1"), branch("b2")] });
+    expect(runningAttempts(both).map((a) => a.branch)).toEqual(["b1", "b2"]);
+    const g = liveGuidance(both, owner);
+    expect(g.enabled && g.stages.map((a) => a.branch)).toEqual(["b1", "b2"]);
+    // b2 ends: b1 is still joinable and still takes guidance.
+    const survivor = run({ stageRuns: [branch("b1"), branch("b2", { state: "succeeded" })] });
+    expect(runningAttempts(survivor).map((a) => a.leaseId)).toEqual(["L_b1"]);
+    const after = liveGuidance(survivor, owner);
+    expect(after.enabled && after.stages.map((a) => a.branch)).toEqual(["b1"]);
+    expect(runningAttempts(run({ stageRuns: [branch("b1", { leaseExpiredAt: 1 })] }))).toEqual([]);
+  });
+
+  it("says each event's branch, and keeps a branch's lines when another ends", () => {
+    const of = (seq: number, b: string, text: string): SessionEvent => ({
+      ...ev(seq, { type: "message.completed", turn: 1, messageId: `m${seq}`, text }, `L_${b}`),
+      stage: { id: "implement", attempt: 1, branch: b },
+    });
+    let log = addSessionEvent(emptySessionLog(), of(1, "b1", "one"));
+    log = addSessionEvent(log, of(1, "b2", "two"));
+    log = addSessionEvent(log, of(2, "b1", "three"));
+    expect(log.lines.map((l) => [l.branch, l.text])).toEqual([
+      ["b1", "one"],
+      ["b2", "two"],
+      ["b1", "three"],
+    ]);
+    expect(log.missed).toBe(0);
   });
 
   it("refuses an empty guidance and one over 4,000 characters", () => {

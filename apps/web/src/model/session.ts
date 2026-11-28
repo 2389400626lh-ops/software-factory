@@ -1,6 +1,8 @@
 /**
  * Joining a running agent attempt (ADR-0020 §5): its live harness events as lines a person reads,
- * and whether the viewer may send it guidance now.
+ * and whether the viewer may send it guidance now. A fanout runs one attempt per branch: the run's
+ * stream carries every running branch's events, each line names its branch, and live guidance goes
+ * to every running branch alike, as the coordinator sends it.
  *
  * The stream (`TEAM_API_ROUTES.runSession`) has no resume: a new connection gets the last events
  * the coordinator holds for the lease, then live ones. So events are deduplicated here by their
@@ -40,8 +42,10 @@ export type SessionLine = {
   /** Unique on screen: the lease and what the line is about */
   key: string;
   leaseId: string;
-  /** The stage attempt, in words: `implement`, `implement · attempt 2` */
+  /** The stage attempt, in words: `implement`, `implement · branch b2 · attempt 2` */
   stage: string;
+  /** The fanout branch the line came from (`stage.branch`), when it came from one */
+  branch?: string;
   at: number;
   kind: SessionLineKind;
   text: string;
@@ -104,7 +108,8 @@ export function addSessionEvent(
   let missed = log.missed;
   const at = Date.parse(e.at) || 0;
   const stage = stageName(e.stage);
-  const base = { leaseId: e.leaseId, stage, at };
+  const branch = typeof e.stage.branch === "string" ? e.stage.branch : undefined;
+  const base = { leaseId: e.leaseId, stage, at, ...(branch === undefined ? {} : { branch }) };
   if (last !== undefined && e.seq > last + 1) {
     const n = e.seq - last - 1;
     missed += n;
@@ -259,17 +264,26 @@ export function safePreviewUrl(url: string): string | undefined {
 
 /* ------------------------------------------------------------------ the attempt and its state */
 
-/** The run's own agent attempt running now (not a fanout branch's, not a stalled one). */
-export function runningAttempt(run: Pick<RunDetail, "stageRuns" | "state">): StageRun | undefined {
-  if (run.state !== "running") return undefined;
-  return run.stageRuns?.findLast(
-    (r) =>
-      r.state === "running" &&
-      r.branch === undefined &&
-      r.leaseExpiredAt === undefined &&
-      r.kind === "agent",
+/**
+ * The run's agent attempts running now, oldest first: its own, or each running branch of its
+ * fanout. Never a stalled one (its lease expired) or an ended one.
+ */
+export function runningAttempts(run: Pick<RunDetail, "stageRuns" | "state">): StageRun[] {
+  if (run.state !== "running") return [];
+  // The newest attempt of each stage and branch: an older one still marked running is not live.
+  const newest = new Map<string, StageRun>();
+  for (const r of run.stageRuns ?? [])
+    if (r.kind === "agent") newest.set(`${r.stageId}\u0000${r.branch ?? ""}`, r);
+  return [...newest.values()].filter(
+    (r) => r.state === "running" && r.leaseExpiredAt === undefined,
   );
 }
+
+/** What changes when the attempts running now change: the stream is reopened for them. */
+export const runningKey = (attempts: readonly StageRun[]): string | undefined =>
+  attempts.length === 0
+    ? undefined
+    : attempts.map((a) => a.leaseId ?? `${a.stageId}:${a.branch ?? ""}:${a.attempt}`).join(" ");
 
 export type SessionState = "connecting" | "live" | "reconnecting" | "offline" | "ended";
 
@@ -293,12 +307,12 @@ export const SESSION_STATE_TEXT: Record<SessionState, string> = {
 /* ------------------------------------------------------------------ guidance */
 
 export type GuidanceAvailability =
-  | { enabled: true; stage: StageRun }
-  | { enabled: false; reason: string };
+  /** `stages`: every attempt running now, which all get the same guidance */
+  { enabled: true; stages: StageRun[] } | { enabled: false; reason: string };
 
 /**
- * May the viewer send live guidance now? Only to a running agent attempt, and only the run's
- * steerers: its requester (`runs.act_own`) or anyone with `runs.act_any`; in solo mode, the owner
+ * May the viewer send live guidance now? Only to a running agent attempt (a fanout's running
+ * branches all get it), and only the run's steerers: its requester (`runs.act_own`) or anyone with `runs.act_any`; in solo mode, the owner
  * (ADR-0020 §5). `caps` is the client's capabilities narrowed for this viewer and run.
  */
 export function liveGuidance(
@@ -313,13 +327,13 @@ export function liveGuidance(
         caps.why?.act ??
         "Only the run's requester, or a maintainer, can guide it: watching is open to everyone",
     };
-  const stage = runningAttempt(run);
-  if (!stage)
+  const stages = runningAttempts(run);
+  if (stages.length === 0)
     return {
       enabled: false,
       reason: "Live guidance needs an agent attempt running now; none is",
     };
-  return { enabled: true, stage };
+  return { enabled: true, stages };
 }
 
 /** Why a guidance can't be sent as written, or undefined when it can. */
@@ -340,3 +354,18 @@ export const LIVE_MODE_TEXT: Record<LiveMode, { label: string; hint: string }> =
     hint: "The agent's running turn is stopped and its unfinished work in that turn is lost; it continues with your guidance.",
   },
 };
+
+/**
+ * What the guidance form says it goes to: the attempt, or, for a fanout, every running branch
+ * (the coordinator sends live guidance to all of them alike, so none is steered apart).
+ */
+export function guidanceTarget(stages: readonly StageRun[]): { label: string; hint?: string } {
+  const branches = stages.flatMap((s) => (s.branch === undefined ? [] : [s.branch]));
+  const stage = stages[0]?.stageId ?? "the agent";
+  if (branches.length === 0) return { label: `Guide ${stage} now` };
+  const many = branches.length > 1;
+  return {
+    label: `Guide ${stage}'s running ${many ? "branches" : "branch"} now`,
+    hint: `It goes to every branch of the fanout running now (${branches.join(", ")}), with the same words, so no branch is steered apart from the others.`,
+  };
+}

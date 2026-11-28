@@ -159,6 +159,49 @@ describe("the weekly findings schedule", () => {
     expect(await t.reports()).toHaveLength(1);
   });
 
+  it("a blob failure that ends like a key conflict is a failure, and the next tick retries", async () => {
+    const t = await setup();
+    let failures = 1;
+    const conflicting: BlobStore = {
+      get: (hash) => t.blobs.get(hash),
+      async put(content, mediaType) {
+        if (failures-- > 0) throw new Error("storage: key-conflict");
+        return t.blobs.put(content, mediaType);
+      },
+    };
+    const schedule = t.schedule({ blobs: conflicting });
+    expect(await schedule.tick()).toMatchObject({ status: "failed", reportId: WEEK });
+    expect(t.warnings).toEqual([
+      `Could not record the findings report ${WEEK}: storage: key-conflict`,
+    ]);
+    expect(await t.reports()).toHaveLength(0);
+    expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
+    await schedule.close();
+    expect(await t.reports()).toHaveLength(1);
+  });
+
+  it("only the findings append's own key conflict counts as already reported", async () => {
+    const t = await setup();
+    let appends = 0;
+    let other = true;
+    const source: FindingsSource = {
+      ledger: (query) => t.source.ledger(query),
+      async append(facts) {
+        appends++;
+        // A conflict on some other key (a wrapped or relayed error) is not this window's report.
+        if (other) throw new Error("append findings:findings_other: key-conflict");
+        return t.source.append(facts);
+      },
+    };
+    const schedule = t.schedule({ source });
+    expect(await schedule.tick()).toMatchObject({ status: "failed", reportId: WEEK });
+    other = false;
+    expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
+    await schedule.close();
+    expect(appends).toBe(2);
+    expect(await t.reports()).toHaveLength(1);
+  });
+
   it("a ledger that can't be read is a warning, not a crash, and is retried", async () => {
     const t = await setup();
     let broken = true;
