@@ -25,7 +25,10 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
   let gate = "";
   let unpublished = 0;
   let allowed = 0;
+  let leaseLive = true;
+  let now = 0;
   const publish = createPreviewPublisher({
+    now: () => now,
     ports: [await availablePort()],
     mode: {
       kind: "tailnet",
@@ -46,7 +49,7 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     port: address.port,
     target: new URL(`http://127.0.0.1:${address.port}`),
     signal: signal.signal,
-    alive: () => !signal.signal.aborted,
+    alive: () => leaseLive && !signal.signal.aborted,
     async viewer(identity) {
       allowed++;
       return identity.id === "bound";
@@ -98,6 +101,11 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     expect(upstream["factory-net-other"]).toBeUndefined();
     expect((await get("bound")).status).toBe(200);
     expect(allowed).toBe(2);
+    now += 60_000;
+    expect((await get("bound")).status).toBe(200);
+    expect(allowed).toBe(3);
+    leaseLive = false;
+    expect((await get("bound")).status).toBe(403);
     signal.abort();
     await preview.close();
     await expect(get("bound")).rejects.toThrow();

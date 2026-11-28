@@ -9,8 +9,8 @@ import {
 } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import type { TailnetIdentity } from "@agentrail/contracts";
-import type { Result } from "./contract.ts";
+import type { NodeId, TailnetIdentity } from "@agentrail/contracts";
+import type { LeaseGrant, Result, WorkerService } from "./contract.ts";
 
 const remoteAddrHeader = "factory-net-remote-addr";
 const ownerCookie = "factory_owner";
@@ -252,7 +252,7 @@ export function createPreviewPublisher(config: {
   return async (options) => {
     options.signal.throwIfAborted();
     const proxy = gate(mode, options, config.now ?? (() => performance.now()));
-    const dir = mode.kind === "tailnet" ? await mkdtemp("/tmp/sf-pv-") : undefined;
+    const dir = mode.kind === "tailnet" ? await mkdtemp(`/tmp/sf-pv-${process.pid}-`) : undefined;
     const socket = dir ? join(dir, "gate.sock") : undefined;
     let published: number | undefined;
     let reserved: number | undefined;
@@ -341,9 +341,9 @@ export function createPreviewPublisher(config: {
 /** The host-side lifetime of one attempt's published preview. */
 export function attemptPreview(options: {
   publish: PreviewPublisher;
-  service: import("./contract.ts").WorkerService;
-  worker: import("@agentrail/contracts").NodeId;
-  lease: import("./contract.ts").LeaseGrant;
+  service: WorkerService;
+  worker: NodeId;
+  lease: LeaseGrant;
   signal: AbortSignal;
   alive(): boolean;
   onError(error: unknown): void;
@@ -354,20 +354,23 @@ export function attemptPreview(options: {
   const signal = AbortSignal.any([abort.signal, options.signal]);
   let opening: Promise<Result<{ url: string }>> | undefined;
   let publication: PreviewPublication | undefined;
+  let closingPublication: Promise<void> | undefined;
   let closed = false;
   let previewId: string | undefined;
+  let failureReported = false;
 
   async function close() {
     closed = true;
     abort.abort();
     // If publication is still waiting for the coordinator, stop serving immediately.
-    await publication?.close();
+    closingPublication ??= publication?.close();
+    await closingPublication;
   }
 
-  async function failed(port: number, detail: string) {
+  async function reportFailure(port: number, detail: string) {
     const id = `pv:${leaseId}:${port}`;
-    await close().catch(onError);
-    if (!alive() || !service.previewClosed) return;
+    if (failureReported || !alive() || !service.previewClosed) return;
+    failureReported = true;
     try {
       const result = await service.previewClosed(worker, fence, { previewId: id, detail });
       if (!result.ok && result.error.code !== "stale_fence") onError(result.error);
@@ -402,8 +405,9 @@ export function attemptPreview(options: {
     } catch {
       const message = "The worker could not publish this preview.";
       // On a lost open receipt, close the same deterministic preview id.
-      if (!closed) await failed(port, message);
-      else await close().catch(onError);
+      const shouldReport = !closed;
+      await close().catch(onError);
+      if (shouldReport) await reportFailure(port, message);
       return { ok: false, error: { code: "preview_unavailable", message } };
     }
   }
@@ -413,7 +417,12 @@ export function attemptPreview(options: {
       opening ??= open(port, target);
       return opening;
     },
-    previewFailed: failed,
+    async previewFailed(port: number, detail: string) {
+      await close().catch(onError);
+      // An app can die while its open report is still being recorded.
+      await opening;
+      await reportFailure(port, detail);
+    },
     close,
   };
 }

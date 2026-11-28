@@ -18,7 +18,7 @@ docker run --pull never --detach --rm --init --name "$name" --user root \
     exec /usr/sbin/sshd -D -e -h /etc/ssh/ssh_host_ed25519_key \
        -o AuthorizedKeysFile=/etc/ssh/fixture_authorized_keys -o PasswordAuthentication=no \
        -o KbdInteractiveAuthentication=no -o PermitRootLogin=no -o AllowTcpForwarding=yes \
-       -o PermitOpen=127.0.0.1:38101 -o AllowStreamLocalForwarding=no -o GatewayPorts=no -o AllowUsers=sandbox'
+       -o PermitOpen=127.0.0.1:38101 -o AllowStreamLocalForwarding=no -o GatewayPorts=no -o AllowUsers=sandbox' >/dev/null
 binding=$(docker port "$name" 22)
 export SANDBOX_SSH_PORT="${binding##*:}"
 for _ in {1..25}; do
