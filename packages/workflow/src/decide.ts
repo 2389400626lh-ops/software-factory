@@ -1081,15 +1081,32 @@ function holdFor(m: M, estimateUsd: number | undefined): Hold {
 
 /**
  * The hold a run refused at admission is admitted again with: the estimate it recorded
- * (`blocked.budget.expectedUsd`). The block doesn't record its basis, so it is read back: the
- * run's own limit, nothing, or an estimate.
+ * (`blocked.budget.expectedUsd`), on the basis it was refused with (P2-R1 L4). The block has no
+ * field for the basis, so the refusal's own timer names it (`<run>:admit:<n>:<basis>`, the
+ * timer that admits the run again at its window's end, set in the same transaction). A block
+ * recorded before that is read back as it was: the run's own limit, nothing, or an estimate.
  */
 function heldBefore(m: M, budget: BudgetBlock): Hold {
   const amount = budget.expectedUsd;
+  const recorded = refusedBasis(m);
+  if (recorded !== undefined) return { usd: amount, basis: recorded };
   if (amount === 0) return { usd: amount, basis: "none" };
   return runLimits(m).max_cost_usd === amount
     ? { usd: amount, basis: "run_limit" }
     : { usd: amount, basis: "estimate" };
+}
+
+/** The basis the run's latest refused admission named on its timer, if it named one. */
+function refusedBasis(m: M): Hold["basis"] | undefined {
+  let latest: { n: number; basis?: Hold["basis"] } | undefined;
+  for (const id of Object.keys(m.s.timers)) {
+    const t = ADMIT_TIMER.exec(id);
+    if (!t) continue;
+    const n = Number(t[1]);
+    if (latest === undefined || n > latest.n)
+      latest = { n, ...(t[2] === undefined ? {} : { basis: t[2] as Hold["basis"] }) };
+  }
+  return latest?.basis;
 }
 
 /** `run.created.groups`: the groups owning the repository, unique; absent when none (solo). */
@@ -1224,7 +1241,7 @@ function refuseAdmission(m: M, hold: Hold, refused: Extract<BudgetAdmission, { o
     blocked: { budget },
     waiting: { owner: ownerOf(m), deadline: iso(window.end) },
   });
-  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}`, "wait", window.end);
+  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}:${hold.basis}`, "wait", window.end);
 }
 
 /**
@@ -1239,7 +1256,8 @@ function admitRun(m: M, hold: Hold): boolean {
 }
 
 /** Whether a timer is the end of a refused admission's window. */
-const isAdmitTimer = (timerId: string) => /:admit:\d+$/.test(timerId);
+const ADMIT_TIMER = /:admit:(\d+)(?::(estimate|run_limit|none))?$/;
+const isAdmitTimer = (timerId: string) => ADMIT_TIMER.test(timerId);
 
 /** The run's admission block, if it is blocked at admission now. */
 function admissionBlock(m: M): BudgetBlock | undefined {

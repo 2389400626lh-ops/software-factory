@@ -121,6 +121,11 @@ export type SetupOptions = {
   /** Replaces the change's statistics lookup (a slow one, for lease tests). Gets the clock. */
   describeChange?: (clock: { now: number }) => Promise<ChangeStats>;
   costUsd?: number;
+  /**
+   * The cost estimate's expected value for each run the coordinator submits, from history (so a
+   * $0 one is an estimate). Default $2, from list prices until there is history.
+   */
+  expectedUsd?: number;
   overrideActors?: Principal[];
   recordGates?: boolean;
   transcripts?: boolean;
@@ -209,11 +214,15 @@ export async function setup(options: SetupOptions = {}) {
   });
   const estimator: CostEstimator = {
     estimate: (input) => ({
-      usd: { low: 1, expected: 2, high: 4 },
+      usd: {
+        low: Math.min(1, options.expectedUsd ?? 2),
+        expected: options.expectedUsd ?? 2,
+        high: Math.max(4, options.expectedUsd ?? 2),
+      },
       minutes: { low: 5, expected: 10, high: 20 },
       basis:
-        input.history.length > 0
-          ? { kind: "history", runs: input.history.length }
+        input.history.length > 0 || options.expectedUsd !== undefined
+          ? { kind: "history", runs: Math.max(1, input.history.length) }
           : { kind: "prices", note: "no history yet" },
       byStage: input.stages
         .filter((s) => s.kind === "agent")

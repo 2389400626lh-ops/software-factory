@@ -8,7 +8,12 @@
  * It folds, from the run streams:
  * - `work_item.created` and `run.created`: a run's repository, workflow and the groups owning its
  *   repository when it was created (`run.created.groups`), kept while the run is open;
- * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0);
+ * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0). A run admitted
+ *   later than its creation (refused at admission first, `budget_exceeded`, then retried or
+ *   admitted at its window's end) takes the groups that admission checked, the group scopes
+ *   `budget.reserved` names, in place of its creation's (P2-R1 H5): its hold and its spend count
+ *   against the groups that admitted it, as every later admission reads them. One admitted in
+ *   the transaction that created it keeps `run.created.groups`, read in that same transaction;
  * - `stage.completed` with a cost: one spend delta per run and UTC day (the windows are UTC days
  *   and months, so a day's sum is exact for both), added to the run's reservation too;
  * - `budget.released`: the reservation ends; its spend stays in the windows;
@@ -43,8 +48,11 @@ export const BUDGET_BOOK_VERSION = 1;
 type BookRun = {
   workflow: string;
   repo?: string;
+  /** The groups its hold and spend count against: its creation's, or its admission's. */
   groups: string[];
   reservation?: { usd: number; spentUsd: number; at: number };
+  /** Refused at admission since it was created: its admission decides its groups again. */
+  refused?: true;
 };
 
 export type BudgetBookState = {
@@ -119,7 +127,13 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
     case "budget.reserved": {
       if (!run || run.reservation) return book;
       const usd = typeof p.usd === "number" && p.usd > 0 ? p.usd : 0;
-      return next({ ...book.runs, [runId]: { ...run, reservation: { usd, spentUsd: 0, at } } });
+      const { refused, ...rest } = run;
+      // Admitted after a refusal: the groups this admission checked, as it recorded them.
+      const groups = refused ? groupScopes(p.scopes) : run.groups;
+      return next({
+        ...book.runs,
+        [runId]: { ...rest, groups, reservation: { usd, spentUsd: 0, at } },
+      });
     }
     case "budget.released": {
       if (!run?.reservation) return book;
@@ -155,12 +169,27 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
       return next(runs, { ...book.spend, [key]: delta });
     }
     case "run.status_changed": {
-      if (!run || !TERMINAL.has(p.to as never)) return book;
+      if (!run) return book;
+      // Refused at admission (it holds nothing yet): the admission that starts it decides.
+      if (p.to === "blocked" && p.reason === "budget_exceeded" && !run.reservation)
+        return run.refused ? book : next({ ...book.runs, [runId]: { ...run, refused: true } });
+      if (!TERMINAL.has(p.to as never)) return book;
       const { [runId]: _ended, ...runs } = book.runs;
       return next(runs);
     }
   }
   return book;
+}
+
+/** The group ids among `budget.reserved.scopes`, unique, in their order. */
+function groupScopes(scopes: unknown): string[] {
+  if (!Array.isArray(scopes)) return [];
+  const ids = scopes.flatMap((s) =>
+    typeof s === "object" && s !== null && s.kind === "group" && typeof s.id === "string"
+      ? [s.id as string]
+      : [],
+  );
+  return [...new Set(ids)];
 }
 
 /** Drops the deltas of months before the one containing `at`. */
