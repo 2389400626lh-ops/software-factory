@@ -5,6 +5,7 @@ import { createServer as createTcpServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
+import { createLocalProvider } from "../../sandbox/src/local.ts";
 import { createPreviewPublisher } from "../src/worker-preview.ts";
 
 async function availablePort() {
@@ -169,3 +170,45 @@ it("survives disconnected WebSocket clients during authorization and after upgra
     { timeout: 10_000 },
   );
 }, 15_000);
+
+it("allows direct sandbox preview targets only in solo mode", async () => {
+  const sandbox = await createLocalProvider().create({ ttlMs: 20_000, ports: [3000] });
+  let published = false;
+  const options = {
+    port: 3000,
+    target: await sandbox.expose(3000),
+    signal: new AbortController().signal,
+    alive: () => true,
+    viewer: async () => true,
+  };
+  const ports = [await availablePort()];
+  const publish = createPreviewPublisher({
+    ports,
+    mode: {
+      kind: "tailnet",
+      async whois() {
+        return null;
+      },
+      async expose() {
+        published = true;
+        return { ok: true, value: { url: "http://preview.test:7400" } };
+      },
+      async unexpose() {},
+    },
+  });
+  try {
+    const result = await publish(options).then(
+      async (handle) => {
+        await handle.close();
+        return "published";
+      },
+      () => "refused",
+    );
+    expect(result).toBe("refused");
+    expect(published).toBe(false);
+    const solo = await createPreviewPublisher({ ports, mode: { kind: "solo" } })(options);
+    await solo.close();
+  } finally {
+    await sandbox.destroy();
+  }
+});

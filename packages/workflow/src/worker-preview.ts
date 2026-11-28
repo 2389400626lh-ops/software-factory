@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, rm } from "node:fs/promises";
 import {
   createServer,
   type IncomingHttpHeaders,
@@ -10,6 +10,8 @@ import {
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import type { NodeId, TailnetIdentity } from "@agentrail/contracts";
+import { isLocalPreviewTarget } from "../../sandbox/src/local.ts";
+import { makePreviewDirectory } from "../../sandbox/src/preview.ts";
 import type { LeaseGrant, Result, WorkerService } from "./contract.ts";
 
 const remoteAddrHeader = "factory-net-remote-addr";
@@ -258,8 +260,10 @@ export function createPreviewPublisher(config: {
   const used = new Set<number>();
   return async (options) => {
     options.signal.throwIfAborted();
+    if (mode.kind !== "solo" && isLocalPreviewTarget(options.target))
+      throw new Error("Local sandbox previews are available only in solo mode");
     const proxy = gate(mode, options, config.now ?? (() => performance.now()));
-    const dir = mode.kind === "tailnet" ? await mkdtemp(`/tmp/sf-pv-${process.pid}-`) : undefined;
+    const dir = mode.kind === "tailnet" ? await makePreviewDirectory() : undefined;
     const socket = dir ? join(dir, "gate.sock") : undefined;
     let published: number | undefined;
     let reserved: number | undefined;
