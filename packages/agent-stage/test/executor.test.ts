@@ -556,6 +556,98 @@ describe("skills", () => {
   });
 });
 
+describe("profile resources (ADR-0019 §7)", () => {
+  const GATEWAY = "https://gateway.example.test/mcp/github";
+  const enc = (text: string) => Buffer.from(text).toString("base64");
+  /** A resolved profile's archive in the blob store, and the request's reference to it. */
+  async function archived(): Promise<NonNullable<AgentStageRequest["resources"]>> {
+    const skill = {
+      id: "acme/tdd",
+      name: "tdd",
+      version: "1.0.0",
+      digest: `sha256:${"c".repeat(64)}`,
+      extra: false,
+    };
+    const archive = {
+      format: 1,
+      profile: "small",
+      skills: [
+        {
+          ...skill,
+          files: [
+            { path: "SKILL.md", contentBase64: enc("---\nname: tdd\n---\nArchived test first.\n") },
+          ],
+        },
+      ],
+    };
+    const hash = await blobs.put(JSON.stringify(archive), "application/json");
+    return {
+      profile: "small",
+      skills: [skill],
+      mcp: [{ server: "github", url: GATEWAY }],
+      archive: hash,
+    };
+  }
+
+  test("installs the archive's skills and configures its MCP servers", async () => {
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const skills = '"$CLAUDE_CONFIG_DIR/skills"';
+    const mcp = '"$CLAUDE_CONFIG_DIR/../mcp.json"';
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: `grep -q "Archived test first." ${skills}/tdd/SKILL.md && grep -q ${JSON.stringify(GATEWAY)} ${mcp} && ${writeOutput(triage, "triage.json")}`,
+        },
+      ],
+    });
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(
+      triageRequest({ resources: await archived() }),
+      hooks(),
+    );
+    kind(outcome, "submitted");
+    expectCleanedUp();
+  });
+
+  test("an archive whose bytes don't hash to the request's fails before git or any sandbox", async () => {
+    const fake = await triageHarness();
+    const resources = await archived();
+    const tampered: AgentStageDeps["blobs"] = {
+      put: (content, mediaType) => blobs.put(content, mediaType),
+      async get(hash) {
+        const found = await blobs.get(hash);
+        return hash === resources.archive && found
+          ? { ...found, content: new TextEncoder().encode('{"format":1}') }
+          : found;
+      },
+    };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory, { blobs: tampered })).run(
+        triageRequest({ resources }),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "lock_mismatch" } });
+    expect(provider.boxes).toHaveLength(0);
+    expect(proxy.opened).toHaveLength(0);
+  });
+
+  test("a missing archive is retried", async () => {
+    const fake = await triageHarness();
+    const resources = { ...(await archived()), archive: `sha256:${"d".repeat(64)}` };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(triageRequest({ resources }), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: true, error: { code: "resource_unavailable" } });
+    expect(provider.boxes).toHaveLength(0);
+  });
+});
+
 describe("plan", () => {
   test("reads its inputs from the blob store and returns the spec", async () => {
     const triageHash = await blobs.put(JSON.stringify(TRIAGE), "application/json");

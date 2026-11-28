@@ -74,6 +74,7 @@ import { laneExecutor } from "./up-executor.ts";
 import { wirePreviews } from "./up-previews.ts";
 import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
 import { showAddress } from "./up-serve-workers.ts";
+import { mcpScoped } from "./up-wave4-resources.ts";
 import type { WorkerArgs } from "./worker-args.ts";
 import {
   leaseKey,
@@ -435,7 +436,8 @@ export async function startWorker(
       // An attempt whose profile names MCP servers gets its lease's lane, or fails: it never runs
       // without the tools its profile names (P2-R3a H1). The lane ends with the attempt's signal.
       async mcp(request, laneSandboxes, signal) {
-        if (!request.profile?.spec.mcp?.length) return undefined;
+        // With a resolved bundle, as the coordinator scoped the lease's token (ADR-0019 §7).
+        if (!mcpScoped(request).profile?.spec.mcp?.length) return undefined;
         const lane = context.mcp?.(lease, signal);
         if (!lane) return undefined;
         try {

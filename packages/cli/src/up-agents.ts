@@ -27,6 +27,7 @@
  * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
  * | findings | up-findings.ts: the weekly findings report on this coordinator's timer (P2-44) |
  * | previews | up-previews.ts: the in-process worker's preview gate, on 127.0.0.1 in solo mode (ADR-0020, P2-41) |
+ * | task profiles' resources | up-wave4-resources.ts over up-resources.ts: resolved from `.factory/resources` at HEAD when the request is built (ADR-0019 §7, P2-46) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
@@ -124,6 +125,7 @@ import {
   sameFence,
   workflowEngine,
 } from "@agentrail/workflow";
+import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
 import { openEncryptedVault } from "../../broker/src/index.ts";
 import { createLinearClient, LINEAR_EFFECTOR_SHAPES } from "../../linear/src/index.ts";
 import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
@@ -177,6 +179,7 @@ import {
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
+import { mcpScoped, wireProfileResources } from "./up-wave4-resources.ts";
 import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
@@ -438,7 +441,11 @@ export async function prepareAgents(input: {
     return fail(
       `cannot read ${factoryDir}: ${docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
     );
-  const documents: FactoryDocument[] = docs.value;
+  // `.factory/resources` is the git catalog of task profiles' resources (P2-36), not
+  // configuration: its bundle manifests are YAML that no document kind describes.
+  const documents: FactoryDocument[] = docs.value.filter(
+    (d) => !d.file.startsWith(".factory/resources/"),
+  );
   const factoryDoc = documents.find(
     (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
   )?.data as
@@ -853,14 +860,46 @@ export async function prepareAgents(input: {
   // MCP on a team's workers (P2-F48): each lease's run token rides its handover, and factory-net's
   // data plane forwards the worker's `/mcp` to the gateway's TLS front. `lease` runs at claim time,
   // after the scheduler exists.
+  // With a resolved bundle, the run token allows the bundle's servers only (ADR-0019 §7).
+  const mintMcp = mcp && remoteMcpAccess(mcp);
   const workerMcp =
-    plan && mcp
+    plan && mcp && mintMcp
       ? serveWorkersMcp({
-          mint: remoteMcpAccess(mcp),
+          mint: (lease) => mintMcp({ ...lease, request: mcpScoped(lease.request) }),
           lease: (id) => scheduler.workers.lease(id),
           gateway: mcp.gateway,
         })
       : undefined;
+
+  // Task profiles' resources (P2-46, ADR-0019 §7): resolved from the git catalog at HEAD when an
+  // attempt's request is built, only when some profile names resources.
+  let profiles: Awaited<ReturnType<typeof wireProfileResources>>;
+  try {
+    const gateway = mcp?.gateway;
+    profiles = await wireProfileResources({
+      factory,
+      root: input.root,
+      stateDir: input.stateDir,
+      blobs,
+      // The deployment's credential-free gateway URL for a server it deploys (P2-30).
+      ...(gateway && mcpSettings
+        ? {
+            mcpGateway: (server: string) =>
+              mcpSettings.upstreams.some((u) => u.server === server)
+                ? gatewayMcpServers(`${gateway.serverName}:${gateway.port}`).gateway
+                : undefined,
+          }
+        : {}),
+      warn,
+    });
+  } catch (error) {
+    await stopProxies();
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  const requestOptions = {
+    ...(contextPrompt ? { context: contextPrompt } : {}),
+    ...(profiles ? { profiles } : {}),
+  };
 
   // Previews (ADR-0020, P2-41): the in-process worker's, on 127.0.0.1 from `--preview-ports` in
   // solo mode. A team's coordinator runs no agent of its own, so its publisher is never used; on
@@ -974,16 +1013,18 @@ export async function prepareAgents(input: {
     // setup, and closed when the attempt ends (P2-30; P2-F47 for P2-R3a M1).
     ...(mcpSettings
       ? {
-          mcp: localMcpHook(mcp, {
-            record: (id) => scheduler.workers.lease(id),
-            expiresAt: (fence, leaseId) =>
-              input.store.transaction(async (tx) => {
-                const record = await accessIn(tx, leaseId);
-                if (!record || record.closed || !sameFence(record.fence, fence)) return undefined;
-                const state = await leaseState(tx, fence, now());
-                return state.live ? state.expires : undefined;
-              }),
-          }),
+          mcp: scopedMcpHook(
+            localMcpHook(mcp, {
+              record: (id) => scheduler.workers.lease(id),
+              expiresAt: (fence, leaseId) =>
+                input.store.transaction(async (tx) => {
+                  const record = await accessIn(tx, leaseId);
+                  if (!record || record.closed || !sameFence(record.fence, fence)) return undefined;
+                  const state = await leaseState(tx, fence, now());
+                  return state.live ? state.expires : undefined;
+                }),
+            }),
+          ),
         }
       : {}),
   });
@@ -1019,7 +1060,7 @@ export async function prepareAgents(input: {
     observer,
     ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
-    ...(contextPrompt ? { requestOptions: { context: contextPrompt } } : {}),
+    ...(contextPrompt || profiles ? { requestOptions } : {}),
     ...(previews ? { previews: previews.publish } : {}),
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
@@ -1502,6 +1543,13 @@ export async function prepareAgents(input: {
       return closing;
     },
   };
+}
+
+/** An attempt's MCP hook, given the request its gateway binding is scoped by (`mcpScoped`). */
+function scopedMcpHook<A extends unknown[], T>(
+  hook: (request: AgentStageRequest, ...rest: A) => T,
+): (request: AgentStageRequest, ...rest: A) => T {
+  return (request, ...rest) => hook(mcpScoped(request), ...rest);
 }
 
 /** The bot: the App's `<slug>[bot]`, or, for a token, its user. */

@@ -87,6 +87,7 @@ import {
   questionFollowUpPrompt,
   resumePrompt,
 } from "./prompt.ts";
+import { loadAttemptResources } from "./resources.ts";
 import { archiveState, restoreState } from "./resume-state.ts";
 import {
   type ChosenProvider,
@@ -400,6 +401,11 @@ class Attempt {
   /** Set when setup's files are excluded by directory: what the commit needs to stay exact. */
   setupDirectories: SetupDirectories | undefined;
   configDir = "";
+  /**
+   * The harness's MCP servers: the lane's (`deps.mcpServers`), or, for a request whose profile
+   * was resolved at the coordinator, its archive's (`loadAttemptResources`).
+   */
+  mcpServers: Readonly<Record<string, string>> | undefined;
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
   guiding?: ReturnType<typeof liveGuidance>;
@@ -725,6 +731,23 @@ class Attempt {
     );
     if (this.reason) return this.stopped();
     if (!skills.ok) return this.failed(skills.error);
+    // The resolved profile (ADR-0019 §7): its archive checked against the request's hash, its
+    // skills beside the agent's, and its MCP servers, before git opens or any sandbox is made.
+    let attemptSkills: readonly FetchedSkill[] = skills.value;
+    this.mcpServers = deps.mcpServers;
+    if (request.resources) {
+      this.setStep("load profile resources");
+      const resources = await loadAttemptResources(
+        request,
+        this.blobs,
+        skills.value,
+        deps.mcpServers,
+      );
+      if (this.reason) return this.stopped();
+      if (!resources.ok) return this.failed(resources.error);
+      attemptSkills = resources.value.skills;
+      this.mcpServers = resources.value.mcpServers;
+    }
 
     // 3. The git session, then the sandbox with egress only to the proxies.
     const ttlMs = sandboxTtl(request.runner.spec, request.limits.maxMinutes);
@@ -734,7 +757,7 @@ class Attempt {
     if (!opened.ok) return this.failed(opened.error);
     const modelProxyUrl = provider.entry.modelProxyUrl ?? deps.modelProxyUrl;
     const allow = egressAllowlist(
-      [modelProxyUrl, opened.value.remoteUrl, ...Object.values(deps.mcpServers ?? {})],
+      [modelProxyUrl, opened.value.remoteUrl, ...Object.values(this.mcpServers ?? {})],
       request.runner.spec,
     );
     const egress = (deps.egress ?? defaultEgress)({
@@ -804,7 +827,7 @@ class Attempt {
     }
     this.setStep("configure harness");
     const configured = await this.wait("sandbox_timeout", "configure harness", () =>
-      this.configureHarness(sandbox, kind, skills.value),
+      this.configureHarness(sandbox, kind, attemptSkills),
     );
     if (!configured.ok) return this.failed(configured.error);
     const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
@@ -1219,7 +1242,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
     const layout = isolatedLayout(kind, {
       runDir: `${this.root}/${RUN_DIR}`,
       cwd: `${this.root}/${REPO_DIR}`,
-      ...(this.deps.mcpServers ? { mcpServers: this.deps.mcpServers } : {}),
+      ...(this.mcpServers ? { mcpServers: this.mcpServers } : {}),
     });
     this.configDir = this.relative(layout.configDir);
     try {
