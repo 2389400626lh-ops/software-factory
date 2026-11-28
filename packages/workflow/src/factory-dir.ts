@@ -1,12 +1,18 @@
 /**
  * Reads a `.factory/` directory's YAML documents for `compileFactory`. Agents (`agents/*.md`) are
  * not read here: they come through the `loadAgent` dependency (P1-19 writes the loader).
+ * `.factory/resources/` isn't configuration either: it is the default home of the git catalog of
+ * task profiles' resources (P2-36, `RESOURCE_CATALOG_DIR`), whose bundle manifests are YAML no
+ * document kind describes, read by the resource resolver.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { parse } from "yaml";
 import type { FactoryDocument } from "./compile.ts";
 import type { Result } from "./contract.ts";
+
+/** The catalog's default directory under `.factory/` (P2-36's `createGitCatalog` `root`). */
+export const RESOURCE_CATALOG_DIR = "resources";
 
 export function readFactoryDir(
   root: string,
@@ -17,7 +23,9 @@ export function readFactoryDir(
     for (const name of readdirSync(dir).sort()) {
       const abs = join(dir, name);
       if (statSync(abs).isDirectory()) {
-        if (name !== "agents" && name !== "rubrics") walk(abs);
+        const topLevel = dir === root;
+        if (name !== "agents" && name !== "rubrics" && !(topLevel && name === RESOURCE_CATALOG_DIR))
+          walk(abs);
         continue;
       }
       if (!/\.ya?ml$/i.test(name)) continue;

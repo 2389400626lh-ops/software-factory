@@ -377,6 +377,16 @@ function buildImages() {
               fetch: async () => {
                 throw new Error("unexpected outbound tailnet request");
               },
+              // Previews (ADR-0020): no attempt here declares one.
+              whois: async () => {
+                throw new Error("unexpected preview viewer");
+              },
+              expose: async () => {
+                throw new Error("unexpected preview publication");
+              },
+              unexpose: async () => {
+                throw new Error("unexpected preview unpublication");
+              },
             },
             gateway: dockerGatewaySandboxes({
               gatewayImage: GATEWAY,
