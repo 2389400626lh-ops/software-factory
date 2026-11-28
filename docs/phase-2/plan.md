@@ -1102,7 +1102,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 |---|---|---|
 | P2-R2b (Fable 5.2), the GPT-written fixes | `7a203bb` | Go for 2d: 22 of 22 fixed, no new High or Medium. The Linux cross-uid preview test runs only in CI |
 | P2-R1b (GPT-6.2 Astra), the Claude-written fixes | `7a203bb` | No-go: 28 checked, 2 new highs and 4 mediums. Fixed in P2-F80 and P2-F81 |
-| P2-R1c (GPT-6.2 Astra), the last round | `8fce595` | *(running)* |
+| P2-R1c (GPT-6.2 Astra), the last round | `8fce595` | No-go: 1 high, 4 medium. Two are reachable on a fresh install (a waiver's credit across passes; a JSON-escaped secret), fixed in P2-F83. Three need a store from an unreleased Wave 4 build, and are accepted as upgrade limits (below) |
 
 **Behaviour changes.**
 - **Budgets:**
@@ -1152,6 +1152,11 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 - **Open questions:**
   - built-ins compiled even when unused: P2-F82 leaves a refused one out rather than compiling built-ins only when used;
   - an advisory or waived `error` doesn't satisfy a required gate kind (strict).
+
+**Upgrade limits (accepted, P2-R1c 1, 3 and 4).** None is reachable from `main` (Wave 3), where no run has a team-policy pin and nothing reserves paths. Nothing from Wave 4 is published. Before moving between Wave 4 builds, drain running work: let runs finish or cancel them.
+- A model-proxy account restored from a build before P2-F81 keeps the scope of its first mint, even when that's outside the run's pinned policy.
+- A lease row from before P2-F81 has no reservation `limit`, so after a restart a path-backed fence can outlive its reservation until its next renewal.
+- A run projection from before P2-F80 has no producer map. A qualified reference to the second of two equal-content producers falls back to the old lookup, and that run's replay comparison differs.
 
 **Accepted lows.**
 - R2b: an unread session stream can hold live events past the ring's 16 MiB cap; an interrupt waits a turn for each earlier queued item.
