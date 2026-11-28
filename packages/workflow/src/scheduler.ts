@@ -85,6 +85,7 @@ import {
   windowTimerOf,
 } from "./state.ts";
 import { createWorkerRunner } from "./worker.ts";
+import type { PreviewPublisher } from "./worker-preview.ts";
 
 export type SchedulerOptions = {
   engine: WorkflowEngine;
@@ -143,6 +144,11 @@ export type SchedulerOptions = {
    * Default true. False: a coordinator that leaves every attempt to its workers.
    */
   localWorker?: boolean;
+  /**
+   * ADR-0020: how the in-process worker serves a preview (`WorkerRunnerOptions.previews`). Without
+   * one, its attempts open none.
+   */
+  previews?: PreviewPublisher;
   /** This coordinator's node id, for the workers' welcome. Default: the engine's. */
   node?: NodeId;
   /**
@@ -251,6 +257,7 @@ export function createScheduler(options: SchedulerOptions) {
           },
           clocks: false,
           claimWaitMs: 0,
+          ...(options.previews ? { previews: options.previews } : {}),
           onError: report,
         });
   if (local) workers.admit(options.workerId, LOCAL_GRANT);

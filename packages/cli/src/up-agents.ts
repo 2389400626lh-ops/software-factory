@@ -25,6 +25,8 @@
  * | push intake | up-intake.ts: webhooks (`--hooks-port`), the relay, Linear (its effectors too) |
  * | people | up-people.ts: the Slack app, the link page, web push, the notification outbox |
  * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
+ * | findings | up-findings.ts: the weekly findings report on this coordinator's timer (P2-44) |
+ * | previews | up-previews.ts: the in-process worker's preview gate, on 127.0.0.1 in solo mode (ADR-0020, P2-41) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
@@ -76,7 +78,7 @@ import {
   type WorkSourceConfig,
 } from "@agentrail/intake";
 import type { Price, PriceInput } from "@agentrail/model-proxy";
-import { createGitProxyClient } from "@agentrail/net";
+import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import {
   blobPolicies,
@@ -155,6 +157,7 @@ import {
   warnUnpricedModels,
 } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain, wirePeople } from "./up-people.ts";
+import { wirePreviews } from "./up-previews.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { platformSecretStore, type SecretStore } from "./up-secrets.ts";
@@ -859,6 +862,37 @@ export async function prepareAgents(input: {
         })
       : undefined;
 
+  // Previews (ADR-0020, P2-41): the in-process worker's, on 127.0.0.1 from `--preview-ports` in
+  // solo mode. A team's coordinator runs no agent of its own, so its publisher is never used; on
+  // the tailnet it still unpublishes what a dead process of this node left behind.
+  let previews: ReturnType<typeof wirePreviews>;
+  try {
+    previews = wirePreviews({
+      mode: plan ? (plan.tailnet ? "tailnet" : "team") : "solo",
+      ...(args.previewPorts ? { previewPorts: args.previewPorts } : {}),
+      // factory-net's own client: the plan's adds the coordinator's owner to every exposure,
+      // where a preview's owner is its process's.
+      ...(plan?.tailnet
+        ? {
+            net: rt.serveWorkers?.net ?? createNetClient({ socketPath: plan.tailnet.socketPath }),
+          }
+        : {}),
+      node: plan?.identity.coordinator ?? WORKFLOW_NODE,
+      ...(configured?.web?.https ? { https: configured.web.https } : {}),
+      configDir: factoryDir,
+    });
+  } catch (error) {
+    await stopProxies();
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  await previews
+    ?.reapOrphans()
+    .catch((error: unknown) =>
+      warn(
+        `couldn't unpublish an old preview: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
   const judge = rt.judge ?? judgeFrom(env);
   if (typeof judge === "string") warn(`${judge}; gate passes run without the judge`);
@@ -986,6 +1020,7 @@ export async function prepareAgents(input: {
     ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
     ...(contextPrompt ? { requestOptions: { context: contextPrompt } } : {}),
+    ...(previews ? { previews: previews.publish } : {}),
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
     // A team's coordinator leaves every attempt to its workers, each lease with its own access.

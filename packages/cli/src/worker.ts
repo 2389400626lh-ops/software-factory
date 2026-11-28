@@ -9,6 +9,7 @@
  * | agent stages | the same lane executor as `factory up --agents` (up-executor.ts), with the lease's model token from the assignment, and the lease's git session through the runner |
  * | sandboxes | Docker through the egress gateway, SSH pools, or the local provider behind `--dev-unsafe-local-sandbox` (up-sandboxes.ts) |
  * | MCP | worker-mcp.ts (P2-F48): each lease's run token for the coordinator's MCP gateway, from its assignment, added outside the Docker sandbox by this host's front, which forwards through the relay (or, on the coordinator's host, to the gateway's own front) |
+ * | previews | up-previews.ts (ADR-0020, P2-41): over the tailnet, each attempt's preview gate on a private socket factory-net publishes on a port of `--preview-ports`; orphans of a dead worker process reaped at startup. Over a Unix socket (team mode without a tailnet) no preview |
  *
  * **Per-lease access** (Wave 3c, P2-R3d H2 and M5). With several slots, a fanout's sibling branches
  * can run here at once under one stage id and attempt number. Each lease's model token and MCP hold
@@ -70,6 +71,7 @@ import { coordinatorInfoBeside, nodeIdFromHost } from "./coordinator-identity.ts
 import { VERSION } from "./main.ts";
 import { defaultStateDir } from "./up.ts";
 import { laneExecutor } from "./up-executor.ts";
+import { wirePreviews } from "./up-previews.ts";
 import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
 import { showAddress } from "./up-serve-workers.ts";
 import type { WorkerArgs } from "./worker-args.ts";
@@ -131,8 +133,11 @@ export type WorkerRuntime = {
   skills?: SkillFetcher;
   /** Replaces the transport to the coordinator. */
   transport?: PeerTransport;
-  /** factory-net's API (tests). Default: a client on `--tailnet-socket`. */
-  net?: Pick<NetClient, "fetch" | "status">;
+  /**
+   * factory-net's API (tests). Default: a client on `--tailnet-socket`. Previews use `whois`,
+   * `expose` and `unexpose` too.
+   */
+  net?: Pick<NetClient, "fetch" | "status" | "whois" | "expose" | "unexpose">;
   /**
    * The clocks the runner times each lease on, and this host's per-lease access with it (its model
    * token and MCP front). Default `Date.now` and `performance.now`.
@@ -149,6 +154,8 @@ export type WorkerStarted = {
   node: NodeId;
   coordinator: PeerAddress;
   runner: WorkerRunner;
+  /** What the runner calls: the coordinator's client, with this host's lease bookkeeping. */
+  service: WorkerService;
   /** The coordinator's welcome, once it has answered. */
   welcome(): WorkerWelcome | undefined;
   /** Resolves when the loop has stopped (after `close`). */
@@ -227,12 +234,12 @@ export async function startWorker(
   // Who this worker is, and how it reaches its coordinator.
   let node: NodeId;
   let transport: PeerTransport;
+  let net: Pick<NetClient, "fetch" | "status" | "whois" | "expose" | "unexpose"> | undefined;
   if (coordinator.transport === "unix") {
     node = unixNode(stateDir, args.node, host);
     transport = rt.transport ?? unixTransport({ node });
   } else if (coordinator.transport === "tailnet") {
-    const net =
-      rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
+    net = rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
     const status = await net.status();
     const self = status.ok ? status.value.self : undefined;
     if (!self)
@@ -275,6 +282,9 @@ export async function startWorker(
     mcp?.forget(fence);
   };
   const service: WorkerService = {
+    // Everything the client speaks (the preview, session and guidance routes, ADR-0020) reaches
+    // the runner; what this host keeps per lease is added below.
+    ...client,
     async hello(worker, hello) {
       const r = await client.hello(worker, hello);
       if (r.ok) {
@@ -471,6 +481,30 @@ export async function startWorker(
       );
     }
 
+  // Previews (ADR-0020): served to the team over the tailnet only. A worker on a Unix socket is
+  // team mode without a tailnet, where loopback isn't the owner, so it serves none. What a dead
+  // worker process of this node left published goes first.
+  let previews: ReturnType<typeof wirePreviews>;
+  try {
+    previews = wirePreviews({
+      mode: coordinator.transport === "tailnet" ? "tailnet" : "team",
+      ...(args.previewPorts ? { previewPorts: args.previewPorts } : {}),
+      ...(net ? { net } : {}),
+      node,
+      configDir: rt.cwd,
+    });
+  } catch (error) {
+    await Promise.allSettled([sandboxes.close?.(), mcp?.close()]);
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+  await previews
+    ?.reapOrphans()
+    .catch((error: unknown) =>
+      rt.err(
+        `factory worker: couldn't unpublish an old preview: ${error instanceof Error ? error.message : String(error)}\n`,
+      ),
+    );
+
   runner = createWorkerRunner({
     service,
     worker: node,
@@ -490,6 +524,7 @@ export async function startWorker(
       ? { gitRemote: (url: string) => relayGitRemote(url, args.relay as string) }
       : {}),
     clocks,
+    ...(previews ? { previews: previews.publish } : {}),
     ...(rt.claimWaitMs === undefined ? {} : { claimWaitMs: rt.claimWaitMs }),
     ...(rt.retryMs === undefined ? {} : { retryMs: rt.retryMs }),
     onError: (error) =>
@@ -506,6 +541,7 @@ export async function startWorker(
       node,
       coordinator,
       runner,
+      service,
       welcome: () => welcomed,
       done,
       close() {
