@@ -1,0 +1,106 @@
+import {
+  type DirectoryAuthentication,
+  type TeamPolicyPut,
+  type TeamPolicyRefusal,
+  type TeamPolicyResponse,
+  type TeamPolicySetEvent,
+  validate,
+} from "@agentrail/contracts";
+import type { Domain } from "@agentrail/core";
+import { digestOf } from "../../workflow/src/canonical.ts";
+import type { DirectorySnapshot } from "./domain.ts";
+import { directoryView } from "./view.ts";
+
+export type { TeamPolicyView } from "../../workflow/src/contract.ts";
+
+export type PolicyCommand = TeamPolicyPut & {
+  kind: "set_team_policy";
+  authenticatedBy: DirectoryAuthentication;
+};
+
+export class PolicyError extends Error {
+  readonly code: TeamPolicyRefusal["code"] | "role_required";
+  readonly current?: TeamPolicyResponse;
+  readonly problems?: TeamPolicyRefusal["problems"];
+  constructor(
+    code: PolicyError["code"],
+    detail: Pick<TeamPolicyRefusal, "current" | "problems"> = {},
+  ) {
+    super(code);
+    this.code = code;
+    Object.assign(this, detail);
+  }
+}
+
+export function policyDomain(): Domain<PolicyCommand, { teamPolicy: TeamPolicyResponse }> {
+  return {
+    projections: {
+      teamPolicy: {
+        initial: { version: 0 },
+        reduce: (_, e) => {
+          const {
+            actor,
+            occurredAt,
+            payload: { version, digest, policy },
+          } = e as TeamPolicySetEvent;
+          return { version, digest, policy, setBy: actor, setAt: occurredAt };
+        },
+      },
+    },
+    accepts: (e) =>
+      e.stream === "team_policy" && e.type === "team_policy.set" && validate("Event", e).ok,
+    decide({ stream, actor, body }, views) {
+      // composeDomains supplies the other domains' global rows in this transaction.
+      const { directory } = views as typeof views & { directory?: DirectorySnapshot | null };
+      if (
+        stream !== "team_policy" ||
+        body.kind !== "set_team_policy" ||
+        actor.kind !== "user" ||
+        !body.authenticatedBy ||
+        !directory ||
+        !directoryView(directory).canActAs(body.authenticatedBy, actor, "team_policy.manage")
+      )
+        throw new PolicyError("role_required");
+      const current = views.teamPolicy;
+      if (body.expect !== current.version) throw new PolicyError("stale_policy", { current });
+      const parsed = validate("TeamPolicy", body.policy);
+      if (!parsed.ok)
+        throw new PolicyError("invalid_policy", {
+          problems: parsed.errors.map(({ pointer, message }) => ({ pointer, message })),
+        });
+      const seen = new Set<string>();
+      const gates = parsed.value.spec.floors?.gates ?? [];
+      for (const [i, gate] of gates.entries()) {
+        if (seen.has(gate.kind))
+          throw new PolicyError("invalid_policy", {
+            problems: [
+              { pointer: `/spec/floors/gates/${i}/kind`, message: "gate kind already listed" },
+            ],
+          });
+        seen.add(gate.kind);
+      }
+      if (
+        body.reason !== undefined &&
+        (typeof body.reason !== "string" || !body.reason.length || [...body.reason].length > 500)
+      )
+        throw new PolicyError("invalid_policy", {
+          problems: [{ pointer: "/reason", message: "expected 1 to 500 characters" }],
+        });
+      const digest = digestOf(body.policy);
+      if (current.digest === digest) return [];
+      return [
+        {
+          type: "team_policy.set",
+          typeVersion: 1,
+          payload: {
+            version: current.version + 1,
+            policy: body.policy,
+            digest,
+            ...(current.digest && { previousDigest: current.digest }),
+            ...(body.reason && { reason: body.reason }),
+          },
+        },
+      ];
+    },
+  };
+}
