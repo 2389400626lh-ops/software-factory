@@ -129,7 +129,7 @@ describe("a required gate checks what is applied (H1)", () => {
     expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
     expect(v.current.kind === "blocked" && v.current.stage?.id).toBe("open_pr");
     expect(lastDetail(await t.events(runId))).toContain(
-      "Team policy v5 requires a builtin.dedupe gate to pass on the change github.open_pull_request applies (change, sha256:",
+      "Team policy v5 requires a builtin.dedupe gate to check the change github.open_pull_request applies (change, sha256:",
     );
     // Only the issue's status comment went out: nothing applied the change.
     expect(t.effectors.calls.map((c) => c.effect)).toEqual(["github.comment"]);
