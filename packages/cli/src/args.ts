@@ -51,6 +51,18 @@ import {
   type SimulateArgs,
 } from "./simulate-args.ts";
 import { parseTeamArgs, TEAM_USAGE, TEAM_USAGE_LINE, type TeamArgs } from "./team-args.ts";
+import { parseTeamPolicyArgs, type TeamPolicyArgs } from "./team-policy.ts";
+
+/**
+ * `team-policy.ts`'s `TEAM_POLICY_USAGE`, one line per command. Kept here because the help is
+ * built when this module loads, and team-policy.ts reaches this module again through
+ * team-client.ts and up.ts, so its constant isn't set yet then. A test keeps the two equal.
+ */
+export const TEAM_POLICY_USAGE_LINES = [
+  "factory team policy show [--json] [--state-dir <dir>]",
+  "factory team policy set <file> [--reason <text>] [--state-dir <dir>]",
+] as const;
+
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 import {
   parseWorkerArgs,
@@ -85,6 +97,7 @@ export type Parsed =
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
   | { command: "team"; args: TeamArgs }
+  | { command: "team-policy"; args: TeamPolicyArgs }
   | { command: "login"; args: LoginArgs }
   | { command: "help" }
   | { command: "version" }
@@ -145,6 +158,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return findings.ok
       ? { command: "findings", args: findings.args }
       : { command: "error", message: findings.message };
+  }
+  if (command === "team" && args[0] === "policy") {
+    const policy = parseTeamPolicyArgs(args.slice(1));
+    if (policy === "help") return { command: "help" };
+    return policy.ok
+      ? { command: "team-policy", args: policy.args }
+      : { command: "error", message: policy.message };
   }
   if (command === "team") {
     const team = parseTeamArgs(args);
@@ -262,6 +282,7 @@ Usage:
   ${LEDGER_USAGE_LINE}
   ${FINDINGS_USAGE_LINE}
   ${TEAM_USAGE_LINE}
+  ${TEAM_POLICY_USAGE_LINES.join("\n  ")}
   ${LOGIN_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
@@ -304,4 +325,10 @@ ${GATE_USAGE}
 ${LEDGER_USAGE}
 ${FINDINGS_USAGE}
 ${TEAM_USAGE}
+team policy  Read or set the team policy (ADR-0019) on the running coordinator, over its owner
+          socket. \`set\` reads a YAML or JSON TeamPolicy file and sends it against the version
+          it just read, so a concurrent change is refused rather than overwritten.
+
+  ${TEAM_POLICY_USAGE_LINES.join("\n  ")}
+
 ${LOGIN_USAGE}`;
