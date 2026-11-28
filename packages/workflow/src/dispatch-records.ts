@@ -15,7 +15,8 @@
  *   replayed claim's hand-back in progress (`handingBack`), each in one transaction with what it
  *   checks (P2-20 blocker 1);
  * - the path reservation it holds (P2-40b), so the node that closes the lease releases it, and
- *   the deadline it was last confirmed for, which bounds every renewal of the lease (P2-F77);
+ *   the deadline it was last confirmed for, which bounds every renewal of the lease (P2-F77) as
+ *   the limit core's own lease row keeps (P2-F81);
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7), for a hand-back the log took
@@ -93,9 +94,10 @@ export type AccessRecord = {
    * The deadline the context domain last confirmed for `reservation`, in ms (P2-F77, M2): when it
    * was taken, when its assignment was handed out, and at each renewal whose heartbeat answered.
    * A renewal gives the lease no time past it, so a lease never outlives the paths it was granted
-   * with. Written in the transaction that renews or confirms core's lease. Absent on a record
-   * from before it was kept: the lease's own expiry stands for it, so only a heartbeat that
-   * answers moves such a lease.
+   * with. Written in the transaction that renews or confirms core's lease, which names it to core
+   * as the lease's limit (P2-F81): core's own row keeps it, and its expiry never passes it. It
+   * moves later only. Absent on a record from before it was kept: the lease's own expiry stands
+   * for it, so only a heartbeat that answers moves such a lease.
    */
   reservationUntil?: number;
   git?: { sessionId: string; frozen: boolean };
@@ -210,8 +212,16 @@ export async function leaseState(
 ): Promise<{ live: boolean; expires: number }> {
   const raw = await tx.get("lease", fence.stream);
   if (raw === undefined) return { live: false, expires: 0 };
-  const lease = JSON.parse(raw) as Fence & { expires: number; grantedAt?: number; until?: number };
+  const lease = JSON.parse(raw) as Fence & {
+    expires: number;
+    grantedAt?: number;
+    until?: number;
+    limit?: number;
+  };
   const generation = Number((await tx.get("clock", "generation")) ?? 1);
+  // Core keeps `expires` within the row's deadline and its limit (the hard cap, and the deadline
+  // the lease's paths are confirmed for, P2-F81); both are read here as core's own check reads
+  // them.
   const held =
     lease.holder === fence.holder &&
     lease.epoch === fence.epoch &&
@@ -219,6 +229,7 @@ export async function leaseState(
     lease.generation === generation &&
     lease.expires > now &&
     (lease.until === undefined || now < lease.until) &&
+    (lease.limit === undefined || now < lease.limit) &&
     (lease.grantedAt === undefined || now >= lease.grantedAt);
   return { live: held, expires: held ? lease.expires : 0 };
 }

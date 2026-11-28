@@ -32,7 +32,14 @@ import {
   pathsToReserve,
   type RunView,
 } from "../src/index.ts";
-import { type Coordinator, coordinatorFor, ofType, type Worker } from "./dispatch-harness.ts";
+import { gate } from "./dispatch-fakes.ts";
+import {
+  type Coordinator,
+  coordinatorFor,
+  ofType,
+  settle,
+  type Worker,
+} from "./dispatch-harness.ts";
 import { factoryYaml, loadAgent, owner, requester, runnerYaml } from "./fixture.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
@@ -833,6 +840,339 @@ describe("a lease gets no more time than its reservation is confirmed for (P2-F7
     expect(record?.reservationUntil).toBe(a.lease.expiresAt);
     expect((await held()).filter((r) => r.expiresAt === iso(a.lease.expiresAt))).toHaveLength(1);
     expect((await c.t.checkLog()).matches).toBe(true);
+  });
+});
+
+describe("core's lease ends where its path reservation does (P2-F81)", () => {
+  const HOUR = 3_600_000;
+
+  /** Core's own row for a lease: what a fence check, a renewal and report admission read. */
+  const leaseRow = async (c: Coordinator, stream: string) =>
+    JSON.parse((await c.t.store.transaction((tx) => tx.get("lease", stream))) ?? "{}") as {
+      expires: number;
+      limit?: number;
+    };
+
+  /** Whether a report was recorded under the lease: core's receipt for its outcome. */
+  const reported = async (c: Coordinator, leaseId: string) =>
+    (await c.t.engine.core.receipt(`outcome:${leaseId}`)) !== undefined;
+
+  it("a two-hour lease over a one-hour reservation is handed out, renewed and ended at the reservation's deadline", async () => {
+    // The review's fixture: the context domain holds a reservation for an hour between
+    // heartbeats at most, so core's two-hour lease has time left when the reservation lapses.
+    const { c, port, start, held } = await coordinator(2 * HOUR);
+    const [alice, erin, bob] = ["alice-mbp", "erin-mbp", "bob-mbp"].map((n) => c.worker(n)) as [
+      Worker,
+      Worker,
+      Worker,
+    ];
+    for (const w of [alice, erin, bob]) await w.hello();
+    const first = await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    // The run's other branch is Erin's, who is never heard from again.
+    const e = await erin.assigned("e-1");
+    expect([a.request.stage.branch, e.request.stage.branch]).toEqual(["b1", "b2"]);
+    const stream = a.lease.fence.stream;
+    const token = `mt:${a.lease.leaseId}`;
+    const grant = `dp:${a.lease.leaseId}`;
+    // Handed out: core's own row, the model token and the data-plane grant all end where the
+    // reservation does, not at the lease's two hours. The session is the lease's and one TTL.
+    expect(a.lease.expiresAt).toBe(t0 + HOUR);
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: t0 + HOUR, limit: t0 + HOUR });
+    expect(a.access.model?.expiresAt).toBe(t0 + HOUR);
+    expect(c.plane.grant(grant)?.expiresAt).toBe(t0 + HOUR);
+    expect(a.access.git?.expiresAt).toBe(t0 + HOUR + 2 * HOUR);
+    // A renewal moves all of them with the reservation, and no further.
+    c.clock.now = t0 + HOUR / 3;
+    const until = t0 + HOUR / 3 + HOUR;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: until, ttlMs: HOUR },
+    });
+    expect((await held()).find((r) => r.paths[0] === "web/**")?.expiresAt).toBe(iso(until));
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: until, limit: until });
+    expect(c.plane.grant(grant)?.expiresAt).toBe(until);
+    c.clock.now = until - 1;
+    expect(c.models.valid(token)).toBe(true);
+    expect(c.plane.live(grant)).toBe(true);
+    // Past the reservation's deadline, with nothing renewed and nothing swept since: core's
+    // two-hour lease would have most of an hour left. The reservation lapsed on the context
+    // domain's own clock, so its paths are anyone's to take.
+    c.clock.now = until + 1_000;
+    expect(await held()).toEqual([]);
+    // Core: the row ended with the reservation, so the dispatcher's read of it says so.
+    expect((await leaseRow(c, stream)).expires).toBe(until);
+    expect(await alice.pushes(a.lease.fence)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    // Access: the model token and the data-plane grant lapsed with it.
+    expect(c.models.valid(token)).toBe(false);
+    expect(c.plane.live(grant)).toBe(false);
+    // Report admission: a report that arrives now is refused, and nothing is recorded, while the
+    // session it pushed through is still open.
+    expect(c.git.works(a.access.git?.id ?? "")).toBe(true);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence", reason: "expired" },
+    });
+    expect(await reported(c, a.lease.leaseId)).toBe(false);
+    expect(await phases(c, first)).toEqual(["leased", "leased"]);
+    expect(ofType(await c.t.events(first), "lease.expired")).toEqual([]);
+    // Core's own word on the fence, asked last of these: it retires the row.
+    expect(await c.t.engine.core.leases.confirm(a.lease.fence)).toEqual({
+      ok: false,
+      error: "stale-fence",
+    });
+    // Another run takes paths under the first run's (`web/admin/**` under `web/**`). The round
+    // that starts it sweeps: both of the first run's stalls are recorded, and their access goes.
+    const second = await start("acme.admin");
+    expect(port.down).toBe(false);
+    expect(
+      ofType(await c.t.events(first), "lease.expired")
+        .map((x) => (x.payload as { leaseId: string }).leaseId)
+        .sort(),
+    ).toEqual([a.lease.leaseId, e.lease.leaseId].sort());
+    expect(await phases(c, first)).toEqual(["ready", "ready"]);
+    expect(c.git.works(a.access.git?.id ?? "")).toBe(false);
+    const b = await bob.live.claimRun(
+      second,
+      bob.node,
+      { claimId: "b-1", free: 1, waitMs: 0 },
+      new AbortController().signal,
+    );
+    if (!b.ok || !b.value) throw new Error(`no assignment: ${JSON.stringify(b)}`);
+    expect(b.value.request.stage).toEqual({ id: "build", attempt: 1, branch: "b1" });
+    expect((await held()).map((r) => [r.holder, r.paths])).toEqual([
+      [run(second, "b1"), ["web/admin/**"]],
+    ]);
+    // The first run's report is still refused: one live holder of those paths, and no report
+    // from the lease that lost them.
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect(await reported(c, a.lease.leaseId)).toBe(false);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("a renewal the store runs late gives core's lease no time past the deadline its paths are confirmed for", async () => {
+    const { c, port, start, held } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    const stream = a.lease.fence.stream;
+    // A heartbeat at two seconds confirms the paths for one lease length from then. The store is
+    // busy: the transaction that renews core's lease runs a second and a half after the
+    // dispatcher worked out how long the lease may have.
+    c.clock.now = t0 + 2_000;
+    const until = t0 + 2_000 + TTL;
+    const heartbeat = port.heartbeat.bind(port);
+    port.heartbeat = async (lease, signal) => {
+      const kept = await heartbeat(lease, signal);
+      c.hooked.beforeEach(() => {
+        c.hooked.beforeEach(undefined);
+        c.clock.now += 1_500;
+      });
+      return kept;
+    };
+    const renewed = await alice.renew(a.lease.fence);
+    port.heartbeat = heartbeat;
+    expect(c.clock.now).toBe(t0 + 3_500);
+    expect((await held())[0]?.expiresAt).toBe(iso(until));
+    // The answer names the reservation's deadline, and so does core's row: not a TTL from when
+    // its transaction ran.
+    expect(renewed).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: until, ttlMs: TTL - 1_500 },
+    });
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: until, limit: until });
+    expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBe(until);
+    // Just past that deadline, with nothing renewed or swept since: core, the access and report
+    // admission have all ended.
+    port.down = true;
+    c.clock.now = until + 1;
+    expect(await alice.pushes(a.lease.fence)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect(c.models.valid(`mt:${a.lease.leaseId}`)).toBe(false);
+    expect(c.plane.live(`dp:${a.lease.leaseId}`)).toBe(false);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect(await reported(c, a.lease.leaseId)).toBe(false);
+    expect(await phases(c, runId)).toEqual(["leased", "ready"]);
+    expect(await c.t.engine.core.leases.confirm(a.lease.fence)).toEqual({
+      ok: false,
+      error: "stale-fence",
+    });
+  });
+
+  it("a renewal the store runs after the paths' deadline ends the lease there", async () => {
+    const { c, port, start } = await coordinator(2 * HOUR);
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    // The context service is down, so the paths stay confirmed to the first deadline, an hour
+    // into the lease's two. The renewal is asked for a second before that deadline, and its
+    // transaction runs a second after it.
+    port.down = true;
+    c.clock.now = t0 + HOUR - 1_000;
+    const heartbeat = port.heartbeat.bind(port);
+    port.heartbeat = async (lease, signal) => {
+      const kept = await heartbeat(lease, signal);
+      c.hooked.beforeEach(() => {
+        c.hooked.beforeEach(undefined);
+        c.clock.now += 2_000;
+      });
+      return kept;
+    };
+    expect(await alice.renew(a.lease.fence)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence", reason: "expired" },
+    });
+    port.heartbeat = heartbeat;
+    expect(c.clock.now).toBe(t0 + HOUR + 1_000);
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closed?.why).toBe("expired");
+    expect((await leaseRow(c, a.lease.fence.stream)).expires).toBeLessThanOrEqual(t0 + HOUR);
+    await c.sweep();
+    expect(await phases(c, runId)).toEqual(["ready", "ready"]);
+  });
+
+  it("a handover's renewals move the lease only as far as a heartbeat confirms its paths", async () => {
+    const { c, port, start, held } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await start("acme.split");
+    const t0 = c.clock.now;
+    // The git session's open stalls: the handover renews the lease meanwhile, its paths first.
+    const opening = gate();
+    const reached = gate();
+    c.git.hooks.opening = () => {
+      reached.open();
+      return opening.opened;
+    };
+    const claim = alice.claim("a-1");
+    await reached.opened;
+    const stream = `run:${runId}/b1`;
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: t0 + TTL, limit: t0 + TTL });
+    c.clock.now = t0 + 1_000;
+    c.leaseTimers.fire();
+    await settle(30);
+    expect((await held())[0]?.expiresAt).toBe(iso(t0 + 1_000 + TTL));
+    expect(await leaseRow(c, stream)).toMatchObject({
+      expires: t0 + 1_000 + TTL,
+      limit: t0 + 1_000 + TTL,
+    });
+    // The context service goes down: the next renewal confirms nothing, and moves nothing.
+    port.down = true;
+    c.clock.now = t0 + 2_000;
+    c.leaseTimers.fire();
+    await settle(30);
+    expect(await leaseRow(c, stream)).toMatchObject({
+      expires: t0 + 1_000 + TTL,
+      limit: t0 + 1_000 + TTL,
+    });
+    // And nothing is handed out on paths the commit's own heartbeat didn't confirm.
+    opening.open();
+    expect(await claim).toMatchObject({ ok: false, error: { code: "unavailable" } });
+  });
+
+  it("a report is admitted under the deadline its paths are confirmed for, and holds them while it is checked", async () => {
+    const { c, start, held } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    const stream = a.lease.fence.stream;
+    // The report arrives late in the lease, and its evidence takes longer to read than the lease
+    // had left: the report renews the paths with the lease, as a heartbeat does, at admission
+    // and at each renewal of its hold.
+    c.clock.now = t0 + 5_000;
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    const stalled = gate();
+    const admitted = gate();
+    c.git.hooks.freezing = () => {
+      admitted.open();
+      return stalled.opened;
+    };
+    const report = alice.report(a.lease.fence, alice.change(a.request, sha(1)));
+    await admitted.opened;
+    expect((await held())[0]?.expiresAt).toBe(iso(t0 + 5_000 + TTL));
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: t0 + 5_000 + TTL });
+    c.clock.now = t0 + 9_000;
+    c.leaseTimers.fire();
+    await settle();
+    expect((await held())[0]?.expiresAt).toBe(iso(t0 + 9_000 + TTL));
+    expect(await leaseRow(c, stream)).toMatchObject({ expires: t0 + 9_000 + TTL });
+    // Past every deadline the lease had when the report arrived: still live, and recorded.
+    c.clock.now = t0 + 12_000;
+    stalled.open();
+    expect(await report).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, duplicate: false },
+    });
+    expect(await held()).toEqual([]);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("a report's hold gives the lease no time past paths nothing confirms", async () => {
+    const { c, port, start } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await start("acme.split");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    // The context service goes down as the report arrives, and reading its evidence outlasts the
+    // deadline the paths were last confirmed for: the hold's renewals don't move the lease past
+    // it, and the report isn't recorded.
+    c.clock.now = t0 + 1_000;
+    port.down = true;
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    const stalled = gate();
+    const admitted = gate();
+    c.git.hooks.freezing = () => {
+      admitted.open();
+      return stalled.opened;
+    };
+    const report = alice.report(a.lease.fence, alice.change(a.request, sha(1)));
+    await admitted.opened;
+    c.clock.now = t0 + 4_000;
+    c.leaseTimers.fire();
+    await settle();
+    expect(await leaseRow(c, a.lease.fence.stream)).toMatchObject({ expires: t0 + TTL });
+    c.clock.now = t0 + TTL + 1;
+    stalled.open();
+    expect(await report).toMatchObject({ ok: false, error: { code: "stale_fence" } });
+    expect(await reported(c, a.lease.leaseId)).toBe(false);
+    expect(await phases(c, runId)).toEqual(["leased", "ready"]);
+  });
+
+  it("a lease that holds no paths is renewed and reported as before, with no limit", async () => {
+    const { c, start } = await coordinator();
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await start("acme.plain");
+    const t0 = c.clock.now;
+    const a = await alice.assigned("a-1");
+    c.clock.now = t0 + 4_000;
+    expect(await alice.renew(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, expiresAt: t0 + 4_000 + TTL, ttlMs: TTL },
+    });
+    const row = await leaseRow(c, a.lease.fence.stream);
+    expect(row.expires).toBe(t0 + 4_000 + TTL);
+    expect(row.limit).toBeUndefined();
   });
 });
 
