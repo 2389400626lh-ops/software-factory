@@ -188,6 +188,13 @@ describe("factory worker and factory replica on the command line", () => {
     }
   }
 
+  it("refuses HTTPS worker tokens on the command line", () => {
+    expect(parseArgs(["node", "token", "worker", "laptop"])).toMatchObject({
+      command: "error",
+      message: expect.stringContaining("HTTPS serves replicas only"),
+    });
+  });
+
   it("factory replica takes --rebuild and an owner", () => {
     expect(
       parseReplicaArgs(["--coordinator", "unix:/s.sock", "--rebuild", "--owner", "alice.chen"]),

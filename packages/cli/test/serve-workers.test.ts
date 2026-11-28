@@ -658,7 +658,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
   }, 180_000);
 
   (hasOpenssl ? it : it.skip)(
-    "over HTTPS with device keys, with no tailnet: a replica follows the coordinator, and an enrolled worker is refused before dispatch",
+    "over HTTPS with device keys, with no tailnet: a replica follows the coordinator, and worker tokens and routes are refused",
     async () => {
       h = await crossProcessHarness();
       const tls = selfSigned(h.dir);
@@ -680,13 +680,19 @@ describe("factory up --serve-workers with workers in other processes", () => {
       // An attempt is ready, and no worker is on the Unix socket yet.
       const issue = h.issue("Over HTTPS");
       const runId = await h.runOf(issue.number);
-      // A worker device enrolled over HTTPS, with the worker role and the pool (P2-R2a M2): the
-      // HTTPS listener has no data plane, so its calls are refused before the dispatcher.
-      const workerToken = await nodeCommand(
-        { kind: "token", role: "worker", pools: ["workers"], stateDir: h.stateDir },
+      const workerToken = await postOwner(join(h.stateDir, "node-admin.sock"), "/nodes/token", {
+        role: "worker",
+        pools: ["workers"],
+      });
+      expect(workerToken).toMatchObject({ ok: true, value: { status: 403 } });
+      if (!workerToken.ok) throw new Error(workerToken.error.message);
+      expect(JSON.stringify(workerToken.value.body)).toContain("HTTPS serves replicas only");
+      // Even an enrolled device cannot use the worker routes on the HTTPS listener.
+      const token = await nodeCommand(
+        { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
         { cwd: h.dir },
       );
-      expect(workerToken).toMatchObject({ code: 0 });
+      expect(token).toMatchObject({ code: 0 });
       const laptopWorker = join(h.dir, "laptop-worker");
       // Its own node id: the replica below joins from this host too, under the host's name.
       await mkdir(laptopWorker, { recursive: true, mode: 0o700 });
@@ -697,7 +703,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
       );
       expect(
         await nodeCommand(
-          { kind: "join", origin, token: workerToken.stdout.trim(), stateDir: laptopWorker },
+          { kind: "join", origin, token: token.stdout.trim(), stateDir: laptopWorker },
           { cwd: h.dir, ca },
         ),
       ).toMatchObject({ code: 0 });
@@ -732,19 +738,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
       await h.worker("a");
       const done = await runFinished(h, runId);
       expect(grantedTo(done)).toEqual(["worker-a"]);
-      // The owner mints a join token on the coordinator's node-admin socket; the laptop joins.
-      const token = await nodeCommand(
-        { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
-        { cwd: h.dir },
-      );
-      expect(token).toMatchObject({ code: 0 });
-      const laptop = join(h.dir, "laptop");
-      const joined = await nodeCommand(
-        { kind: "join", origin, token: token.stdout.trim(), stateDir: laptop },
-        { cwd: h.dir, ca },
-      );
-      expect(joined).toMatchObject({ code: 0 });
-      const r = await replicaOf(h, false, { origin, stateDir: laptop, ca });
+      const r = await replicaOf(h, false, { origin, stateDir: laptopWorker, ca });
       await h.until(
         () => replicaRun(r, runId),
         (run) => run?.status === "succeeded",
