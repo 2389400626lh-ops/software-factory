@@ -87,17 +87,35 @@ export function taskSource(from: string): { name: string; producer?: string } {
 }
 
 /**
+ * The version a qualified reference names (`<producer>.<name>`): what `producer` last produced
+ * under `name`, whatever another stage has written under that name since (P2-F77, M4), and even
+ * when its content repeated a version another stage recorded first, so it recorded none of its
+ * own (`RunView.produced`, P2-R1b 5). A view stored before `produced` existed, or a producer it
+ * has nothing for, reads the latest version the producer recorded, as before. Undefined: the
+ * producer has produced none.
+ */
+export function producedBy(
+  run: Pick<RunView, "versions" | "produced">,
+  producer: string,
+  name: string,
+): ArtifactRecord | undefined {
+  const hash = run.produced?.[producer]?.[name];
+  if (hash !== undefined) return run.versions.findLast((v) => v.name === name && v.hash === hash);
+  return run.versions.findLast((v) => v.name === name && v.stage.id === producer);
+}
+
+/**
  * The task list a spawn stage plans from (P2-F77, M4): the run's current version of the output
- * or, for a qualified reference, the latest version the stage it names wrote, whatever another
- * stage has written under that name since. Undefined: the run has none.
+ * or, for a qualified reference, what the stage it names produced (`producedBy`). Undefined: the
+ * run has none.
  */
 export function taskListOf(
-  run: Pick<RunView, "artifacts" | "versions">,
+  run: Pick<RunView, "artifacts" | "versions" | "produced">,
   from: string,
 ): ArtifactRecord | undefined {
   const { name, producer } = taskSource(from);
   if (producer === undefined) return run.artifacts[name];
-  return run.versions.filter((a) => a.name === name && a.stage.id === producer).at(-1);
+  return producedBy(run, producer, name);
 }
 
 const jsonType = (v: unknown) => (Array.isArray(v) ? "array" : v === null ? "null" : typeof v);

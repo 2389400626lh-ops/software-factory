@@ -176,6 +176,7 @@ import {
   childCap,
   type Lineage,
   parseSpawnTimer,
+  producedBy,
   SPAWN_LIMITS,
   SPAWN_RETRY_MS,
   SPAWN_TRIES,
@@ -201,6 +202,7 @@ import {
   type FanoutRecord,
   feedbackText,
   foldRun,
+  type GateRecord,
   isIssueStatus,
   isReviewResponse,
   type LeaseRecord,
@@ -1224,7 +1226,13 @@ function admission(m: M, hold: Hold, overridden: readonly Window[]): BudgetAdmis
   });
 }
 
-/** Records an admitted run's reservation (`budget.reserved`), by the command's actor. */
+/**
+ * Records an admitted run's reservation (`budget.reserved`), by the command's actor. In team mode
+ * it names every group owning the repository at this admission (`groups`, P2-R1b 4), with a limit
+ * or not: the membership the book counts its hold and spend under, as `admission` checked it. The
+ * scopes name only those with a limit, so a group that gains one later in the window would miss
+ * the run.
+ */
 function reserve(
   m: M,
   hold: Hold,
@@ -1236,6 +1244,7 @@ function reserve(
     usd: finiteUsd(hold.usd),
     basis: hold.basis,
     scopes: admitted.reservation.scopes,
+    ...(m.directory ? { groups: [...new Set(owningGroups(m).map((g) => g.id))] } : {}),
     ...(override ? { override } : {}),
   });
 }
@@ -1506,9 +1515,10 @@ function enter(
 
 /**
  * The change a `gate` stage checks (P2-R1 H1): the current version of the `git/change` its `input`
- * names (`<output>`, or `<stage>.<output>`: that stage's latest version of it). Undefined when it
- * names none, or names an artifact that isn't a `git/change`: it checks the run's newest change,
- * as before. The input's name when it names a change no stage has produced.
+ * names (`<output>`, or `<stage>.<output>`: what that stage last produced, `producedBy`, even when
+ * it repeated a change another stage recorded first, P2-R1b 5). Undefined when it names none, or
+ * names an artifact that isn't a `git/change`: it checks the run's newest change, as before. The
+ * input's name when it names a change no stage has produced.
  */
 function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undefined {
   if (stage.input === undefined) return undefined;
@@ -1516,10 +1526,7 @@ function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undef
   const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
   const producer = dot === -1 ? undefined : stage.input.slice(0, dot);
   if (m.config.definition.spec.artifacts?.[name]?.type !== "git/change") return undefined;
-  const found =
-    producer === undefined
-      ? m.s.artifacts[name]
-      : m.s.versions.findLast((v) => v.name === name && v.stage.id === producer);
+  const found = producer === undefined ? m.s.artifacts[name] : producedBy(m.s, producer, name);
   return found?.git === undefined ? stage.input : found;
 }
 
@@ -2060,23 +2067,68 @@ function passCleared(m: M, pass: PassRecord): boolean {
   });
 }
 
+/** The gate kinds the pinned team policy requires on every applied change. */
+const requiredKinds = (m: M): string[] =>
+  (m.config.policy?.floors?.gates ?? []).filter((f) => f.required === true).map((f) => f.kind);
+
 /**
- * The first gate kind the pinned team policy requires (`floors.gates[].required`) that no cleared
- * pass over the change at `hash` ran (P2-R1 H1), or undefined. Compile refuses a workflow where
- * none could; this checks the change actually applied, whichever stage's pass checked it.
+ * Whether a gate's recorded result shows its kind checked the change (P2-R1b 1), by the
+ * enforcement it ran with: a mandatory gate passed, or failed and a person waived it; an advisory
+ * one returned a verdict, whatever it was. A gate that never ran, or ran and couldn't decide
+ * (`error`, a waived `error`), checked nothing.
  */
-function uncheckedKind(m: M, hash: string): string | undefined {
-  const required = (m.config.policy?.floors?.gates ?? []).filter((f) => f.required === true);
-  if (required.length === 0) return undefined;
-  const ran = new Set<string>();
+function checkedBy(r: GateRecord | undefined): boolean {
+  if (r === undefined) return false;
+  if (r.result === "waived") return r.previous !== undefined && r.previous !== "error";
+  if (mandatory(r.enforcement)) return r.result === "pass";
+  return r.result !== "error";
+}
+
+/**
+ * The kinds that checked the change at `hash`: results recorded on a cleared pass over it. A
+ * result's kind is the one it recorded, and must be its gate's configured one (a waiver recorded
+ * without an earlier result carries a placeholder kind, which checked nothing).
+ */
+function checkedKinds(m: M, hash: string): Set<string> {
+  const checked = new Set<string>();
   for (const pass of Object.values(m.s.passes)) {
     if (pass.artifactHash !== hash || !passCleared(m, pass)) continue;
-    for (const g of pass.gates ?? gatesOf(m, pass.stage)) {
-      const kind = pass.results[g]?.kind ?? m.config.gates[g]?.kind;
-      if (kind !== undefined) ran.add(kind);
+    for (const [g, r] of Object.entries(pass.results)) {
+      const configured = m.config.gates[g]?.kind;
+      if (checkedBy(r) && (configured === undefined || configured === r.kind)) checked.add(r.kind);
     }
   }
-  return required.find((f) => !ran.has(f.kind))?.kind;
+  return checked;
+}
+
+/**
+ * The first gate kind the pinned team policy requires (`floors.gates[].required`) that no cleared
+ * pass over the change at `hash` recorded a result of (P2-R1 H1), or undefined. Compile refuses a
+ * workflow where none could; this checks the change actually applied, whichever stage's pass
+ * checked it. Only a gate's own result counts, never the kind it is configured with: a pass can
+ * stop, or be waived through, before one ran (P2-R1b 1).
+ */
+function uncheckedKind(m: M, hash: string): string | undefined {
+  const required = requiredKinds(m);
+  if (required.length === 0) return undefined;
+  const checked = checkedKinds(m, hash);
+  return required.find((k) => !checked.has(k));
+}
+
+/**
+ * A gate of `pass` with no result whose kind the team policy requires and nothing has checked on
+ * the pass's change yet (P2-R1b 1): a waiver cleared the pass before it ran, so it must still run.
+ */
+function requiredNotRun(m: M, pass: PassRecord, order: readonly string[]): string | undefined {
+  const required = requiredKinds(m);
+  if (required.length === 0) return undefined;
+  const unrun = order.filter((g) => {
+    const kind = m.config.gates[g]?.kind;
+    return pass.results[g] === undefined && kind !== undefined && required.includes(kind);
+  });
+  if (unrun.length === 0) return undefined;
+  const checked = checkedKinds(m, pass.artifactHash);
+  return unrun.find((g) => !checked.has(m.config.gates[g]?.kind as string));
 }
 
 function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "blocked" {
@@ -2093,13 +2145,14 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
     .at(-1);
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
-  // Every gate kind the pinned team policy requires passed on exactly this change (P2-R1 H1).
+  // Every gate kind the pinned team policy requires checked exactly this change (P2-R1 H1), by a
+  // result of its own (P2-R1b 1).
   const unchecked = artifact?.type === "git/change" ? uncheckedKind(m, artifact.hash) : undefined;
   if (unchecked !== undefined) {
     block(
       m,
       "policy_denied",
-      `Team policy v${m.config.teamPolicy?.version ?? 0} requires a ${unchecked} gate to pass on the change ${stage.effector} applies (${inputName}, ${artifact?.hash.slice(0, 19)}), and no gate pass of that kind passed on it.`,
+      `Team policy v${m.config.teamPolicy?.version ?? 0} requires a ${unchecked} gate to check the change ${stage.effector} applies (${inputName}, ${artifact?.hash.slice(0, 19)}), and none has: no mandatory one passed or was waived on it, and no advisory one returned a verdict.`,
       { stage: instance },
     );
     return "blocked";
@@ -2706,7 +2759,14 @@ function reconsider(m: M, pass: PassRecord) {
     // The pass stopped before some gates ran; a new pass runs them (cached results stay).
     return status(m, "verifying", { reason: "waived", stage: pass.stage });
   }
-  if (results.every((r) => r === "pass" || r === "waived")) return passSatisfied(m, pass);
+  if (results.every((r) => r === "pass" || r === "waived")) {
+    // Every mandatory gate passed or was waived, but the pass stopped before a gate the team
+    // policy requires ran (an advisory one, which the pass didn't wait on): a new pass runs it,
+    // and what applies the change waits for its result (P2-R1b 1).
+    if (requiredNotRun(m, pass, order) !== undefined)
+      return status(m, "verifying", { reason: "waived", stage: pass.stage });
+    return passSatisfied(m, pass);
+  }
   if (results.some((r) => r === "inconclusive")) return;
   const gate = firstGate(m, pass, ["fail", "error"]) ?? order[0] ?? "gates";
   if (m.s.status !== "blocked") passFailed(m, pass, gate, `resolved:${gate}`);

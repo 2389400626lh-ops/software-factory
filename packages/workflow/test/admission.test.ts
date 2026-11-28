@@ -417,6 +417,69 @@ describe("one membership decision per reservation (P2-R1 H5)", () => {
   });
 });
 
+describe("every owning group, limited or not, on the reservation (P2-R1b 4)", () => {
+  it("counts a retried run in an owning group that had no limit at its admission, once that group gains one, after a restart", async () => {
+    // The platform group owns the repository and has $1 a day: the first run doesn't fit.
+    const { t, act, submit, admin } = await team({ groupBudgets: { daily: { maxCostUsd: 1 } } });
+    const first = await submit("1");
+    expect((await t.view(first)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { scope: { kind: "group", id: "platform" } },
+    });
+    // The group's limit is lifted, so the retry admits the run with no limited group scope; the
+    // group still owns the repository.
+    await admin({
+      kind: "put_group",
+      group: { id: "platform", members: [MAX.id], repos: ["acme/*"] },
+    });
+    expect(await act(first, { kind: "retry" }, PRIYA, PROOF.priya)).toBe("ok");
+    const [held] = await reserved(t, first);
+    expect(held?.scopes).not.toContainEqual({ kind: "group", id: "platform" });
+    expect(held?.groups).toEqual(["platform"]);
+    // The run spends ($0.25 a stage) and waits for its review.
+    await t.drain();
+
+    // The group gains a limit of $3 a day, and the coordinator restarts on the same store.
+    await admin({
+      kind: "put_group",
+      group: {
+        id: "platform",
+        members: [MAX.id],
+        repos: ["acme/*"],
+        budgets: { daily: { maxCostUsd: 3 } },
+      },
+    });
+    const restarted = await setup({
+      factory: t.factory,
+      store: t.store,
+      blobs: t.blobs,
+      clock: t.clock,
+      budget: admitting,
+      engine: { directory: directoryOption, ...policyOption() },
+    });
+    // A second run fits alone ($2 of $3), not beside what the first spent and still holds.
+    const second = await restarted.submit({
+      requester: PRIYA,
+      dedupeKey: "acme/app#2",
+      title: "Work 2",
+    });
+    expect((await restarted.view(second)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { scope: { kind: "group", id: "platform" }, spentUsd: 0.5, reservedUsd: 1.5 },
+    });
+    expect((await restarted.checkLog()).matches).toBe(true);
+  });
+
+  it("records every owning group on an admission in its creation transaction, and none in solo mode", async () => {
+    const { t, submit } = await team();
+    const runId = await submit("groups");
+    expect((await reserved(t, runId))[0]?.groups).toEqual(["platform"]);
+    const s = await solo({});
+    const soloRun = await s.submit();
+    expect((await reserved(s, soloRun))[0]).not.toHaveProperty("groups");
+  });
+});
+
 describe("a refused run keeps its basis (P2-R1 L4)", () => {
   it("records the same basis when admitted on a retry as when admitted at once", async () => {
     // An estimate over the run's own limit ($15) is capped at it, and is still an estimate.
@@ -571,6 +634,8 @@ describe("an over-budget retry (ADR-0019 condition 6)", () => {
         usd: 2,
         basis: "estimate",
         scopes: [{ kind: "factory" }],
+        // The owning group, which has no limit: still the run's membership (P2-R1b 4).
+        groups: ["platform"],
         override: { scope: { kind: "factory" }, window: "daily", reason: why },
       },
     ]);

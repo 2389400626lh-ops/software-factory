@@ -8,12 +8,16 @@
  * It folds, from the run streams:
  * - `work_item.created` and `run.created`: a run's repository, workflow and the groups owning its
  *   repository when it was created (`run.created.groups`), kept while the run is open;
- * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0). A run admitted
- *   later than its creation (refused at admission first, `budget_exceeded`, then retried or
- *   admitted at its window's end) takes the groups that admission checked, the group scopes
- *   `budget.reserved` names, in place of its creation's (P2-R1 H5): its hold and its spend count
- *   against the groups that admitted it, as every later admission reads them. One admitted in
- *   the transaction that created it keeps `run.created.groups`, read in that same transaction;
+ * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0), and its groups: every
+ *   group owning the repository when that admission decided, with a limit or not
+ *   (`budget.reserved.groups`, P2-R1b 4), in place of its creation's (P2-R1 H5). Its hold and its
+ *   spend count against the groups that admitted it, as every later admission reads them, so a
+ *   group that gains a limit later in the window sees the run. A reservation recorded before
+ *   `groups` existed: one admitted later than its creation (refused at admission first,
+ *   `budget_exceeded`, then retried or admitted at its window's end) takes the group scopes it
+ *   names, which are the owning groups that had a limit then (an owner without one isn't in the
+ *   run's stream, so it can't be recovered); one admitted in the transaction that created it
+ *   keeps `run.created.groups`, read in that same transaction, which is exact;
  * - `stage.completed` with a cost: one spend delta per run and UTC day (the windows are UTC days
  *   and months, so a day's sum is exact for both), added to the run's reservation too;
  * - `budget.released`: the reservation ends; its spend stays in the windows;
@@ -128,8 +132,14 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
       if (!run || run.reservation) return book;
       const usd = typeof p.usd === "number" && p.usd > 0 ? p.usd : 0;
       const { refused, ...rest } = run;
-      // Admitted after a refusal: the groups this admission checked, as it recorded them.
-      const groups = refused ? groupScopes(p.scopes) : run.groups;
+      // The groups owning the repository at this admission, limited or not, as it recorded them
+      // (P2-R1b 4). Recorded before `groups` existed: admitted after a refusal, the groups with
+      // a limit that admission checked (its group scopes); at once, its creation's.
+      const groups = Array.isArray(p.groups)
+        ? unique(p.groups)
+        : refused
+          ? groupScopes(p.scopes)
+          : run.groups;
       return next({
         ...book.runs,
         [runId]: { ...rest, groups, reservation: { usd, spentUsd: 0, at } },
@@ -181,15 +191,19 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
   return book;
 }
 
+/** The strings among `ids`, unique, in their order. */
+const unique = (ids: readonly unknown[]): string[] => [
+  ...new Set(ids.filter((id): id is string => typeof id === "string")),
+];
+
 /** The group ids among `budget.reserved.scopes`, unique, in their order. */
 function groupScopes(scopes: unknown): string[] {
   if (!Array.isArray(scopes)) return [];
-  const ids = scopes.flatMap((s) =>
-    typeof s === "object" && s !== null && s.kind === "group" && typeof s.id === "string"
-      ? [s.id as string]
-      : [],
+  return unique(
+    scopes.map((s) =>
+      typeof s === "object" && s !== null && s.kind === "group" ? (s.id as unknown) : undefined,
+    ),
   );
-  return [...new Set(ids)];
 }
 
 /** Drops the deltas of months before the one containing `at`. */
