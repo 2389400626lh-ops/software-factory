@@ -1,10 +1,10 @@
-import { chmod, link, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { SandboxError } from "./index.ts";
 import { capture } from "./transport.ts";
 
 export const previewMount = "/preview";
-const defaultGatewayImage =
+export const defaultPreviewGatewayImage =
   "node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5";
 
 // The Desktop gateway sees the preview volume, with no host or egress-gateway sockets.
@@ -48,21 +48,28 @@ export async function prepareDockerPreview(options: {
     try {
       await mkdir(writable);
       await chmod(writable, 0o1777);
+      const pinnedPorts = new Map<number, Promise<URL>>();
       return {
         mount: `type=bind,src=${writable},dst=${previewMount}`,
-        async expose(port) {
-          const pinned = join(base, `${port}.sock`);
-          // Hard-link the inode without following symlinks. The workload cannot swap the
-          // private path after we validate it, or redirect the host to a different socket.
-          try {
-            await link(join(writable, `${port}.sock`), pinned);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        expose(port) {
+          let target = pinnedPorts.get(port);
+          if (!target) {
+            target = (async () => {
+              const pinned = join(base, `${port}.sock`);
+              // The worker owns the sticky directory and can move another UID's socket.
+              // Validate in the private parent, where the workload cannot swap the inode.
+              await rename(join(writable, `${port}.sock`), pinned);
+              if (!(await lstat(pinned)).isSocket()) {
+                throw new SandboxError("unavailable", "Preview relay did not create a socket");
+              }
+              return new URL(`unix:${pinned}`);
+            })().catch((error) => {
+              pinnedPorts.delete(port);
+              throw error;
+            });
+            pinnedPorts.set(port, target);
           }
-          if (!(await lstat(pinned)).isSocket()) {
-            throw new SandboxError("unavailable", "Preview relay did not create a socket");
-          }
-          return new URL(`unix:${pinned}`);
+          return target;
         },
         close,
       };
@@ -82,7 +89,7 @@ export async function prepareDockerPreview(options: {
     await options.remove(name, `name=^/${name}$`);
     await options.removeVolume(name);
   };
-  const image = options.gatewayImage ?? defaultGatewayImage;
+  const image = options.gatewayImage ?? defaultPreviewGatewayImage;
   if (!image || image.startsWith("-"))
     throw new SandboxError("invalid", "Invalid preview gateway image");
   try {
@@ -90,6 +97,8 @@ export async function prepareDockerPreview(options: {
     await docker([
       "run",
       "--detach",
+      "--pull",
+      "never",
       "--rm",
       "--init",
       "--name",
