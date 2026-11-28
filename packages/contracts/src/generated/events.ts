@@ -403,6 +403,13 @@ export type RunCreatedPayload = {
    * classification is the higher of the two.
    */
   riskFloor?: RiskTier;
+  /**
+   * The directory groups owning the run's repository when the run was created
+   * (DirectoryView.owners), read in the start transaction: the same groups budget admission checks
+   * (ADR-0019). Its ledger entry carries them for Insights by group, so a later regrouping doesn't
+   * move the run. Absent in solo mode.
+   */
+  groups?: GroupId[];
   /** The earlier run this one retries. */
   retryOf?: RunId;
 };

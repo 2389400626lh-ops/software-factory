@@ -1657,6 +1657,14 @@
           "description": "The lowest risk tier this run may be classified at: a spawned child's parent's tier. Its classification is the higher of the two.",
           "$ref": "common.schema.json#/$defs/RiskTier"
         },
+        "groups": {
+          "description": "The directory groups owning the run's repository when the run was created (DirectoryView.owners), read in the start transaction: the same groups budget admission checks (ADR-0019). Its ledger entry carries them for Insights by group, so a later regrouping doesn't move the run. Absent in solo mode.",
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/GroupId"
+          },
+          "uniqueItems": true
+        },
         "retryOf": {
           "description": "The earlier run this one retries.",
           "$ref": "common.schema.json#/$defs/RunId"

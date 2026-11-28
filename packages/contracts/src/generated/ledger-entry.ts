@@ -33,9 +33,9 @@ export type LedgerEntry = {
   workflow: LedgerWorkflow;
   taskKind: TaskKind;
   /**
-   * The directory groups owning the run's repository when the run finished (team mode), for
-   * Insights by group. A later regrouping doesn't move it. Absent in solo mode and on entries
-   * written before Phase 2 Wave 4.
+   * The directory groups owning the run's repository when the run was created (team mode;
+   * `run.created.groups`, the groups its budget admission checked), for Insights by group. A later
+   * regrouping doesn't move it. Absent in solo mode and on entries written before Phase 2 Wave 4.
    */
   groups?: GroupId[];
   source: ChangeSource;
