@@ -1393,13 +1393,12 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
 
   forward(event: HarnessEvent): void {
     if (this.halt.signal.aborted || this.transcriptFull) return;
-    const serialized = JSON.stringify(event);
-    const clean =
-      this.guard.redact(serialized) === serialized
-        ? event
-        : redactDeep(event, (t) => this.guard.redact(t));
-    this.transcriptBytes +=
-      Buffer.byteLength(clean === event ? serialized : JSON.stringify(clean)) + 1;
+    // Every event's decoded keys and values are redacted, always: a credential JSON escapes (a
+    // quote, a backslash) isn't in the event's serialized text as written, so a check of that
+    // text alone would pass it through (P2-R1c 5). redactDeep then checks the serialized result,
+    // for each secret raw and JSON-escaped, and withholds the payload if one survives.
+    const clean = redactDeep(event, (t) => this.guard.redact(t));
+    this.transcriptBytes += Buffer.byteLength(JSON.stringify(clean)) + 1;
     if (this.transcriptBytes > MAX_TRANSCRIPT_BYTES) {
       this.transcriptFull = true;
       this.interrupt();

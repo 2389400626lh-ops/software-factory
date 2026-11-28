@@ -678,6 +678,36 @@ describe("secrets", () => {
     });
   });
 
+  it("finds and redacts a credential in its JSON-escaped form too (P2-R1c 5)", () => {
+    const guard = createSecretGuard();
+    // A quote, a backslash and a tab: each is escaped inside a JSON string.
+    const quoted = 'test-token-q"uote\\slash-0000000000000000';
+    const tabbed = "test-token-tab\there-0000000000000000";
+    guard.addCredential(quoted);
+    guard.addCredential(tabbed);
+    for (const credential of [quoted, tabbed]) {
+      const serialized = JSON.stringify({ [credential]: credential });
+      expect(serialized).not.toContain(credential);
+      expect(guard.leaks(serialized)).toBe(true);
+      expect(guard.redact(serialized)).toBe('{"[redacted]":"[redacted]"}');
+      expect(guard.redact(`raw ${credential}`)).toBe("raw [redacted]");
+      const out = redactDeep(
+        { type: "tool.started", seq: 1, turn: 1, input: { [credential]: [credential] } },
+        (t) => guard.redact(t),
+      );
+      expect(out).toEqual({
+        type: "tool.started",
+        seq: 1,
+        turn: 1,
+        input: { "[redacted]": ["[redacted]"] },
+      });
+    }
+    // A redaction is matched the same way.
+    const url = 'http://127.0.0.1:7400/s/"0123456789abcdef"/repo.git';
+    guard.addRedaction(url);
+    expect(guard.redact(JSON.stringify([url]))).toBe('["[redacted]"]');
+  });
+
   it("withholds the whole payload when a secret survives in its serialized form", () => {
     // A secret that straddles a key and its value: neither alone carries it.
     const secret = 'abcd":"efgh';

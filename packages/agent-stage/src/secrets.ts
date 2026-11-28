@@ -30,11 +30,21 @@ export type SecretGuard = {
   addRedaction(text: string): void;
   /** Names of env vars that carry a credential, by name or by value. Values are never returned. */
   checkEnv(env: Readonly<Record<string, string>>): string[];
-  /** True when the text carries a known credential. */
+  /** True when the text carries a known credential, raw or JSON-escaped. */
   leaks(text: string): boolean;
-  /** Replaces every credential and redaction with `[redacted]`. */
+  /** Replaces every credential and redaction, raw or JSON-escaped, with `[redacted]`. */
   redact(text: string): string;
 };
+
+/**
+ * A secret as raw text and as it reads inside a JSON string: a quote, a backslash or a control
+ * character is escaped there, so the raw text isn't in a serialized event that carries it (P2-R1c
+ * 5). Both are searched for, so text carrying either form is caught.
+ */
+function formsOf(secret: string): string[] {
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  return escaped === secret ? [secret] : [secret, escaped];
+}
 
 export function createSecretGuard(): SecretGuard {
   const credentials = new Set<string>();
@@ -46,10 +56,10 @@ export function createSecretGuard(): SecretGuard {
   return {
     addCredential(secret) {
       // Short strings would match ordinary words.
-      if (secret.length >= 8) credentials.add(secret);
+      if (secret.length >= 8) for (const form of formsOf(secret)) credentials.add(form);
     },
     addRedaction(text) {
-      if (text.length >= 8) redactions.add(text);
+      if (text.length >= 8) for (const form of formsOf(text)) redactions.add(form);
     },
     checkEnv(env) {
       const named = findRawCredentials(env);

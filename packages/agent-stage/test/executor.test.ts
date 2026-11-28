@@ -5,10 +5,11 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
+import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import {
   type AgentDefinition,
@@ -1708,6 +1709,93 @@ describe("failures", () => {
       expect(new TextDecoder().decode(blob.content)).not.toMatch(secret);
     }
     expect(JSON.stringify(h.events)).not.toMatch(secret);
+  });
+
+  test("redacts a credential JSON escapes from event keys and values, in the hook and the transcript (P2-R1c 5)", async () => {
+    // A synthetic forge credential with a quote and a backslash: serialized, it reads
+    // `test-token-q\"uote\\slash-…`, so the raw credential isn't in the JSON text.
+    const credential = 'test-token-q"uote\\slash-0000000000000000';
+    const escaped = JSON.stringify(credential).slice(1, -1);
+    expect(escaped).not.toBe(credential);
+    // The agent writes the credential into a tool call's input, as a key and as a value.
+    const session = "77171d01-fb4f-4dff-a961-d9dd334be93d";
+    const toolUse = {
+      type: "assistant",
+      message: {
+        id: "msg_escaped",
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-4-6",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_escaped",
+            name: "Read",
+            input: { file_path: "/workspace/README.md", [credential]: credential },
+          },
+        ],
+      },
+      parent_tool_use_id: null,
+      session_id: session,
+    };
+    const simple = (await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"), "utf8")).split("\n");
+    const stdout = join(dir, "escaped-credential.jsonl");
+    await writeFile(
+      stdout,
+      [...simple.slice(0, 3), JSON.stringify(toolUse), ...simple.slice(3)].join("\n"),
+    );
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: relative(FIXTURES_DIR, stdout),
+          run: "mkdir -p .factory-out && echo 'A spec.' > .factory-out/spec.md",
+        },
+      ],
+    });
+    const h = hooks();
+    const request = triageRequest({ outputs: [{ name: "spec", type: "text/spec" }] });
+    const outcome = kind(
+      await createAgentStageExecutor(
+        deps(fake.factory, {
+          gitCredential: async () => ({
+            ok: true,
+            value: { token: credential, expiresAt: Date.now() + 3_600_000 },
+          }),
+        }),
+      ).run(request, h),
+      "submitted",
+    );
+    // The proxy fetched the credential, so the guard knows it.
+    expect(proxy.tokens).toContain(credential);
+
+    /** Every key and string value in a decoded JSON value. */
+    const strings = (v: unknown): string[] =>
+      typeof v === "string"
+        ? [v]
+        : Array.isArray(v)
+          ? v.flatMap(strings)
+          : v !== null && typeof v === "object"
+            ? Object.entries(v).flatMap(([k, item]) => [k, ...strings(item)])
+            : [];
+    const started = h.events.find((e) => e.type === "tool.started");
+    expect(started).toMatchObject({
+      callId: "toolu_escaped",
+      input: { file_path: "/workspace/README.md", "[redacted]": "[redacted]" },
+    });
+    for (const s of strings(h.events)) expect(s).not.toContain(credential);
+    expect(JSON.stringify(h.events)).not.toContain(escaped);
+
+    const raw = text(blobs, outcome.transcript?.hash ?? "");
+    expect(raw).not.toContain(escaped);
+    const lines = raw
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines).toEqual(JSON.parse(JSON.stringify(h.events)));
+    for (const s of strings(lines)) expect(s).not.toContain(credential);
   });
 });
 
