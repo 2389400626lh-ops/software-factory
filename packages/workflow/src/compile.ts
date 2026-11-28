@@ -142,6 +142,8 @@ export type CompileOptions = {
    * so `factory validate --team-policy` reports every raise beside the refusals.
    */
   onFloor?: (raise: FloorRaise) => void;
+  /** How messages name the policy (`factory validate` names the file). Default `team policy v<n>`. */
+  policyLabel?: string;
 };
 
 const pointer = (path: ReadonlyArray<string | number>) =>
@@ -731,6 +733,7 @@ async function compileOne(
     const out = applyFloors({
       pin: teamPolicy,
       spec: view.policy.spec,
+      ...(ctx.options.policyLabel === undefined ? {} : { label: ctx.options.policyLabel }),
       workflowFile: entry.file,
       stages,
       stagePath: at,

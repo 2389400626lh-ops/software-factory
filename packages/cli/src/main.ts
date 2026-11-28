@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import cliPackage from "../package.json" with { type: "json" };
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
@@ -93,6 +95,13 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: `factory: \`${parsed.command}\` runs only from the factory binary\n`,
       };
     case "validate": {
+      // The floors need the engine's compile, which is asynchronous (runAsync).
+      if (parsed.teamPolicy !== undefined)
+        return {
+          code: 2,
+          stdout: "",
+          stderr: "factory: validate --team-policy runs only from the factory binary\n",
+        };
       const report = validateFactory({
         dir: parsed.dir,
         kind: parsed.kind,
@@ -115,6 +124,15 @@ export interface AsyncIo extends Io {
   now?: () => number;
   /** For `team` and `login`: how long to wait for `factory up` on the owner socket. */
   ownerTimeoutMs?: number;
+  /** For `validate --team-policy -`: standard input. Default: the process's. */
+  stdin?: () => Promise<string>;
+}
+
+/** Reads the process's standard input to its end, as text. */
+async function readStdin(): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Uint8Array);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /**
@@ -143,11 +161,30 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     case "node":
       return nodeCommand(parsed.args, io);
     case "validate": {
+      let teamPolicy: { source: string; text: string } | undefined;
+      if (parsed.teamPolicy !== undefined) {
+        try {
+          teamPolicy = {
+            source: parsed.teamPolicy,
+            text:
+              parsed.teamPolicy === "-"
+                ? await (io.stdin ?? readStdin)()
+                : readFileSync(resolve(io.cwd, parsed.teamPolicy), "utf8"),
+          };
+        } catch (error) {
+          return {
+            code: 2,
+            stdout: "",
+            stderr: `factory: --team-policy ${parsed.teamPolicy}: ${error instanceof Error ? error.message : String(error)}\n`,
+          };
+        }
+      }
       const report = await validateAndCompile({
         dir: parsed.dir,
         kind: parsed.kind,
         cwd: io.cwd,
         seams: io.seams ?? defaultSeams(),
+        ...(teamPolicy === undefined ? {} : { teamPolicy }),
       });
       return {
         code: report.ok ? 0 : 1,

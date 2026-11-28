@@ -133,20 +133,20 @@ export const profileAllowed = (allow: PolicyAllow | undefined, profile: string) 
   allow?.profiles === undefined || allow.profiles.includes(profile);
 
 /** Why a harness isn't allowed, in a sentence, or undefined when it is. */
-export function harnessRefusal(allow: PolicyAllow | undefined, harness: string, version: number) {
+export function harnessRefusal(allow: PolicyAllow | undefined, harness: string, label: string) {
   return harnessAllowed(allow, harness)
     ? undefined
-    : `harness ${harness} isn't allowed by team policy v${version} (allowed: ${(allow?.harnesses ?? []).join(", ") || "none"})`;
+    : `harness ${harness} isn't allowed by ${label} (allowed: ${(allow?.harnesses ?? []).join(", ") || "none"})`;
 }
 
 /** Why a model isn't allowed, in a sentence, or undefined when it is. */
-export function modelRefusal(allow: PolicyAllow | undefined, model: string, version: number) {
+export function modelRefusal(allow: PolicyAllow | undefined, model: string, label: string) {
   if (modelAllowed(allow, model)) return undefined;
   const parts = [
     allow?.providers === undefined ? undefined : `providers ${allow.providers.join(", ")}`,
     allow?.models === undefined ? undefined : `models ${allow.models.join(", ")}`,
   ].filter((p) => p !== undefined);
-  return `model ${model} isn't allowed by team policy v${version} (it allows ${parts.join("; ")})`;
+  return `model ${model} isn't allowed by ${label} (it allows ${parts.join("; ")})`;
 }
 
 // ─── Applying the floors to one workflow ────────────────────────────────────────────────────────
@@ -157,6 +157,8 @@ export type FloorInput = {
   /** The policy and its pin. */
   pin: TeamPolicyPin;
   spec: TeamPolicySpec;
+  /** How messages name the policy. Default `team policy v<version>`. */
+  label?: string;
   /** The workflow's file, and what compile resolved for it. */
   workflowFile: string;
   stages: readonly Stage[];
@@ -227,7 +229,7 @@ function appliedBy(
 
 export function applyFloors(input: FloorInput): FloorOutput {
   const { pin, spec } = input;
-  const v = `team policy v${pin.version}`;
+  const v = input.label ?? `team policy v${pin.version}`;
   const raises: FloorRaise[] = [];
   const refusals: FloorRefusal[] = [];
   const gates: Record<string, GateSpec> = structuredClone({ ...input.gates });
@@ -412,11 +414,11 @@ export function applyFloors(input: FloorInput): FloorOutput {
   };
   const checkHarness = (where: Where, value: string | undefined, what: string) => {
     if (value !== undefined && !isTemplate(value))
-      refuseValue(where, harnessRefusal(allow, value, pin.version), what);
+      refuseValue(where, harnessRefusal(allow, value, v), what);
   };
   const checkModel = (where: Where, value: string | undefined, what: string) => {
     if (value !== undefined && !isTemplate(value))
-      refuseValue(where, modelRefusal(allow, value, pin.version), what);
+      refuseValue(where, modelRefusal(allow, value, v), what);
   };
   if (allow !== undefined) {
     const wf = input.workflowDefaults ?? {};

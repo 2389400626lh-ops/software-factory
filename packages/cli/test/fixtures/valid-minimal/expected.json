@@ -25,5 +25,6 @@
       "name": "cel-go Wasm",
       "stub": false
     }
-  }
+  },
+  "teamPolicy": null
 }
