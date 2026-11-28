@@ -835,7 +835,8 @@ export function createDispatcher(options: DispatcherOptions) {
     const renew = async () => {
       if (lost) return false;
       const paths = rec ? await pathsUntil(rec) : undefined;
-      if (stopped) return !lost;
+      // The report ended while its paths were asked after: its close has the lease from here.
+      if (rec && stopped) return !lost;
       const renewed = await renewCapped(
         fence,
         cap,
