@@ -3,8 +3,11 @@
  * its session as a new turn. Watching is open to everyone who may read the run; guidance only to
  * its steerers (the requester, or a maintainer; the owner in solo mode).
  *
+ * A fanout runs one attempt per branch: the panel joins every running branch, each line names its
+ * branch, and guidance goes to all of them, as the coordinator sends it.
+ *
  * The stream is a view: nothing here is stored, and the transcript recorded when the attempt ends
- * is the evidence. It ends with the attempt's lease; the panel then says "ended".
+ * is the evidence. It ends with the last running attempt's lease; the panel then says "ended".
  */
 import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 import type { RunAction } from "../../data/client.ts";
@@ -16,16 +19,18 @@ import {
   emptySessionLog,
   GUIDANCE_MAX,
   guidanceProblem,
+  guidanceTarget,
   LIVE_MODE_TEXT,
   type LiveMode,
   liveGuidance,
-  runningAttempt,
+  runningAttempts,
+  runningKey,
   SESSION_STATE_TEXT,
   type SessionLine,
   type SessionLog,
   sessionState,
 } from "../../model/session.ts";
-import type { RunDetail } from "../../model/types.ts";
+import type { RunDetail, StageRun } from "../../model/types.ts";
 import { Section } from "../bits.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -50,8 +55,10 @@ const LINE_STATE: Partial<Record<NonNullable<SessionLine["status"]>, string>> = 
 };
 
 /**
- * Follows the run's live session while its attempt runs. The stream is opened only then, and
- * closed as soon as the run detail shows the attempt ended (a reconnect would find nothing).
+ * Follows the run's live session while an attempt runs. The stream is opened only then, reopened
+ * when the attempts running change (a branch starts or ends; lines already seen are kept and not
+ * repeated), and closed as soon as the run detail shows none running (a reconnect would find
+ * nothing).
  */
 export function useLiveSession(runId: string, lease: string | undefined) {
   const { client } = useFactory();
@@ -69,9 +76,9 @@ export function useLiveSession(runId: string, lease: string | undefined) {
 }
 
 export function LiveSession({ run }: { run: RunDetail }) {
-  const attempt = runningAttempt(run);
-  const { log, stream } = useLiveSession(run.id, attempt?.leaseId ?? attempt?.stageId);
-  const state = sessionState(attempt !== undefined, stream);
+  const attempts = runningAttempts(run);
+  const { log, stream } = useLiveSession(run.id, runningKey(attempts));
+  const state = sessionState(attempts.length > 0, stream);
   const caps = useCaps(run.requesterId);
   const guidance = liveGuidance(run, caps);
   return (
@@ -85,7 +92,7 @@ export function LiveSession({ run }: { run: RunDetail }) {
     >
       <SessionView lines={log.lines} missed={log.missed} ended={state === "ended"} />
       {guidance.enabled ? (
-        <GuidanceForm runId={run.id} stage={guidance.stage.stageId} />
+        <GuidanceForm runId={run.id} stages={guidance.stages} />
       ) : (
         state !== "ended" && (
           <p className="sf-muted" data-no-guidance>
@@ -122,6 +129,11 @@ export function SessionView({
               <time className="sf-mono sf-muted" dateTime={new Date(l.at).toISOString()}>
                 {clock(l.at)}
               </time>{" "}
+              {l.branch !== undefined && (
+                <span className="sf-muted" data-branch={l.branch}>
+                  branch {l.branch} ·{" "}
+                </span>
+              )}
               {l.kind === "tool" ? (
                 <>
                   <code>{l.text}</code>{" "}
@@ -155,13 +167,17 @@ export function SessionView({
   );
 }
 
-/** Guidance into the running attempt: a new turn on its own session (ADR-0020 §5). */
-export function GuidanceForm({ runId, stage }: { runId: string; stage: string }) {
+/**
+ * Guidance into the running attempt: a new turn on its own session (ADR-0020 §5). For a fanout,
+ * into every running branch's session alike.
+ */
+export function GuidanceForm({ runId, stages }: { runId: string; stages: readonly StageRun[] }) {
   const { client } = useFactory();
   const [text, setText] = useState("");
   const [mode, setMode] = useState<LiveMode>("next_turn");
   const [busy, setBusy] = useState(false);
   const problem = guidanceProblem(text);
+  const target = guidanceTarget(stages);
   const options = useMemo(
     () =>
       (["next_turn", "interrupt"] as const).map((m) => ({
@@ -186,9 +202,10 @@ export function GuidanceForm({ runId, stage }: { runId: string; stage: string })
   return (
     <div className="sf-guidance" data-guidance-form>
       <TextArea
-        label={`Guide ${stage} now`}
+        label={target.label}
         hint={
           <>
+            {target.hint && <>{target.hint} </>}
             {LIVE_MODE_TEXT[mode].hint} The agent sees who sent it. The gates and the approval still
             check everything it pushes.
           </>

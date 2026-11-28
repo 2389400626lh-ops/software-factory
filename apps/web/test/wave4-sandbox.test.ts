@@ -48,8 +48,16 @@ describe("live guidance in the Sandbox tab: steerers only", () => {
     }
   });
 
+  it("joins a fanout's running branch, and says guidance goes to every running branch", async () => {
+    const html = await sessionAs("u_avery", FANOUT_RUN);
+    expect(html).toContain('data-session-state="connecting"');
+    expect(html).toContain("data-guidance-form");
+    expect(textOf(html)).toContain("Guide implement's running branch now");
+    expect(textOf(html)).toContain("every branch of the fanout running now (b3)");
+  });
+
   it("says ended, and offers no guidance, when no attempt is running", async () => {
-    for (const runId of [BUDGET_RUN, FANOUT_RUN]) {
+    for (const runId of [BUDGET_RUN]) {
       const html = await sessionAs("u_avery", runId);
       expect(html).toContain('data-session-state="ended"');
       expect(html).not.toContain("data-guidance-form");
@@ -103,6 +111,23 @@ describe("the session's lines and its end", () => {
     );
     expect(ended).toContain("data-session-ended");
     expect(textOf(ended)).toContain("2 live events didn't arrive here");
+  });
+
+  it("names the branch of each line from a fanout's branch", () => {
+    const log = addSessionEvent(emptySessionLog(), {
+      runId: FANOUT_RUN,
+      stage: { id: "implement", attempt: 1, branch: "b3" },
+      leaseId: "L_b3",
+      seq: 1,
+      at: new Date(NOW).toISOString(),
+      event: { type: "message.completed", turn: 1, messageId: "m", text: "Billing moved." },
+    });
+    const html = renderToStaticMarkup(
+      createElement(SessionView, { lines: log.lines, missed: 0, ended: false }),
+    );
+    expect(html).toContain('data-branch="b3"');
+    expect(textOf(html)).toContain("branch b3");
+    expect(textOf(html)).toContain("Billing moved.");
   });
 });
 
