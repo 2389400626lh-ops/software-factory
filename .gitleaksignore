@@ -13,3 +13,9 @@
 921dafe77b3ff46ac4ffae1750fea580b3f8c758:packages/redteam/test/attacks/mcp_lane.py:jwt:136
 # RFC 8292's published example VAPID public key, shown by the web app's demo data (P2-33).
 d2335bf1c0e0c29ab99def8953633a8e3f244b4c:apps/web/src/data/fixture-team.ts:generic-api-key:21
+# RFC 6455's sample Sec-WebSocket-Key nonce ("the sample nonce"), sent by the red team's preview
+# gate WebSocket attacks (P2-50).
+aae71f757afa1be2ea0c4798edca112ec681e7a8:packages/redteam/test/phase2-previews.test.ts:generic-api-key:374
+aae71f757afa1be2ea0c4798edca112ec681e7a8:packages/redteam/test/phase2-previews.test.ts:generic-api-key:414
+aae71f757afa1be2ea0c4798edca112ec681e7a8:packages/redteam/test/phase2-previews.test.ts:generic-api-key:463
+aae71f757afa1be2ea0c4798edca112ec681e7a8:packages/redteam/test/phase2-previews.test.ts:generic-api-key:497
