@@ -95,13 +95,48 @@ export function sessionUrlSecrets(remoteUrl: string): string[] {
   return out;
 }
 
-/** Applies `redact` to every string inside a JSON value. */
+/** What stands in for a redacted string, and for a payload withheld whole. */
+const REDACTED = "[redacted]";
+
+/**
+ * Applies `redact` to every string inside a JSON value: values and object keys alike, since an
+ * agent's tool input is free-form JSON and a key is as easy to write a secret into as a value
+ * (RT4-01). Two keys that redact to the same text keep the later one's value.
+ *
+ * As a backstop, the result is serialized and checked again: a secret that survives (one that
+ * straddles a key and its value, say) withholds the whole payload. An object then keeps its keys
+ * and its `type`, `seq` and `turn` (what a reader needs to place a harness event), with every
+ * other value replaced by `[redacted]`; anything else becomes `[redacted]` outright.
+ */
 export function redactDeep<T>(value: T, redact: (text: string) => string): T {
+  const out = redactEach(value, redact);
+  const clean = (v: unknown) => {
+    const serialized = JSON.stringify(v);
+    return serialized === undefined || redact(serialized) === serialized;
+  };
+  if (clean(out)) return out;
+  if (out !== null && typeof out === "object" && !Array.isArray(out)) {
+    const withheld = Object.fromEntries(
+      Object.entries(out).map(([key, item]) => [
+        key,
+        PLACING_KEYS.has(key) && (typeof item === "string" || typeof item === "number")
+          ? item
+          : REDACTED,
+      ]),
+    );
+    if (clean(withheld)) return withheld as T;
+  }
+  return REDACTED as T;
+}
+
+const PLACING_KEYS: ReadonlySet<string> = new Set(["type", "seq", "turn"]);
+
+function redactEach<T>(value: T, redact: (text: string) => string): T {
   if (typeof value === "string") return redact(value) as T;
-  if (Array.isArray(value)) return value.map((item) => redactDeep(item, redact)) as T;
+  if (Array.isArray(value)) return value.map((item) => redactEach(item, redact)) as T;
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactDeep(item, redact)]),
+      Object.entries(value).map(([key, item]) => [redact(key), redactEach(item, redact)]),
     ) as T;
   }
   return value;

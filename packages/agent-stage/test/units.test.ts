@@ -648,6 +648,56 @@ describe("secrets", () => {
     // Redactions are not refused on the way in: a work item may mention the repository URL.
     expect(guard.leaks(url)).toBe(false);
   });
+
+  it("redacts a secret written as an object key, at any depth (RT4-01)", () => {
+    const guard = createSecretGuard();
+    guard.addCredential("test-token-forge-123456");
+    const event = {
+      type: "tool.started",
+      seq: 3,
+      turn: 1,
+      callId: "toolu_1",
+      input: {
+        file_path: "/workspace/repo/README.md",
+        "test-token-forge-123456": "as a key",
+        nested: { "x test-token-forge-123456": true, list: [{ "test-token-forge-123456": 1 }] },
+      },
+    };
+    const out = redactDeep(event, (t) => guard.redact(t));
+    expect(JSON.stringify(out)).not.toContain("test-token-forge-123456");
+    expect(out).toEqual({
+      type: "tool.started",
+      seq: 3,
+      turn: 1,
+      callId: "toolu_1",
+      input: {
+        file_path: "/workspace/repo/README.md",
+        "[redacted]": "as a key",
+        nested: { "x [redacted]": true, list: [{ "[redacted]": 1 }] },
+      },
+    });
+  });
+
+  it("withholds the whole payload when a secret survives in its serialized form", () => {
+    // A secret that straddles a key and its value: neither alone carries it.
+    const secret = 'abcd":"efgh';
+    const redact = (t: string) => t.split(secret).join("[redacted]");
+    const event = { type: "tool.started", seq: 4, turn: 2, callId: "c", input: { abcd: "efgh" } };
+    expect(JSON.stringify(event)).toContain(secret);
+    const out = redactDeep(event, redact);
+    expect(JSON.stringify(out)).not.toContain(secret);
+    expect(out).toEqual({
+      type: "tool.started",
+      seq: 4,
+      turn: 2,
+      callId: "[redacted]",
+      input: "[redacted]",
+    });
+    // Not an object: replaced outright.
+    expect(redactDeep(["abcd", "efgh"], (t) => t.split('abcd","efgh').join("x"))).toBe(
+      "[redacted]",
+    );
+  });
 });
 
 describe("question validation, ids and prompts", () => {
