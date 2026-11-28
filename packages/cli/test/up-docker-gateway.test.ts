@@ -24,6 +24,7 @@ import { gatewayRoutes, type ResolveSandboxSecret } from "../../sandbox/src/gate
 import {
   DOCKER_NOT_RUNNING,
   dockerGatewaySandboxes,
+  GATEWAY_IMAGE,
   gatewayBuild,
 } from "../src/up-docker-gateway.ts";
 import { laneExecutor } from "../src/up-executor.ts";
@@ -63,6 +64,7 @@ function setup(
   let resolve: ResolveSandboxSecret | undefined;
   const sandboxes = dockerGatewaySandboxes({
     hasImage: () => hasImage,
+    usesPreviewGateway: () => false,
     dockerUp: () => dockerUp,
     provider: (r): SandboxProvider => {
       resolve = r;
@@ -473,5 +475,17 @@ it("passes absolute gateway paths to the shell from an unrelated directory", () 
     "-t",
     "agentrail-egress-gateway:local",
     join(checkoutRoot, "go/factory-net"),
+  ]);
+});
+
+it("identifies the missing optional preview gateway image at startup", () => {
+  const sandboxes = dockerGatewaySandboxes({
+    dockerUp: () => true,
+    hasImage: (image) => image === GATEWAY_IMAGE,
+    previewGatewayImage: "sf-p2-f73-gateway:test",
+    usesPreviewGateway: () => true,
+  });
+  expect(sandboxes.preflight?.()).toEqual([
+    expect.stringMatching(/sf-p2-f73-gateway:test.*no preview/),
   ]);
 });

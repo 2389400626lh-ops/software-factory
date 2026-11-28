@@ -1,7 +1,7 @@
 import { request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessCapabilities, HarnessSession } from "@agentrail/harness";
-import type { Sandbox, SandboxProcess } from "@agentrail/sandbox";
+import { type Sandbox, SandboxError, type SandboxProcess } from "@agentrail/sandbox";
 import type {
   AgentStageRequest,
   GuidanceDelivery,
@@ -20,18 +20,20 @@ export function liveGuidance(
   const queue: LiveGuidance[] = [];
   let canResume = Boolean(session.sessionId);
   let active: { canFollow: boolean; requested?: string } | undefined;
+  let pendingInterrupt: string | undefined;
+  let interruptedBy: string | undefined;
 
   function interrupt() {
-    const next = queue[0];
     if (
       !active?.canFollow ||
-      active.requested ||
+      pendingInterrupt ||
       !canResume ||
-      !capabilities.turns.supportsInterrupt ||
-      next?.mode !== "interrupt"
+      !capabilities.turns.supportsInterrupt
     )
       return;
-    active.requested = next.id;
+    const next = queue.find((guide) => guide.mode === "interrupt");
+    if (!next) return;
+    active.requested = pendingInterrupt = next.id;
     void session.interrupt().catch(() => {});
   }
 
@@ -65,8 +67,12 @@ export function liveGuidance(
           live?.delivered({ id: guide.id, outcome: "unsupported" });
         return undefined;
       }
+      interruptedBy = interrupted ?? interruptedBy;
       const guide = queue.shift();
       if (!guide) return undefined;
+      const outcome = guide.id === interruptedBy ? "interrupted" : "next_turn";
+      if (guide.id === pendingInterrupt) pendingInterrupt = undefined;
+      if (guide.id === interruptedBy) interruptedBy = undefined;
       const name = (guide.fromName ?? guide.from.displayName ?? guide.from.id).replace(
         /[\r\n]/g,
         " ",
@@ -81,7 +87,7 @@ export function liveGuidance(
         ].join("\n"),
         delivery: {
           id: guide.id,
-          outcome: guide.id === interrupted ? "interrupted" : "next_turn",
+          outcome,
         },
       };
     },
@@ -144,6 +150,7 @@ export function startPreview(options: {
   }
 
   async function run() {
+    const target = await sandbox.expose(preview.port);
     if (preview.command) {
       command = await sandbox.exec(["/bin/sh", "-c", preview.command], {
         cwd: options.cwd,
@@ -157,7 +164,6 @@ export function startPreview(options: {
       void Promise.all([drain(command.stdout), drain(command.stderr)]).catch(() => {});
       void command.exit.then(() => fail("The preview command stopped.")).catch(() => {});
     }
-    const target = await sandbox.expose(preview.port);
     if (preview.ready_path) {
       const deadline = Date.now() + 60_000;
       while (!signal.aborted && !(await ready(target, preview.ready_path, signal))) {
@@ -193,7 +199,13 @@ export function startPreview(options: {
   }
 
   void run()
-    .catch(() => fail("The sandbox preview could not start."))
+    .catch((error: unknown) =>
+      fail(
+        error instanceof SandboxError && error.code === "unsupported"
+          ? "The sandbox provider could not expose the port, so the run has no preview."
+          : "The sandbox preview could not start.",
+      ),
+    )
     .catch(() => {});
   return async () => {
     stop.abort();

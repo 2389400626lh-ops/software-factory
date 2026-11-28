@@ -5,6 +5,14 @@ import { noCapabilities, type SandboxProvider } from "./index.ts";
 import { referenceProvider, rejectHostResources } from "./reference.ts";
 import { capture } from "./transport.ts";
 
+// Docker Desktop also returns a loopback URL. Keep the local provider's provenance
+// on the URL object passed from sandbox.expose to the worker's publisher.
+const localPreviewTargets = new WeakSet<URL>();
+
+export function isLocalPreviewTarget(target: URL): boolean {
+  return localPreviewTargets.has(target);
+}
+
 /** Host process for trusted development workloads. This provides no isolation. */
 export function createLocalProvider(): SandboxProvider {
   return referenceProvider({
@@ -21,7 +29,9 @@ export function createLocalProvider(): SandboxProvider {
       return {
         root,
         async expose(port) {
-          return new URL(`http://127.0.0.1:${port}`);
+          const target = new URL(`http://127.0.0.1:${port}`);
+          localPreviewTargets.add(target);
+          return target;
         },
         invoke: ([command, ...args]) => {
           if (command === undefined) throw new Error("Missing local command");

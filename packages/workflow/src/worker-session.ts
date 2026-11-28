@@ -133,6 +133,9 @@ export function createWorkerSession(options: {
 }
 
 type Lease = Pick<SessionEvent, "runId" | "stage" | "leaseId">;
+const maxTailBytes = 16 * 1024 * 1024;
+const maxTailEvents = 1_000;
+
 type Subscriber = { event(value: SessionEvent): void; end(): void };
 
 /** The coordinator's volatile live-stream store. Call end from every lease teardown path. */
@@ -140,7 +143,8 @@ export function createSessionEventRing(now = Date.now) {
   const leases = new Map<
     string,
     {
-      tail: SessionEvent[];
+      tail: { value: SessionEvent; bytes: number }[];
+      bytes: number;
       seq: number;
       subscribers: Set<Subscriber>;
     }
@@ -149,7 +153,7 @@ export function createSessionEventRing(now = Date.now) {
   function entry(leaseId: string) {
     let held = leases.get(leaseId);
     if (!held) {
-      held = { tail: [], seq: 0, subscribers: new Set() };
+      held = { tail: [], bytes: 0, seq: 0, subscribers: new Set() };
       leases.set(leaseId, held);
     }
     return held;
@@ -161,8 +165,14 @@ export function createSessionEventRing(now = Date.now) {
       const held = entry(lease.leaseId);
       const at = new Date(now()).toISOString();
       const batch = events.map((event) => ({ ...lease, event, at, seq: ++held.seq }));
-      held.tail.push(...batch);
-      if (held.tail.length > 1_000) held.tail.splice(0, held.tail.length - 1_000);
+      for (const value of batch) {
+        const bytes = Buffer.byteLength(JSON.stringify(value));
+        held.tail.push({ value, bytes });
+        held.bytes += bytes;
+        while (held.bytes > maxTailBytes || held.tail.length > maxTailEvents) {
+          held.bytes -= held.tail.shift()?.bytes ?? 0;
+        }
+      }
       for (const subscriber of [...held.subscribers]) {
         for (const value of batch) {
           if (!held.subscribers.has(subscriber)) break;
@@ -179,7 +189,10 @@ export function createSessionEventRing(now = Date.now) {
       const held = entry(leaseId);
       const subscriber = { event, end };
       held.subscribers.add(subscriber);
-      return { tail: held.tail.slice(), close: () => held.subscribers.delete(subscriber) };
+      return {
+        tail: held.tail.map(({ value }) => value),
+        close: () => held.subscribers.delete(subscriber),
+      };
     },
     end(leaseId: string) {
       const held = leases.get(leaseId);

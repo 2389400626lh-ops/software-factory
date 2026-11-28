@@ -100,3 +100,20 @@ it("delivers each guidance once and retries its outcome when the acknowledgement
   expect(seen).toEqual(["g1"]);
   expect(recorded).toBe(2);
 });
+
+it("retains only the newest events that fit the 16 MiB lease limit", () => {
+  const ring = createSessionEventRing(() => 0);
+  const lease = { runId: "run", stage: { id: "work", attempt: 1 }, leaseId: "lease" };
+  const text = "é".repeat(512 * 1024);
+  for (let seq = 1; seq <= 1_000; seq++) {
+    ring.append(lease, [{ type: "raw", rawType: "fixture", payload: { text }, turn: 1, seq }]);
+  }
+  const { tail } = ring.subscribe(
+    "lease",
+    () => {},
+    () => {},
+  );
+  expect(tail).toHaveLength(15);
+  expect(tail[0]?.seq).toBe(986);
+  expect(tail.at(-1)?.seq).toBe(1_000);
+}, 15_000);

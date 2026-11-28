@@ -23,6 +23,7 @@ import { join } from "node:path";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
 import { bindModelLane, modelLaneBindingName } from "../../agent-stage/src/sandbox-spec.ts";
+import { defaultPreviewGatewayImage } from "../../sandbox/src/preview.ts";
 import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
 import type { AgentSandboxes, SandboxMcp } from "./up-sandboxes.ts";
 
@@ -50,6 +51,9 @@ type Resolve = NonNullable<Parameters<typeof createDockerProvider>[0]["resolveSe
 
 export type DockerGatewayOptions = InstallPathOptions & {
   gatewayImage?: string;
+  previewGatewayImage?: string;
+  /** Whether this Docker host needs a preview gateway (tests inject). */
+  usesPreviewGateway?: () => boolean;
   /** Whether a local image exists (tests inject). */
   hasImage?: (image: string) => boolean;
   /** Whether the Docker daemon answers (tests inject). */
@@ -82,6 +86,16 @@ function dockerRunning(): boolean {
   return result.status === 0;
 }
 
+function dockerUsesPreviewGateway(): boolean {
+  if (process.platform !== "linux") return true;
+  const result = spawnSync("docker", ["info", "--format", "{{.OperatingSystem}}"], {
+    encoding: "utf8",
+    timeout: 15_000,
+    killSignal: "SIGKILL",
+  });
+  return result.status === 0 && result.stdout.includes("Docker Desktop");
+}
+
 export const DOCKER_NOT_RUNNING =
   "Docker isn't running, or this user can't reach it (`docker info` failed). Start Docker; agent stages in Docker pools fail until it answers";
 
@@ -92,6 +106,7 @@ const SANDBOX_ENV = {
 
 export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): AgentSandboxes {
   const gatewayImage = options.gatewayImage ?? GATEWAY_IMAGE;
+  const previewGatewayImage = options.previewGatewayImage ?? defaultPreviewGatewayImage;
   // A lane's own binding name → that lane's token, for one authority, while the lane is open.
   const bindings = new Map<string, { token: string; authority: string; relay: boolean }>();
   const bindingFor = ({ name, host }: Parameters<Resolve>[0]) => {
@@ -114,7 +129,15 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
     types: ["docker"],
     preflight() {
       if (!dockerUp()) return [DOCKER_NOT_RUNNING];
-      return hasImage(gatewayImage) ? [] : [missingImage()];
+      const problems = hasImage(gatewayImage) ? [] : [missingImage()];
+      if (
+        (options.usesPreviewGateway ?? dockerUsesPreviewGateway)() &&
+        !hasImage(previewGatewayImage)
+      )
+        problems.push(
+          `the Docker preview gateway image ${previewGatewayImage} is missing; Docker stages will have no preview. Install it before running preview stages.`,
+        );
+      return problems;
     },
     async open(context) {
       if (!hasImage(gatewayImage))

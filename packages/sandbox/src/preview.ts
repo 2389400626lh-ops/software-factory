@@ -1,11 +1,48 @@
-import { chmod, link, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { SandboxError } from "./index.ts";
 import { capture } from "./transport.ts";
 
 export const previewMount = "/preview";
-const defaultGatewayImage =
+export const defaultPreviewGatewayImage =
   "node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5";
+
+export const previewOwnerFile = "owner-start";
+const exec = promisify(execFile);
+
+export async function previewProcessStart(pid: number): Promise<string | undefined> {
+  try {
+    if (process.platform === "linux") {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      // The name is parenthesized and can contain spaces and parentheses. Field 22
+      // is the start time in boot-relative ticks. Include the boot ID for persistent /tmp.
+      const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+      return start ? `${boot}:${start}` : undefined;
+    }
+    const { stdout } = await exec("ps", ["-o", "lstart=", "-p", String(pid)], {
+      env: { LC_ALL: "C", TZ: "UTC" },
+      timeout: 5_000,
+    });
+    return stdout.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function makePreviewDirectory(): Promise<string> {
+  const path = await mkdtemp(`/tmp/sf-pv-${process.pid}-v2-`);
+  try {
+    const start = await previewProcessStart(process.pid);
+    if (start) await writeFile(join(path, previewOwnerFile), start, { mode: 0o600 });
+    return path;
+  } catch (error) {
+    await rm(path, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 // The Desktop gateway sees the preview volume, with no host or egress-gateway sockets.
 const desktopRelay = `
@@ -42,27 +79,34 @@ export async function prepareDockerPreview(options: {
 }): Promise<DockerPreview> {
   const { name, ports } = options;
   if (!options.desktop) {
-    const base = await mkdtemp("/tmp/sf-pv-");
+    const base = await makePreviewDirectory();
     const writable = join(base, "relay");
     const close = () => rm(base, { recursive: true, force: true });
     try {
       await mkdir(writable);
       await chmod(writable, 0o1777);
+      const pinnedPorts = new Map<number, Promise<URL>>();
       return {
         mount: `type=bind,src=${writable},dst=${previewMount}`,
-        async expose(port) {
-          const pinned = join(base, `${port}.sock`);
-          // Hard-link the inode without following symlinks. The workload cannot swap the
-          // private path after we validate it, or redirect the host to a different socket.
-          try {
-            await link(join(writable, `${port}.sock`), pinned);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        expose(port) {
+          let target = pinnedPorts.get(port);
+          if (!target) {
+            target = (async () => {
+              const pinned = join(base, `${port}.sock`);
+              // The worker owns the sticky directory and can move another UID's socket.
+              // Validate in the private parent, where the workload cannot swap the inode.
+              await rename(join(writable, `${port}.sock`), pinned);
+              if (!(await lstat(pinned)).isSocket()) {
+                throw new SandboxError("unavailable", "Preview relay did not create a socket");
+              }
+              return new URL(`unix:${pinned}`);
+            })().catch((error) => {
+              pinnedPorts.delete(port);
+              throw error;
+            });
+            pinnedPorts.set(port, target);
           }
-          if (!(await lstat(pinned)).isSocket()) {
-            throw new SandboxError("unavailable", "Preview relay did not create a socket");
-          }
-          return new URL(`unix:${pinned}`);
+          return target;
         },
         close,
       };
@@ -82,7 +126,7 @@ export async function prepareDockerPreview(options: {
     await options.remove(name, `name=^/${name}$`);
     await options.removeVolume(name);
   };
-  const image = options.gatewayImage ?? defaultGatewayImage;
+  const image = options.gatewayImage ?? defaultPreviewGatewayImage;
   if (!image || image.startsWith("-"))
     throw new SandboxError("invalid", "Invalid preview gateway image");
   try {
@@ -90,6 +134,8 @@ export async function prepareDockerPreview(options: {
     await docker([
       "run",
       "--detach",
+      "--pull",
+      "never",
       "--rm",
       "--init",
       "--name",

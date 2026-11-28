@@ -1,8 +1,9 @@
 /** ADR-0020 wiring shared by the one-process worker and factory worker. */
-import { rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Integrations } from "@agentrail/contracts";
 import type { NetClient } from "../../net/src/index.ts";
+import { previewOwnerFile, previewProcessStart } from "../../sandbox/src/preview.ts";
 import {
   createPreviewPublisher,
   type PreviewPublisher,
@@ -21,6 +22,32 @@ function exited(pid: number) {
     return false;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+const previewDirectory = /^sf-pv-([1-9]\d{0,9})-(v2-)?[A-Za-z0-9]{6}$/;
+
+async function orphaned(path: string, pid: number) {
+  if (exited(pid)) return true;
+  const start = await readFile(join(path, previewOwnerFile), "utf8").catch(() => "");
+  if (!start) return false;
+  const current = await previewProcessStart(pid);
+  return current !== undefined && start !== current;
+}
+
+async function ownedDirectory(path: string) {
+  const info = await lstat(path).catch(() => undefined);
+  return info?.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o777) === 0o700;
+}
+
+async function sweepDirectories(exposed = new Set<string>()) {
+  for (const name of await readdir("/tmp")) {
+    const match = previewDirectory.exec(name);
+    const pid = Number(match?.[1]);
+    if (!match || pid > 2_147_483_647) continue;
+    const path = join("/tmp", name);
+    if (!exposed.has(path) && (await ownedDirectory(path)) && (await orphaned(path, pid)))
+      await rm(path, { recursive: true, force: true });
   }
 }
 
@@ -43,12 +70,12 @@ export function wirePreviews(input: {
   if (input.mode === "solo")
     return {
       publish: createPreviewPublisher({ ports, mode: { kind: "solo" } }),
-      async reapOrphans() {},
+      reapOrphans: () => sweepDirectories(),
     };
   const { net, https } = input;
   if (input.mode !== "tailnet" || !net) return undefined;
-  const ownerFor = (pid: number) => `factory-preview:${input.node}:${pid}`;
-  const owner = ownerFor(process.pid);
+  const ownerFor = (identifier: number | string) => `factory-preview:${input.node}:${identifier}`;
+  const owners = new Map<number, string>();
   const tls = typeof https === "object" ? "files" : https ? "tailnet-cert" : "none";
   const tlsFiles =
     typeof https === "object"
@@ -76,6 +103,7 @@ export function wirePreviews(input: {
             error: { code: "preview_unavailable", message: "No worker tailnet name" },
           };
         const url = new URL(`${https ? "https" : "http"}://${hostname}:${port}`).origin;
+        const owner = ownerFor(basename(dirname(path)));
         const result = await net.expose({
           port,
           target: `unix:${path}`,
@@ -91,9 +119,13 @@ export function wirePreviews(input: {
           }
           return result;
         }
+        owners.set(port, owner);
         return { ok: true, value: { url } };
       },
       async unexpose(port) {
+        const owner = owners.get(port);
+        if (!owner) return;
+        owners.delete(port);
         const result = await net.unexpose(port, owner);
         if (!result.ok && result.error.code !== "not_found") throw new Error(result.error.message);
       },
@@ -104,19 +136,24 @@ export function wirePreviews(input: {
     async reapOrphans() {
       const status = await net.status();
       if (!status.ok) return;
+      const exposed = new Set<string>();
       for (const exposure of status.value.exposed) {
-        const match = /^unix:(\/tmp\/sf-pv-([1-9]\d{0,9})-[A-Za-z0-9]{6}\/gate\.sock)$/.exec(
-          exposure.target,
-        );
-        const path = match?.[1];
-        const pid = Number(match?.[2]);
-        if (!path || pid > 2_147_483_647 || !exited(pid)) continue;
-        // The old process owns the exposure. A port already reused under a different owner
-        // cannot be unpublished by this cleanup.
-        const removed = await net.unexpose(exposure.port, ownerFor(pid));
-        if (removed.ok || removed.error.code === "not_found")
-          await rm(dirname(path), { recursive: true, force: true });
+        const target = /^unix:(\/tmp\/[^/]+)\/gate\.sock$/.exec(exposure.target);
+        const path = target?.[1];
+        if (!path) continue;
+        const name = basename(path);
+        const match = previewDirectory.exec(name);
+        const pid = Number(match?.[1]);
+        if (!match || pid > 2_147_483_647) continue;
+        exposed.add(path);
+        const owned = await ownedDirectory(path);
+        if (!(owned ? await orphaned(path, pid) : exited(pid))) continue;
+        // New owners include the directory's unique suffix, even if the pid has been reused.
+        const removed = await net.unexpose(exposure.port, ownerFor(match[2] ? name : pid));
+        if (owned && (removed.ok || removed.error.code === "not_found"))
+          await rm(path, { recursive: true, force: true });
       }
+      await sweepDirectories(exposed);
     },
   };
 }

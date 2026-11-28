@@ -118,12 +118,12 @@ export function loginSessions(clock?: () => number) {
       return `${sessionName}=${token}; Path=/; HttpOnly; SameSite=Strict${secure ? "; Secure" : ""}`;
     },
     valid(cookie: string) {
-      const token = cookie
-        .split(";")
-        .map((s) => s.trim())
-        .find((s) => s.startsWith(`${sessionName}=`))
-        ?.slice(sessionName.length + 1);
-      return token !== undefined && (sessions.get(token) ?? 0) > elapsed();
+      const now = elapsed();
+      const prefix = `${sessionName}=`;
+      return cookie.split(";").some((part) => {
+        const value = part.trim();
+        return value.startsWith(prefix) && (sessions.get(value.slice(prefix.length)) ?? 0) > now;
+      });
     },
   };
 }

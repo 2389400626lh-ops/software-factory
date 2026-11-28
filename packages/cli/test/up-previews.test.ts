@@ -1,4 +1,5 @@
-import { lstat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import type { ExposeRequest, Status } from "../../net/src/index.ts";
 import { wirePreviews } from "../src/up-previews.ts";
@@ -47,12 +48,12 @@ it("publishes a private socket with configured HTTPS and unpublishes under the w
       private: true,
       tls: "files",
       tlsFiles: { certFile: "/factory/cert.pem", keyFile: "/factory/key.pem" },
-      owner: `factory-preview:worker.test:${process.pid}`,
+      owner: `factory-preview:worker.test:${basename(dirname(exposures[0]?.target ?? ""))}`,
     });
   } finally {
     await handle.close();
   }
-  expect(removed).toEqual([7421, `factory-preview:worker.test:${process.pid}`]);
+  expect(removed).toEqual([7421, exposures[0]?.owner]);
 });
 
 it("only permits loopback in solo mode and rejects invalid ranges", () => {
@@ -100,4 +101,47 @@ it("reaps only preview exposures held by a dead worker process", async () => {
   });
   await wired?.reapOrphans();
   expect(removed).toEqual([[7400, "factory-preview:worker.test:2147483647"]]);
+});
+
+it("sweeps unlisted preview directories and unpublishes a reused PID's stale gate", async () => {
+  const gate = await mkdtemp(`/tmp/sf-pv-${process.pid}-v2-`);
+  const docker = await mkdtemp("/tmp/sf-pv-2147483647-v2-");
+  const removed: unknown[] = [];
+  try {
+    await writeFile(join(gate, "owner-start"), "fixture-old-process");
+    await writeFile(join(docker, "owner-start"), "fixture-exited-process");
+    await mkdir(join(docker, "relay"));
+    const wired = wirePreviews({
+      node: "worker.test",
+      configDir: ".",
+      mode: "tailnet",
+      net: {
+        async status() {
+          return {
+            ok: true,
+            value: {
+              exposed: [{ port: 7400, target: `unix:${gate}/gate.sock`, tls: "none" }],
+            } as Status,
+          };
+        },
+        async whois() {
+          throw new Error("Unexpected viewer");
+        },
+        async expose() {
+          throw new Error("Unexpected publication");
+        },
+        async unexpose(port, owner) {
+          removed.push([port, owner]);
+          return { ok: true, value: undefined };
+        },
+      },
+    });
+    await wired?.reapOrphans();
+    expect(removed).toEqual([[7400, `factory-preview:worker.test:${basename(gate)}`]]);
+    await expect(lstat(gate)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(docker)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await rm(gate, { recursive: true, force: true });
+    await rm(docker, { recursive: true, force: true });
+  }
 });

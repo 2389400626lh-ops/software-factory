@@ -29,6 +29,7 @@ import {
 import { ownerListener } from "../src/listeners.ts";
 import { serveBun } from "../src/serve-bun.ts";
 import { serveNode } from "../src/serve-node.ts";
+import { loginSessions } from "../src/team.ts";
 import { demoEvents, ORIGIN, OWNER, PORT, readFrames } from "./helpers.ts";
 
 const host = "factory.test";
@@ -770,4 +771,12 @@ describe("review P2-R2b fixes", () => {
     ).toBe(409);
     expect(h.team.changeDirectory).not.toHaveBeenCalled();
   });
+});
+
+it("accepts a valid owner session among duplicate cookies", () => {
+  const sessions = loginSessions(() => 100);
+  const cookie = sessions.exchange(sessions.issue(7080).code, false)?.split(";")[0];
+  expect(cookie).toBeDefined();
+  expect(sessions.valid(`factory_owner=test-token-invalid; ${cookie}`)).toBe(true);
+  expect(sessions.valid(`${cookie}; factory_owner=test-token-invalid`)).toBe(true);
 });
