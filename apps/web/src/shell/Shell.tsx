@@ -147,7 +147,7 @@ export function Shell() {
           <span className="sf-nav__logo" aria-hidden="true">
             ◆
           </span>
-          acme
+          Factory
           <DataSourceBadge />
         </div>
         <ul>

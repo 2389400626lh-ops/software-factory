@@ -7,16 +7,15 @@
 import type { LedgerEntry } from "@agentrail/contracts";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
-import { GroupPicker } from "@/components/team/GroupPicker";
-import { AgentLedger, type LedgerEntry as EffectEntry } from "@/components/ui/agent-ledger";
-import { ChangeSummary } from "@/components/ui/change-summary";
-import { EmptyState } from "@/components/ui/empty-state";
-import { Skeleton } from "@/components/ui/skeleton";
-import { StatCard } from "@/components/ui/stat-card";
-import { toast } from "@/components/ui/toaster";
-import { TrendChart } from "@/components/ui/trend-chart";
-import { useFactory, useGroupNames, useLedgerOf, useViewer } from "@/data/react";
-import { minutes, money, plural } from "@/lib/format";
+import { GroupPicker } from "../components/team/GroupPicker.tsx";
+import { AgentLedger, type LedgerEntry as EffectEntry } from "../components/ui/agent-ledger.tsx";
+import { ChangeSummary } from "../components/ui/change-summary.tsx";
+import { EmptyState } from "../components/ui/empty-state.tsx";
+import { Skeleton } from "../components/ui/skeleton.tsx";
+import { StatCard } from "../components/ui/stat-card.tsx";
+import { TrendChart } from "../components/ui/trend-chart.tsx";
+import { useFactory, useGroupNames, useLedgerOf, useViewer } from "../data/react.tsx";
+import { minutes, money, plural } from "../lib/format.ts";
 import {
   type InsightsView,
   insightsView,
@@ -25,7 +24,7 @@ import {
   pctChange,
   series,
   toMinutes,
-} from "@/model/insights";
+} from "../model/insights.ts";
 
 const round = (n: number | null) => (n === null ? "—" : `${Math.round(n)}%`);
 
@@ -92,7 +91,7 @@ export function InsightsScreen() {
   );
 }
 
-function InsightsBody({
+export function InsightsBody({
   view,
   entries,
   source,
@@ -138,7 +137,7 @@ function InsightsBody({
       system: e.workItem.repo ? `GitHub · ${e.workItem.repo}` : "GitHub",
       at: Date.parse(e.finishedAt ?? e.updatedAt),
       detail: `${e.workflow.name} v${e.workflow.version} · ${OUTCOME_LABEL[e.outcome.value]} · ${money(e.cost.usd)}`,
-      reversible: e.outcome.value !== "reverted",
+      reversible: false,
     }));
 
   return (
@@ -366,19 +365,7 @@ function InsightsBody({
           )}
         </section>
       </div>
-      {effects.length > 0 && (
-        <AgentLedger
-          title="Recent merges"
-          agent="GitHub"
-          entries={effects}
-          undone={[]}
-          onUndo={(ids) =>
-            toast.info(`Reverting ${ids.length > 1 ? "PRs" : "a PR"} isn't available yet`, {
-              description: "A revert would go through review again. It arrives with Milestone 1b.",
-            })
-          }
-        />
-      )}
+      {effects.length > 0 && <AgentLedger title="Recent merges" agent="GitHub" entries={effects} />}
     </div>
   );
 }
