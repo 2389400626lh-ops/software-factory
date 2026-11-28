@@ -90,6 +90,38 @@ it("carries the five fenced calls through the worker client to the coordinator",
     [opened, closed, viewer, events, delivered].map((arg) => [peer.node, fence, arg]),
   );
 
+  const invalidCalls = [
+    [WORKER_ROUTES.previewOpened, { preview: { ...opened, url: "x".repeat(2049) } }],
+    [WORKER_ROUTES.previewClosed, { closed: { ...closed, detail: "x".repeat(4097) } }],
+    [WORKER_ROUTES.previewClosed, { closed: { previewId: "x".repeat(257) } }],
+    [WORKER_ROUTES.previewViewer, { request: { ...viewer, previewId: "x".repeat(257) } }],
+    [
+      WORKER_ROUTES.previewViewer,
+      {
+        request: { ...viewer, identity: { ...viewer.identity, login: "x".repeat(321) } },
+      },
+    ],
+    [
+      WORKER_ROUTES.sessionEvents,
+      {
+        events: [{ ...events[0], type: "raw", payload: { text: "é".repeat(512 * 1024) } }],
+      },
+    ],
+    [WORKER_ROUTES.guidanceDelivered, { delivered: [{ ...delivered[0], id: "x".repeat(257) }] }],
+  ] as const;
+  const statuses = [];
+  for (const [path, body] of invalidCalls) {
+    const response = await routes.handle(peer, {
+      method: "POST",
+      path,
+      headers: {},
+      body: new TextEncoder().encode(JSON.stringify({ fence, ...body })),
+      signal: new AbortController().signal,
+    });
+    statuses.push(response.status);
+  }
+  expect(statuses).toEqual(invalidCalls.map(() => 400));
+
   const batch = await routes.handle(peer, {
     method: "POST",
     path: WORKER_ROUTES.sessionEvents,

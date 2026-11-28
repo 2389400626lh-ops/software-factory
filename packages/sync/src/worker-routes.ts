@@ -178,10 +178,14 @@ function isIdentity(value: unknown): value is TailnetIdentity {
     value.kind === "tailnet" &&
     typeof value.login === "string" &&
     value.login.length > 0 &&
-    (value.id === undefined || (typeof value.id === "string" && value.id.length > 0))
+    value.login.length <= 320 &&
+    (value.id === undefined ||
+      (typeof value.id === "string" && value.id.length > 0 && value.id.length <= maxLiveIdLength))
   );
 }
 
+const maxLiveIdLength = 256;
+const maxSessionEventBytes = 1024 * 1024;
 const guidanceOutcomes = new Set(["interrupted", "next_turn", "injected", "unsupported"]);
 
 function isFence(v: unknown): v is Fence {
@@ -318,6 +322,7 @@ export function workerRoutes(
           const { fence } = body;
           const invalid = () =>
             syncError(400, "invalid", "Invalid worker preview or session request.");
+          if (fence.stream.length > 512 || fence.holder.length > maxLiveIdLength) return invalid();
           const missing = () => syncError(404, "not_found", "No such worker route.");
           if (path === WORKER_ROUTES.previewOpened) {
             if (!service.previewOpened) return missing();
@@ -353,7 +358,9 @@ export function workerRoutes(
             if (
               !isRecord(closed) ||
               typeof closed.previewId !== "string" ||
-              (closed.detail !== undefined && typeof closed.detail !== "string")
+              closed.previewId.length > maxLiveIdLength ||
+              (closed.detail !== undefined &&
+                (typeof closed.detail !== "string" || closed.detail.length > 4096))
             )
               return invalid();
             return answer(
@@ -369,6 +376,7 @@ export function workerRoutes(
             if (
               !isRecord(viewer) ||
               typeof viewer.previewId !== "string" ||
+              viewer.previewId.length > maxLiveIdLength ||
               !isIdentity(viewer.identity)
             )
               return invalid();
@@ -390,7 +398,8 @@ export function workerRoutes(
                   isRecord(event) &&
                   typeof event.type === "string" &&
                   Number.isSafeInteger(event.seq) &&
-                  Number.isSafeInteger(event.turn),
+                  Number.isSafeInteger(event.turn) &&
+                  Buffer.byteLength(JSON.stringify(event)) <= maxSessionEventBytes,
               )
             )
               return invalid();
@@ -405,6 +414,7 @@ export function workerRoutes(
               (item: unknown) =>
                 isRecord(item) &&
                 typeof item.id === "string" &&
+                item.id.length <= maxLiveIdLength &&
                 typeof item.outcome === "string" &&
                 guidanceOutcomes.has(item.outcome),
             )
