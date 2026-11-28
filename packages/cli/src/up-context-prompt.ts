@@ -16,6 +16,7 @@
  */
 import {
   assemblePack,
+  type ContextRecord,
   type ContextService,
   type ContextView,
   holderKey,
@@ -81,14 +82,15 @@ export type WireContextPromptOptions = {
   ) => Promise<string | undefined> | string | undefined;
   /**
    * Optional resolver for this attempt's declared paths (for example from a partitioned fanout).
-   * Merged with any live reservations this attempt already holds and valid `workItem.params.paths`.
+   * Merged with any live reservations this attempt already holds. No work item parameter is
+   * read for paths: the contract names none (P2-R2 L6).
    */
   pathsFor?: (
     request: AgentStageRequest,
   ) => Promise<readonly string[] | undefined> | readonly string[] | undefined;
   /**
-   * Optional resolver for seed context record ids linked to this work item.
-   * Merged with valid `workItem.params.contextSeeds` / `workItem.params.seeds`.
+   * Optional resolver for seed context record ids linked to this work item. No work item
+   * parameter is read for seeds: the contract names none (P2-R2 L6).
    */
   seedsFor?: (
     request: AgentStageRequest,
@@ -97,10 +99,24 @@ export type WireContextPromptOptions = {
   onWarning?: (message: string) => void;
 };
 
-function filterViewByKinds(
+/**
+ * The view a pack is assembled from (P2-R2 L6). Every record it gives, by id (a seed, a relation,
+ * a record that supersedes one) or in `records()`, applies to the run's repository: the team's,
+ * or that repository's, as the Factory MCP's `context.get` rules. With an `include`, its kind is
+ * also listed there. `assemblePack` still checks a scoped record's paths itself.
+ */
+function packView(
   view: ContextView,
-  allowed: ReadonlySet<ContextRecordKind>,
+  repository: string | undefined,
+  allowed: ReadonlySet<ContextRecordKind> | undefined,
 ): ContextView {
+  const keep = (record: ContextRecord | undefined): record is ContextRecord => {
+    if (record === undefined) return false;
+    if (allowed !== undefined && !allowed.has(record.kind)) return false;
+    const { scope } = record.content;
+    return scope.level === "team" || scope.repository === repository;
+  };
+  const records = () => view.records().filter(keep);
   return {
     get position() {
       return view.position;
@@ -108,21 +124,22 @@ function filterViewByKinds(
     get event() {
       return view.event;
     },
-    get: (id) => view.get(id),
-    revision: (id, revision) => view.revision(id, revision),
-    history: (id) => view.history(id),
-    records: () => view.records().filter((r) => allowed.has(r.kind)),
-    count: () => view.records().filter((r) => allowed.has(r.kind)).length,
+    get: (id) => {
+      const record = view.get(id);
+      return keep(record) ? record : undefined;
+    },
+    revision: (id, revision) => {
+      const record = view.revision(id, revision);
+      return keep(record) ? record : undefined;
+    },
+    history: (id) => (keep(view.get(id)) ? view.history(id) : []),
+    records,
+    count: () => records().length,
     outgoing: (id) => view.outgoing(id),
     incoming: (id) => view.incoming(id),
     reservations: (query) => view.reservations(query),
     conflicts: (query) => view.conflicts(query),
   };
-}
-
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string");
 }
 
 function collectValidPaths(lists: readonly (readonly string[] | undefined)[]): string[] {
@@ -229,8 +246,8 @@ export function wireContextPrompt(
           }
         : undefined;
 
-      // 1. Gather this attempt's declared paths (explicit resolver, work item params, and own live
-      //    reservations in this repository).
+      // 1. Gather this attempt's declared paths (the resolver, and its own live reservations in
+      //    this repository).
       const resolvedPaths = options.pathsFor ? await options.pathsFor(request) : undefined;
       if (signal?.aborted) return undefined;
       const ownHeldPaths =
@@ -240,20 +257,12 @@ export function wireContextPrompt(
               .filter((r) => holderKey(r.holder) === holderKey(holder))
               .flatMap((r) => r.paths)
           : undefined;
-      const ownPaths = collectValidPaths([
-        resolvedPaths,
-        stringList(request.workItem.params?.paths),
-        ownHeldPaths,
-      ]);
+      const ownPaths = collectValidPaths([resolvedPaths, ownHeldPaths]);
 
       // 2. Gather linked seed record ids.
       const resolvedSeeds = options.seedsFor ? await options.seedsFor(request) : undefined;
       if (signal?.aborted) return undefined;
-      const seeds = collectValidSeeds([
-        resolvedSeeds,
-        stringList(request.workItem.params?.contextSeeds),
-        stringList(request.workItem.params?.seeds),
-      ]);
+      const seeds = collectValidSeeds([resolvedSeeds]);
 
       // 3. Build the context pack within the task profile's token budget (accounting for the
       //    `# Context` wrapper and fence so the whole section fits inside the profile budget).
@@ -262,12 +271,12 @@ export function wireContextPrompt(
       let pack: PromptContextPack | undefined;
       if (packBudget > 0) {
         const include = request.profile?.spec.context.include;
-        const packView =
+        const allowed =
           include && include.length > 0
-            ? filterViewByKinds(view, new Set(include.map((k) => INCLUDE_TO_KIND[k])))
-            : view;
+            ? new Set(include.map((k) => INCLUDE_TO_KIND[k]))
+            : undefined;
         const text = request.workItem.title.slice(0, PACK_LIMITS.text);
-        const assembled = assemblePack(packView, {
+        const assembled = assemblePack(packView(view, repository, allowed), {
           budget: { tokens: packBudget },
           ...(repository ? { repository } : {}),
           ...(repository && ownPaths.length > 0 ? { paths: ownPaths } : {}),

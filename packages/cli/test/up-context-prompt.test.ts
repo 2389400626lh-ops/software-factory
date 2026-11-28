@@ -404,12 +404,13 @@ describe("wireContextPrompt (P2-42)", () => {
     const branchReq = stageRequest({
       runId: "r_fan1",
       stage: { id: "implement", attempt: 1, branch: "b1" },
-      workItem: {
-        ...stageRequest().workItem,
-        params: { paths: ["frontend/**"] },
-      },
     });
-    const branchLoaded = await loadNoPaths?.(branchReq);
+    const loadBranch = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      pathsFor: (req) => (req.stage.branch === "b1" ? ["frontend/**"] : undefined),
+    });
+    const branchLoaded = await loadBranch?.(branchReq);
     expect(branchLoaded?.briefing?.entries).toHaveLength(1);
     expect(branchLoaded?.briefing?.entries[0]?.holder).toEqual({
       kind: "run",
@@ -426,7 +427,7 @@ describe("wireContextPrompt (P2-42)", () => {
     );
   });
 
-  it("includes linked seeds and their superseding relations from workItem.params or seedsFor", async () => {
+  it("includes linked seeds and their superseding relations from seedsFor", async () => {
     const f = setup();
     await f.addRecord("dec_old", "decision", {
       scope: { level: "repository", repository: WEB },
@@ -440,15 +441,120 @@ describe("wireContextPrompt (P2-42)", () => {
       relations: [{ type: "supersedes", target: "dec_old" }],
     });
 
-    const load = wireContextPrompt({ service: f.service, clock: f.clock });
-    const req = stageRequest({
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      seedsFor: () => ["dec_old"],
+    });
+    const loaded = await load?.(stageRequest());
+    expect(loaded?.pack?.items.map((item) => item.id)).toEqual(["dec_new"]);
+  });
+
+  it("keeps a seed or related record only when its scope applies to the run's repository (P2-R2 L6)", async () => {
+    const f = setup();
+    await f.addRecord("dec_api", "decision", {
+      scope: { level: "repository", repository: API },
+      title: "API repo only: rotation plan",
+      body: "API-REPO-ONLY: the payments key rotates through vault path kv/payments.",
+    });
+    await f.addRecord("dec_api_billing", "decision", {
+      scope: { level: "paths", repository: API, paths: ["billing/**"] },
+      title: "API billing paths",
+      body: "API-PATHS-ONLY text.",
+    });
+    await f.addRecord("dec_team", "decision", {
+      scope: { level: "team" },
+      title: "Team-wide rule",
+      body: "Applies everywhere.",
+      relations: [{ type: "depends_on", target: "dec_api" }],
+    });
+    await f.addRecord("dec_web", "decision", {
+      scope: { level: "paths", repository: WEB, paths: ["docs/**"] },
+      title: "Web docs rule",
+      body: "Seeded on purpose, paths elsewhere in this repository.",
+      relations: [{ type: "depends_on", target: "dec_api_billing" }],
+    });
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      // dec_api_billing is reached only as dec_web's relation.
+      seedsFor: () => ["dec_api", "dec_team", "dec_web"],
+    });
+    const loaded = await load?.(stageRequest());
+    // The team record and this repository's record are kept; acme/api's, seeded or related, aren't.
+    expect(loaded?.pack?.items.map((item) => item.id)).toEqual(["dec_team", "dec_web"]);
+    const prompt = initialPrompt(promptContextFor(stageRequest(), loaded));
+    expect(prompt).not.toContain("API-REPO-ONLY");
+    expect(prompt).not.toContain("API-PATHS-ONLY");
+  });
+
+  it("keeps a seed or related record only when the profile's include names its kind (P2-R2 L6)", async () => {
+    const f = setup();
+    await f.addRecord("note_x", "note", {
+      scope: { level: "repository", repository: WEB },
+      title: "A note",
+      body: "NOTE-KIND text the profile excluded.",
+    });
+    await f.addRecord("conv_seed", "convention", {
+      scope: { level: "repository", repository: WEB },
+      title: "A seeded convention",
+      body: "Kept: conventions are included.",
+      relations: [{ type: "depends_on", target: "dec_rel" }],
+    });
+    await f.addRecord("dec_rel", "decision", {
+      scope: { level: "repository", repository: WEB },
+      title: "A related decision",
+      body: "DECISION-KIND text the profile excluded.",
+    });
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      seedsFor: () => ["note_x", "conv_seed"],
+    });
+    const profile = {
+      name: "conventions-only",
+      spec: { context: { budget_tokens: 2000, include: ["conventions" as const] } },
+    };
+    const request = stageRequest({ profile });
+    const loaded = await load?.(request);
+    expect(loaded?.pack?.items.map((item) => item.id)).toEqual(["conv_seed"]);
+    const prompt = initialPrompt(promptContextFor(request, loaded));
+    expect(prompt).not.toContain("NOTE-KIND");
+    expect(prompt).not.toContain("DECISION-KIND");
+  });
+
+  it("reads no seeds or paths from work item parameters no contract names (P2-R2 L6)", async () => {
+    const f = setup();
+    await f.addRecord("dec_billing", "decision", {
+      scope: { level: "paths", repository: WEB, paths: ["billing/**"] },
+      title: "Billing rule",
+      body: "PATH-PARAM: applies only if the parameter's paths were read.",
+    });
+    await f.addRecord("note_param", "note", {
+      scope: { level: "repository", repository: WEB },
+      title: "Unrelated note",
+      body: "SEED-PARAM: packed only if the parameter's seeds were read.",
+    });
+    await f.reserve({
+      id: "rsv_other",
+      repository: WEB,
+      paths: ["billing/**"],
+      holder: { kind: "run", runId: "r_other" },
+    });
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      pathsFor: () => ["docs/**"],
+    });
+    const request = stageRequest({
       workItem: {
         ...stageRequest().workItem,
-        params: { contextSeeds: ["dec_old"] },
+        params: { contextSeeds: ["note_param"], seeds: ["note_param"], paths: ["billing/**"] },
       },
     });
-    const loaded = await load?.(req);
-    expect(loaded?.pack?.items.map((item) => item.id)).toEqual(["dec_new"]);
+    const loaded = await load?.(request);
+    // This run's paths are pathsFor's only: billing/** doesn't apply, and r_other doesn't overlap.
+    expect(loaded).toBeUndefined();
   });
 
   it("warns and returns undefined on context service failure instead of throwing", async () => {
