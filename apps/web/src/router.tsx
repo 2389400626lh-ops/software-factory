@@ -3,6 +3,7 @@ import { BudgetsScreen } from "@/screens/BudgetsScreen";
 import { ConnectionsRoute } from "@/screens/ConnectionsScreen";
 import { ContextRecordScreen } from "@/screens/ContextRecordScreen";
 import { ContextScreen } from "@/screens/ContextScreen";
+import { FindingsReportScreen } from "@/screens/FindingsReportScreen";
 import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
@@ -98,6 +99,7 @@ const routeTree = rootRoute.addChildren([
   page("/context/$recordId", ContextRecordScreen),
   // Phase 2 Wave 4
   page("/budgets", BudgetsScreen),
+  page("/findings/$reportId", FindingsReportScreen),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

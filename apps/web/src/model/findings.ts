@@ -29,3 +29,10 @@ export function windowText(w: { from: string; to: string }): string {
 /** The row's count: "7 findings", "1 finding", "no findings". */
 export const findingsCount = (n: number): string =>
   n === 0 ? "no findings" : `${n} ${n === 1 ? "finding" : "findings"}`;
+
+/**
+ * Does the Inbox show the report? In the Team view always (it is the team's); in Mine only to its
+ * audience (maintainers and admins; the owner in solo mode), as `mine` says.
+ */
+export const showsReport = (item: Pick<FindingsReportInboxItem, "mine">, scope: "team" | "mine") =>
+  scope === "team" || item.mine;
