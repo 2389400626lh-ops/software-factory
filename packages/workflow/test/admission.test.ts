@@ -386,9 +386,11 @@ describe("two runs at once (ADR-0019 condition 3)", () => {
 describe("two coordinators' engines on one Postgres database (ADR-0019 condition 3)", () => {
   // Two engines, each with its own connection pool, submitting at once, several times over:
   // each start transaction takes the store's transaction lock and reads the book after it.
-  for (const kind of backends.filter((b) => b === "postgres"))
-    it("admits exactly one of each pair that fits alone but not together", async () => {
-      await withStores(kind, async (open) => {
+  const postgres = (backends as readonly string[]).includes("postgres");
+  (postgres ? it : it.skip)(
+    "admits exactly one of each pair that fits alone but not together (needs SF_TEST_POSTGRES_URL)",
+    async () => {
+      await withStores("postgres", async (open) => {
         const [one, two] = [await open(), await open()];
         try {
           const clock = { now: START };
@@ -418,7 +420,8 @@ describe("two coordinators' engines on one Postgres database (ADR-0019 condition
           await two.close();
         }
       });
-    });
+    },
+  );
 });
 
 describe("team mode", () => {

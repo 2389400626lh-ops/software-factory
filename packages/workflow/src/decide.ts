@@ -87,6 +87,7 @@ import type {
   WorkItem,
 } from "@agentrail/contracts";
 import type { Fact, Json } from "@agentrail/core";
+import { parseGlobs } from "@agentrail/gates";
 import { budgetBookOf, dayWindow, monthWindow } from "./budget-book.ts";
 import { digestOf, gitChangeHash } from "./canonical.ts";
 import {
@@ -147,6 +148,7 @@ import {
   selectionQuestionId,
   widthOf,
 } from "./fanout.ts";
+import { harnessRefusal, modelRefusal } from "./floors.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -1285,24 +1287,8 @@ export function resolveAgent(
   const permissions =
     stage.permissions ?? agent?.meta.permissions ?? wf.permissions ?? fd.permissions ?? "read_only";
   const sc = runScope(view, config, deps);
-  let profile: string | undefined;
-  const named = stage.profile ?? agent?.meta.profile;
-  if (named !== undefined) {
-    if (isTemplate(named)) {
-      const r = renderTemplate(named, sc);
-      if (r.ok && typeof r.value === "string" && r.value !== "") profile = r.value;
-    } else profile = named;
-  } else {
-    for (const [name, p] of Object.entries(config.profiles)) {
-      if (p.match === undefined) continue;
-      const r = evalCondition(p.match, sc);
-      if (r.ok && r.value) {
-        profile = name;
-        break;
-      }
-    }
-  }
-  if (profile !== undefined && !(profile in config.profiles)) profile = undefined;
+  const choice = chooseProfile(view, config, stage, sc);
+  const profile = choice.profile;
   const runner =
     stage.runner ?? wf.runner ?? fd.runner ?? Object.keys(config.runners)[0] ?? "default";
   let pool = config.runners[runner]?.pool;
@@ -1321,7 +1307,129 @@ export function resolveAgent(
   }
   pool ??= Object.keys(config.pools)[0] ?? "local";
   const isolation = config.pools[pool]?.providers[0]?.isolation;
-  return { agentName, harness, model, permissions, profile, runner, pool, isolation };
+  return {
+    agentName,
+    harness,
+    model,
+    permissions,
+    profile,
+    ...(choice.by === undefined ? {} : { profileBy: choice.by }),
+    ...(choice.error === undefined ? {} : { profileError: choice.error }),
+    runner,
+    pool,
+    isolation,
+  };
+}
+
+/** How an agent stage's task profile was chosen (ADR-0019 §7), or why it couldn't be. */
+export type ProfileChoice = { profile?: string; by?: "named" | "match"; error?: string };
+
+/**
+ * The profiles a stage may be given: the pinned config's (already cut to the team policy's
+ * `allow.profiles`), cut again to the workflow's `spec.profiles` when it lists them, in that
+ * list's order; otherwise by name, which is file-name order for `.factory/profiles/<name>.yaml`
+ * and the same before and after a restart (a stored config's keys are sorted).
+ */
+export function eligibleProfiles(config: CompiledWorkflow): string[] {
+  const listed = config.definition.spec.profiles;
+  return listed === undefined
+    ? Object.keys(config.profiles).sort()
+    : listed.filter((name) => name in config.profiles);
+}
+
+/**
+ * Picks a stage's task profile from the eligible set, with P2-36's rules
+ * (`ProfileCatalog.classify` in @agentrail/resources): the stage's or agent's `profile` when it
+ * names one, which must be eligible; else the first eligible profile whose `match` holds. A
+ * `match` that can't be evaluated, before any that holds, is an error: it might have won, so
+ * nothing after it is picked in its place. Before triage has classified the work item (no
+ * `work.class` yet, so a match reading it can't be evaluated), such a match ends the choice with
+ * no profile instead: the stage gets the fewest resources, and the next stage chooses with the
+ * class. Deterministic over the pinned config and the run, so every attempt agrees.
+ */
+export function chooseProfile(
+  view: RunView,
+  config: CompiledWorkflow,
+  stage: AgentStage,
+  /** The run's CEL scope (`runScope`). */
+  sc: ReturnType<typeof runScope>,
+): ProfileChoice {
+  const agent = config.agents[stage.agent ?? stage.id];
+  const eligible = eligibleProfiles(config);
+  let named = stage.profile ?? agent?.meta.profile;
+  if (named !== undefined && isTemplate(named)) {
+    const r = renderTemplate(named, sc);
+    named = r.ok && typeof r.value === "string" && r.value !== "" ? r.value : undefined;
+    if (named === undefined) return {};
+  }
+  if (named !== undefined) {
+    if (eligible.includes(named)) return { profile: named, by: "named" };
+    const policy = config.teamPolicy ? ` (team policy v${config.teamPolicy.version})` : "";
+    return {
+      error:
+        named in config.profiles
+          ? `Stage ${stage.id}'s task profile ${named} isn't one this run may be given: ${eligible.join(", ") || "none"}.`
+          : `Stage ${stage.id}'s task profile ${named} isn't defined, or isn't allowed${policy}.`,
+    };
+  }
+  for (const name of eligible) {
+    const p = config.profiles[name];
+    if (p?.match === undefined) continue;
+    const r = evalCondition(p.match, sc);
+    if (r.ok && r.value) return { profile: name, by: "match" };
+    if (r.ok) continue;
+    if (view.workItem.class === undefined) return {};
+    return {
+      error:
+        `Task profile ${name}'s match can't be evaluated for this work item (${r.error}); no profile after it is picked in its place.`.slice(
+          0,
+          500,
+        ),
+    };
+  }
+  return {};
+}
+
+/**
+ * Why the pinned team policy doesn't let an agent stage run as resolved (ADR-0019 §4): its
+ * harness or model isn't allowed, or its profile can't be chosen. Undefined: it may start.
+ */
+function stageDenied(m: M, stage: AgentStage): string | undefined {
+  const r = resolveAgent(m.s, m.config, m.deps, stage);
+  if (r.profileError !== undefined) return r.profileError;
+  const allow = m.config.policy?.allow;
+  if (allow === undefined) return undefined;
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const harness = harnessRefusal(allow, r.harness, label);
+  if (harness !== undefined) return `Stage ${stage.id}'s ${harness}.`;
+  const model = r.model === undefined ? undefined : modelRefusal(allow, r.model, label);
+  return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+}
+
+/**
+ * Why the pinned team policy never lets this approval be automatic (`floors.never_auto`), or
+ * undefined. The run's tier and class, and the paths its change touches; a change whose paths
+ * couldn't be read is treated as touching them.
+ */
+function neverAuto(m: M): string | undefined {
+  const never = m.config.policy?.floors?.never_auto;
+  if (never === undefined) return undefined;
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const tier = m.s.risk?.tier;
+  if (tier !== undefined && never.tiers?.includes(tier))
+    return `${label} never auto-approves ${tier}-risk work`;
+  const cls = m.s.workClass;
+  if (cls !== undefined && never.classes?.includes(cls))
+    return `${label} never auto-approves work of class ${cls}`;
+  if (never.paths !== undefined && never.paths.length > 0 && currentChange(m.s)) {
+    const stats = changeStatsOf(m.s, m.deps, m.reread);
+    if (stats === UNKNOWN_CHANGE)
+      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and this change's paths couldn't be read`;
+    const globs = parseGlobs(never.paths).globs;
+    const hit = stats.paths.find((path) => globs.some((g) => g.matches(path)));
+    if (hit !== undefined) return `${label} never auto-approves a change touching ${hit}`;
+  }
+  return undefined;
 }
 
 /**
@@ -1368,6 +1476,11 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  const denied = stageDenied(m, stage);
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
     return "blocked";
   }
   const misplaced = mcpOutOfPlace(m, stage);
@@ -1598,6 +1711,20 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
   let approval: ApprovalRecord | undefined;
+  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4).
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
+  if (guarded && !requires) {
+    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
+    if (!approved || !artifact) {
+      block(
+        m,
+        "policy_denied",
+        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after an approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        { stage: instance },
+      );
+      return "blocked";
+    }
+  }
   if (requires) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
     if (!approval || !artifact) {
@@ -2626,7 +2753,9 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     });
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
-  if (o.autoApprove && advisoryClean(m)) {
+  // The pinned team policy's never_auto is checked again here: a person approves it.
+  const notAuto = o.autoApprove ? neverAuto(m) : undefined;
+  if (o.autoApprove && notAuto === undefined && advisoryClean(m)) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
@@ -2645,7 +2774,11 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     owner,
     {
       reason: "approval_requested",
-      detail: `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.`,
+      detail:
+        `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.${notAuto === undefined ? "" : ` Autonomy would have approved it, but ${notAuto}.`}`.slice(
+          0,
+          500,
+        ),
       stage: cmd.stage,
     },
     !hasExpiry,
@@ -3221,6 +3354,12 @@ function startFanout(m: M, stage: FanoutStage, attempt: number): "started" | "bl
     );
     return "blocked";
   }
+  // The pinned team policy, and the profile its branches get (ADR-0019 §4, §7).
+  const denied = stageDenied(m, branchAgent(stage));
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
+    return "blocked";
+  }
   // Its branches run in one pool, with one profile (P2-R3d M6).
   const misplaced = mcpOutOfPlace(m, branchAgent(stage));
   if (misplaced) {
@@ -3282,6 +3421,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
       stage: body.stage,
       kind: "agent",
       ...(r.profile === undefined ? {} : { profile: r.profile }),
+      ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
       harness: r.harness,
       ...(r.model === undefined ? {} : { model: r.model }),
       pool,
@@ -4613,6 +4753,7 @@ export function decideRun(
             stage: body.stage,
             kind: "agent",
             ...(r.profile === undefined ? {} : { profile: r.profile }),
+            ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
             harness: r.harness,
             ...(r.model === undefined ? {} : { model: r.model }),
             pool,
