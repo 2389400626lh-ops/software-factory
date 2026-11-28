@@ -34,6 +34,7 @@ import type {
   StageRailItem,
 } from "@agentrail/contracts";
 import type { RunEvent } from "../model/events.ts";
+import { spawnedChildren } from "../model/spawn.ts";
 import type {
   ApprovalPolicy,
   ApprovalRecord,
@@ -244,6 +245,7 @@ export function toRunSummary(run: ContractRunSummary): RunSummary {
   if (run.waiting) out.waitingOnId = run.waiting.owner.id;
   if (run.lastPusher) out.lastPusherId = run.lastPusher.id;
   if (run.parentRunId) out.parentRunId = run.parentRunId;
+  if (run.childRunIds && run.childRunIds.length > 0) out.childRunIds = [...run.childRunIds];
   if (run.artifact) out.artifactHash = run.artifact.hash;
   if (run.approvals?.eligible) out.eligibleApproverIds = run.approvals.eligible.map((p) => p.id);
   if (isVerifyOnly(run.stages)) {
@@ -1471,6 +1473,8 @@ export function toRunDetail(
   }
   const resolution = resolutionOf(res.events, people);
   if (resolution) detail.resolution = resolution;
+  const spawned = spawnedChildren(res.events, new Map(), res.run.childRunIds ?? []);
+  if (spawned.length > 0) detail.spawned = spawned;
   return detail;
 }
 

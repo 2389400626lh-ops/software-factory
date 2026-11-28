@@ -14,6 +14,7 @@ import { EstimateView } from "@/components/agent/EstimateView";
 import { OverBudget } from "@/components/agent/OverBudget";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
+import { SpawnedChildren, SpawnedFrom, withStates } from "@/components/agent/Spawned";
 import { Hash, Section } from "@/components/bits";
 import { ConnectHere } from "@/components/team/ConnectHere";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,7 @@ import {
   useNode,
   useNow,
   usePeople,
+  useRuns,
   useViewer,
 } from "@/data/react";
 import { relative } from "@/lib/format";
@@ -105,6 +107,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const viewer = useViewer();
   const node = useNode();
   const groups = useGroupNames();
+  const runs = useRuns();
   // P2-33 (and solo mode over the API, P2-F57): a run that needs a server connected links to the
   // Connect flow for it
   const connectServer =
@@ -154,8 +157,15 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const reverted = run.resolution?.reverted;
   const working = !isFinal(run.state) && run.state !== "applying";
 
+  // Spawn (2d): the children with where each stands, and on a child the run it waits for
+  const spawned = run.spawned ? withStates(run.spawned, runs.data ?? []) : [];
+  const dependsOn =
+    run.blocked?.reason === "waiting_on_dependency" ? run.blocked.dependsOn : undefined;
+  const waitingOn = dependsOn ? runs.data?.find((r) => r.workItem.id === dependsOn) : undefined;
+
   return (
     <div className="sf-stack sf-agentdecision">
+      {run.parentRunId && <SpawnedFrom parentRunId={run.parentRunId} waitingOn={waitingOn} />}
       {run.readiness && <ReadinessHeadline readiness={run.readiness} />}
 
       {approval && plan && (
@@ -364,6 +374,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           </p>
         </Section>
       )}
+
+      {spawned.length > 0 && <SpawnedChildren runs={spawned} />}
 
       {gates.length > 0 && (
         <Section

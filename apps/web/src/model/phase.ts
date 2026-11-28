@@ -243,6 +243,8 @@ export function retryApplies(run: BlockedInput): boolean {
   if (run.state !== "blocked" || !run.blocked) return false;
   // Only by the effect's key (ADR-0018): without one there is nothing to retry from here
   if (run.blocked.reason === "outcome_unknown") return run.blocked.effect !== undefined;
+  // It starts on its own when its dependency merges: a retry would only block it again
+  if (run.blocked.reason === "waiting_on_dependency") return false;
   if (run.blocked.reason !== "gate_failed") return true;
   return run.stages.some((s) => s.kind === "verify_live" && s.state === "failed");
 }
@@ -290,7 +292,11 @@ export function blockedActions(
                     : "Picks up where the run stopped, once what blocked it is fixed.",
             },
     );
-  if (actions.has("guide") && run.blocked.reason !== "needs_connection")
+  if (
+    actions.has("guide") &&
+    run.blocked.reason !== "needs_connection" &&
+    run.blocked.reason !== "waiting_on_dependency"
+  )
     out.push({
       id: "guide",
       label: "Guide the agent",
@@ -321,6 +327,8 @@ export function noRetryReason(run: BlockedInput): string | undefined {
   if (run.blocked.reason === "outcome_unknown" && !run.blocked.effect)
     return "The run's history doesn't name the effect whose outcome is unknown, so it can't be retried from here: a retry without its key could land on another block.";
   if (retryApplies(run)) return undefined;
+  if (run.blocked.reason === "waiting_on_dependency")
+    return "Nothing to try again: it starts on its own when the change it depends on merges.";
   return "Trying again would fail the same way: a gate failure needs guidance for the agent, a waiver, or ending the run.";
 }
 

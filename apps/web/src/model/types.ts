@@ -33,6 +33,7 @@ import type {
   StageRailItem,
   WorkItem,
 } from "@agentrail/contracts";
+import type { SpawnedChild } from "./spawn.ts";
 
 export type RiskTier = ContractRiskTier;
 
@@ -414,6 +415,8 @@ export type RunSummary = {
   updatedAt: number;
   autonomy: AutonomyMode;
   parentRunId?: string;
+  /** Runs a spawn stage of this run created (`RunSummary.childRunIds`) */
+  childRunIds?: string[];
   /**
    * The run only verifies an existing change (a PR from any agent or person): no agent stage and
    * no approval stage. Gates, Artifact and Timeline apply; Decision, Approvals, Sandbox and Trace
@@ -501,6 +504,8 @@ export type RunDetail = RunSummary & {
   artifactViews?: ArtifactView[];
   /** Artifacts the fanout's branches produced, oldest first, for the Fanout tab */
   branchArtifacts?: ArtifactView[];
+  /** Children a spawn stage planned (`spawn.planned`), in order; states come from the runs list */
+  spawned?: SpawnedChild[];
   /** Every approval the run opened, oldest first, with what the viewer may do; the open one is last */
   approvalViews?: ApprovalView[];
   /** Reviewer IDs added by escalation, keyed by approval ID. */
