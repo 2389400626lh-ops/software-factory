@@ -1,12 +1,50 @@
-import type { BudgetsResponse, BudgetWindowView, SpendScope } from "@agentrail/contracts";
+import type {
+  Budgets,
+  BudgetsResponse,
+  BudgetWindowView,
+  Group,
+  SpendScope,
+  TeamBudgets,
+} from "@agentrail/contracts";
 import { utcDayWindow, utcMonthWindow } from "../../budgets/src/spend.ts";
 import type { BudgetBook, SpendDelta } from "../../workflow/src/contract.ts";
 
 /** A configured limit. Factory and workflow limits belong to one repository. */
-export type BudgetLimit = Pick<BudgetWindowView, "scope" | "limitUsd" | "window"> & {
+type BudgetLimit = Pick<BudgetWindowView, "scope" | "limitUsd" | "window"> & {
   repo?: string;
 };
-export type BudgetSnapshot = { book: BudgetBook; limits: readonly BudgetLimit[] };
+/** A single consistent read of the book and the configured windows. */
+export type BudgetSnapshot = {
+  book: BudgetBook;
+  repositories: readonly { repo?: string; budgets: Budgets }[];
+  groups: readonly Pick<Group, "id" | "budgets">[];
+  team?: TeamBudgets;
+};
+
+function configuredLimits({ repositories, groups, team }: BudgetSnapshot): BudgetLimit[] {
+  const limits: BudgetLimit[] = [];
+  function add(scope: SpendScope, daily?: number, monthly?: number, repo?: string) {
+    for (const window of ["daily", "monthly"] as const) {
+      const limitUsd = window === "daily" ? daily : monthly;
+      if (limitUsd !== undefined)
+        limits.push({ scope, window, limitUsd, ...(repo !== undefined && { repo }) });
+    }
+  }
+  for (const { repo, budgets } of repositories) {
+    for (const [name, workflow] of Object.entries(budgets.workflows ?? {}))
+      add(
+        { kind: "workflow", name },
+        workflow.daily?.max_cost_usd,
+        workflow.monthly?.max_cost_usd,
+        repo,
+      );
+    add({ kind: "factory" }, budgets.daily?.max_cost_usd, budgets.monthly?.max_cost_usd, repo);
+  }
+  for (const { id, budgets } of groups)
+    add({ kind: "group", id }, budgets?.daily?.maxCostUsd, budgets?.monthly?.maxCostUsd);
+  add({ kind: "team" }, team?.daily?.max_cost_usd, team?.monthly?.max_cost_usd);
+  return limits;
+}
 
 function covers(
   scope: SpendScope,
@@ -25,7 +63,9 @@ function covers(
   }
 }
 const micros = (n: number) => Math.round(Math.max(0, n) * 1_000_000);
-export function budgetWindows({ book, limits }: BudgetSnapshot, now: number): BudgetsResponse {
+export function budgetWindows(snapshot: BudgetSnapshot, now: number): BudgetsResponse {
+  const { book } = snapshot;
+  const limits = configuredLimits(snapshot);
   const bounds = { daily: utcDayWindow(now), monthly: utcMonthWindow(now) };
   const spend = { daily: book.spend(bounds.daily), monthly: book.spend(bounds.monthly) };
   const reservations = book.reservations();

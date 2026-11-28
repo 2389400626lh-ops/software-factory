@@ -1,7 +1,8 @@
 import {
   type AccessAction,
   type DirectoryAuthentication,
-  type FindingsReportsResponse,
+  type FindingsReportedPayload,
+  type FindingsReportInboxItem,
   TEAM_API_ROUTES as routes,
   type SessionEvent,
   type TeamPolicyPut,
@@ -28,7 +29,11 @@ export interface PolicyRoutesOptions {
   budgets?: () => Promise<BudgetSnapshot>;
   /** Atomically subscribes to the retained tail and live events. Closes at lease end. */
   session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent>;
-  reports?: (mine: boolean) => Promise<FindingsReportsResponse>;
+  /** P2-44 findingsReportItem. */
+  reportItem?: (
+    row: FindingsReportedPayload & { at: string },
+    options: { mine: boolean },
+  ) => FindingsReportInboxItem;
   now?: () => number;
 }
 export const policyRoutePermissions = [
@@ -65,7 +70,7 @@ export function policyRoutes(
   );
   app.put(routes.teamPolicy, async (c) => {
     const who = c.get("caller");
-    if (!who || who.actor.kind !== "user") return denied(c, "role_required", "team_policy.manage");
+    if (who?.actor.kind !== "user") return denied(c, "role_required", "team_policy.manage");
     if (!opts.policy) return error(c, 503, "policy unavailable");
     const parsed = await jsonBody(c, 256 * 1024);
     if (!parsed.ok) return parsed.response;
@@ -115,9 +120,10 @@ export function policyRoutes(
   });
   app.get(routes.findingsReports, async (c) => {
     const who = c.get("caller");
-    if (!opts.reports) return error(c, 503, "findings unavailable");
-    const reports = await opts.reports(!who || who.view.can(who.actor, "runs.act_any"));
-    return c.json([...reports].sort((a, b) => b.since.localeCompare(a.since)).slice(0, 12));
+    const item = opts.reportItem;
+    if (!item || !source.findingsReports) return error(c, 503, "findings unavailable");
+    const mine = !who || who.view.can(who.actor, "runs.act_any");
+    return c.json((await source.findingsReports()).map((row) => item(row, { mine })));
   });
   const shutdown = new AbortController();
   app.get(routes.runSession, async (c) => {

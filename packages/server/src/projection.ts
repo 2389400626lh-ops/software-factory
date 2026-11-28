@@ -18,6 +18,7 @@ import type {
   EventId,
   EvidenceCard,
   FactoryEvent,
+  FindingsReportedPayload,
   GateRow,
   InboxAction,
   InboxItem,
@@ -246,6 +247,7 @@ export function createProjection(options: ProjectionOptions) {
   let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
   const log: FactoryEvent[] = [];
+  const reports: (FindingsReportedPayload & { at: string })[] = [];
   const positions = new Map<string, number>();
   const runs = new Map<string, RunState>();
   const workItems = new Map<string, WorkItem>();
@@ -796,6 +798,11 @@ export function createProjection(options: ProjectionOptions) {
     } else if (event.type === "intake.event_received" && event.payload.payloadHash) {
       blobReferences.add(event.payload.payloadHash);
     } else if (event.type === "findings.reported") {
+      reports.push({ ...event.payload, at: event.occurredAt });
+      reports.sort(
+        (a, b) => Date.parse(b.at) - Date.parse(a.at) || b.reportId.localeCompare(a.reportId),
+      );
+      if (reports.length > 12) reports.pop();
       blobReferences.add(event.payload.markdown);
       blobReferences.add(event.payload.json);
     } else if (event.type === "artifact.tombstoned") {
@@ -1271,6 +1278,7 @@ export function createProjection(options: ProjectionOptions) {
         .map((workItem) => ({ workItem: clone(workItem), runIds: byItem.get(workItem.id) ?? [] }));
     },
     restrictedBlob: (hash: string) => restricted.has(hash),
+    findingsReports: () => clone(reports),
     referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
     enableSlack() {
       slackEnabled = true;

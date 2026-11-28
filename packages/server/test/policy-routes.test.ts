@@ -37,22 +37,33 @@ const wave4: PolicyRoutesOptions = {
     },
   },
   budgets: async () => ({
-    limits: [{ scope: { kind: "group", id: "app" }, window: "daily", limitUsd: 1 }],
+    repositories: [
+      {
+        repo: "other/repo",
+        budgets: {
+          daily: { max_cost_usd: 2 },
+          workflows: { build: { daily: { max_cost_usd: 1 } } },
+        },
+      },
+    ],
+    groups: [{ id: "app", budgets: { daily: { maxCostUsd: 1 } } }],
+    team: { monthly: { max_cost_usd: 10 } },
     book: {
       spend: () => [{ ...work, id: "delta", usd: 0.2 }],
       reservations: () => [{ ...work, spentUsd: 0.2 }],
     },
   }),
-  reports: async (mine) =>
-    Array.from(
-      { length: 14 },
-      (_, n) =>
-        ({
-          id: String(n),
-          since: new Date(NOW + n).toISOString(),
-          mine,
-        }) as FindingsReportInboxItem,
-    ),
+  reportItem: (row, { mine }) => ({
+    id: row.reportId,
+    kind: "findings_report",
+    since: row.at,
+    report: row,
+    mine,
+    title: "Weekly findings",
+    why: "Weekly report",
+    audience: ["maintainer", "admin"],
+    actions: [],
+  }),
   session: () =>
     new ReadableStream({
       start(c) {
@@ -95,9 +106,34 @@ it("reports a stale head and invalid policy, and hides the policy in solo mode",
   h.close();
 });
 it("reads current spend and holds, streams the ring without resume, and limits reports to the newest twelve", async () => {
-  const h = await teamApp({ wave4 });
+  const source = memorySource(demoEvents());
+  source.append(
+    toEvents(
+      Array.from({ length: 14 }, (_, n) => ({
+        type: "findings.reported",
+        typeVersion: 1,
+        stream: "findings",
+        actor: { kind: "system", component: "scheduler" },
+        at: NOW + n,
+        payload: {
+          reportId: String(n),
+          window: { from: sample.at, to: sample.at },
+          markdown: `sha256:${"a".repeat(64)}`,
+          json: `sha256:${"b".repeat(64)}`,
+          findings: n,
+        },
+      })),
+      "reports",
+    ),
+  );
+  const h = await teamApp({ wave4, source });
   expect(await (await h.peer(routes.budgets)).json()).toMatchObject({
-    windows: [{ spentUsd: 0.2, reservedUsd: 0.5, holders: 1 }],
+    windows: [
+      { scope: { kind: "workflow", name: "build" }, spentUsd: 0, reservedUsd: 0, holders: 0 },
+      { scope: { kind: "factory" }, spentUsd: 0, reservedUsd: 0, holders: 0 },
+      { scope: { kind: "group", id: "app" }, spentUsd: 0.2, reservedUsd: 0.5, holders: 1 },
+      { scope: { kind: "team" }, window: "monthly", spentUsd: 0.2, reservedUsd: 0.5, holders: 1 },
+    ],
   });
   const r = await h.peer(routes.runSession.replace(":id", runId), {
     headers: { "last-event-id": "obsolete" },
@@ -184,7 +220,7 @@ it("projects preview lifetimes and serves only referenced report blobs; matches 
   expect((await h.peer(API_ROUTES.blob.replace(":hash", `sha256:${"c".repeat(64)}`))).status).toBe(
     404,
   );
-  expect(await (await h.peer(API_ROUTES.ledger + "?group=other&group=app")).json()).toEqual([
+  expect(await (await h.peer(`${API_ROUTES.ledger}?group=other&group=app`)).json()).toEqual([
     { ...entry, groups: ["app"] },
   ]);
   h.close();

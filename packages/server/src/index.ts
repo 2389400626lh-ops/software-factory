@@ -9,7 +9,7 @@ export {
   parseAction,
   SECURITY_HEADERS,
 } from "./app.ts";
-export type { BudgetLimit, BudgetSnapshot } from "./budget-windows.ts";
+export type { BudgetSnapshot } from "./budget-windows.ts";
 export {
   type ConnectionsOptions,
   connectionRoutes,
