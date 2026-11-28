@@ -458,11 +458,8 @@ export async function prepareAgents(input: {
     return fail(
       `cannot read ${factoryDir}: ${docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
     );
-  // `.factory/resources` is the git catalog of task profiles' resources (P2-36), not
-  // configuration: its bundle manifests are YAML that no document kind describes.
-  const documents: FactoryDocument[] = docs.value.filter(
-    (d) => !d.file.startsWith(".factory/resources/"),
-  );
+  // `.factory/resources`, the resource catalog, isn't read as configuration (`readFactoryDir`).
+  const documents: FactoryDocument[] = docs.value;
   const factoryDoc = documents.find(
     (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
   )?.data as

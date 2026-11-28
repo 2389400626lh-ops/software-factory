@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { RESOURCE_CATALOG_DIR } from "../../workflow/src/factory-dir.ts";
 import type { Problem } from "./problems.ts";
 import { isRecordKind, KINDS, type Kind, type RecordKind } from "./seams.ts";
 import { locate, parseSource, parseSources, type SourceFile, typedData } from "./source.ts";
@@ -118,12 +119,17 @@ export function findFactoryDir(arg: string | undefined, cwd: string): FindResult
   }
 }
 
-function listFiles(dir: string): string[] {
+/**
+ * Every file under `dir`. `.factory/resources/` at the top is left out: it is the git catalog of
+ * task profiles' resources (P2-36), not configuration, and the resolver reads it.
+ */
+function listFiles(dir: string, top = true): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir).sort()) {
     const abs = join(dir, name);
-    if (statSync(abs).isDirectory()) out.push(...listFiles(abs));
-    else out.push(abs);
+    if (statSync(abs).isDirectory()) {
+      if (!(top && name === RESOURCE_CATALOG_DIR)) out.push(...listFiles(abs, false));
+    } else out.push(abs);
   }
   return out;
 }
