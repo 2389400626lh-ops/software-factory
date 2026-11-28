@@ -442,6 +442,25 @@ export function useLedgerOf(groups: readonly string[]): Live<LedgerEntry[]> {
   );
 }
 
+/** Directory group names by id (team mode), for windows and Insights; empty in solo mode. */
+export function useGroupNames(): Map<string, string> {
+  const { client } = useFactory();
+  const viewer = useViewer();
+  const [names, setNames] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (viewer.mode !== "team") return;
+    let alive = true;
+    client.getDirectory().then((r) => {
+      if (alive && r.ok)
+        setNames(new Map(r.value.groups.map((g) => [g.id, g.displayName ?? g.id])));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [client, viewer.mode]);
+  return names;
+}
+
 /** People by id, loaded once. */
 export function usePeople(): Map<string, Principal> {
   const { client } = useFactory();

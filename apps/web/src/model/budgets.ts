@@ -14,7 +14,8 @@ import type {
 import { isReplica, may, replicaText, type Viewer } from "./access.ts";
 import { MIN_REASON } from "./decisions.ts";
 
-const usd = (n: number) => `$${n.toFixed(2)}`;
+/** Dollars to the cent: a budget's numbers are compared to the cent, so they are shown so. */
+export const usd = (n: number) => `$${n.toFixed(2)}`;
 
 /** A spend scope in words: "the group demo/web", "the workflow dev.docs", "the repository". */
 export function scopeName(scope: SpendScope, groups?: ReadonlyMap<string, string>): string {

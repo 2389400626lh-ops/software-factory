@@ -11,6 +11,7 @@ import { AnswerForm } from "@/components/agent/AnswerForm";
 import { BlockedActions } from "@/components/agent/BlockedActions";
 import { DecisionControls } from "@/components/agent/DecisionControls";
 import { EstimateView } from "@/components/agent/EstimateView";
+import { OverBudget } from "@/components/agent/OverBudget";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { Hash, Section } from "@/components/bits";
@@ -24,6 +25,7 @@ import {
   useBlob,
   useCaps,
   useFactory,
+  useGroupNames,
   useMe,
   useNode,
   useNow,
@@ -102,6 +104,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const caps = useCaps(run.requesterId);
   const viewer = useViewer();
   const node = useNode();
+  const groups = useGroupNames();
   // P2-33 (and solo mode over the API, P2-F57): a run that needs a server connected links to the
   // Connect flow for it
   const connectServer =
@@ -278,6 +281,27 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           {connectHere ? (
             <ConnectHere server={connectHere} scope={connectScope} solo={viewer.mode === "solo"} />
           ) : null}
+          {run.blocked.reason === "budget_exceeded" && run.blocked.budget && (
+            <OverBudget
+              block={run.blocked.budget}
+              viewer={viewer}
+              node={node}
+              now={now}
+              busy={busy}
+              groups={groups}
+              onStart={async (reason) => {
+                setBusy(true);
+                const r = await client.act(run.id, { kind: "retry", overBudget: { reason } });
+                setBusy(false);
+                if (r.ok)
+                  toast.success("Started over budget", {
+                    description: "Recorded with your reason",
+                  });
+                else toast.error("Not started", { description: r.error });
+                return r.ok;
+              }}
+            />
+          )}
         </Section>
       )}
 

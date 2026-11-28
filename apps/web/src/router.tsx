@@ -1,4 +1,5 @@
 import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { BudgetsScreen } from "@/screens/BudgetsScreen";
 import { ConnectionsRoute } from "@/screens/ConnectionsScreen";
 import { ContextRecordScreen } from "@/screens/ContextRecordScreen";
 import { ContextScreen } from "@/screens/ContextScreen";
@@ -95,6 +96,8 @@ const routeTree = rootRoute.addChildren([
   page("/notifications", () => <NotificationsScreen />),
   page("/context", ContextScreen),
   page("/context/$recordId", ContextRecordScreen),
+  // Phase 2 Wave 4
+  page("/budgets", BudgetsScreen),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

@@ -12,6 +12,7 @@
 import type {
   ApprovalChannel,
   BoundArtifact,
+  BudgetBlock,
   ApprovalRecord as ContractApprovalRecord,
   AttemptSummary as ContractAttemptSummary,
   Decision as ContractDecision,
@@ -151,7 +152,29 @@ function blockedOf(run: ContractRunSummary): BlockedInfo | undefined {
     detail: parts.join(" · ") || b.reason,
     ...(b.connection ? { connection: b.connection } : {}),
     ...(b.connection && isScope(b.connectionScope) ? { connectionScope: b.connectionScope } : {}),
+    ...(b.reason === "budget_exceeded" && isBudgetBlock(b.budget) ? { budget: b.budget } : {}),
+    ...(b.dependsOn ? { dependsOn: b.dependsOn } : {}),
   };
+}
+
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const SPEND_SCOPES = new Set(["workflow", "group", "factory", "team"]);
+
+/** `blocked.budget` as sent, checked: a block that doesn't read as one is dropped, never guessed. */
+export function isBudgetBlock(v: unknown): v is BudgetBlock {
+  if (typeof v !== "object" || v === null) return false;
+  const b = v as Record<string, unknown>;
+  const scope = b.scope as Record<string, unknown> | undefined;
+  return (
+    typeof scope === "object" &&
+    scope !== null &&
+    SPEND_SCOPES.has(String(scope.kind)) &&
+    (b.window === "daily" || b.window === "monthly") &&
+    isNum(b.limitUsd) &&
+    isNum(b.spentUsd) &&
+    isNum(b.reservedUsd) &&
+    isNum(b.expectedUsd)
+  );
 }
 
 /** `blocked.connectionScope` as sent: anything else is dropped (read as the team's). */
@@ -1539,6 +1562,7 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
       detail: item.why,
       ...(b.connection ? { connection: b.connection } : {}),
       ...(b.connection && isScope(b.connectionScope) ? { connectionScope: b.connectionScope } : {}),
+      ...(b.reason === "budget_exceeded" && isBudgetBlock(b.budget) ? { budget: b.budget } : {}),
     };
   } else if ("returned" in item) {
     out.artifactHash = item.returned.currentHash;

@@ -14,6 +14,7 @@ import type {
   ArtifactView,
   AutonomyMode,
   Binding,
+  BudgetBlock,
   BlockedReason as ContractBlockedReason,
   DiffStat as ContractDiffStat,
   Enforcement as ContractEnforcement,
@@ -379,6 +380,13 @@ export type BlockedInfo = {
    * the contract reads as the team's.
    */
   connectionScope?: "own" | "team";
+  /**
+   * `budget_exceeded` at admission (ADR-0019 §6): the window the run didn't fit, as the server
+   * says (`blocked.budget`). Absent when a run reached its own cost limit.
+   */
+  budget?: BudgetBlock;
+  /** `waiting_on_dependency`: the work item whose change must merge first (`blocked.dependsOn`) */
+  dependsOn?: string;
 };
 
 /**

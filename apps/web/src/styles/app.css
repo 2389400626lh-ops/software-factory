@@ -1880,7 +1880,7 @@ h3 {
   flex-wrap: wrap;
   align-items: center;
 }
-.sf-previews li {
+.sf-previews > [data-preview] {
   padding: 4px 0;
   overflow-wrap: anywhere;
 }

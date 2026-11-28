@@ -285,7 +285,9 @@ export function blockedActions(
               hint:
                 run.blocked.reason === "gate_failed"
                   ? "Watches the checks on the merge commit again, with a new window."
-                  : "Picks up where the run stopped, once what blocked it is fixed.",
+                  : run.blocked.reason === "budget_exceeded" && run.blocked.budget
+                    ? "Admits it again by the same rule: it starts if its window has room now."
+                    : "Picks up where the run stopped, once what blocked it is fixed.",
             },
     );
   if (actions.has("guide") && run.blocked.reason !== "needs_connection")
