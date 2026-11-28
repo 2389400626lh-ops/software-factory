@@ -9,7 +9,7 @@ The workflow engine of Milestone 1b (P1-18): it compiles `.factory/` workflows, 
 - `extends:` is resolved with the shared merge in [src/overlay.ts](src/overlay.ts) (moved here from `packages/cli`, which imports it back): maps merge by key, `spec.stages` by stage `id`, a stage's list fields take `{ add, remove }`.
 - Each workflow is self-contained: its effective definition plus every gate (`spec.gates`, then `.factory/gates/`), approval policy (`spec.approvals`, then `.factory/approvals/`), agent (`loadAgent(stage.agent ?? stage.id)`; P1-19 writes the loader), task profile, runner and pool its stages use, and the factory's routing and defaults. An agent stage's inline `approval:` becomes an approval stage `<id>_approval` right after it.
 - `pin` is the `TemplatePin`: name, version and the digest of the canonical JSON of the effective definition. `configDigest` is the SHA-256 of the canonical JSON of everything a run reads (`RunConfig`); `run.created` records both. The coordinator stores those bytes in the `BlobStore`, so the blob's hash *is* the digest, and a run reloads its own configuration after a restart or a config change.
-- Errors are values that name the file and the JSON Pointer: schema errors, unknown gates, approvals, agents, runners, profiles, pools, artifacts and effectors, CEL that doesn't type-check, unresolved `extends:`, stage kinds 1b doesn't run (`fanout`, `loop`, `spawn`, `wait`), a `verify_live` gate that isn't `builtin.required_checks` or `external_check` (`unsupported-live-gate`), and a `verify_live` stage with no effect stage before it (`verify-live-first`).
+- Errors are values that name the file and the JSON Pointer: schema errors, unknown gates, approvals, agents, runners, profiles, pools, artifacts and effectors, CEL that doesn't type-check, unresolved `extends:`, stage kinds the engine doesn't run yet (`loop`, `wait`; `fanout` and `spawn` run, see below), a second `fanout` in one workflow (`one-fanout`), a `spawn` stage with `inputs` (`unsupported-spawn-inputs`), a `verify_live` gate that isn't `builtin.required_checks` or `external_check` (`unsupported-live-gate`), and a `verify_live` stage with no effect stage before it (`verify-live-first`).
 - The built-in templates are bases (and workflows) unless the repository defines the same name and version.
 
 ## The built-in `dev.issue-to-pr@1`
@@ -82,7 +82,7 @@ Ported from the retired `packages/runs` (Phase 0's machine) onto catalog events,
 - A gate pass whose `gate.pass_completed` is already in the log (the worker stopped before reporting) settles from that record, never from a second evaluation under the same pass id. `rerun_gate` without a gate re-runs every gate fresh (`rerun: []`); the named gate must be one of the pass's.
 - A question's options are trimmed, blanks and repeats dropped, and kept only when at least two remain.
 
-Not ported, because 1b has no such stages or they moved elsewhere: fanout, loops, take-over, pause/resume, gate tier ordering (the 1a gate engine orders tiers) and the v1 replay compatibility. Live verification and rollback are built on catalog events instead (see "After the merge").
+Not ported, because 1b has no such stages or they moved elsewhere: loops, take-over, pause/resume, gate tier ordering (the 1a gate engine orders tiers) and the v1 replay compatibility. Live verification and rollback are built on catalog events instead (see "After the merge"). Fanout came later, on this engine (see "Fanout").
 
 ## After the merge
 
@@ -135,6 +135,19 @@ A `fanout` stage ([src/fanout.ts](src/fanout.ts)) runs copies of one agent stage
 **The blackboard** (`share: blackboard`). Branches read and append run-scoped notes of at most 2,000 characters, each written over the revision its writer read, so no sibling's note is lost unseen. A read returns at most `BLACKBOARD_PAGE` (50) notes, or `limit` up to `BLACKBOARD_PAGE_MAX` (200), from the first note or after the revision `after` names (a note's `digest`), with the board's head revision and `next` when more follow (P2-R3a L1). Notes are append-only, so every one stays readable a page at a time. A branch's request carries the board as it stands when the branch starts (`fanout_blackboard`), bounded to its newest page, with the board's revision, and, when older notes came before them, how many and the revision they end at (P2-R3d L1): a read from the start pages through them, and a read after that revision gives the notes shown.
 
 **For the gate planner** (P2-R3a M5): `effectiveStage(workflow, stage)` is the stage a pass runs as, a branch's own agent stage (its runner the one nested in the fanout's `stage`), the fanout's own definition for the merge's pass; `passRunner(workflow, stage)` is that stage's runner, else the workflow's default, else the factory's.
+
+**Path reservations** (P2-40b, [src/reservations.ts](src/reservations.ts)). A partitioned fanout's branch takes its partition's paths in the team context domain (`PathReservations`, `contextReservations` over the context service; `factory up` gives it to the dispatcher with `reserveThrough`) once its lease is claimed and before the lease is recorded, holds them with the lease, and gives them back where the lease ends. Paths another holder has (another run's branch, a person) block the run as `conflict`, with `blocked.paths` and `blocked.conflictsWith`, while its other branches go on; the branch is offered again when the reservation in its way ends, or at once on a person's `retry`. Plain stages and unpartitioned fanouts reserve nothing.
+
+## Spawn (P2-40b)
+
+A `spawn` stage ([src/spawn.ts](src/spawn.ts)) creates child work items, each handled by its own run of another workflow (`template`): one child, or one per task of an earlier agent stage's `factory/tasks` output (`from`). An agent writes that list as JSON (`SpawnTaskList`: `{"tasks": [{ id, title, body?, dependsOn?, params?, labels? }]}`), and its executor checks it before it submits (`checkTasks`).
+
+- The list is checked whole before any child exists, in the transaction that plans the stage: its schema, ids, `dependsOn` naming tasks of the list, no cycle, the stage's cap (`max_children`, 10 unless set, at most 50), each task's params against the child workflow's, and the lineage's depth (at most three runs above). A list that fails creates nothing and blocks the stage.
+- `spawn.planned` records the plan once; each child is created through the coordinator by an outbox job, its ids derived from the parent, the stage and the task, so a restart between two children creates nothing twice. A child takes its requester and risk floor from the parent's row.
+- A child with `dependsOn` waits (`waiting_on_dependency`) until each dependency's run recorded its merge; the wait has the usual 7-day deadline.
+- The parent doesn't wait for its children, or cancel them.
+
+`simulate` plans a spawn stage's children from the scripted executor's list (`ScriptedExecutorOptions.tasks`, else one task after the work item).
 
 ## The scheduler
 
