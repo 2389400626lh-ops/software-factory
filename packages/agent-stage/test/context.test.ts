@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_LINE_PREFIX,
   agentRecordMarker,
+  BRIEFING_LIMITS,
   CONTEXT_DISCLAIMER,
   estimateContextTokens,
   INTENT_BRIEFING_DISCLAIMER,
+  MAX_CONTEXT_BUDGET_TOKENS,
   type PromptContextPack,
   type PromptIntentBriefing,
   renderContextSection,
@@ -471,6 +473,35 @@ describe("context pack and intent briefing in prompts (P2-42)", () => {
     const resumed = resumePrompt(makePromptContext({ intentBriefing: overlapping }));
     expect(resumed).toContain(HEADINGS.intentBriefing);
     expect(resumed).toContain("run r_a touches billing/**");
+  });
+
+  it("caps the budget it renders to at 200,000 tokens, whatever the profile says (P2-R2 L7)", () => {
+    const big = (id: string): PromptContextPack["items"][number] => ({
+      tier: 3,
+      source: "record",
+      id,
+      title: id,
+      kind: "convention",
+      by: { kind: "user", id: "alice.chen" },
+      text: `## Convention: ${id}\n\n${"abc ".repeat(75_000)}`,
+    });
+    const pack: PromptContextPack = { items: [big("c_one"), big("c_two"), big("c_three")] };
+    const section = renderContextSection(pack, 10_000_000) ?? "";
+    expect(estimateContextTokens(section)).toBeLessThanOrEqual(MAX_CONTEXT_BUDGET_TOKENS);
+    expect(section).toContain("## Convention: c_one");
+    expect(section).not.toContain("## Convention: c_three");
+  });
+
+  it("lists at most a capped number of paths for each holder (P2-R2 L7)", () => {
+    const paths = Array.from({ length: BRIEFING_LIMITS.pathsPerEntry + 8 }, (_, n) => `p${n}/**`);
+    const rendered =
+      renderIntentBriefingSection({
+        repository: "acme/demo",
+        entries: [{ holder: { kind: "run", runId: "r_wide" }, paths, overlaps: false }],
+      }) ?? "";
+    expect(rendered).toContain(`p${BRIEFING_LIMITS.pathsPerEntry - 1}/**`);
+    expect(rendered).not.toContain(`p${BRIEFING_LIMITS.pathsPerEntry}/**`);
+    expect(rendered).toContain("and 8 more paths");
   });
 
   it("fences hostile run titles inside the intent briefing", () => {

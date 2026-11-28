@@ -34,8 +34,10 @@ import type {
 } from "@agentrail/contracts";
 import type { AgentStageRequest } from "@agentrail/workflow";
 import {
+  BRIEFING_LIMITS,
   CONTEXT_SECTION_OVERHEAD_TOKENS,
   type ContextPromptProvider,
+  MAX_CONTEXT_BUDGET_TOKENS,
   type PromptAttemptContext,
   type PromptBriefingEntry,
   type PromptContextPack,
@@ -266,7 +268,12 @@ export function wireContextPrompt(
 
       // 3. Build the context pack within the task profile's token budget (accounting for the
       //    `# Context` wrapper and fence so the whole section fits inside the profile budget).
-      const budgetTokens = request.profile?.spec.context.budget_tokens ?? defaultBudgetTokens;
+      // Capped here rather than in the schema (P2-R2 L7): the request carrying the pack must fit
+      // the commit that hands it over.
+      const budgetTokens = Math.min(
+        request.profile?.spec.context.budget_tokens ?? defaultBudgetTokens,
+        MAX_CONTEXT_BUDGET_TOKENS,
+      );
       const packBudget = Math.max(0, budgetTokens - CONTEXT_SECTION_OVERHEAD_TOKENS);
       let pack: PromptContextPack | undefined;
       if (packBudget > 0) {
@@ -326,7 +333,9 @@ export function wireContextPrompt(
 
         if (grouped.length > 0) {
           const entries: PromptBriefingEntry[] = [];
-          for (const group of grouped) {
+          // Bounded (P2-R2 L7): the briefing rides on the attempt request, and the prompt shows
+          // no more than this anyway.
+          for (const group of grouped.slice(0, BRIEFING_LIMITS.entries)) {
             if (signal?.aborted) return undefined;
             let title: string | undefined;
             if (group.holder.kind === "run" && options.runTitle) {
@@ -338,7 +347,7 @@ export function wireContextPrompt(
             }
             entries.push({
               holder: group.holder,
-              paths: group.paths,
+              paths: group.paths.slice(0, BRIEFING_LIMITS.pathsPerEntry),
               expiresAt: group.expiresAt,
               ...(title ? { title } : {}),
               overlaps: hasOwnPaths,

@@ -17,7 +17,9 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_LINE_PREFIX,
   agentRecordMarker,
+  BRIEFING_LIMITS,
   estimateContextTokens,
+  MAX_CONTEXT_BUDGET_TOKENS,
 } from "../../agent-stage/src/context.ts";
 import type { PromptContext } from "../../agent-stage/src/prompt.ts";
 import { setup as workflowFixture } from "../../workflow/test/fixture.ts";
@@ -312,6 +314,64 @@ describe("wireContextPrompt (P2-42)", () => {
     expect(section).toContain("Keep pull requests focused.");
     expect(section).not.toContain("Big decision");
     expect(section).not.toContain("Deploy runbook");
+  });
+
+  it("caps the context budget at 200,000 tokens where the pack is built (P2-R2 L7)", async () => {
+    const f = setup();
+    // 22 decisions of 32,000 characters: about 234,000 tokens, more than the cap.
+    for (let i = 0; i < 22; i++) {
+      await f.addRecord(`dec_${String(i).padStart(2, "0")}`, "decision", {
+        scope: { level: "repository", repository: WEB },
+        title: `Decision ${i}`,
+        body: "abc ".repeat(8_000),
+      });
+    }
+    const load = wireContextPrompt({ service: f.service, clock: f.clock });
+    const request = stageRequest({
+      profile: { name: "huge", spec: { context: { budget_tokens: 10_000_000 } } },
+    });
+    const loaded = await load?.(request);
+    expect(MAX_CONTEXT_BUDGET_TOKENS).toBe(200_000);
+    expect(loaded?.pack?.budget).toEqual({
+      tokens: MAX_CONTEXT_BUDGET_TOKENS,
+      used: expect.any(Number),
+    });
+    expect(loaded?.pack?.budget?.used).toBeLessThanOrEqual(MAX_CONTEXT_BUDGET_TOKENS);
+    expect(loaded?.pack?.items.length).toBeLessThan(22);
+    expect(loaded?.pack?.omittedCount).toBeGreaterThan(0);
+    // The request that carries it stays far under the 4 MiB commit.
+    expect(JSON.stringify(loaded).length).toBeLessThan(1024 * 1024);
+  });
+
+  it("caps the briefing's entries and each entry's paths where it is built (P2-R2 L7)", async () => {
+    const f = setup();
+    const glob = (holder: number, n: number) => `h${holder}/p${n}/**`;
+    for (let h = 0; h < 15; h++) {
+      // Two reservations of 32 paths each: 64 paths for one holder once grouped.
+      for (const half of [0, 1]) {
+        await f.reserve({
+          id: `rsv_${h}_${half}`,
+          repository: WEB,
+          paths: Array.from({ length: 32 }, (_, n) => glob(h, half * 32 + n)),
+          holder: { kind: "run", runId: `r_holder${h}` },
+        });
+      }
+    }
+    const titled: string[] = [];
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      runTitle: (runId) => {
+        titled.push(runId);
+        return undefined;
+      },
+    });
+    const loaded = await load?.(stageRequest());
+    const entries = loaded?.briefing?.entries ?? [];
+    expect(entries).toHaveLength(BRIEFING_LIMITS.entries);
+    for (const entry of entries) expect(entry.paths).toHaveLength(BRIEFING_LIMITS.pathsPerEntry);
+    // Titles are looked up only for the entries kept.
+    expect(titled).toHaveLength(BRIEFING_LIMITS.entries);
   });
 
   it("builds intent briefings for overlapping reservations, omits disjoint ones, and leaks no private content", async () => {
