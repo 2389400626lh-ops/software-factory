@@ -30,7 +30,9 @@
  * - Wave 4 (P2-40a, ADR-0019): the `budget` projection is the budget book (budget-book.ts),
  *   global, read in every command's transaction; the decider is given it and the team policy
  *   the transaction read (`deps.teamPolicy`). A start whose pinned policy is stale throws
- *   `StalePolicy`, which undoes the transaction: the engine answers `stale-policy`.
+ *   `StalePolicy`, which undoes the transaction: the engine answers `stale-policy`. The book is
+ *   versioned (P2-F76): on a store written before it, core folds it from the whole log in the
+ *   coordinator's first transaction, so no admission reads a book missing what the log holds.
  * - Workers may send only `agent_outcome`, with their lease's fence, and a fanout branch's
  *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
  *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).

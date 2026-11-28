@@ -18,6 +18,14 @@
  * The deltas of months before the newest event's are dropped, so the row holds one UTC month of
  * spend: admission and the budgets route read this month's. Pure over the events, so a replay
  * of the log builds the same row.
+ *
+ * P2-F76 (P2-R1 H6): it is a versioned projection (`BUDGET_BOOK_VERSION`). A store written before
+ * the book existed (or before its fold last changed) has its row folded from the whole log by
+ * core, once, in the coordinator's first transaction, before anything that transaction decides
+ * reads it, so admission never sees a book missing what the log holds: this month's spend, and
+ * the runs still open, whose later usage then counts. A run created before Wave 4 recorded no
+ * groups, so its spend counts in its workflow's, repository's and the team's windows, and in no
+ * group's. A replica folds the row in memory until it ingests its next commit.
  */
 import type { EventEnvelope, Usage } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
@@ -26,6 +34,11 @@ import { TERMINAL } from "./state.ts";
 
 /** The projection's name, beside the run domain's `run` and `active`. */
 export const BUDGET_BOOK = "budget";
+/**
+ * The version of the book's fold. Raise it when `reduceBook` changes what it keeps: every store
+ * then folds its row from the whole log again, once.
+ */
+export const BUDGET_BOOK_VERSION = 1;
 
 type BookRun = {
   workflow: string;
@@ -166,6 +179,7 @@ function prune(spend: Record<string, SpendDelta>, at: number): Record<string, Sp
 /** The run domain's `budget` projection. */
 export const budgetBookProjection = {
   appliesTo: (e: EventEnvelope) => e.stream.startsWith("run:") && BOOK_EVENTS.has(e.type),
+  version: BUDGET_BOOK_VERSION,
   initial: EMPTY_BOOK as unknown as Json,
   reduce: (state: Json, e: EventEnvelope) =>
     reduceBook(state as unknown as BudgetBookState, e) as unknown as Json,
