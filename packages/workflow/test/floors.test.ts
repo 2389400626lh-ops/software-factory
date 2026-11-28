@@ -32,13 +32,18 @@ const overlay = (spec: Record<string, unknown> = {}) =>
 async function compileUnder(
   spec: TeamPolicySpec,
   docs: FactoryDocument[] = [],
-  extra: { factory?: FactoryDocument; version?: number } = {},
+  extra: {
+    factory?: FactoryDocument;
+    version?: number;
+    harnessModel?: (harness: string) => string | undefined;
+  } = {},
 ) {
   const raises: FloorRaise[] = [];
   const result = await compileFactory([extra.factory ?? factoryYaml(), runnerYaml, ...docs], {
     loadAgent,
     teamPolicy: policyView(spec, extra.version),
     onFloor: (r) => raises.push(r),
+    ...(extra.harnessModel === undefined ? {} : { harnessModel: extra.harnessModel }),
   });
   return { result, raises };
 }
@@ -356,6 +361,10 @@ describe("never auto-approved", () => {
 });
 
 describe("what the policy allows", () => {
+  /** The harness registry's defaults (`defaultHarnessModel` in @agentrail/agent-stage). */
+  const registry = (harness: string) =>
+    ({ "claude-code": "anthropic/claude-sonnet-5-5", codex: "openai/gpt-6.2" })[harness];
+
   it("refuses the fallback or default harness when it isn't allowed", async () => {
     const { result } = await compileUnder({ allow: { harnesses: ["codex"] } });
     expect(result.ok).toBe(false);
@@ -373,9 +382,11 @@ describe("what the policy allows", () => {
   });
 
   it("refuses a model a judge names when the policy doesn't allow it", async () => {
-    const { result } = await compileUnder({
-      allow: { models: ["anthropic/*"], providers: ["anthropic"] },
-    });
+    const { result } = await compileUnder(
+      { allow: { models: ["anthropic/*"], providers: ["anthropic"] } },
+      [],
+      { harnessModel: registry },
+    );
     expect(result.ok).toBe(false);
     if (!result.ok)
       expect(refusals(result.error).map((e) => [e.path, e.message])).toEqual([
@@ -390,8 +401,75 @@ describe("what the policy allows", () => {
     const { result } = await compileUnder(
       { allow: { harnesses: ["claude-code", "codex"], models: ["openai/*", "anthropic/*"] } },
       [overlay({ stages: [{ id: "implement", harness: "codex", model: "openai/gpt-6.2" }] })],
+      { harnessModel: registry },
     );
     expect(result.ok).toBe(true);
+  });
+
+  it("checks the harness's default model where no layer names one (H4)", async () => {
+    const { result } = await compileUnder({ allow: { providers: ["openai"] } }, [], {
+      harnessModel: registry,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    // Every agent stage runs claude-code's default; the judge names openai/*, which is allowed.
+    expect(refusals(result.error).map((e) => [e.path, e.message])).toEqual(
+      ["triage", "plan", "implement"].map((id, i) => [
+        `/spec/stages/${i === 0 ? 0 : i === 1 ? 1 : 3}/id`,
+        `stage ${id} names no model, so it runs harness claude-code's default: model anthropic/claude-sonnet-5-5 isn't allowed by team policy v4 (it allows providers openai)`,
+      ]),
+    );
+    // Allowed, the defaults are pinned for the stage start.
+    const { result: ok } = await compileUnder(
+      { allow: { providers: ["anthropic", "openai"] } },
+      [],
+      {
+        harnessModel: registry,
+      },
+    );
+    expect(ok.ok && ok.value.get("dev.issue-to-pr")?.harnessModels).toEqual({
+      "claude-code": "anthropic/claude-sonnet-5-5",
+    });
+    // A policy that restricts no model pins none: the config is what it was.
+    const { result: free } = await compileUnder({ allow: { harnesses: ["claude-code"] } }, [], {
+      harnessModel: registry,
+    });
+    expect(free.ok && free.value.get("dev.issue-to-pr")?.harnessModels).toBeUndefined();
+  });
+
+  it("refuses a stage with no model when compile doesn't know its harness's default (H4)", async () => {
+    const { result } = await compileUnder({ allow: { models: ["anthropic/*", "openai/*"] } });
+    expect(result.ok).toBe(false);
+    if (!result.ok)
+      expect(refusals(result.error).map((e) => e.message)).toContain(
+        "stage triage names no model, and compile doesn't know the default model of harness claude-code: team policy v4 allows only models anthropic/*, openai/*, so it can't run unchecked",
+      );
+  });
+
+  it("refuses a judge that names no model while the policy restricts models (H4)", async () => {
+    const judge: FactoryDocument = {
+      file: ".factory/gates/judge.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "Gate",
+        metadata: { name: "judge" },
+        spec: { kind: "llm_judge", rubric: "rubrics/code.md", enforcement: "advisory" },
+      },
+    };
+    const { result } = await compileUnder(
+      { allow: { models: ["anthropic/*", "openai/*"] } },
+      [judge, overlay({ stages: [{ id: "implement", gates: { add: ["judge"] } }] })],
+      { harnessModel: registry },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok)
+      expect(refusals(result.error).map((e) => [e.file, e.path, e.message])).toEqual([
+        [
+          ".factory/gates/judge.yaml",
+          "/spec",
+          "gate judge names no model, so its judge may use any model the judge catalog has; team policy v4 allows only models anthropic/*, openai/*",
+        ],
+      ]);
   });
 
   it("leaves a templated profile for the stage start", async () => {

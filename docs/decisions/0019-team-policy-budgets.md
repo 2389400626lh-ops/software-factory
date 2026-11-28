@@ -219,6 +219,7 @@ A remote worker (`factory worker`) runs the same executor as the coordinator's o
 - **The directory package** gains the policy domain (P2-47).
 - **The architecture plan's §3.3** table should read, for layer 2: "On the coordinator, as versioned events edited by admins; each run pins the version it was compiled under".
 - **ADR-0015's open question on per-team budgets** is answered: group budgets, plus an optional team-wide total in team policy.
+- **The budget book is a versioned projection** (added in P2-F76, after P2-R1 H6). On a store written before the book existed, core folds its row from the whole log, once, in the coordinator's first transaction, before anything that transaction decides reads it, and records the version it built (`projection-version:budget`). So an upgraded coordinator never admits against a book missing this month's spend, and a run still open at the upgrade has its later usage counted. A run created before Wave 4 recorded no `groups`: its spend counts in its workflow's, repository's and the team's windows, never in a group's. A replica never writes the row in a read: it folds the log in memory until the transaction that ingests its next commit, which writes its rows anyway, installs it. Raising `BUDGET_BOOK_VERSION` folds every store's book again.
 
 ### Conditions
 
@@ -233,6 +234,7 @@ A remote worker (`factory worker`) runs the same executor as the coordinator's o
 
 - **Postgres serialisation of admission.** The commit chain serialises writes on SQLite by construction. On Postgres it relies on the chain's head being read and written in every commit; P2-40a must show the concurrent case there.
 - **Estimates.** How far `estimate.usd.expected` is from what runs spend is unknown until live runs: the first weeks of design partners will show whether windows are overrun often.
+- **The book's backfill on a large log and on Postgres** (P2-F76). The first transaction after an upgrade folds every run event once; its cost was measured only on test logs, and its tests ran on SQLite and the in-memory store, not Postgres.
 - **Raising gate enforcement on packs.** Raising a pack template's gate is the same as raising a repository's, but no pack other than the built-in `dev.issue-to-pr` exists to try it on.
 
 ## Open questions

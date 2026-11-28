@@ -186,7 +186,7 @@ async function team(
   };
   const submit = (key: string) =>
     t.submit({ requester: PRIYA, dedupeKey: `acme/app#${key}`, title: `Work ${key}` });
-  return { t, act, submit };
+  return { t, act, submit, admin };
 }
 
 const reserved = async (t: Awaited<ReturnType<typeof setup>>, runId: string) =>
@@ -353,6 +353,97 @@ describe("release is exact (ADR-0019 condition 5)", () => {
     const blocked = await t.submit({ dedupeKey: "acme/app#2" });
     await t.act(blocked, { kind: "cancel" }, requester);
     expect(ofType(await t.events(blocked), "budget.released")).toEqual([]);
+  });
+});
+
+describe("one membership decision per reservation (P2-R1 H5)", () => {
+  it("holds and spends a regrouped run's retry against the groups that admitted it, after a restart too", async () => {
+    // The platform group owns the repository and has $1 a day: the first run doesn't fit.
+    const { t, act, submit, admin } = await team({ groupBudgets: { daily: { maxCostUsd: 1 } } });
+    const first = await submit("1");
+    expect((await t.view(first)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { scope: { kind: "group", id: "platform" } },
+    });
+    // The repository moves to the web group, with $3 a day; the first run is retried.
+    await admin({
+      kind: "put_group",
+      group: {
+        id: "platform",
+        members: [MAX.id],
+        repos: ["other/*"],
+        budgets: { daily: { maxCostUsd: 1 } },
+      },
+    });
+    await admin({
+      kind: "put_group",
+      group: {
+        id: "web",
+        members: [MAX.id],
+        repos: ["acme/*"],
+        budgets: { daily: { maxCostUsd: 3 } },
+      },
+    });
+    expect(await act(first, { kind: "retry" }, PRIYA, PROOF.priya)).toBe("ok");
+    expect((await reserved(t, first))[0]?.scopes).toContainEqual({ kind: "group", id: "web" });
+    // A second run fits alone ($2 of $3), not beside the first's hold: web's window holds it.
+    const second = await submit("2");
+    expect((await t.view(second)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { scope: { kind: "group", id: "web" }, reservedUsd: 2, spentUsd: 0 },
+    });
+
+    // The first run spends ($0.25 a stage) and waits for its review; after a restart, web's
+    // window counts both what it spent and what it still holds.
+    await t.drain();
+    const restarted = await setup({
+      factory: t.factory,
+      store: t.store,
+      blobs: t.blobs,
+      clock: t.clock,
+      budget: admitting,
+      engine: { directory: directoryOption, ...policyOption() },
+    });
+    const third = await restarted.submit({
+      requester: PRIYA,
+      dedupeKey: "acme/app#3",
+      title: "Work 3",
+    });
+    expect((await restarted.view(third)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { scope: { kind: "group", id: "web" }, spentUsd: 0.5, reservedUsd: 1.5 },
+    });
+    expect((await restarted.checkLog()).matches).toBe(true);
+  });
+});
+
+describe("a refused run keeps its basis (P2-R1 L4)", () => {
+  it("records the same basis when admitted on a retry as when admitted at once", async () => {
+    // An estimate over the run's own limit ($15) is capped at it, and is still an estimate.
+    const capped = await solo({ daily: { max_cost_usd: 20 } }, { expectedUsd: 40 });
+    const first = await capped.submit({ dedupeKey: "acme/app#1" });
+    const second = await capped.submit({ dedupeKey: "acme/app#2" });
+    expect((await reserved(capped, first))[0]).toMatchObject({ usd: 15, basis: "estimate" });
+    expect((await capped.view(second)).current).toMatchObject({ reason: "budget_exceeded" });
+    expect((await capped.act(first, { kind: "cancel" }, requester)).ok).toBe(true);
+    expect((await capped.act(second, { kind: "retry" }, requester)).ok).toBe(true);
+    expect((await reserved(capped, second))[0]).toMatchObject({ usd: 15, basis: "estimate" });
+
+    // A real estimate of $0, refused because the window is already spent past its limit.
+    const zero = await solo({ daily: { max_cost_usd: 0.4 } }, { expectedUsd: 0, costUsd: 0.25 });
+    const spender = await zero.submit({ dedupeKey: "acme/app#a" });
+    expect((await reserved(zero, spender))[0]).toMatchObject({ usd: 0, basis: "estimate" });
+    await zero.drain();
+    const late = await zero.submit({ dedupeKey: "acme/app#b" });
+    expect((await zero.view(late)).current).toMatchObject({
+      reason: "budget_exceeded",
+      budget: { expectedUsd: 0 },
+    });
+    // The next day's window admits it, by the timer, as the estimate it was.
+    zero.clock.now = Date.parse("2026-11-26T00:00:00.000Z");
+    while (await zero.engine.core.fireTimer()) {}
+    expect((await reserved(zero, late))[0]).toMatchObject({ usd: 0, basis: "estimate" });
+    expect((await zero.checkLog()).matches).toBe(true);
   });
 });
 

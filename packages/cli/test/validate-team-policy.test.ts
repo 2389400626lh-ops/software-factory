@@ -3,16 +3,18 @@
  * against a team policy offline, as the coordinator compiles it. Condition 2: for every fixture
  * where compile raises or refuses, validate reports an error at the same place.
  */
-import { writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TeamPolicySpec } from "@agentrail/contracts";
-import { type CompileError, digestOf, type FloorRaise } from "@agentrail/workflow";
+import { type CompileError, digestOf, type FloorRaise, readFactoryDir } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
+import { agentLoader } from "../src/agent-loader.ts";
+import { loadTeamPolicy } from "../src/checks/team-policy.ts";
 import { runAsync } from "../src/main.ts";
 import type { Problem } from "../src/problems.ts";
-import { compileWorkspace } from "../src/validate.ts";
-import { loadWorkspace } from "../src/workspace.ts";
+import { compileUnderPolicy, wireAdmission } from "../src/up-admission.ts";
+import { EFFECTOR_SHAPES } from "../src/up-agents.ts";
 import { BUN_REPO, type TempRepo, tempRepo } from "./repos.ts";
 
 const repos: TempRepo[] = [];
@@ -57,19 +59,26 @@ async function validate(repo: TempRepo, args: string[], stdin?: string) {
   return { code: out.code, ...(JSON.parse(out.stdout) as Report) };
 }
 
-/** What compile itself raises and refuses for the repository under `spec`. */
+/**
+ * What the coordinator's own compile raises and refuses for the repository under `spec`: the
+ * production compile (`compileUnderPolicy`, what `wireAdmission` hands the coordinator), over
+ * the documents and agents `factory up` reads, with its effectors (P2-R1 M1).
+ */
 async function compiled(repo: TempRepo, spec: TeamPolicySpec, label: string) {
   const policy = document(spec) as Parameters<typeof digestOf>[0] & { spec: TeamPolicySpec };
   const raises: FloorRaise[] = [];
-  const result = await compileWorkspace(loadWorkspace(join(repo.dir, ".factory")), {
-    teamPolicy: {
-      version: 1,
-      digest: digestOf(policy),
-      policy: policy as never,
+  const dir = join(repo.dir, ".factory");
+  const docs = readFactoryDir(dir);
+  if (!docs.ok) throw new Error(JSON.stringify(docs.error));
+  const result = await compileUnderPolicy(
+    {
+      documents: docs.value,
+      loadAgent: agentLoader(dir),
+      effectors: EFFECTOR_SHAPES.map((e) => e.name),
     },
-    policyLabel: label,
-    onFloor: (r) => raises.push(r),
-  });
+    { version: 1, digest: digestOf(policy), policy: policy as never },
+    { policyLabel: label, onFloor: (r) => raises.push(r) },
+  );
   const refusals: CompileError[] = result.ok
     ? []
     : result.error.filter((e) => e.code.startsWith("team_policy_"));
@@ -135,6 +144,44 @@ describe("factory validate --team-policy", () => {
         name,
       ).toEqual([]);
     }
+  });
+
+  it("agrees with the coordinator's compile on a repository that doesn't use the built-in workflow (M1)", async () => {
+    // Probe P1: the repository serves only its verify workflow; the built-in is still compiled
+    // on the coordinator, and the policy refuses it, so no submit compiles there.
+    const repo = await initialized();
+    renameSync(
+      join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml"),
+      join(repo.dir, "unused-workflow"),
+    );
+    const factoryFile = join(repo.dir, ".factory", "factory.yaml");
+    const yaml = readFileSync(factoryFile, "utf8");
+    expect(yaml).toMatch(/workflow: dev\.issue-to-pr$/m);
+    writeFileSync(
+      factoryFile,
+      yaml.replace(/workflow: dev\.issue-to-pr$/m, "workflow: verify.pull-request"),
+    );
+    const spec: TeamPolicySpec = {
+      floors: { approvals: { before_effectors: ["github.open_pull_request"] } },
+    };
+    const file = writePolicy(repo, spec);
+    // The coordinator's compile, as factory up wires it.
+    const dir = join(repo.dir, ".factory");
+    const docs = readFactoryDir(dir);
+    if (!docs.ok) throw new Error(JSON.stringify(docs.error));
+    const policy = document(spec);
+    const production = await wireAdmission({
+      documents: docs.value,
+      loadAgent: agentLoader(dir),
+      effectors: EFFECTOR_SHAPES.map((e) => e.name),
+    }).compile({ version: 1, digest: digestOf(policy), policy: policy as never });
+    expect(production.ok).toBe(false);
+    const refused = production.ok ? [] : production.error.map((e) => [e.file, e.code]);
+    expect(refused).toContainEqual(["builtin:dev.issue-to-pr@1", "team_policy_approval_before"]);
+    // factory validate says the same, at the same place.
+    const report = await validate(repo, ["--team-policy", file]);
+    expect(report.code).toBe(1);
+    expect(report.problems.map((p) => [p.file, p.code])).toEqual(refused);
   });
 
   it("names the raised gate at its file and line, with the floor", async () => {
@@ -240,5 +287,73 @@ describe("factory validate --team-policy", () => {
     );
     expect(report.problems.some((p) => p.code.startsWith("team_policy_"))).toBe(false);
     expect(report.teamPolicy).toBeNull();
+  });
+});
+
+describe("the policy it reads (P2-R1 L3, M8)", () => {
+  const codes = (r: ReturnType<typeof loadTeamPolicy>) =>
+    r.ok ? [] : r.problems.map((p) => [p.code, p.pointer ?? "", p.message]);
+
+  it("refuses an export that isn't one: a policy is only missing at version 0 (L3)", () => {
+    const policy = document({ allow: { harnesses: ["codex"] } });
+    // A positive version with no policy, or with one where it says none.
+    expect(codes(loadTeamPolicy("test.json", JSON.stringify({ version: 3 })))).toEqual([
+      [
+        "team-policy-invalid",
+        "/policy",
+        "the team policy: version 3 is set, and the export has no policy: it isn't what factory team policy show --json prints",
+      ],
+    ]);
+    expect(
+      codes(
+        loadTeamPolicy(
+          "test.json",
+          JSON.stringify({ version: 0, digest: digestOf(policy), policy }),
+        ),
+      ),
+    ).toEqual([
+      [
+        "team-policy-invalid",
+        "/policy",
+        "the team policy: version 0 has no policy, and the export has one: it isn't what factory team policy show --json prints",
+      ],
+    ]);
+    for (const version of [-1, 1.5])
+      expect(codes(loadTeamPolicy("test.json", JSON.stringify({ version, policy })))).toEqual([
+        [
+          "team-policy-invalid",
+          "/version",
+          `the team policy: version ${version} isn't a version: a whole number, 0 before the first policy`,
+        ],
+      ]);
+    // Version 0 with nothing else is the real "no policy yet"; a positive one with its policy reads.
+    expect(loadTeamPolicy("test.json", JSON.stringify({ version: 0 }))).toMatchObject({
+      ok: true,
+      report: { version: 0 },
+    });
+    const shown = loadTeamPolicy(
+      "test.json",
+      JSON.stringify({ version: 3, digest: digestOf(policy), policy }),
+    );
+    expect(shown.ok && shown.view?.version).toBe(3);
+  });
+
+  it("refuses a never_auto path the matcher can't use, which would never apply (M8)", () => {
+    const pattern = `${"{one,two}/".repeat(10)}*.md`;
+    const loaded = loadTeamPolicy(
+      "policy.json",
+      JSON.stringify(document({ floors: { never_auto: { paths: ["docs/**", pattern] } } })),
+    );
+    expect(loaded.ok).toBe(false);
+    if (loaded.ok) return;
+    expect(loaded.problems).toHaveLength(1);
+    expect(loaded.problems[0]).toMatchObject({
+      code: "team-policy-invalid",
+      pointer: "/spec/floors/never_auto/paths/1",
+      file: "policy.json",
+    });
+    expect(loaded.problems[0]?.message).toContain(
+      `the team policy's never_auto path ${pattern} can't be matched`,
+    );
   });
 });

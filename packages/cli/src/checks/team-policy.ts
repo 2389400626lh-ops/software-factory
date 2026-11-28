@@ -13,6 +13,7 @@
  */
 import type { Sha256, TeamPolicy } from "@agentrail/contracts";
 import { validate } from "@agentrail/contracts";
+import { parseGlobs } from "@agentrail/gates";
 import {
   type CompileError,
   digestOf,
@@ -61,8 +62,10 @@ const problem = (file: string, code: string, message: string, pointer?: string):
 });
 
 /**
- * Reads and checks the policy: the schema, and one floor per gate kind (as `set_team_policy`
- * refuses a kind listed twice).
+ * Reads and checks the policy: the schema, one floor per gate kind (as `set_team_policy` refuses
+ * a kind listed twice), and every `never_auto.paths` pattern with the matcher the decider uses
+ * (P2-R1 M8: a pattern it can't parse would never apply). `show --json`'s answer is checked as
+ * one: only version 0 has no policy (P2-R1 L3).
  */
 export function loadTeamPolicy(source: string, text: string): LoadedPolicy {
   const file = source === "-" ? "<stdin>" : source;
@@ -83,16 +86,37 @@ export function loadTeamPolicy(source: string, text: string): LoadedPolicy {
       ],
     };
   }
-  // `factory team policy show --json`'s answer: { version, digest?, policy? }.
+  // `factory team policy show --json`'s answer: { version, digest?, policy? }. Only version 0
+  // has no policy (P2-R1 L3): a positive version without one isn't an answer it gives.
   let version: number | null = null;
   let doc: unknown = data;
   if (isRec(data) && data.kind === undefined && typeof data.version === "number") {
+    const shape = (pointer: string, message: string): LoadedPolicy => ({
+      ok: false,
+      report,
+      problems: [problem(file, "team-policy-invalid", `the team policy: ${message}`, pointer)],
+    });
+    if (!Number.isSafeInteger(data.version) || data.version < 0)
+      return shape(
+        "/version",
+        `version ${data.version} isn't a version: a whole number, 0 before the first policy`,
+      );
     version = data.version;
     doc = data.policy;
-    if (data.version === 0 || doc === undefined)
+    if (version === 0 && doc !== undefined)
+      return shape(
+        "/policy",
+        "version 0 has no policy, and the export has one: it isn't what factory team policy show --json prints",
+      );
+    if (version > 0 && doc === undefined)
+      return shape(
+        "/policy",
+        `version ${version} is set, and the export has no policy: it isn't what factory team policy show --json prints`,
+      );
+    if (version === 0)
       return {
         ok: true,
-        report: { source, version: data.version },
+        report: { source, version },
         label: "the team policy",
       };
   }
@@ -126,8 +150,26 @@ export function loadTeamPolicy(source: string, text: string): LoadedPolicy {
       );
     else kinds.set(floor.kind, i);
   }
+  // Each never_auto pattern, with the matcher the decider applies it with (P2-R1 M8).
+  const unmatchable: Problem[] = [];
+  const paths = policy.spec.floors?.never_auto?.paths ?? [];
+  const { invalid } = parseGlobs(paths);
+  for (const bad of invalid)
+    unmatchable.push(
+      problem(
+        file,
+        "team-policy-invalid",
+        `the team policy's never_auto path ${bad.pattern} can't be matched (${bad.error}); the coordinator would have a person approve every change it applies to`,
+        `${version === null ? "" : "/policy"}/spec/floors/never_auto/paths/${paths.indexOf(bad.pattern)}`,
+      ),
+    );
   const digest = digestOf(policy);
-  if (twice.length > 0) return { ok: false, report: { source, version, digest }, problems: twice };
+  if (twice.length > 0 || unmatchable.length > 0)
+    return {
+      ok: false,
+      report: { source, version, digest },
+      problems: [...twice, ...unmatchable],
+    };
   return {
     ok: true,
     report: { source, version, digest },

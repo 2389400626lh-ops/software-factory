@@ -5,6 +5,7 @@ import {
   compileFactory,
   type FactoryDocument,
   type FloorRaise,
+  readFactoryDir,
   type TeamPolicyView,
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
@@ -31,6 +32,7 @@ import { hintFor } from "./hints.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
 import { KINDS, type Kind, type Seams } from "./seams.ts";
+import { type AdmissionInput, compileUnderPolicy, effectorNames } from "./up-admission.ts";
 import { isRec, type Rec } from "./util.ts";
 import {
   at,
@@ -235,6 +237,17 @@ export function compileWorkspace(
   });
 }
 
+/**
+ * What `factory up` compiles a workspace from: `.factory/` as `readFactoryDir` reads it (the
+ * validated documents when it can't: this is reached only once they all check), its agents, and
+ * the effectors it installs.
+ */
+function coordinatorInput(ws: Workspace): AdmissionInput {
+  const read = readFactoryDir(ws.root);
+  const documents = read.ok ? read.value : factoryDocuments(ws);
+  return { documents, loadAgent: agentLoader(ws.root), effectors: effectorNames(documents) };
+}
+
 const COMPILE_HINT =
   "Fix what the message names. This is what the workflow engine reports when it loads the workflow, as `factory up` does.";
 
@@ -373,11 +386,16 @@ export async function validateAndCompile(options: ValidateOptions): Promise<Vali
   const view = policy?.ok ? policy.view : undefined;
   if (!agents && view === undefined) return withPolicy(checked);
   const raises: FloorRaise[] = [];
-  const compiled = await compileWorkspace(ws, {
-    ...(view === undefined ? {} : { teamPolicy: view }),
-    ...(policy?.ok ? { policyLabel: policy.label } : {}),
-    onFloor: (r) => raises.push(r),
-  });
+  // Under a policy, exactly the coordinator's compile (P2-R1 M1): factory up's documents, agents
+  // and effectors, and its template selection, the built-ins included whether or not anything
+  // uses them, so what validate reports is what the coordinator would refuse.
+  const compiled =
+    view === undefined
+      ? await compileWorkspace(ws, { onFloor: (r) => raises.push(r) })
+      : await compileUnderPolicy(coordinatorInput(ws), view, {
+          ...(policy?.ok ? { policyLabel: policy.label } : {}),
+          onFloor: (r) => raises.push(r),
+        });
   // A factory that runs no agents isn't compiled for its own sake: only the policy's problems.
   const errors = compiled.ok ? [] : compiled.error.filter((e) => agents || isPolicyError(e));
   const all: CompileError[] = [...errors, ...raises.map(raiseError)];

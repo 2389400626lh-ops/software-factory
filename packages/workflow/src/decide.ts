@@ -152,7 +152,7 @@ import {
   selectionQuestionId,
   widthOf,
 } from "./fanout.ts";
-import { harnessRefusal, modelRefusal } from "./floors.ts";
+import { allowedModels, harnessRefusal, modelRefusal, restrictsModels } from "./floors.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -1101,15 +1101,32 @@ function holdFor(m: M, estimateUsd: number | undefined): Hold {
 
 /**
  * The hold a run refused at admission is admitted again with: the estimate it recorded
- * (`blocked.budget.expectedUsd`). The block doesn't record its basis, so it is read back: the
- * run's own limit, nothing, or an estimate.
+ * (`blocked.budget.expectedUsd`), on the basis it was refused with (P2-R1 L4). The block has no
+ * field for the basis, so the refusal's own timer names it (`<run>:admit:<n>:<basis>`, the
+ * timer that admits the run again at its window's end, set in the same transaction). A block
+ * recorded before that is read back as it was: the run's own limit, nothing, or an estimate.
  */
 function heldBefore(m: M, budget: BudgetBlock): Hold {
   const amount = budget.expectedUsd;
+  const recorded = refusedBasis(m);
+  if (recorded !== undefined) return { usd: amount, basis: recorded };
   if (amount === 0) return { usd: amount, basis: "none" };
   return runLimits(m).max_cost_usd === amount
     ? { usd: amount, basis: "run_limit" }
     : { usd: amount, basis: "estimate" };
+}
+
+/** The basis the run's latest refused admission named on its timer, if it named one. */
+function refusedBasis(m: M): Hold["basis"] | undefined {
+  let latest: { n: number; basis?: Hold["basis"] } | undefined;
+  for (const id of Object.keys(m.s.timers)) {
+    const t = ADMIT_TIMER.exec(id);
+    if (!t) continue;
+    const n = Number(t[1]);
+    if (latest === undefined || n > latest.n)
+      latest = { n, ...(t[2] === undefined ? {} : { basis: t[2] as Hold["basis"] }) };
+  }
+  return latest?.basis;
 }
 
 /** `run.created.groups`: the groups owning the repository, unique; absent when none (solo). */
@@ -1244,7 +1261,7 @@ function refuseAdmission(m: M, hold: Hold, refused: Extract<BudgetAdmission, { o
     blocked: { budget },
     waiting: { owner: ownerOf(m), deadline: iso(window.end) },
   });
-  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}`, "wait", window.end);
+  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}:${hold.basis}`, "wait", window.end);
 }
 
 /**
@@ -1259,7 +1276,8 @@ function admitRun(m: M, hold: Hold): boolean {
 }
 
 /** Whether a timer is the end of a refused admission's window. */
-const isAdmitTimer = (timerId: string) => /:admit:\d+$/.test(timerId);
+const ADMIT_TIMER = /:admit:(\d+)(?::(estimate|run_limit|none))?$/;
+const isAdmitTimer = (timerId: string) => ADMIT_TIMER.test(timerId);
 
 /** The run's admission block, if it is blocked at admission now. */
 function admissionBlock(m: M): BudgetBlock | undefined {
@@ -1447,17 +1465,31 @@ function enter(
       return "started";
     case "effect":
       return startEffect(m, stage, attempt);
-    case "gate":
+    case "gate": {
       status(m, "running", { reason: "stage_started", stage: instance });
       emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "gate" });
-      if (!currentChange(m.s)) {
-        block(m, "policy_denied", `Gate stage ${stage.id} has no change to check.`, {
-          stage: instance,
-        });
+      const input = gateStageInput(m, stage);
+      if (typeof input === "string" || (input === undefined && !currentChange(m.s))) {
+        block(
+          m,
+          "policy_denied",
+          typeof input === "string"
+            ? `Gate stage ${stage.id} checks ${input}, which no stage has produced.`
+            : `Gate stage ${stage.id} has no change to check.`,
+          { stage: instance },
+        );
         return "blocked";
       }
+      // The input it names is what its passes check (P2-R1 H1), not the run's newest change.
+      if (input !== undefined)
+        emit(m, "stage.submitted", {
+          runId: m.s.runId,
+          stage: instance,
+          artifacts: [{ name: input.name, hash: input.hash }],
+        });
       status(m, "verifying", { reason: "submitted", stage: instance });
       return "started";
+    }
     case "verify_live":
       return startLive(m, stage, attempt);
     case "fanout":
@@ -1470,6 +1502,25 @@ function enter(
       });
       return "blocked";
   }
+}
+
+/**
+ * The change a `gate` stage checks (P2-R1 H1): the current version of the `git/change` its `input`
+ * names (`<output>`, or `<stage>.<output>`: that stage's latest version of it). Undefined when it
+ * names none, or names an artifact that isn't a `git/change`: it checks the run's newest change,
+ * as before. The input's name when it names a change no stage has produced.
+ */
+function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undefined {
+  if (stage.input === undefined) return undefined;
+  const dot = stage.input.lastIndexOf(".");
+  const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
+  const producer = dot === -1 ? undefined : stage.input.slice(0, dot);
+  if (m.config.definition.spec.artifacts?.[name]?.type !== "git/change") return undefined;
+  const found =
+    producer === undefined
+      ? m.s.artifacts[name]
+      : m.s.versions.findLast((v) => v.name === name && v.stage.id === producer);
+  return found?.git === undefined ? stage.input : found;
 }
 
 /** What an agent stage runs with, resolved by precedence: stage → agent → workflow → factory. */
@@ -1522,6 +1573,13 @@ export function resolveAgent(
   };
 }
 
+/**
+ * The bundle a stage's profile pins (ADR-0019 §7, P2-R1 L1): its `resources.arr` digest, which
+ * `stage.started.bundleDigest` records. Undefined for no profile, or one with no bundle.
+ */
+const bundleOf = (config: CompiledWorkflow, profile: string | undefined) =>
+  profile === undefined ? undefined : config.profiles[profile]?.resources?.arr?.digest;
+
 /** How an agent stage's task profile was chosen (ADR-0019 §7), or why it couldn't be. */
 export type ProfileChoice = { profile?: string; by?: "named" | "match"; error?: string };
 
@@ -1559,9 +1617,21 @@ export function chooseProfile(
   const eligible = eligibleProfiles(config);
   let named = stage.profile ?? agent?.meta.profile;
   if (named !== undefined && isTemplate(named)) {
+    // A profile the stage asked for by name is never dropped (P2-R1 M5): an expression that
+    // doesn't render to a name blocks the stage, which never runs without it.
     const r = renderTemplate(named, sc);
-    named = r.ok && typeof r.value === "string" && r.value !== "" ? r.value : undefined;
-    if (named === undefined) return {};
+    const what = `Stage ${stage.id}'s task profile ${named}`;
+    if (!r.ok) return { error: `${what} couldn't be rendered: ${r.error}`.slice(0, 500) };
+    if (typeof r.value !== "string")
+      return {
+        error:
+          `${what} rendered ${JSON.stringify(r.value) ?? String(r.value)}, which isn't a profile's name.`.slice(
+            0,
+            500,
+          ),
+      };
+    if (r.value === "") return { error: `${what} rendered an empty name.`.slice(0, 500) };
+    named = r.value;
   }
   if (named !== undefined) {
     if (eligible.includes(named)) return { profile: named, by: "named" };
@@ -1603,32 +1673,98 @@ function stageDenied(m: M, stage: AgentStage): string | undefined {
   const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const harness = harnessRefusal(allow, r.harness, label);
   if (harness !== undefined) return `Stage ${stage.id}'s ${harness}.`;
-  const model = r.model === undefined ? undefined : modelRefusal(allow, r.model, label);
-  return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+  if (r.model !== undefined) {
+    const model = modelRefusal(allow, r.model, label);
+    return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+  }
+  // No layer names a model: the stage runs its harness's default, as compile pinned it
+  // (`RunConfig.harnessModels`), which the policy must allow too (P2-R1 H4).
+  if (!restrictsModels(allow)) return undefined;
+  const fallback = m.config.harnessModels?.[r.harness];
+  if (fallback === undefined)
+    return `Stage ${stage.id} names no model, and the default model of harness ${r.harness} isn't in its pinned config, so ${label}'s allowed models (${allowedModels(allow)}) can't be checked.`;
+  const model = modelRefusal(allow, fallback, label);
+  return model === undefined
+    ? undefined
+    : `Stage ${stage.id} names no model, so it runs harness ${r.harness}'s default: ${model}.`;
 }
 
 /**
- * Why the pinned team policy never lets this approval be automatic (`floors.never_auto`), or
- * undefined. The run's tier and class, and the paths its change touches; a change whose paths
- * couldn't be read is treated as touching them.
+ * The git changes an approval binds, as the run's versions record them by hash (P2-R1 H3): the
+ * exact versions it ties to, whichever is the run's newest change.
  */
-function neverAuto(m: M): string | undefined {
+function boundChanges(m: M, bindsTo: readonly Binding[]): ArtifactRecord[] {
+  return bindsTo.flatMap((b) => {
+    const v = m.s.versions.find((a) => a.hash === b.hash && a.type === "git/change");
+    return v === undefined ? [] : [v];
+  });
+}
+
+/**
+ * Why the pinned team policy never lets this approval be automatic, or undefined:
+ *
+ * - `floors.never_auto`: the run's tier and class, and the paths each git change the approval
+ *   binds touches, read by hash (P2-R1 H3). A bound change whose paths couldn't be read is treated
+ *   as touching them, and so is every change when a listed pattern can't be parsed (P2-R1 M8): a
+ *   restriction that can't be applied is never taken as no restriction.
+ * - `floors.approvals.before_effectors` (P2-R1 H2): a guarded effector later in the workflow
+ *   applies what this approval binds, so a person approves it. An effect stage that names no
+ *   input applies the latest approval's first binding, so it counts too.
+ */
+function neverAuto(m: M, bindsTo: readonly Binding[], stageId: string): string | undefined {
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const guard = personFirst(m, bindsTo, stageId);
+  if (guard !== undefined)
+    return `${label} lets ${guard.effector} run only after a person approves ${guard.name}`;
   const never = m.config.policy?.floors?.never_auto;
   if (never === undefined) return undefined;
-  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const tier = m.s.risk?.tier;
   if (tier !== undefined && never.tiers?.includes(tier))
     return `${label} never auto-approves ${tier}-risk work`;
   const cls = m.s.workClass;
   if (cls !== undefined && never.classes?.includes(cls))
     return `${label} never auto-approves work of class ${cls}`;
-  if (never.paths !== undefined && never.paths.length > 0 && currentChange(m.s)) {
-    const stats = changeStatsOf(m.s, m.deps, m.reread);
-    if (stats === UNKNOWN_CHANGE)
-      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and this change's paths couldn't be read`;
-    const globs = parseGlobs(never.paths).globs;
+  if (never.paths === undefined || never.paths.length === 0) return undefined;
+  const changes = boundChanges(m, bindsTo);
+  if (changes.length === 0) return undefined;
+  const { globs, invalid } = parseGlobs(never.paths);
+  if (invalid.length > 0)
+    return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and its pattern ${invalid[0]?.pattern} can't be read`.slice(
+      0,
+      400,
+    );
+  for (const change of changes) {
+    const stats = changeStats(m.s, m.deps, change.hash, m.reread);
+    if (stats === undefined || stats === UNKNOWN_CHANGE)
+      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and the paths of ${change.name} (${change.hash.slice(0, 19)}) couldn't be read`.slice(
+        0,
+        400,
+      );
     const hit = stats.paths.find((path) => globs.some((g) => g.matches(path)));
     if (hit !== undefined) return `${label} never auto-approves a change touching ${hit}`;
+  }
+  return undefined;
+}
+
+/**
+ * The first effector the pinned team policy wants a person's approval before
+ * (`floors.approvals.before_effectors`) that a later effect stage runs on one of `bindsTo`'s
+ * artifacts, with that artifact's name; undefined when none does (P2-R1 H2).
+ */
+function personFirst(
+  m: M,
+  bindsTo: readonly Binding[],
+  stageId: string,
+): { effector: string; name: string } | undefined {
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors ?? [];
+  if (guarded.length === 0) return undefined;
+  const list = stages(m);
+  const from = list.findIndex((s) => s.id === stageId);
+  for (const st of list.slice(from + 1)) {
+    if (st.kind !== "effect" || !guarded.includes(st.effector)) continue;
+    const name = st.input ?? bindsTo[0]?.name;
+    if (name !== undefined && bindsTo.some((b) => b.name === name))
+      return { effector: st.effector, name };
   }
   return undefined;
 }
@@ -1888,13 +2024,59 @@ function retryAgent(
   startAgent(m, target, attempt);
 }
 
-/** The latest satisfied approval bound to `name` at `hash`. */
-function satisfiedFor(m: M, name: string, hash: string): ApprovalRecord | undefined {
+/**
+ * The latest satisfied approval bound to `name` at `hash`. `byPerson`: only one a person gave,
+ * not earned autonomy (`approval.auto_approved`), as a guarded effector needs (P2-R1 H2).
+ */
+function satisfiedFor(
+  m: M,
+  name: string,
+  hash: string,
+  byPerson = false,
+): ApprovalRecord | undefined {
   return Object.values(m.s.approvals)
     .filter(
-      (a) => a.status === "satisfied" && a.bindsTo.some((b) => b.name === name && b.hash === hash),
+      (a) =>
+        a.status === "satisfied" &&
+        !(byPerson && a.auto === true) &&
+        a.bindsTo.some((b) => b.name === name && b.hash === hash),
     )
     .at(-1);
+}
+
+/**
+ * Whether a gate pass cleared, as the decider moves on from one: its outcome was `satisfied`, or a
+ * person's waiver or resolution left every mandatory gate passed or waived (`reconsider`).
+ */
+function passCleared(m: M, pass: PassRecord): boolean {
+  if (pass.outcome === "satisfied") return true;
+  if (pass.outcome === undefined) return false;
+  const blocking = (pass.gates ?? gatesOf(m, pass.stage)).filter((g) =>
+    mandatory(enforcementOf(m, pass, g)),
+  );
+  return blocking.every((g) => {
+    const r = pass.results[g]?.result;
+    return r === "pass" || r === "waived";
+  });
+}
+
+/**
+ * The first gate kind the pinned team policy requires (`floors.gates[].required`) that no cleared
+ * pass over the change at `hash` ran (P2-R1 H1), or undefined. Compile refuses a workflow where
+ * none could; this checks the change actually applied, whichever stage's pass checked it.
+ */
+function uncheckedKind(m: M, hash: string): string | undefined {
+  const required = (m.config.policy?.floors?.gates ?? []).filter((f) => f.required === true);
+  if (required.length === 0) return undefined;
+  const ran = new Set<string>();
+  for (const pass of Object.values(m.s.passes)) {
+    if (pass.artifactHash !== hash || !passCleared(m, pass)) continue;
+    for (const g of pass.gates ?? gatesOf(m, pass.stage)) {
+      const kind = pass.results[g]?.kind ?? m.config.gates[g]?.kind;
+      if (kind !== undefined) ran.add(kind);
+    }
+  }
+  return required.find((f) => !ran.has(f.kind))?.kind;
 }
 
 function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "blocked" {
@@ -1911,22 +2093,35 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
     .at(-1);
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
+  // Every gate kind the pinned team policy requires passed on exactly this change (P2-R1 H1).
+  const unchecked = artifact?.type === "git/change" ? uncheckedKind(m, artifact.hash) : undefined;
+  if (unchecked !== undefined) {
+    block(
+      m,
+      "policy_denied",
+      `Team policy v${m.config.teamPolicy?.version ?? 0} requires a ${unchecked} gate to pass on the change ${stage.effector} applies (${inputName}, ${artifact?.hash.slice(0, 19)}), and no gate pass of that kind passed on it.`,
+      { stage: instance },
+    );
+    return "blocked";
+  }
   let approval: ApprovalRecord | undefined;
-  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4).
+  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4): one a
+  // person gave, bound to exactly what it applies; earned autonomy's doesn't count (P2-R1 H2).
   const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
-  if (guarded && !requires) {
-    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
+  if (guarded) {
+    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash, true) : undefined;
     if (!approved || !artifact) {
       block(
         m,
         "policy_denied",
-        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after an approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after a person's approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
         { stage: instance },
       );
       return "blocked";
     }
+    if (requires) approval = approved;
   }
-  if (requires) {
+  if (requires && approval === undefined) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
     if (!approval || !artifact) {
       block(
@@ -2967,8 +3162,8 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
   // The pinned team policy's never_auto is checked again here: a person approves it.
-  const notAuto = o.autoApprove ? neverAuto(m) : undefined;
-  if (o.autoApprove && notAuto === undefined && advisoryClean(m)) {
+  const notAuto = o.autoApprove ? neverAuto(m, bindsTo, stage.id) : undefined;
+  if (o.autoApprove && notAuto === undefined && advisoryClean(m, bindsTo)) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
@@ -2999,17 +3194,23 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   );
 }
 
-/** An advisory finding on the current change sends an auto-approval to a person (§2.2). */
-function advisoryClean(m: M) {
-  const change = currentChange(m.s);
-  if (!change) return true;
-  const pass = Object.values(m.s.passes)
-    .filter((p) => p.artifactHash === change.hash)
-    .at(-1);
-  return (
-    !pass ||
-    Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
-  );
+/**
+ * An advisory finding on a change the approval binds (the run's current change when it binds
+ * none) sends an auto-approval to a person (§2.2). Each bound change is read by hash (P2-R1 H3).
+ */
+function advisoryClean(m: M, bindsTo: readonly Binding[]) {
+  const bound = boundChanges(m, bindsTo);
+  const current = currentChange(m.s);
+  const changes = bound.length > 0 ? bound : current ? [current] : [];
+  return changes.every((change) => {
+    const pass = Object.values(m.s.passes)
+      .filter((p) => p.artifactHash === change.hash)
+      .at(-1);
+    return (
+      !pass ||
+      Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
+    );
+  });
 }
 
 function closeApproval(
@@ -3802,6 +4003,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
   } else if (b.phase !== "ready") return;
   const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
   const pool = b.pool ?? r.pool;
+  const bundle = bundleOf(m.config, r.profile);
   if (b.started !== body.stage.attempt)
     emit(m, "stage.started", {
       runId: m.s.runId,
@@ -3809,6 +4011,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
       kind: "agent",
       ...(r.profile === undefined ? {} : { profile: r.profile }),
       ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+      ...(bundle === undefined ? {} : { bundleDigest: bundle }),
       harness: r.harness,
       ...(r.model === undefined ? {} : { model: r.model }),
       pool,
@@ -5417,6 +5620,7 @@ export function decideRun(
         const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
         const pool = cur.pool ?? r.pool;
         if (m.s.status === "queued") {
+          const bundle = bundleOf(m.config, r.profile);
           status(m, "running", { reason: "stage_started", stage: body.stage });
           emit(m, "stage.started", {
             runId: m.s.runId,
@@ -5424,6 +5628,7 @@ export function decideRun(
             kind: "agent",
             ...(r.profile === undefined ? {} : { profile: r.profile }),
             ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
+            ...(bundle === undefined ? {} : { bundleDigest: bundle }),
             harness: r.harness,
             ...(r.model === undefined ? {} : { model: r.model }),
             pool,

@@ -8,7 +8,12 @@
  * It folds, from the run streams:
  * - `work_item.created` and `run.created`: a run's repository, workflow and the groups owning its
  *   repository when it was created (`run.created.groups`), kept while the run is open;
- * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0);
+ * - `budget.reserved`: the run's reservation (`usd`, and `spentUsd` from 0). A run admitted
+ *   later than its creation (refused at admission first, `budget_exceeded`, then retried or
+ *   admitted at its window's end) takes the groups that admission checked, the group scopes
+ *   `budget.reserved` names, in place of its creation's (P2-R1 H5): its hold and its spend count
+ *   against the groups that admitted it, as every later admission reads them. One admitted in
+ *   the transaction that created it keeps `run.created.groups`, read in that same transaction;
  * - `stage.completed` with a cost: one spend delta per run and UTC day (the windows are UTC days
  *   and months, so a day's sum is exact for both), added to the run's reservation too;
  * - `budget.released`: the reservation ends; its spend stays in the windows;
@@ -18,6 +23,14 @@
  * The deltas of months before the newest event's are dropped, so the row holds one UTC month of
  * spend: admission and the budgets route read this month's. Pure over the events, so a replay
  * of the log builds the same row.
+ *
+ * P2-F76 (P2-R1 H6): it is a versioned projection (`BUDGET_BOOK_VERSION`). A store written before
+ * the book existed (or before its fold last changed) has its row folded from the whole log by
+ * core, once, in the coordinator's first transaction, before anything that transaction decides
+ * reads it, so admission never sees a book missing what the log holds: this month's spend, and
+ * the runs still open, whose later usage then counts. A run created before Wave 4 recorded no
+ * groups, so its spend counts in its workflow's, repository's and the team's windows, and in no
+ * group's. A replica folds the row in memory until it ingests its next commit.
  */
 import type { EventEnvelope, Usage } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
@@ -26,12 +39,20 @@ import { TERMINAL } from "./state.ts";
 
 /** The projection's name, beside the run domain's `run` and `active`. */
 export const BUDGET_BOOK = "budget";
+/**
+ * The version of the book's fold. Raise it when `reduceBook` changes what it keeps: every store
+ * then folds its row from the whole log again, once.
+ */
+export const BUDGET_BOOK_VERSION = 1;
 
 type BookRun = {
   workflow: string;
   repo?: string;
+  /** The groups its hold and spend count against: its creation's, or its admission's. */
   groups: string[];
   reservation?: { usd: number; spentUsd: number; at: number };
+  /** Refused at admission since it was created: its admission decides its groups again. */
+  refused?: true;
 };
 
 export type BudgetBookState = {
@@ -106,7 +127,13 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
     case "budget.reserved": {
       if (!run || run.reservation) return book;
       const usd = typeof p.usd === "number" && p.usd > 0 ? p.usd : 0;
-      return next({ ...book.runs, [runId]: { ...run, reservation: { usd, spentUsd: 0, at } } });
+      const { refused, ...rest } = run;
+      // Admitted after a refusal: the groups this admission checked, as it recorded them.
+      const groups = refused ? groupScopes(p.scopes) : run.groups;
+      return next({
+        ...book.runs,
+        [runId]: { ...rest, groups, reservation: { usd, spentUsd: 0, at } },
+      });
     }
     case "budget.released": {
       if (!run?.reservation) return book;
@@ -142,12 +169,27 @@ export function reduceBook(book: BudgetBookState, e: EventEnvelope): BudgetBookS
       return next(runs, { ...book.spend, [key]: delta });
     }
     case "run.status_changed": {
-      if (!run || !TERMINAL.has(p.to as never)) return book;
+      if (!run) return book;
+      // Refused at admission (it holds nothing yet): the admission that starts it decides.
+      if (p.to === "blocked" && p.reason === "budget_exceeded" && !run.reservation)
+        return run.refused ? book : next({ ...book.runs, [runId]: { ...run, refused: true } });
+      if (!TERMINAL.has(p.to as never)) return book;
       const { [runId]: _ended, ...runs } = book.runs;
       return next(runs);
     }
   }
   return book;
+}
+
+/** The group ids among `budget.reserved.scopes`, unique, in their order. */
+function groupScopes(scopes: unknown): string[] {
+  if (!Array.isArray(scopes)) return [];
+  const ids = scopes.flatMap((s) =>
+    typeof s === "object" && s !== null && s.kind === "group" && typeof s.id === "string"
+      ? [s.id as string]
+      : [],
+  );
+  return [...new Set(ids)];
 }
 
 /** Drops the deltas of months before the one containing `at`. */
@@ -166,6 +208,7 @@ function prune(spend: Record<string, SpendDelta>, at: number): Record<string, Sp
 /** The run domain's `budget` projection. */
 export const budgetBookProjection = {
   appliesTo: (e: EventEnvelope) => e.stream.startsWith("run:") && BOOK_EVENTS.has(e.type),
+  version: BUDGET_BOOK_VERSION,
   initial: EMPTY_BOOK as unknown as Json,
   reduce: (state: Json, e: EventEnvelope) =>
     reduceBook(state as unknown as BudgetBookState, e) as unknown as Json,
