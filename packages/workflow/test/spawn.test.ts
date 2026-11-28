@@ -14,13 +14,18 @@ import {
   type AgentStageExecutor,
   checkTaskList,
   compileFactory,
+  type DomainDeps,
+  decideRun,
   type FactoryDocument,
+  foldRun,
   inDependencyOrder,
   type Lineage,
   loadLineage,
   memoryBlobStore,
   memoryStore,
+  type RunCommand,
   type RunView,
+  runDomain,
   runIdFor,
   SPAWN_LIMITS,
   scriptedExecutor,
@@ -249,6 +254,27 @@ describe("a three-task list with one dependency", () => {
     expect(blocked?.detail).toContain("Add the settings table");
     // Nothing of the dependent started: no stage, no attempt.
     expect((await t.types(kids.api?.runId ?? "")).includes("stage.started")).toBe(false);
+    // Having begun to wait, it looks once more with its dependency's row read afresh: the block
+    // asks the outbox for that look, and the look is a `dependency_check`.
+    const waited = ofType(await t.events(kids.api?.runId), "run.status_changed").find(
+      (e) => (e.payload as { to: string }).to === "blocked",
+    ) as FactoryEvent;
+    const domain = runDomain(t.engine.deps);
+    const recheck = { spawn: "recheck", runId: kids.api?.runId };
+    expect(domain.intents?.(waited).effects).toEqual([
+      { key: `recheck@${waited.id}`, request: recheck },
+    ]);
+    expect(
+      domain.completed?.(
+        {
+          key: `recheck@${waited.id}`,
+          request: recheck as never,
+          cause: waited.id,
+          stream: waited.stream,
+        },
+        { ok: true },
+      ),
+    ).toMatchObject({ stream: waited.stream, body: { type: "dependency_check" } });
     expect((await t.checkLog()).matches).toBe(true);
   });
 
@@ -309,6 +335,95 @@ describe("a three-task list with one dependency", () => {
       ),
     ).toBe(false);
     expect((await w.t.checkLog()).matches).toBe(true);
+  });
+
+  it("waits when its dependencies can't be seen, and starts at its next look once they have merged", async () => {
+    const { t, start, children } = await world();
+    const parent = await start();
+    const kids = await children(parent);
+    const api = await t.view(kids.api?.runId ?? "");
+    const stream = `run:${api.runId}`;
+    const actor = { kind: "system", component: "intake" } as const;
+    const now = t.clock.now;
+    const lineage = (state: "merged" | "open" | undefined) => ({
+      ...t.engine.deps,
+      lineage: {
+        get: (): Lineage | undefined =>
+          state === undefined
+            ? undefined
+            : {
+                depth: 1,
+                dependencies: [
+                  {
+                    task: "schema",
+                    title: "Add the settings table",
+                    workItemId: kids.schema?.workItemId ?? "",
+                    runId: kids.schema?.runId ?? "",
+                    state,
+                  },
+                ],
+              },
+      },
+    });
+    const { createdAt: _at, ...workItem } = api.workItem;
+    const submit: RunCommand = {
+      type: "submit",
+      runId: api.runId,
+      workItem,
+      template: api.template,
+      configDigest: api.configDigest,
+      initiator: api.initiator,
+      spawn: {
+        parentRunId: parent,
+        parentWorkItemId: (await t.view(parent)).workItem.id,
+        stage: { id: "fan", attempt: 1 },
+        task: "api",
+        dependsOn: [kids.schema?.workItemId ?? ""],
+        depth: 1,
+      },
+    };
+    /** Decides `command` on `view` with what the engine read, and folds what it records. */
+    const decide = (command: RunCommand, view: RunView | null, deps: DomainDeps) => {
+      const decision = decideRun(command, view, stream, actor, now, deps);
+      if (!("facts" in decision)) throw new Error(decision.refusal.message);
+      let next = view;
+      decision.facts.forEach((fact, seq) => {
+        next = foldRun(next, {
+          id: `test:${seq + 1}`,
+          node: "test",
+          seq: seq + 1,
+          hlc: "",
+          type: fact.type,
+          typeVersion: 1,
+          stream,
+          actor,
+          occurredAt: new Date(now).toISOString(),
+          payload: fact.payload,
+        });
+      });
+      return { view: next as RunView | null, types: decision.facts.map((f) => f.type) };
+    };
+    // Its dependencies' rows couldn't be read when it was created: it waits, never starts blind.
+    const unseen = decide(submit, null, lineage(undefined));
+    expect(unseen.view?.status).toBe("blocked");
+    expect(blockedOf(unseen.view as RunView)).toEqual({
+      reason: "waiting_on_dependency",
+      dependsOn: undefined,
+    });
+    // Its next look sees one still open, and says which; the one after sees it merged.
+    const open = decide({ type: "dependency_check" }, unseen.view, lineage("open"));
+    expect(blockedOf(open.view as RunView)).toEqual({
+      reason: "waiting_on_dependency",
+      dependsOn: kids.schema?.workItemId,
+    });
+    expect(decide({ type: "dependency_check" }, open.view, lineage("open")).types).toEqual([]);
+    const merged = decide({ type: "dependency_check" }, open.view, lineage("merged"));
+    expect(merged.types).toContain("run.status_changed");
+    expect(merged.view?.status).toBe("queued");
+    expect(merged.view?.current).toMatchObject({ kind: "agent", stage: { id: "implement" } });
+    // Created with its dependency already merged, it never waits at all.
+    const direct = decide(submit, null, lineage("merged"));
+    expect(direct.view?.current).toMatchObject({ kind: "agent", stage: { id: "implement" } });
   });
 
   it("leaves the dependent blocked when its dependency ends without merging", async () => {

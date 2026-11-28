@@ -17,8 +17,9 @@
  *   risk floor from the parent's own row, never from the request.
  * - **A child waits for what it depends on**: blocked as `waiting_on_dependency` until each
  *   dependency's change has merged (not merely closed). The engine reads the siblings' rows
- *   before it decides for the child (`loadLineage`), and a dependency's merge pokes its dependents
- *   (`notifyDependents`).
+ *   before it decides for the child (`loadLineage`); a dependency's merge pokes its dependents
+ *   (`notifyDependents`); and a child that begins to wait looks once more, with those rows read
+ *   afresh (`RecheckJob`), so a merge that raced the decision is never waited for.
  *
  * Everything the decider reads is pure and here; what reads other runs is asynchronous and runs
  * in the engine, before or beside the transaction that decides.
@@ -226,11 +227,19 @@ export const SPAWN_RETRY_MS = 5_000;
 export type SpawnJob = { spawn: "create"; runId: string; timerId: string };
 /** The outbox row that tells a merged child's dependents (delivered by the workflow engine). */
 export type MergedJob = { spawn: "merged"; runId: string };
+/**
+ * The outbox row that has a child that just began to wait look at its dependencies once more,
+ * with their rows read afresh (delivered by the workflow engine): whatever the decision that
+ * blocked it had read, a dependency that merged meanwhile isn't waited for.
+ */
+export type RecheckJob = { spawn: "recheck"; runId: string };
 
 export const isSpawnJob = (job: unknown): job is SpawnJob =>
   typeof job === "object" && job !== null && (job as { spawn?: unknown }).spawn === "create";
 export const isMergedJob = (job: unknown): job is MergedJob =>
   typeof job === "object" && job !== null && (job as { spawn?: unknown }).spawn === "merged";
+export const isRecheckJob = (job: unknown): job is RecheckJob =>
+  typeof job === "object" && job !== null && (job as { spawn?: unknown }).spawn === "recheck";
 
 /** A creation job's answer, as the `spawn_result` command carries it. */
 export type SpawnResultBody =
@@ -476,8 +485,7 @@ export function childRequest(
 /**
  * Creates a planned stage's children, each through the coordinator, dependencies first. Every
  * child's ids come from its dedupe key, so a job delivered again (a restart between two children)
- * creates none twice: the ones that exist answer as duplicates. A child with dependencies is
- * then told to look at them, in case one merged before it existed.
+ * creates none twice: the ones that exist answer as duplicates.
  */
 export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<SpawnResultBody> {
   const parent = await deps.view(job.runId);
@@ -547,8 +555,6 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
       duplicate: answer.value.duplicate,
     });
   }
-  for (const child of plan.children)
-    if (child.dependsOn.length > 0) await deps.poke(child.runId, `created:${job.timerId}`);
   return { ok: true, children: created };
 }
 

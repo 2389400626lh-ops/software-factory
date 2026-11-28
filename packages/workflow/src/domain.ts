@@ -43,7 +43,9 @@
  *   through the coordinator; its result comes back as a `spawn_result` command. A change that
  *   merged (`change.resolved`, or the merge effector's result) enqueues a `MergedJob`, which has
  *   the run's dependents, if it is a spawned child with any, look at their dependencies again;
- *   it records nothing of its own.
+ *   it records nothing of its own. A child blocked as `waiting_on_dependency` enqueues a
+ *   `RecheckJob`: the engine reads its dependencies' rows afresh, and the child looks again
+ *   (`dependency_check`).
  * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
  *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
  *   throws `LeaseLapsed` (P2-R3a H9, P2-R3d H3), which undoes that transaction: nothing is
@@ -69,9 +71,11 @@ import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer }
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import {
   isMergedJob,
+  isRecheckJob,
   isSpawnJob,
   type MergedJob,
   parseSpawnTimer,
+  type RecheckJob,
   type SpawnJob,
 } from "./spawn.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
@@ -231,6 +235,15 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
         }
       }
+      // A spawned child began to wait for a dependency: it looks once more, the siblings' rows
+      // read afresh, in case one merged while the decision that blocked it was being made.
+      if (e.type === "run.status_changed") {
+        const p = e.payload as { to?: unknown; reason?: unknown };
+        if (p.to === "blocked" && p.reason === "waiting_on_dependency") {
+          const job: RecheckJob = { spawn: "recheck", runId: e.stream.slice(4) };
+          return { effects: [{ key: `recheck@${e.id}`, request: job }] };
+        }
+      }
       // A change landed: a spawned child's dependents may start (spawn.ts).
       if (landed(e)) {
         const job: MergedJob = { spawn: "merged", runId: e.stream.slice(4) };
@@ -300,6 +313,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         };
       // Telling a merged child's dependents records nothing on the child's own stream.
       if (isMergedJob(effect.request)) return undefined;
+      if (isRecheckJob(effect.request))
+        return {
+          key: `dependency-recheck:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.coordinator,
+          body: { type: "dependency_check" },
+        };
       if (isPreflightJob(effect.request))
         return {
           key: `preflight-result:${effect.key}`,

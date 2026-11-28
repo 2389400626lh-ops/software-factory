@@ -79,6 +79,7 @@ import {
 import {
   createChildren,
   isMergedJob,
+  isRecheckJob,
   isSpawnJob,
   type Lineage,
   loadLineage,
@@ -298,6 +299,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         if (isPreflightJob(job)) return deliverPreflight(job);
         if (isSpawnJob(job)) return deliverSpawn(job);
         if (isMergedJob(job)) return notifyDependents(spawner, job);
+        // What the child's next look reads: its dependencies' rows as they are now.
+        if (isRecheckJob(job)) return prepare(job.runId).then((): Json => ({ ok: true }));
         return deliver(effect);
       }, visibilityMs),
   };
@@ -383,8 +386,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
 
   /**
    * A spawned run's lineage, for its next decision (P2-40b): read once for its depth, and again
-   * each time while it waits on what it depends on, so a retry or a poke decides on the siblings'
-   * rows as they are now. Dropped once the run has ended.
+   * before each command until its first stage has started, so its start, a retry or a poke
+   * decides on the siblings' rows as they are now. Dropped once the run has ended.
    */
   async function readLineage(v: RunView) {
     const parent = v.parentRunId ?? v.workItem.parent?.runId;
@@ -393,8 +396,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       lineage.delete(v.runId);
       return;
     }
-    const waiting = v.current.kind === "blocked" && v.current.reason === "waiting_on_dependency";
-    if (waiting || !lineage.has(v.runId))
+    // Until its first stage starts, where its dependencies stand may still decide its start.
+    if (v.cursor === undefined || !lineage.has(v.runId))
       lineage.set(v.runId, await loadLineage(view, v.runId, parent));
   }
 
