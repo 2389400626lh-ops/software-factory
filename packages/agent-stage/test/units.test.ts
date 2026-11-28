@@ -618,6 +618,22 @@ describe("secrets", () => {
     expect(guard.leaks("echo nothing")).toBe(false);
   });
 
+  for (const [service, prefix, sample] of [
+    ["Slack bot", "xoxb-", "1234567890-test-token-bot"],
+    ["Slack app", "xapp-1-", "TESTAPP-1234567890-test-token-app"],
+    ["Linear", "lin_api_", "testtokenlinearsynthetic01"],
+    ["Tailscale auth", "tskey-auth-", "test-token-auth_123456"],
+    ["Tailscale client", "tskey-client-", "test-token-client_123456"],
+    ["Tailscale API", "tskey-api-", "test-token-api_123456"],
+  ] as const) {
+    it(`redacts a ${service} credential and refuses it in the sandbox environment`, () => {
+      const guard = createSecretGuard();
+      const token = prefix + sample;
+      expect(guard.redact(`value=${token}`)).toBe("value=[redacted]");
+      expect(guard.checkEnv({ CUSTOM_VALUE: token })).toEqual(["CUSTOM_VALUE"]);
+    });
+  }
+
   it("redacts the session URL and its secret parts, everywhere in a value", () => {
     const guard = createSecretGuard();
     const url = "http://127.0.0.1:7400/s/0123456789abcdef0123456789abcdef/repo.git";

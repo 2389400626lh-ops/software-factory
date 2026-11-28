@@ -15,6 +15,10 @@ const CREDENTIAL_SHAPES: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{30,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{40,}/g,
   /\bsfrun_[a-f0-9]{64}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /\bxapp-\d-[A-Za-z0-9-]{16,}/g,
+  /\blin_api_[A-Za-z0-9]{20,}/g,
+  /\btskey-(?:auth|client|api)-[A-Za-z0-9_-]{16,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /-----BEGIN ([A-Z ]*PRIVATE KEY)-----(?:[A-Za-z0-9+/=\s]|\\[nr])*(?:-----END \1-----)?/g,
 ];
