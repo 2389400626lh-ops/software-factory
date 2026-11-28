@@ -3,14 +3,22 @@
  * registrations, and context records, over the demo stores, with the refusals a coordinator
  * would give (a role, a replica) said as the HTTP client says them. Solo mode answers `NO_TEAM`.
  */
-import type { ConnectEvent, NodeView, PushKeyResponse } from "@agentrail/contracts";
-import { accessMessage, isReplica, may, type Viewer } from "../model/access.ts";
+import type {
+  ConnectEvent,
+  NodeView,
+  PreviewView,
+  Principal,
+  PushKeyResponse,
+} from "@agentrail/contracts";
+import { accessMessage, expandRoles, isReplica, may, type Viewer } from "../model/access.ts";
 import { mayConnect, whyNotConnect } from "../model/connections.ts";
 import { kindAccess, staleText, whyNotWrite } from "../model/context.ts";
-import type { ContextWrite, Result } from "./client.ts";
-import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND } from "./client.ts";
+import type { ContextWrite, PolicyWrite, Result } from "./client.ts";
+import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND, NOT_SERVED } from "./client.ts";
 import { createDemoConnections } from "./demo/connections.ts";
 import { createDemoContext, type DemoWrite } from "./demo/context.ts";
+import { DEMO_DIRECTORY } from "./demo/team.ts";
+import { createDemoPolicy, demoBudgets, demoFindings } from "./demo/wave4-team.ts";
 import type { Scheduler } from "./fixture-client.ts";
 import type { TeamHttp } from "./team-http.ts";
 
@@ -32,11 +40,23 @@ export type FixtureTeamOptions = {
   wait: <T>(v: T) => Promise<T>;
   /** The connect flows the viewer may use (default both) */
   connectFlows?: ("browser" | "device")[];
+  /** Wave 4: a run's open previews, from the demo backend */
+  previews?: (runId: string) => PreviewView[];
 };
 
 export type FixtureTeam = TeamHttp & {
   /** Someone else revises a context record, so the next write on the old digest is stale */
   simulateContextEdit(recordId: string): boolean;
+  /** Wave 4: another admin sets a new team policy version, so a save on the old one is stale */
+  simulatePolicyEdit(): void;
+  /** Wave 4: the findings report's blobs (Markdown and JSON), served by `getBlob` */
+  findingsBlob(hash: string): { mediaType: string; text: string } | null;
+};
+
+/** A directory person as a `Principal`, with their display name. */
+const principalOf = (id: string): Principal => {
+  const u = DEMO_DIRECTORY.users.find((x) => x.id === id);
+  return { kind: "user", id, ...(u?.displayName ? { displayName: u.displayName } : {}) };
 };
 
 const replicaError = (node: NodeView | undefined) =>
@@ -56,6 +76,12 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
     o.connectFlows ? { flows: o.connectFlows } : {},
   );
   const context = createDemoContext(o.scheduler.now);
+  const policy = createDemoPolicy(o.scheduler.now);
+  /** Maintainers and admins are the findings report's audience (ADR-0015's roles, expanded) */
+  const reportFor = () => {
+    const roles = expandRoles(o.viewer().roles);
+    return demoFindings(roles.has("maintainer") || roles.has("admin"));
+  };
   const push = new Map<string, { userId: string; endpoint: string }>();
   let nextPush = 1;
   const noTeam = { ok: false as const, error: NO_TEAM };
@@ -177,5 +203,56 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
     },
 
     simulateContextEdit: (recordId) => context.simulateEdit(recordId, "user:u_jun"),
+
+    // Wave 4 (ADR-0019, ADR-0020, P2-44)
+    getTeamPolicy: () => wait(o.team ? { ok: true as const, value: policy.get() } : noTeam),
+
+    putTeamPolicy(put): Promise<PolicyWrite> {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      if (!may(o.viewer(), "team_policy.manage"))
+        return wait({
+          ok: false,
+          error: accessMessage({
+            ok: false,
+            error: "role required",
+            code: "role_required",
+            needs: ["admin"],
+          }),
+        });
+      const r = policy.put(put, principalOf(o.viewer().id));
+      if (r.ok) return wait(r);
+      if (r.code === "stale_policy")
+        return wait({
+          ok: false,
+          error: "Someone set a newer version of the team policy since you read it",
+          ...(r.current ? { stale: r.current } : {}),
+        });
+      return wait({
+        ok: false,
+        error: "The policy isn't valid: nothing was saved",
+        problems: r.problems ?? [],
+      });
+    },
+
+    listBudgets: () =>
+      wait(
+        o.team
+          ? { ok: true as const, value: demoBudgets(o.scheduler.now()) }
+          : { ok: false as const, error: NOT_SERVED },
+      ),
+
+    listPreviews: (runId) =>
+      wait({ ok: true as const, value: { previews: o.previews?.(runId) ?? [] } }),
+
+    listFindingsReports: () =>
+      wait({ ok: true as const, value: o.team ? reportFor().reports : [] }),
+
+    simulatePolicyEdit() {
+      policy.simulateSet(principalOf("u_jun"));
+    },
+
+    findingsBlob: (hash) => (o.team ? demoFindings(false).blob(hash) : null),
   };
 }

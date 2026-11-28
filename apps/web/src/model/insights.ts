@@ -30,6 +30,21 @@ export {
 const DAY = 24 * 3600_000;
 const WEEK = 7 * DAY;
 
+/**
+ * Insights by group (Wave 4): the entries whose run's repository one of `groups` owned when it
+ * finished (`LedgerEntry.groups`), as the ledger route's `group` parameter keeps them. An entry
+ * owned by two groups counts in each; no group asked keeps every entry. An entry without `groups`
+ * (solo mode, or written before Wave 4) belongs to no group.
+ */
+export function entriesInGroups<T extends Pick<LedgerEntry, "groups">>(
+  entries: readonly T[],
+  groups: readonly string[] | undefined,
+): T[] {
+  if (!groups || groups.length === 0) return [...entries];
+  const want = new Set(groups);
+  return entries.filter((e) => (e.groups ?? []).some((g) => want.has(g)));
+}
+
 /** One week of the ledger: [from, to), RFC 3339. */
 export type WeekWindow = { label: string; from: string; to: string };
 

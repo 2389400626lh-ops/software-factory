@@ -74,6 +74,12 @@ export type DemoBackend = {
   events(): FactoryEvent[];
   /** The run itself, for tests that need to arrange a state */
   peek(runId: string): AgentRun | undefined;
+  /** The worker's report of a live guidance (ADR-0020 §5): `session.guidance_delivered`, once */
+  guidanceDelivered(
+    runId: string,
+    guidanceId: string,
+    outcome: "interrupted" | "next_turn" | "injected" | "unsupported" | "not_delivered",
+  ): boolean;
 };
 
 export type DemoBackendOptions = {
@@ -128,6 +134,28 @@ const openApproval = (r: AgentRun) => r.approvals.findLast((a) => a.status === "
  */
 export function maySteer(r: AgentRun, actor: Principal): boolean {
   return [r.workItem.requester, r.run.initiator, OWNER].some((p) => p?.id === actor.id);
+}
+
+/**
+ * The run's own agent attempt running now (not a fanout branch's): the last agent `stage.started`
+ * with no `stage.completed` or `lease.expired` after it.
+ */
+export function runningStageOf(r: AgentRun): { id: string; attempt: number } | undefined {
+  const open = new Map<string, { id: string; attempt: number }>();
+  const lease = new Map<string, string>();
+  for (const e of r.events) {
+    if (e.type === "stage.started" && e.payload.kind === "agent" && !e.payload.stage.branch) {
+      const k = `${e.payload.stage.id}#${e.payload.stage.attempt}`;
+      open.set(k, { id: e.payload.stage.id, attempt: e.payload.stage.attempt });
+      if (e.payload.leaseId) lease.set(e.payload.leaseId, k);
+    } else if (e.type === "stage.completed")
+      open.delete(`${e.payload.stage.id}#${e.payload.stage.attempt}`);
+    else if (e.type === "lease.expired") {
+      const k = lease.get(e.payload.leaseId);
+      if (k) open.delete(k);
+    }
+  }
+  return [...open.values()].at(-1);
 }
 
 /** The key of the effect a run blocked as `outcome_unknown` waits on, from its last block. */
@@ -189,6 +217,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
     delete r.run.reason;
     emit(r, "run.status_changed", actor, { from, to, ...extra });
   }
+
+  let guidanceN = 0;
 
   const refuse = (code: ActionRefusal, error?: string): ActionOutcome => ({
     ok: false,
@@ -348,6 +378,24 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         return { ok: true };
       }
       case "guide": {
+        if (q.live) {
+          // ADR-0020 §5: guidance for the attempt running now, delivered into its session
+          const stage = runningStageOf(r);
+          if (status !== "running" || !stage)
+            return refuse("not_applicable", "Live guidance needs an agent attempt running now");
+          if (q.message.trim().length === 0)
+            return refuse("reason_required", "Write the guidance first");
+          if (q.message.length > 4000)
+            return refuse("reason_required", "Live guidance is at most 4,000 characters");
+          guidanceN++;
+          emit(r, "session.guidance_sent", user(actor), {
+            stage,
+            guidanceId: `g_${r.run.id}_${guidanceN}`,
+            message: q.message,
+            mode: q.live,
+          });
+          return { ok: true };
+        }
         if (status !== "blocked" && status !== "running")
           return refuse("not_applicable", "Only a working or blocked run takes guidance");
         if (q.message.trim().length === 0)
@@ -367,6 +415,44 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       case "retry": {
         if (status !== "blocked")
           return refuse("not_applicable", "Only a blocked run can be tried again");
+        const budget =
+          r.run.blocked?.reason === "budget_exceeded" ? r.run.blocked.budget : undefined;
+        if (q.overBudget) {
+          // ADR-0019 §6: past that one window, by its owner (the caller checks the role)
+          if (!budget)
+            return refuse(
+              "not_applicable",
+              "Only a run refused at admission can start over budget",
+            );
+          if (q.overBudget.reason.trim().length < MIN_REASON)
+            return refuse("reason_required", `Say why in at least ${MIN_REASON} characters`);
+          emit(r, "budget.reserved", user(actor), {
+            usd: budget.expectedUsd,
+            basis: "estimate",
+            scopes: [budget.scope],
+            override: { scope: budget.scope, window: budget.window, reason: q.overBudget.reason },
+          });
+          setStatus(r, "running", {}, user(actor));
+          r.run.detail = "Started over budget; the agent is triaging";
+          r.run.stages = rail("triage", "running", { skipPlan: r.run.riskTier === "low" });
+          r.run.currentStage = "triage";
+          return { ok: true };
+        }
+        if (budget) {
+          // Admitted again by the same rule: the window hasn't room, so it blocks again
+          const detail = r.run.detail ?? "It still doesn't fit its budget";
+          emit(r, "run.status_changed", system, {
+            from: "blocked",
+            to: "blocked",
+            reason: "budget_exceeded",
+            detail,
+            ...(r.run.waiting
+              ? { waiting: { owner: r.run.waiting.owner, deadline: r.run.waiting.deadline } }
+              : {}),
+            blocked: { budget },
+          });
+          return { ok: true };
+        }
         const no = retryRefusal(r);
         if (no) return refuse("not_applicable", no);
         if (r.run.blocked?.reason === "needs_connection") {
@@ -674,6 +760,23 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
   }
 
   return {
+    guidanceDelivered(runId, guidanceId, outcome) {
+      const r = byId(runId);
+      if (!r) return false;
+      const sent = r.events.find(
+        (e) => e.type === "session.guidance_sent" && e.payload.guidanceId === guidanceId,
+      );
+      const done = r.events.some(
+        (e) => e.type === "session.guidance_delivered" && e.payload.guidanceId === guidanceId,
+      );
+      if (sent?.type !== "session.guidance_sent" || done) return false;
+      emit(r, "session.guidance_delivered", system, {
+        stage: sent.payload.stage,
+        guidanceId,
+        outcome,
+      });
+      return true;
+    },
     has: (id) => byId(id) !== undefined,
     runs: () =>
       [...runs].sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt)).map((r) => r.run),
