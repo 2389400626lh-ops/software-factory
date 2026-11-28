@@ -5,12 +5,16 @@
  */
 
 import type {
+  BudgetsResponse,
   ConnectionsResponse,
   ContextRecordResponse,
   DirectoryResponse,
+  FindingsReportsResponse,
   LedgerEntry,
   NodeSummary,
   NodeView,
+  RunPreviewsResponse,
+  TeamPolicyResponse,
   WorkflowsResponse,
 } from "@agentrail/contracts";
 import {
@@ -374,6 +378,67 @@ export function useContextRecord(id: string): Live<ContextRecordResponse> {
     unwrap(() => client.getContextRecord(id)),
     sub,
     `context:${id}`,
+  );
+}
+
+/* ------------------------------------------------------------------ Wave 4 */
+
+/** A run's open previews, read again on the run's events (one opens or closes with a lease). */
+export function usePreviews(runId: string): Live<RunPreviewsResponse> {
+  const { client } = useFactory();
+  const sub = useCallback(
+    (cb: (e: RunEvent) => void) => client.subscribeRun(runId, cb),
+    [client, runId],
+  );
+  return useLive(
+    unwrap(() => client.listPreviews(runId)),
+    sub,
+    `previews:${runId}`,
+  );
+}
+
+/** The spend windows, read again on events (a run starting or ending moves them). */
+export function useBudgets(): Live<BudgetsResponse> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(
+    unwrap(() => client.listBudgets()),
+    sub,
+    "budgets",
+  );
+}
+
+/** The team policy; `reload` after a save. */
+export function useTeamPolicy(): Live<TeamPolicyResponse> {
+  const { client } = useFactory();
+  const sub = useCallback(() => NEVER, []);
+  return useLive(
+    unwrap(() => client.getTeamPolicy()),
+    sub,
+    "team-policy",
+  );
+}
+
+/** The findings reports, newest first; a new one is an event too. */
+export function useFindingsReports(): Live<FindingsReportsResponse> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(
+    unwrap(() => client.listFindingsReports()),
+    sub,
+    "findings",
+  );
+}
+
+/** The ledger for some directory groups (Insights by group); every entry with none. */
+export function useLedgerOf(groups: readonly string[]): Live<LedgerEntry[]> {
+  const { client } = useFactory();
+  const key = groups.join(",");
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(
+    () => client.listLedger(key ? { group: key.split(",") } : undefined),
+    sub,
+    `ledger:${key}`,
   );
 }
 

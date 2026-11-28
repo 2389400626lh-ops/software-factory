@@ -1845,3 +1845,86 @@ h3 {
 .sf-ctx__current > .sf-ctx__body {
   margin: 8px 0 0;
 }
+
+/* ------------------------------------------------------------------ Wave 4 (P2-43) */
+
+/* The live session (ADR-0020 §5): newest last, scrolls within its box */
+.sf-session__lines {
+  list-style: none;
+  margin: 0;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 22rem;
+  overflow: auto;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-sm);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.sf-session__line[data-kind="turn"],
+.sf-session__line[data-kind="gap"] {
+  border-top: 1px dashed var(--sf-border);
+  padding-top: 3px;
+}
+.sf-session__line[data-kind="error"] {
+  color: var(--sf-fail-fg);
+}
+.sf-guidance {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.sf-guidance .sf-row-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.sf-previews li {
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+/* Spend windows: how full each is, never by color alone (the text says it too) */
+.sf-window__bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--sf-border);
+  overflow: hidden;
+  margin-top: 4px;
+}
+.sf-window__bar > b {
+  display: block;
+  height: 100%;
+  background: var(--sf-pass-fg);
+}
+.sf-window__bar[data-state="near"] > b {
+  background: var(--sf-waiting-fg);
+}
+.sf-window__bar[data-state="full"] > b {
+  background: var(--sf-fail-fg);
+}
+.sf-policy-edit textarea {
+  font-family: var(--sf-mono);
+}
+.sf-policy-problems {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+.sf-children {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.sf-report-row {
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: baseline;
+  justify-content: space-between;
+}

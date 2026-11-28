@@ -50,6 +50,7 @@ import {
   phaseOf,
   retryActionOf,
 } from "@/model/phase";
+import { runningAttempt } from "@/model/session";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -424,11 +425,18 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
 
       {working && caps.actions.has("cancel") && (
         <div className="sf-row-actions">
-          {run.state === "running" && caps.actions.has("guide") && (
-            <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.guide)}>
-              Guide the agent
-            </Button>
-          )}
+          {run.state === "running" &&
+            caps.actions.has("guide") &&
+            // An attempt running now takes guidance into its session (ADR-0020): on the Sandbox tab
+            (runningAttempt(run) ? (
+              <Button variant="ghost" onClick={() => onTab("sandbox")} data-guide-live>
+                Join and guide it live
+              </Button>
+            ) : (
+              <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.guide)}>
+                Guide the agent
+              </Button>
+            ))}
           <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.cancel)}>
             Cancel the run
           </Button>
