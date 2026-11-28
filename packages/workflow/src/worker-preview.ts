@@ -39,6 +39,12 @@ export type PreviewPublisher = (options: {
   signal: AbortSignal;
   alive(): boolean;
   viewer(identity: TailnetIdentity): Promise<boolean>;
+  /**
+   * The lease's heartbeat. A cached admission is used only within one heartbeat of the
+   * coordinator's last confirmation that the lease is live (RT4-02); past it the gate asks again.
+   * Without it, the cache's own 60 seconds bound the answer.
+   */
+  heartbeatMs?: number;
 }) => Promise<PreviewPublication>;
 
 type GateOptions = Parameters<PreviewPublisher>[0];
@@ -123,6 +129,15 @@ export function previewTarget(target: URL) {
 function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   const upstream = previewTarget(options.target);
   const cache = new Map<string, { allowed: boolean; until: number }>();
+  /**
+   * When the coordinator last confirmed the lease live: the time it was asked for an answer that
+   * admitted a viewer (it admits only under the live lease). ADR-0020 §3 keeps an answer "never
+   * past the lease", and the lease can end at the coordinator (a cancel, a reclaim) before the
+   * worker's next renewal says so; so a cached admission holds for one heartbeat after the last
+   * confirmation at most, and the gate then asks the coordinator again (RT4-02).
+   */
+  let confirmed = Number.NEGATIVE_INFINITY;
+  const heartbeatMs = Math.min(options.heartbeatMs ?? cacheMs, cacheMs);
   let host: string | undefined;
   const live = () => host !== undefined && !options.signal.aborted && options.alive();
   async function admits(req: IncomingMessage) {
@@ -136,8 +151,11 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     const key = JSON.stringify([identity.id, identity.login]);
     const cached = cache.get(key);
     const at = now();
-    if (cached && at < cached.until) return cached.allowed;
+    // A refusal may be kept its full time; an admission only while the lease is confirmed.
+    if (cached && at < cached.until && (!cached.allowed || at < confirmed + heartbeatMs))
+      return cached.allowed && live();
     const allowed = await options.viewer(identity);
+    if (allowed) confirmed = Math.max(confirmed, at);
     if (cache.size >= maxCachedViewers) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
@@ -399,6 +417,7 @@ export function attemptPreview(options: {
         port,
         target,
         signal,
+        heartbeatMs: lease.heartbeatMs,
         alive: () => !closed && previewId !== undefined && alive(),
         async viewer(identity) {
           if (!service.previewViewer) return false;

@@ -16,7 +16,6 @@ import { dirname } from "node:path";
 import { API_ROUTES, type FactoryEvent, TEAM_API_ROUTES } from "@agentrail/contracts";
 import type { UserWhoIs } from "@agentrail/net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { finding } from "./finding.ts";
 import {
   APP_PORT,
   type HeldAttempt,
@@ -284,21 +283,24 @@ suite("P2-50 previews: the gate, its viewers, its cookies and its lifetime", () 
     T,
   );
 
-  finding(
-    "FINDING RT4-02: a viewer admitted before the coordinator canceled the run keeps reading the preview until the worker's next renewal",
+  it(
+    "RT4-02 (fixed): a viewer admitted before the coordinator canceled the run is refused before the worker's next renewal",
     async () => {
       const { runId, attempt } = await w.runWithPreview("preview cached viewer after cancel");
       expect((await w.viaTailnet(vik, w.get("/cached"))).status).toBe(200);
+      // The worker stops renewing, and more than one heartbeat passes (factory up's is at least a
+      // second): its lease is still live in its own view, until the deadline its last renewal set.
       attempt.beating = false;
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, attempt.hooks.heartbeatMs + 300));
       const canceled = await w.owner("POST", API_ROUTES.runActions.replace(":id", runId), {
         kind: "cancel",
         reason: "red team: end the lease under a cached viewer",
       });
       expect(canceled.status, canceled.text).toBe(202);
       try {
-        // The lease ended at the coordinator (ADR-0020 §3: "never past the lease"). The gate's
-        // 60-second cache still answers for Vik, so the app is served.
+        // The lease ended at the coordinator (ADR-0020 §3: "never past the lease"). Vik's cached
+        // admission holds one heartbeat past the coordinator's last confirmation at most, so the
+        // gate asks again, and the coordinator refuses.
         const late = await w.viaTailnet(vik, w.get("/cached-after-cancel"));
         expect(late.status).toBe(403);
         expect(reachedApp("/cached-after-cancel")).toEqual([]);

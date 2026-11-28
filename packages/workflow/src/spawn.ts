@@ -57,9 +57,12 @@ export const TASKS_BYTES = 256 * 1024;
 /** The source type of a spawned child's work item. */
 export const SPAWN_SOURCE = "factory.spawn";
 
+/** What every spawned child's dedupe key starts with; the coordinator keeps it for `spawn`. */
+export const SPAWN_KEY_PREFIX = "spawn:";
+
 /** A spawned child's dedupe key: one child per parent run, stage and task, whatever is retried. */
 export const spawnKey = (parentRunId: string, stageId: string, task: string) =>
-  `spawn:${parentRunId}:${stageId}:${task}`;
+  `${SPAWN_KEY_PREFIX}${parentRunId}:${stageId}:${task}`;
 
 /** The ids a dedupe key gives its work item and run (`workItemIdFor`, `runIdFor`). */
 export const spawnedIds = (dedupeKey: string) => ({
@@ -667,6 +670,14 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
       );
     if (answer.value.runId !== child.runId || answer.value.workItemId !== child.workItemId)
       return failure("spawn_mismatch", `${child.task} was created under other ids`, false);
+    // A run already there under the child's key is this child only if its work item says so:
+    // made by this parent's spawn stage, for this task (RT4-03). Anything else squats the key.
+    if (answer.value.duplicate && !(await isPlannedChild(deps, parent, stage.id, child)))
+      return failure(
+        "spawn_mismatch",
+        `${child.task}: run ${child.runId} already exists under the child's key, and isn't run ${parent.runId}'s child for stage ${stage.id} and task ${child.task}`,
+        false,
+      );
     created.push({
       task: child.task,
       runId: child.runId,
@@ -675,6 +686,27 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
     });
   }
   return { ok: true, children: created };
+}
+
+/** Whether the run under a child's ids is the one this parent's stage made for that task. */
+async function isPlannedChild(
+  deps: SpawnerDeps,
+  parent: RunView,
+  stageId: string,
+  child: { task: string; runId: string; workItemId: string },
+): Promise<boolean> {
+  const existing = await deps.view(child.runId);
+  if (!existing) return false;
+  const item = existing.workItem;
+  return (
+    item.id === child.workItemId &&
+    item.parent?.runId === parent.runId &&
+    item.parent.workItemId === parent.workItem.id &&
+    existing.parentRunId === parent.runId &&
+    item.dedupeKey === spawnKey(parent.runId, stageId, child.task) &&
+    item.source.type === SPAWN_SOURCE &&
+    item.source.externalId === `${parent.runId}:${stageId}:${child.task}`
+  );
 }
 
 /** A spawned child's change merged: each sibling that depends on it looks at its dependencies. */

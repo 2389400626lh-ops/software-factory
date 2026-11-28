@@ -122,6 +122,93 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
   }
 });
 
+it("keeps an admission one heartbeat past the coordinator's last confirmation, then asks again (RT4-02)", async () => {
+  const app = createServer((_req, res) => res.end("app")).listen(0, "127.0.0.1");
+  await once(app, "listening");
+  const address = app.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP address");
+  let gate = "";
+  let now = 0;
+  let leaseLive = true;
+  const asked: string[] = [];
+  const publish = createPreviewPublisher({
+    now: () => now,
+    ports: [await availablePort()],
+    mode: {
+      kind: "tailnet",
+      async whois(addr) {
+        return { kind: "tailnet", id: addr, login: addr };
+      },
+      async expose(_port, socket) {
+        gate = socket;
+        return { ok: true, value: { url: "http://preview.test:7400" } };
+      },
+      async unexpose() {},
+    },
+  });
+  const signal = new AbortController();
+  const preview = await publish({
+    port: address.port,
+    target: new URL(`http://127.0.0.1:${address.port}`),
+    signal: signal.signal,
+    heartbeatMs: 1_000,
+    // The worker hasn't heard of the lease's end: only the coordinator knows.
+    alive: () => true,
+    async viewer(identity) {
+      asked.push(String(identity.id));
+      return leaseLive && identity.id !== "stranger";
+    },
+  });
+  const get = (name: string) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      const req = request(
+        {
+          socketPath: gate,
+          headers: { host: "preview.test:7400", "factory-net-remote-addr": name },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  try {
+    expect(await get("vik")).toBe(200);
+    expect(await get("stranger")).toBe(403);
+    now = 900;
+    // Within the heartbeat: both answers come from the cache.
+    expect(await get("vik")).toBe(200);
+    expect(await get("stranger")).toBe(403);
+    expect(asked).toEqual(["vik", "stranger"]);
+    now = 1_200;
+    // Another viewer's admission confirms the lease again, and so renews Vik's answer.
+    expect(await get("max")).toBe(200);
+    now = 2_100;
+    expect(await get("vik")).toBe(200);
+    expect(asked).toEqual(["vik", "stranger", "max"]);
+    // The lease ends at the coordinator. One heartbeat after its last confirmation, the cached
+    // admission is not used: the coordinator is asked, and refuses.
+    leaseLive = false;
+    now = 2_300;
+    expect(await get("vik")).toBe(403);
+    expect(await get("max")).toBe(403);
+    expect(asked).toEqual(["vik", "stranger", "max", "vik", "max"]);
+    // The refusal is kept: nothing is asked again within the cache's time.
+    now = 30_000;
+    expect(await get("vik")).toBe(403);
+    expect(asked).toHaveLength(5);
+    // The stranger's refusal, too, was kept for its full 60 seconds.
+    expect(await get("stranger")).toBe(403);
+    expect(asked).toHaveLength(5);
+  } finally {
+    signal.abort();
+    await preview.close();
+    app.close();
+  }
+});
+
 it("carries a WebSocket upgrade and closes an existing connection with its preview", async () => {
   const app = createServer().listen(0, "127.0.0.1");
   app.on("upgrade", (_req, socket) => {

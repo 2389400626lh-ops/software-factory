@@ -24,6 +24,7 @@ import { checkStageIds } from "./checks/stages.ts";
 import {
   asPolicyProblem,
   isPolicyError,
+  leftOutProblem,
   loadTeamPolicy,
   raiseError,
   type TeamPolicyReport,
@@ -386,6 +387,7 @@ export async function validateAndCompile(options: ValidateOptions): Promise<Vali
   const view = policy?.ok ? policy.view : undefined;
   if (!agents && view === undefined) return withPolicy(checked);
   const raises: FloorRaise[] = [];
+  const leftOut: Problem[] = [];
   // Under a policy, exactly the coordinator's compile (P2-R1 M1): factory up's documents, agents
   // and effectors, and its template selection, the built-ins included whether or not anything
   // uses them, so what validate reports is what the coordinator would refuse.
@@ -395,13 +397,16 @@ export async function validateAndCompile(options: ValidateOptions): Promise<Vali
       : await compileUnderPolicy(coordinatorInput(ws), view, {
           ...(policy?.ok ? { policyLabel: policy.label } : {}),
           onFloor: (r) => raises.push(r),
+          // A built-in the policy refuses is left out, as on the coordinator: a warning.
+          onLeftOut: (left) => leftOut.push(leftOutProblem(left)),
         });
   // A factory that runs no agents isn't compiled for its own sake: only the policy's problems.
   const errors = compiled.ok ? [] : compiled.error.filter((e) => agents || isPolicyError(e));
   const all: CompileError[] = [...errors, ...raises.map(raiseError)];
-  if (all.length === 0) return withPolicy(checked);
+  if (all.length === 0) return withPolicy(checked, leftOut);
   const problems = [
     ...checked.problems,
+    ...leftOut,
     ...compileProblems(ws, all).map((p) =>
       p.code.startsWith("compile-team_policy_")
         ? asPolicyProblem(p, p.code.slice("compile-".length))

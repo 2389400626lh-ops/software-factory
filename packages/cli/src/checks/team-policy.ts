@@ -18,6 +18,7 @@ import {
   type CompileError,
   digestOf,
   type FloorRaise,
+  type LeftOutBuiltin,
   type TeamPolicyView,
 } from "@agentrail/workflow";
 import { parse as parseYaml } from "yaml";
@@ -190,4 +191,24 @@ export const isPolicyError = (e: { code: string }) => e.code.startsWith("team_po
 /** A policy problem keeps compile's own code and gets the policy's hint. */
 export function asPolicyProblem(p: Problem, code: string): Problem {
   return { ...p, code, hint: HINT };
+}
+
+const LEFT_OUT_HINT =
+  "Nothing in the repository can change a built-in: name a workflow of the repository's own in each work item and intake source, or ask an admin about the policy.";
+
+/**
+ * A built-in workflow the policy refuses, as a warning (P2-F82): the coordinator leaves it out of
+ * the compile rather than failing it, and refuses what names it. One warning per built-in, on
+ * its `builtin:` file, naming the policy's rules.
+ */
+export function leftOutProblem(left: LeftOutBuiltin): Problem {
+  return {
+    severity: "warning",
+    code: "team-policy-builtin-left-out",
+    message: left.message,
+    file: left.file,
+    line: null,
+    column: null,
+    hint: LEFT_OUT_HINT,
+  };
 }

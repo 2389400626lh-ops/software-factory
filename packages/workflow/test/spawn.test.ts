@@ -9,7 +9,7 @@
  * executor; the "planner" agent's task list is what each test gives it.
  */
 import type { FactoryEvent, Principal } from "@agentrail/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type AgentStageExecutor,
   checkTaskList,
@@ -530,6 +530,95 @@ describe("a child keeps the parent's requester, initiator and risk floor", () =>
     ).toMatchObject({ ok: false, error: { code: "spawn_refused" } });
     expect((await t.view(docs?.runId ?? "")).workItem.requester).toEqual(PRIYA);
     expect((await t.events()).filter((e) => e.type === "run.created")).toHaveLength(4);
+  });
+});
+
+describe("a planned child's key is the spawn's alone (RT4-03)", () => {
+  it("refuses a request without spawn under a spawned child's key, before and after the plan", async () => {
+    const w = await world();
+    const parentId = runIdFor(`${REPO}#77`);
+    const squat = (task: string): WorkItemRequest => ({
+      ...w.t.request(),
+      workflow: "acme.task",
+      requester: { kind: "user", id: "mallory" },
+      title: "Not the planned task",
+      dedupeKey: spawnKey(parentId, "fan", task),
+    });
+    expect(await w.t.coordinator.submitWorkItem(squat("schema"))).toMatchObject({
+      ok: false,
+      error: { code: "spawn_refused" },
+    });
+    // Any key in the spawn's form, whatever it names.
+    expect(
+      await w.t.coordinator.submitWorkItem({ ...squat("x"), dedupeKey: "spawn:anything" }),
+    ).toMatchObject({ ok: false, error: { code: "spawn_refused" } });
+    expect(ofType(await w.t.events(), "run.created")).toEqual([]);
+    const parent = await w.start();
+    expect(parent).toBe(parentId);
+    expect((await w.t.view(parent)).status).toBe("succeeded");
+    const kids = await w.children(parent);
+    for (const task of ["schema", "api", "docs"]) {
+      const child = await w.t.view(kids[task]?.runId ?? "");
+      expect(child.workItem.parent?.runId).toBe(parent);
+      expect(child.workItem.requester).toEqual(PRIYA);
+    }
+    // A planned child's key once it exists, too: the coordinator refuses before it looks.
+    expect(await w.t.coordinator.submitWorkItem(squat("docs"))).toMatchObject({
+      ok: false,
+      error: { code: "spawn_refused" },
+    });
+    // A key that only mentions spawn elsewhere is an ordinary one.
+    expect(
+      (await w.t.coordinator.submitWorkItem({ ...squat("x"), dedupeKey: `${REPO}#spawn:1` })).ok,
+    ).toBe(true);
+  });
+
+  it("fails the spawn when a run under a child's key isn't that child: a squat from before the coordinator's check", async () => {
+    const w = await world();
+    const parentId = runIdFor(`${REPO}#77`);
+    const key = spawnKey(parentId, "fan", "schema");
+    // A store written before the coordinator refused such keys: an ordinary run under the
+    // child's key. Its submit is made as the coordinator would have made it then.
+    const handle = w.t.engine.handle.bind(w.t.engine);
+    const spy = vi.spyOn(w.t.engine, "handle").mockImplementation(async (command, ...rest) => {
+      const body = command.body as { type?: string; workItem?: Record<string, unknown> };
+      if (body.type !== "submit" || body.workItem?.dedupeKey !== `${REPO}#squat`)
+        return handle(command, ...rest);
+      const ids = spawnedIds(key);
+      return handle(
+        {
+          ...command,
+          key: `submit:${key}:squat`,
+          stream: `run:${ids.runId}`,
+          body: {
+            ...body,
+            runId: ids.runId,
+            workItem: { ...body.workItem, id: ids.workItemId, dedupeKey: key },
+          } as unknown as typeof command.body,
+        },
+        ...rest,
+      );
+    });
+    const squatted = await w.t.coordinator.submitWorkItem({
+      ...w.t.request(),
+      workflow: "acme.task",
+      requester: { kind: "user", id: "mallory" },
+      title: "Not the planned task",
+      dedupeKey: `${REPO}#squat`,
+    });
+    spy.mockRestore();
+    expect(squatted.ok).toBe(true);
+    const ids = spawnedIds(key);
+    expect((await w.t.view(ids.runId)).workItem.requester).toEqual({ kind: "user", id: "mallory" });
+    const parent = await w.start();
+    expect(parent).toBe(parentId);
+    const v = await w.t.view(parent);
+    // The squatter's run isn't taken for the planned child: the spawn fails, naming it.
+    expect(v.status).toBe("blocked");
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
+    expect(JSON.stringify(await w.t.events(parent))).toContain("spawn_mismatch");
+    expect((await w.t.view(ids.runId)).workItem.parent).toBeUndefined();
+    expect(await w.spawned()).toEqual([]);
   });
 });
 

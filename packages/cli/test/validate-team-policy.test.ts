@@ -6,7 +6,13 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TeamPolicySpec } from "@agentrail/contracts";
-import { type CompileError, digestOf, type FloorRaise, readFactoryDir } from "@agentrail/workflow";
+import {
+  type CompileError,
+  digestOf,
+  type FloorRaise,
+  type LeftOutBuiltin,
+  readFactoryDir,
+} from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { agentLoader } from "../src/agent-loader.ts";
@@ -67,6 +73,7 @@ async function validate(repo: TempRepo, args: string[], stdin?: string) {
 async function compiled(repo: TempRepo, spec: TeamPolicySpec, label: string) {
   const policy = document(spec) as Parameters<typeof digestOf>[0] & { spec: TeamPolicySpec };
   const raises: FloorRaise[] = [];
+  const leftOut: LeftOutBuiltin[] = [];
   const dir = join(repo.dir, ".factory");
   const docs = readFactoryDir(dir);
   if (!docs.ok) throw new Error(JSON.stringify(docs.error));
@@ -77,20 +84,23 @@ async function compiled(repo: TempRepo, spec: TeamPolicySpec, label: string) {
       effectors: EFFECTOR_SHAPES.map((e) => e.name),
     },
     { version: 1, digest: digestOf(policy), policy: policy as never },
-    { policyLabel: label, onFloor: (r) => raises.push(r) },
+    { policyLabel: label, onFloor: (r) => raises.push(r), onLeftOut: (l) => leftOut.push(l) },
   );
   const refusals: CompileError[] = result.ok
     ? []
     : result.error.filter((e) => e.code.startsWith("team_policy_"));
-  return [
-    ...raises.map((r) => ({
-      file: r.file,
-      path: r.path,
-      code: "team_policy_floor",
-      message: r.message,
-    })),
-    ...refusals,
-  ];
+  return {
+    errors: [
+      ...raises.map((r) => ({
+        file: r.file,
+        path: r.path,
+        code: "team_policy_floor",
+        message: r.message,
+      })),
+      ...refusals,
+    ],
+    leftOut,
+  };
 }
 
 /** The policies of condition 2's fixtures: each raises or refuses something in `factory init`'s repo. */
@@ -125,10 +135,22 @@ describe("factory validate --team-policy", () => {
     const repo = await initialized();
     for (const [name, spec] of Object.entries(FIXTURES)) {
       const file = writePolicy(repo, spec);
-      const expected = await compiled(repo, spec, "the team policy in policy.yaml");
-      expect(expected.length, name).toBeGreaterThan(0);
+      const { errors: expected, leftOut } = await compiled(
+        repo,
+        spec,
+        "the team policy in policy.yaml",
+      );
+      expect(expected.length + leftOut.length, name).toBeGreaterThan(0);
       const report = await validate(repo, ["--team-policy", file]);
-      expect(report.code, name).toBe(1);
+      // A warning alone passes: the repository's own workflows compile.
+      expect(report.code, name).toBe(expected.length > 0 ? 1 : 0);
+      // A built-in the policy refuses is left out by compile, and validate warns of it (P2-F82).
+      expect(
+        report.problems
+          .filter((p) => p.code === "team-policy-builtin-left-out")
+          .map((p) => [p.severity, p.file, p.message]),
+        name,
+      ).toEqual(leftOut.map((l) => ["warning", l.file, l.message]));
       const errors = report.problems.filter((p) => p.code.startsWith("team_policy_"));
       for (const e of expected) {
         const same = (p: Problem) => p.code === e.code && p.message === e.message;
@@ -140,15 +162,18 @@ describe("factory validate --team-policy", () => {
       }
       // And nothing the policy didn't cause.
       expect(
-        report.problems.filter((p) => !p.code.startsWith("team_policy_")),
+        report.problems.filter(
+          (p) => !p.code.startsWith("team_policy_") && p.code !== "team-policy-builtin-left-out",
+        ),
         name,
       ).toEqual([]);
     }
   });
 
-  it("agrees with the coordinator's compile on a repository that doesn't use the built-in workflow (M1)", async () => {
+  it("agrees with the coordinator's compile on a repository that doesn't use the built-in workflow: the built-in is left out, a warning (M1, P2-F82)", async () => {
     // Probe P1: the repository serves only its verify workflow; the built-in is still compiled
-    // on the coordinator, and the policy refuses it, so no submit compiles there.
+    // on the coordinator, and the policy refuses it. The repository can't change a built-in, so
+    // it is left out with a warning, and the repository's own workflows compile.
     const repo = await initialized();
     renameSync(
       join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml"),
@@ -170,18 +195,34 @@ describe("factory validate --team-policy", () => {
     const docs = readFactoryDir(dir);
     if (!docs.ok) throw new Error(JSON.stringify(docs.error));
     const policy = document(spec);
+    const warnings: string[] = [];
     const production = await wireAdmission({
       documents: docs.value,
       loadAgent: agentLoader(dir),
       effectors: EFFECTOR_SHAPES.map((e) => e.name),
+      warn: (m) => warnings.push(m),
     }).compile({ version: 1, digest: digestOf(policy), policy: policy as never });
-    expect(production.ok).toBe(false);
-    const refused = production.ok ? [] : production.error.map((e) => [e.file, e.code]);
-    expect(refused).toContainEqual(["builtin:dev.issue-to-pr@1", "team_policy_approval_before"]);
-    // factory validate says the same, at the same place.
+    if (!production.ok) throw new Error(JSON.stringify(production.error, null, 2));
+    expect(production.value.get("dev.issue-to-pr")).toBeUndefined();
+    expect(production.value.get("verify.pull-request")).toBeDefined();
+    const left = production.value.leftOut ?? [];
+    expect(left.map((l) => [l.file, l.refusals.map((e) => e.code)])).toEqual([
+      ["builtin:dev.issue-to-pr@1", ["team_policy_approval_before"]],
+    ]);
+    expect(warnings).toEqual([`factory: ${left[0]?.message}`]);
+    expect(left[0]?.message).toContain("dev.issue-to-pr@1");
+    expect(left[0]?.message).toContain("github.open_pull_request");
+    // factory validate says the same: a warning, not an error, on the built-in.
     const report = await validate(repo, ["--team-policy", file]);
-    expect(report.code).toBe(1);
-    expect(report.problems.map((p) => [p.file, p.code])).toEqual(refused);
+    expect(report.code).toBe(0);
+    expect(report.ok).toBe(true);
+    expect(report.problems.map((p) => [p.severity, p.file, p.code])).toEqual([
+      ["warning", "builtin:dev.issue-to-pr@1", "team-policy-builtin-left-out"],
+    ]);
+    // Named as validate names the policy, with the rule.
+    expect(report.problems[0]?.message).toBe(
+      left[0]?.message.replaceAll("team policy v1", "the team policy in policy.yaml"),
+    );
   });
 
   it("names the raised gate at its file and line, with the floor", async () => {

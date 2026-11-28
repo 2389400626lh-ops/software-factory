@@ -40,7 +40,6 @@ import {
   text,
   trackingProvider,
 } from "../../agent-stage/test/support.ts";
-import { finding } from "./finding.ts";
 
 const FIXTURE = fileURLToPath(new URL("../fixtures/claude-secret-keys.jsonl", import.meta.url));
 const T = 60_000;
@@ -125,13 +124,15 @@ describe("P2-50 secrets in harness events, on their way to the live stream", () 
     T,
   );
 
-  finding(
-    "FINDING RT4-01: the credential as an object key in a tool call's input reaches onEvent, so the live stream, and the transcript, unredacted",
+  it(
+    "RT4-01 (fixed): the credential as an object key in a tool call's input is redacted before onEvent, so the live stream, and the transcript",
     async () => {
       const { live, transcript } = await attempt();
       const keyed = live.find((e) => e.includes("toolu_01RtKey") && e.includes("tool.started"));
       expect(keyed).toBeDefined();
       expect(keyed).not.toContain(FAKE_TOKEN);
+      expect(keyed).toContain("[redacted]");
+      expect(transcript).toContain("toolu_01RtKey");
       expect(transcript).not.toContain(FAKE_TOKEN);
     },
     T,
