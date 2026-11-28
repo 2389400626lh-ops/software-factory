@@ -15,6 +15,7 @@ import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
 import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
 import { RunsScreen } from "@/screens/RunsScreen";
 import { RunnersScreen } from "@/screens/SettingsScreens";
+import { TeamPolicyScreen } from "@/screens/TeamPolicyScreen";
 import { TeamScreen } from "@/screens/TeamScreen";
 import { WorkflowsScreen } from "@/screens/WorkflowsScreen";
 import { WorkItemsScreen } from "@/screens/WorkItemsScreen";
@@ -98,6 +99,7 @@ const routeTree = rootRoute.addChildren([
   page("/context", ContextScreen),
   page("/context/$recordId", ContextRecordScreen),
   // Phase 2 Wave 4
+  page("/policy", TeamPolicyScreen),
   page("/budgets", BudgetsScreen),
   page("/findings/$reportId", FindingsReportScreen),
 ]);

@@ -131,3 +131,34 @@ export function versionLine(p: Pick<TeamPolicyResponse, "version" | "setBy">): s
   if (p.version === 0) return "No policy set yet: no floors, no allow lists, no team budget";
   return `Version ${p.version}${p.setBy ? `, set by ${p.setBy.displayName ?? p.setBy.id}` : ""}`;
 }
+
+/** What the editor shows after a save: the version its next save names, and why it didn't save. */
+export type PolicySaveState = {
+  gate: PolicyGate;
+  /** The refusal in words; undefined after a save */
+  error?: string;
+  /** What the schema refused (`invalid_policy`), each at its place */
+  problems: { pointer: string; message: string }[];
+};
+
+/**
+ * The editor after a save's answer. Saved: the next save names the new version. `stale_policy`:
+ * nothing saved; the next save names the version that is current now, and only once pressed again.
+ * `invalid_policy`: nothing saved; the same version, with each problem. Anything else: as it was.
+ */
+export function afterSave(
+  gate: PolicyGate,
+  write:
+    | { ok: true; value: Pick<TeamPolicyResponse, "version"> }
+    | {
+        ok: false;
+        error: string;
+        stale?: TeamPolicyResponse;
+        problems?: { pointer: string; message: string }[];
+      },
+): PolicySaveState {
+  if (write.ok) return { gate: { state: "ready", expect: write.value.version }, problems: [] };
+  if (write.stale)
+    return { gate: afterStale(write.stale), error: staleText(write.stale), problems: [] };
+  return { gate, error: write.error, problems: write.problems ?? [] };
+}
