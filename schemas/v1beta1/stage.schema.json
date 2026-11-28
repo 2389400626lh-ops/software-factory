@@ -422,7 +422,7 @@
           "maximum": 50
         },
         "inputs": {
-          "description": "Artifacts handed to the child, recorded in its lineage.",
+          "description": "Reserved, not supported in Phase 2: compile refuses a spawn stage with inputs, since no contract carries an artifact to a child yet. A child gets its task's title, body and params.",
           "type": "array",
           "items": {
             "$ref": "common.schema.json#/$defs/OutputRef"

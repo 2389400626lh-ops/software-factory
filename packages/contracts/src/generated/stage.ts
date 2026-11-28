@@ -154,7 +154,10 @@ export type SpawnStage = StageCommon & {
   from?: OutputRef;
   /** The most children this stage may create. Default 10. */
   max_children?: number;
-  /** Artifacts handed to the child, recorded in its lineage. */
+  /**
+   * Reserved, not supported in Phase 2: compile refuses a spawn stage with inputs, since no
+   * contract carries an artifact to a child yet. A child gets its task's title, body and params.
+   */
   inputs?: OutputRef[];
   /** Run parameters for the child. */
   params?: { [key: string]: unknown };

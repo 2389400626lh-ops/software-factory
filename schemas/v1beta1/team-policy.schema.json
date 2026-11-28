@@ -161,7 +161,7 @@
       }
     },
     "PolicyAllow": {
-      "description": "What the team allows. A key that is present allows only what it lists; an absent key allows anything. A workflow naming something else doesn't compile, and one that reaches it through a template is blocked as policy_denied when the stage starts.",
+      "description": "What the team allows. A key that is present allows only what it lists; an absent key allows anything. Harnesses and models are literal values in v1beta1 configuration, so a workflow naming something else doesn't compile; the effective model, a harness's default included when no layer names one, is checked again when the stage starts. A profile named through a template is checked when the stage starts, and one outside the allowed set is blocked as policy_denied.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
