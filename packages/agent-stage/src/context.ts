@@ -13,8 +13,14 @@
  * - Budget enforcement trims the context pack only; stage instructions and work item text are
  *   never trimmed.
  */
-import type { Actor, ContextRecordKind, EventId, Sha256 } from "@agentrail/contracts";
-import type { AgentStageRequest } from "@agentrail/workflow";
+import type {
+  AttemptBriefing,
+  AttemptBriefingEntry,
+  AttemptContext,
+  AttemptContextItem,
+  AttemptContextPack,
+  AttemptContextProvider,
+} from "@agentrail/workflow";
 
 export const CONTEXT_HEADING = "# Context";
 export const INTENT_BRIEFING_HEADING = "# Intent briefing";
@@ -58,78 +64,13 @@ export const CONTEXT_SECTION_OVERHEAD_TOKENS = estimateContextTokens(
   [CONTEXT_HEADING, "", CONTEXT_DISCLAIMER, "", "```text\n\n```"].join("\n"),
 );
 
-/**
- * One item of a context pack handed to `prompt.ts`.
- * Structurally compatible with `@agentrail/context`'s `PackItem`.
- */
-export type PromptPackItem = {
-  /** Priority tier (0 = pinned, 1 = seed, 2 = related, 3+ = scoped). */
-  tier?: number;
-  source: "pinned" | "record";
-  id: string;
-  title: string;
-  /** Rendered item text (as `assemblePack` produces). */
-  text: string;
-  cut?: boolean;
-  kind?: ContextRecordKind;
-  revision?: number;
-  digest?: Sha256;
-  /** Who wrote the revision, when `source === "record"`. */
-  by?: Actor;
-};
-
-/**
- * A context pack for one agent attempt.
- * Structurally compatible with `@agentrail/context`'s `ContextPack`.
- */
-export type PromptContextPack = {
-  asOf?: { position: number; event?: EventId };
-  budget?: { tokens: number; used: number };
-  items: readonly PromptPackItem[];
-  omittedCount?: number;
-};
-
-/**
- * One other live holder's reservation in the intent briefing.
- * Contains only paths, holder identity, expiry, and an optional visible run title — never
- * private content from another run.
- */
-export type PromptBriefingEntry = {
-  holder: { kind: "run"; runId: string; branch?: string } | { kind: "user"; id: string };
-  paths: readonly string[];
-  expiresAt?: string;
-  /** Optional title of the other run, only when the caller confirmed the reader may see it. */
-  title?: string;
-  /** Whether this reservation overlaps this attempt's declared paths. */
-  overlaps: boolean;
-};
-
-/** The intent briefing for one agent attempt. */
-export type PromptIntentBriefing = {
-  repository: string;
-  /** This attempt's declared paths, when known. */
-  ownPaths?: readonly string[];
-  /** Other live holders' reservations in this repository. */
-  entries: readonly PromptBriefingEntry[];
-  /** Optional pre-formatted briefing text override. */
-  text?: string;
-};
-
-/** Combined context pack and intent briefing prepared for one attempt. */
-export type PromptAttemptContext = {
-  pack?: PromptContextPack;
-  briefing?: PromptIntentBriefing;
-};
-
-/**
- * Loads the context pack and intent briefing for one agent attempt.
- * Returned by `wireContextPrompt` in `@agentrail/cli` and passed to `AgentStageDeps`.
- * Absent in solo mode without a context service or on a replica, leaving prompts unchanged.
- */
-export type ContextPromptProvider = (
-  request: AgentStageRequest,
-  signal?: AbortSignal,
-) => Promise<PromptAttemptContext | undefined>;
+/** The context and briefing the coordinator carries on the attempt request. */
+export type PromptPackItem = AttemptContextItem;
+export type PromptContextPack = AttemptContextPack;
+export type PromptBriefingEntry = AttemptBriefingEntry;
+export type PromptIntentBriefing = AttemptBriefing;
+export type PromptAttemptContext = AttemptContext;
+export type ContextPromptProvider = AttemptContextProvider;
 
 /** Explicit marker prepended to every agent-written context record. */
 export function agentRecordMarker(runId: string): string {

@@ -15,6 +15,7 @@ import type { ChangeStats } from "./cel.ts";
 import type {
   AgentStageOutcome,
   AgentStageRequest,
+  AttemptContext,
   GitChange,
   ProducedArtifact,
   ProfileResolution,
@@ -42,7 +43,15 @@ export interface AttemptProfileResolution extends ProfileResolution {
   ): ReturnType<ProfileResolution["resolve"]>;
 }
 
-export type AttemptRequestOptions = { profiles?: AttemptProfileResolution };
+export type AttemptContextProvider = (
+  request: AgentStageRequest,
+  signal?: AbortSignal,
+) => Promise<AttemptContext | undefined>;
+
+export type AttemptRequestOptions = {
+  profiles?: AttemptProfileResolution;
+  context?: AttemptContextProvider | undefined;
+};
 
 export type RequestBuildError = ErrorInfo & { retryable?: boolean };
 
@@ -255,6 +264,12 @@ export async function buildRequest(
     );
     if (!resolved.ok) return resolved;
     request.resources = resolved.value;
+  }
+  if (options.context) {
+    signal.throwIfAborted();
+    const context = await options.context(request, signal);
+    signal.throwIfAborted();
+    if (context) request.context = context;
   }
   return { ok: true, value: request };
 }

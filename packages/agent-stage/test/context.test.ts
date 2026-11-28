@@ -47,18 +47,30 @@ function makeRequest(overrides: Partial<AgentStageRequest> = {}): AgentStageRequ
 }
 
 function makePromptContext(
-  overrides: Partial<PromptContext> = {},
+  {
+    contextPack,
+    intentBriefing,
+  }: {
+    contextPack?: PromptContextPack | undefined;
+    intentBriefing?: PromptIntentBriefing | undefined;
+  } = {},
   requestOverrides: Partial<AgentStageRequest> = {},
 ): PromptContext {
+  const context = {
+    ...(contextPack ? { pack: contextPack } : {}),
+    ...(intentBriefing ? { briefing: intentBriefing } : {}),
+  };
   const planned = planOutputs([{ name: "change", type: "git/change" }]);
   if (!planned.ok) throw new Error("expected planned outputs");
   return {
-    request: makeRequest(requestOverrides),
+    request: makeRequest({
+      ...requestOverrides,
+      ...(contextPack || intentBriefing ? { context } : {}),
+    }),
     outputs: planned.value,
     inputs: [],
     branch: "factory/r_test1/implement",
     start: BASE_SHA,
-    ...overrides,
   };
 }
 

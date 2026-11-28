@@ -12,8 +12,6 @@ import {
   CONTEXT_HEADING,
   fence,
   INTENT_BRIEFING_HEADING,
-  type PromptContextPack,
-  type PromptIntentBriefing,
   renderContextSection,
   renderIntentBriefingSection,
 } from "./context.ts";
@@ -39,10 +37,6 @@ export type PromptContext = {
   start: string;
   /** Set when the checkout continues an earlier attempt's pushed work. */
   continued?: string;
-  /** Team context pack for this attempt, when a context service is configured. */
-  contextPack?: PromptContextPack | undefined;
-  /** Other live runs' path reservations in this repository, when a context service is configured. */
-  intentBriefing?: PromptIntentBriefing | undefined;
 };
 
 export const MAX_INPUT_CHARS = 32 * 1024;
@@ -224,8 +218,8 @@ export function initialPrompt(ctx: PromptContext): string {
     `You are the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}) of a software factory run.`,
     [HEADINGS.instructions, "", request.agent.instructions.trim()].join("\n"),
     workItemSection(request),
-    renderContextSection(ctx.contextPack, request.profile?.spec.context.budget_tokens),
-    renderIntentBriefingSection(ctx.intentBriefing),
+    renderContextSection(request.context?.pack, request.profile?.spec.context.budget_tokens),
+    renderIntentBriefingSection(request.context?.briefing),
     inputsSection(ctx.inputs),
     feedbackSection(request),
     answerSection(request),
@@ -246,7 +240,7 @@ export function resumePrompt(ctx: PromptContext): string {
     `This continues your work as the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}). Your earlier session is restored in a fresh sandbox; files outside the repository from before are gone.`,
     answerSection(request),
     feedbackSection(request),
-    renderIntentBriefingSection(ctx.intentBriefing),
+    renderIntentBriefingSection(request.context?.briefing),
     inputsSection(ctx.inputs),
     workspaceSection(ctx, request.permissions),
     outputsSection(ctx.outputs),

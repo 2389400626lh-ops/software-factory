@@ -196,8 +196,7 @@ function groupByHolder(
 }
 
 /**
- * Wires `@agentrail/context`'s `ContextService` into a `ContextPromptProvider` suitable for
- * `AgentStageDeps` / `laneExecutor`'s `deps` in `packages/cli/src/up-agents.ts`.
+ * Wires the context service into the coordinator's attempt request builder.
  *
  * Returns `undefined` when no context service is configured or `enabled` is `false`.
  */
