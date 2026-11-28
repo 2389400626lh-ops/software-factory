@@ -165,6 +165,7 @@ import {
   parsePreflightTimer,
   preflightTimerId,
 } from "./preflight.ts";
+import { conflictTimerId, parseConflictTimer } from "./reservations.ts";
 import { durationMs } from "./simple.ts";
 import {
   type ApprovalRecord,
@@ -396,6 +397,23 @@ export type RunCommand =
       leaseId: string;
       previewId: string;
       detail?: string;
+    }
+  /**
+   * Wave 4 (P2-40b): the dispatcher went to reserve a partitioned fanout branch's paths before
+   * granting its lease, and another holder's live reservation overlaps them (`PathReservations`).
+   * No lease was recorded. The branch waits, the run is `blocked` as `conflict`, and a timer
+   * offers the branch again at `retryAt`, when the reservations in its way end.
+   */
+  | {
+      type: "reservation_conflict";
+      stage: StageInstance;
+      /** This branch's globs that overlap (`blocked.paths`). */
+      paths: string[];
+      /** The other run, when a run holds them (`blocked.conflictsWith`). */
+      conflictsWith?: string;
+      /** Who holds them, for the block's text. */
+      holders?: string[];
+      retryAt: number;
     }
   | {
       type: "action";
@@ -3554,6 +3572,18 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
     expiresAt: iso(body.expiresAt),
     heartbeatSeconds: body.heartbeatSeconds,
   });
+  // The lease was granted with the branch's paths reserved (P2-40b): once no branch waits on a
+  // path conflict any more, the run is no longer blocked on one.
+  if (
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    !m.s.fanout?.branches.some((x) => x.conflict !== undefined)
+  )
+    status(m, "running", {
+      reason: "conflict_cleared",
+      detail: `${def.id}'s branch ${b.branch} has its paths; the fanout goes on.`,
+      stage: at.f.stage,
+    });
 }
 
 /** An artifact a branch submitted: the branch's own until selection or integration. */
@@ -4130,6 +4160,77 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
   advance(m, def.id);
 }
 
+const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
+
+/**
+ * A branch's partition's paths are held by someone else (P2-40b): the branch waits and the run is
+ * `blocked` as `conflict`, naming the paths and, when a run holds them, that run. The fanout stays
+ * the run's position, so its other branches go on. A timer offers the branch again when the
+ * reservations in its way end; found in the way again, only the timer is set anew, and the block
+ * and its deadline stay as they are.
+ */
+function onReservationConflict(m: M, cmd: Extract<RunCommand, { type: "reservation_conflict" }>) {
+  const at = branchIn(m, cmd.stage);
+  // Leased, waiting already, settled, or no longer the run's: nothing waits on this.
+  if (at?.b.phase !== "ready") return;
+  const { b, def } = at;
+  const paths = (Array.isArray(cmd.paths) ? cmd.paths : [])
+    .filter((p): p is string => typeof p === "string" && p !== "")
+    .slice(0, 50);
+  const own = def.partitions?.find((p) => p.id === b.partition)?.paths ?? [];
+  const mine = paths.length > 0 ? paths : own.slice(0, 50);
+  const other =
+    typeof cmd.conflictsWith === "string" &&
+    RUN_ID.test(cmd.conflictsWith) &&
+    cmd.conflictsWith !== m.s.runId
+      ? cmd.conflictsWith
+      : undefined;
+  const retryAt = Number.isFinite(cmd.retryAt) ? Math.max(cmd.retryAt, m.now + 1) : m.now + DAY;
+  const known = b.conflict;
+  const same =
+    m.s.status === "blocked" &&
+    m.s.reason === "conflict" &&
+    known !== undefined &&
+    known.conflictsWith === other &&
+    known.paths.length === mine.length &&
+    known.paths.every((p, i) => p === mine[i]);
+  if (!same && mine.length > 0) {
+    const holders = (Array.isArray(cmd.holders) ? cmd.holders : [])
+      .filter((h): h is string => typeof h === "string" && h !== "")
+      .slice(0, 3);
+    const who = holders.length > 0 ? holders.join(", ") : "another holder";
+    const shown = `${mine.slice(0, 3).join(", ")}${mine.length > 3 ? ` and ${mine.length - 3} more` : ""}`;
+    block(
+      m,
+      "conflict",
+      `${def.id}'s branch ${b.branch}${b.partition === undefined ? "" : ` (partition ${b.partition})`} reserves ${shown}, which ${who} holds until ${iso(retryAt)}. It is tried again then; retry tries it now.`.slice(
+        0,
+        500,
+      ),
+      { stage: cmd.stage, blocked: { paths: mine, ...(other ? { conflictsWith: other } : {}) } },
+    );
+  }
+  setTimer(m, conflictTimerId(m.s.runId, b.branch, m.s.timerSeq + 1), "wait", retryAt, {
+    stage: cmd.stage,
+  });
+}
+
+/**
+ * A person's retry of a run whose branch waits on someone else's paths (P2-40b): each waiting
+ * branch is offered again now. The run stays `blocked` until one is granted its lease, which
+ * takes its reservation first. False: the run waits on no path conflict.
+ */
+function retryPaths(m: M): boolean {
+  const live = liveFanout(m);
+  if (!live || m.s.status !== "blocked" || m.s.reason !== "conflict") return false;
+  const waiting = live.f.branches.filter((b) => b.phase === "blocked" && b.conflict?.timer);
+  if (waiting.length === 0)
+    refuse("not_applicable", "The run's branches are already being offered to workers again.");
+  for (const b of waiting)
+    emit(m, "timer.canceled", { timerId: b.conflict?.timer, reason: "retry" });
+  return true;
+}
+
 /** A cancel stops every branch still going; the fanout selects nothing. */
 function cancelBranches(m: M) {
   const f = m.s.fanout;
@@ -4198,6 +4299,8 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (parsePreflightTimer(cmd.timerId)) return;
   // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
   if (parseIntegrateTimer(cmd.timerId)) return;
+  // A path conflict's timer: its firing alone offers the branch again (the fold, P2-40b).
+  if (parseConflictTimer(cmd.timerId)) return;
   // The end of the window that refused the run's admission: admitted again by the same rule.
   if (isAdmitTimer(cmd.timerId)) {
     const refused = admissionBlock(m);
@@ -4674,6 +4777,8 @@ function act(
       if (action.effect !== undefined) return retryEffect(m, action.effect);
       const refused = admissionBlock(m);
       if (refused) return readmit(m, refused);
+      // A fanout whose branch waits on someone else's paths: offered again now (P2-40b).
+      if (retryPaths(m)) return;
       // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
       m.reread = true;
       const cur = s.current;
@@ -5176,6 +5281,9 @@ export function decideRun(
       case "preview_closed":
         if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
         onPreviewClosed(m, body);
+        break;
+      case "reservation_conflict":
+        if (m.s) onReservationConflict(m, body);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };

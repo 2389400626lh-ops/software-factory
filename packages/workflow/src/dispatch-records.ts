@@ -14,6 +14,7 @@
  * - whether the worker took its assignment up (`renewed`, written with the renewal), and a
  *   replayed claim's hand-back in progress (`handingBack`), each in one transaction with what it
  *   checks (P2-20 blocker 1);
+ * - the path reservation it holds (P2-40b), so the node that closes the lease releases it;
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7), for a hand-back the log took
@@ -27,6 +28,7 @@ import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { AcceptedHead, AgentStageRequest, GitPushRecord, LeaseId } from "./contract.ts";
+import type { HeldReservation } from "./reservations.ts";
 
 /** The grants a lease can hold, each revoked on its own. */
 export type GrantKind = "git" | "model" | "dataPlane" | "broker";
@@ -80,6 +82,12 @@ export type AccessRecord = {
      */
     headAt?: number;
   };
+  /**
+   * The path reservation the lease took before it was recorded (P2-40b): a partitioned fanout
+   * branch's partition's paths. Renewed with the lease and released where the lease's record is
+   * closed, after a restart too; one nothing released lapses on its own.
+   */
+  reservation?: HeldReservation;
   git?: { sessionId: string; frozen: boolean };
   model?: { id: string };
   dataPlane?: { grantId: string };

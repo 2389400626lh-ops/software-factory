@@ -31,6 +31,7 @@ import type {
 } from "@agentrail/contracts";
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
+import { parseConflictTimer } from "./reservations.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -182,8 +183,12 @@ export function isIssueStatus(fx: EffectRecord, runId: string) {
   );
 }
 
-/** Where a fanout branch is (P2-37): waiting for a worker, leased, in its gates, or done. */
-export type BranchPhase = "ready" | "leased" | "gates" | "done";
+/**
+ * Where a fanout branch is (P2-37): waiting for a worker, leased, in its gates, or done.
+ * `blocked` (P2-40b): another holder's reservation overlaps its partition's paths, so it is
+ * offered to no worker until the timer in `conflict` fires or a person retries.
+ */
+export type BranchPhase = "ready" | "leased" | "gates" | "done" | "blocked";
 
 /** One branch of the run's fanout, folded from the events that name it in `stage.branch`. */
 export type BranchRecord = {
@@ -214,6 +219,12 @@ export type BranchRecord = {
   /** What selection did with it. */
   kept?: boolean;
   dropped?: string;
+  /**
+   * P2-40b: its last try at its partition's paths found another holder's reservation in the way
+   * (`blocked.paths`, `blocked.conflictsWith`), and `timer` offers it again. Kept until a lease
+   * is granted for it, so the run stays `blocked` as `conflict` between tries.
+   */
+  conflict?: { paths: string[]; conflictsWith?: string; timer?: string };
 };
 
 /** The run's fanout (P2-37): its branches, and how selection or integration ended. */
@@ -651,6 +662,22 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         };
         s.lastPassId = passId;
         s.current = { kind: "gates", stage: p.stage, passId };
+      } else if (
+        p.to === "blocked" &&
+        p.reason === "conflict" &&
+        p.stage?.branch !== undefined &&
+        s.current.kind === "fanout" &&
+        branchOf(s, p.stage)
+      ) {
+        // A branch's path conflict (P2-40b): the fanout stays the run's position, so its other
+        // branches go on; only that branch waits.
+        const b = branchOf(s, p.stage) as BranchRecord;
+        b.conflict = {
+          paths: [...(p.blocked?.paths ?? [])],
+          ...(p.blocked?.conflictsWith === undefined
+            ? {}
+            : { conflictsWith: p.blocked.conflictsWith }),
+        };
       } else if (p.to === "blocked") {
         s.current = {
           kind: "blocked",
@@ -914,6 +941,8 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       const b = branchOf(s, e.payload.stage);
       if (b && b.attempt === e.payload.stage.attempt && b.phase !== "done") {
         b.phase = "leased";
+        // Its paths are its own now: whatever conflict it waited on is over.
+        delete b.conflict;
         b.lease = {
           leaseId: e.payload.leaseId,
           epoch: e.payload.epoch,
@@ -1166,7 +1195,16 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       // A connection check's timer asks for the check; it bounds no wait.
       const check = parsePreflightTimer(p.timerId);
       const merge = check ? undefined : parseIntegrateTimer(p.timerId);
-      if (check)
+      const paths = check || merge ? undefined : parseConflictTimer(p.timerId);
+      if (paths) {
+        // A branch waits for the reservation in its way to end; the timer bounds no wait of the
+        // run's.
+        const b = s.fanout?.branches.find((x) => x.branch === paths.branch);
+        if (b && b.phase === "ready") {
+          b.phase = "blocked";
+          b.conflict = { paths: [], ...b.conflict, timer: p.timerId };
+        }
+      } else if (check)
         s.preflight = {
           stage: check.stage,
           timer: p.timerId,
@@ -1340,6 +1378,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       const t = s.timers[e.payload.timerId];
       if (t) t.open = false;
       if (s.waitTimer === e.payload.timerId) delete s.waitTimer;
+      // The reservation in a branch's way has ended, or a person retried: it is offered again.
+      const waited = s.fanout?.branches.find(
+        (b) => b.phase === "blocked" && b.conflict?.timer === e.payload.timerId,
+      );
+      if (waited) waited.phase = "ready";
       break;
     }
     default:

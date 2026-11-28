@@ -158,6 +158,15 @@
  *   caller's live lease, which is checked last. A tagged node, an identity the directory gives no
  *   role, a closed preview and solo mode (no directory: the gate asks nothing there) are refused;
  *   an ended lease is `stale_fence`.
+ * - **Path reservations** (P2-40b, reservations.ts). A branch of a partitioned fanout takes its
+ *   partition's paths through `PathReservations` once core's lease is claimed and before the
+ *   lease is recorded, under the lease's id. Held: the lease's record names it, each renewal of
+ *   the lease renews it (the handover's and the worker's), and `close` releases it, as does a
+ *   grant that ends before any record exists. A conflict gives core's lease back with nothing
+ *   recorded but the conflict (`reservation_conflict`: the run blocks as `conflict` and the
+ *   branch is offered again when the other reservation ends), and the claim looks on. A context
+ *   service that can't be reached refuses the claim `unavailable`. Every call to the port is
+ *   given up after one heartbeat; a reservation nothing released lapses on its own.
  * - **MCP** (Wave 3b, `WorkerHello.mcp`): an attempt whose task profile names MCP servers goes
  *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
  *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
@@ -182,6 +191,7 @@ import type {
   LeaseId,
   LeaseRenewal,
   LiveGuidance,
+  PathReservations,
   PreviewViewer,
   ProducedArtifact,
   PushEvidence,
@@ -238,6 +248,7 @@ import {
   leaseStreamOf,
   runStreamOfLease,
 } from "./fanout.ts";
+import { conflictBlock, type HeldReservation, pathsToReserve } from "./reservations.ts";
 import {
   type AgentAttempt,
   agentAttempt,
@@ -417,6 +428,13 @@ export type DispatcherOptions = {
    * the lease again after its `end`.
    */
   sessions?: SessionEventRing & { open?(lease: { runId: string; leaseId: string }): void };
+  /**
+   * The context domain's path reservations (P2-40b): what a partitioned fanout's branch takes
+   * for its partition's paths before its lease is recorded, holds with the lease and gives back
+   * where the lease ends. Absent: nothing is reserved, as before. `reserveThrough` sets it once
+   * the dispatcher exists.
+   */
+  reservations?: PathReservations;
   /** This coordinator's node id, for the welcome. Default: the engine's. */
   node?: NodeId;
   leaseTtlMs?: number;
@@ -616,6 +634,8 @@ export function createDispatcher(options: DispatcherOptions) {
   const minLeft = (record: AccessRecord) =>
     Math.ceil(Math.min(ttl, record.cap - record.grantedAt) / 4);
   const onError = (e: unknown) => options.onError?.(e);
+  /** The path reservations attempts take (`DispatcherOptions.reservations`, `reserveThrough`). */
+  let reservations = options.reservations;
   /** Each worker's grant as its latest call proved it, and how to ask for it again. */
   const grants = new Map<NodeId, { grant: WorkerGrant; check?: GrantCheck }>();
   const welcomed = new Map<NodeId, { hello: WorkerHello; pools: readonly string[] }>();
@@ -767,6 +787,8 @@ export function createDispatcher(options: DispatcherOptions) {
     expiresAt: number,
     initialMs = handoverMs,
     free: () => void = () => {},
+    /** Told after each renewal: what is held with the lease is renewed with it. */
+    kept: () => void = () => {},
   ) {
     let until = mono() + initialMs;
     let cap = Number.POSITIVE_INFINITY;
@@ -805,6 +827,7 @@ export function createDispatcher(options: DispatcherOptions) {
         return false;
       }
       expires = Math.min(Math.max(expires, renewed.lease.expires), cap);
+      kept();
       return !over();
     };
     const arm = () => {
@@ -1768,10 +1791,12 @@ export function createDispatcher(options: DispatcherOptions) {
       for (const kind of kinds) if (held.includes(kind)) land(leaseId, kind);
       held = held.filter((kind) => !kinds.includes(kind));
     };
+    let first = false;
     try {
       const marked = await core.leases.under((tx) =>
         updateIn(tx, leaseId, (r) => {
           if (r.closed) return r;
+          first = true;
           const debt = [...new Set([...(r.unrevoked ?? []), ...holds(r)])];
           const head = how.live === true && r.git !== undefined && r.request.pushRef !== undefined;
           return {
@@ -1792,6 +1817,8 @@ export function createDispatcher(options: DispatcherOptions) {
       drop(GRANT_KINDS.filter((kind) => !owed.includes(kind)));
       const work: Promise<unknown>[] = [];
       let finished: "closed" | "not-authority" | undefined;
+      // Its paths are free with the lease (P2-40b): once, by the close that ended it.
+      if (first && rec?.reservation) work.push(releasePaths(rec.reservation, why));
       // The session waits for the head (in `finish`); the others go at once.
       const now = rec?.closing ? owed.filter((kind) => kind !== "git") : owed;
       if (rec?.closing) drop(["git"]);
@@ -2392,7 +2419,25 @@ export function createDispatcher(options: DispatcherOptions) {
       generation: lease.generation,
     };
     const leaseId = leaseIdOf(v.runId, cur.stage, fence);
-    const h = handover(fence, lease.expires, requestPrepareMs, free);
+    // A partitioned fanout's branch takes its partition's paths before its lease is recorded
+    // (P2-40b): found in someone else's hands, the lease goes back and nothing but the conflict
+    // is recorded.
+    const paths = await reservePaths(v, cur.stage, leaseId);
+    if (!paths.ok) {
+      const given = await core.leases.release(fence);
+      if (!given.ok && given.error === "not-authority") return notCoordinator();
+      return paths.refusal;
+    }
+    const held = paths.held;
+    /** Whether the lease's record names the reservation, so its close releases it. */
+    let recorded = false;
+    const h = handover(
+      fence,
+      lease.expires,
+      requestPrepareMs,
+      free,
+      held ? () => void keepPaths(held) : undefined,
+    );
     try {
       const granted = await engine.handle({
         key: `lease:${leaseId}`,
@@ -2487,6 +2532,7 @@ export function createDispatcher(options: DispatcherOptions) {
         trusted: grant.trusted,
         renewed: false,
         broker: access.broker !== undefined,
+        ...(held ? { reservation: held } : {}),
       };
       // The record, and core's lease bounded by the cap it names, in one transaction under writer
       // authority and the fence (P2-F38): a lease claimed for longer than its attempt may run
@@ -2499,6 +2545,7 @@ export function createDispatcher(options: DispatcherOptions) {
         h.end(bounded.error === "not-authority" ? "authority" : "stale");
         return ended(h, it);
       }
+      recorded = true;
       h.capAt(record.cap);
       const opened = await openAccess(record, grant, h);
       if (opened === undefined) return ended(h, it);
@@ -2519,6 +2566,8 @@ export function createDispatcher(options: DispatcherOptions) {
       return ok({ claimId, lease: done.value.lease, request, access: done.value.access });
     } finally {
       h.done();
+      // No record names it, so no close will free it: the grant ended before one was written.
+      if (held && !recorded) await awhile(releasePaths(held, "not_granted"));
     }
   }
 
@@ -2992,6 +3041,124 @@ export function createDispatcher(options: DispatcherOptions) {
     return claimFor(worker, claim, signal, runId);
   }
 
+  // ── Path reservations (P2-40b) ─────────────────────────────────────────────────────────────
+
+  /**
+   * One call to the context domain's reservations, given up after one heartbeat: a claim, a
+   * renewal and a close never wait longer on it. Undefined: it didn't answer in time, or threw.
+   */
+  async function askPaths<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    const controller = new AbortController();
+    let timer: unknown;
+    const late = new Promise<undefined>((resolve) => {
+      timer = timers.set(() => {
+        controller.abort();
+        resolve(undefined);
+      }, heartbeatMs);
+    });
+    try {
+      return await Promise.race([work(controller.signal), late]);
+    } catch (error) {
+      onError(error);
+      return undefined;
+    } finally {
+      timers.clear(timer);
+    }
+  }
+
+  /**
+   * Takes the paths an attempt declares, for the lease about to be recorded (reservations.ts):
+   * `held` is undefined for an attempt that declares none, and without a port. A conflict is
+   * recorded on the run (`reservation_conflict`) and answers no refusal: the claim looks on, and
+   * the branch is offered again when the other reservation ends. A port that can't be reached
+   * refuses the claim `unavailable`.
+   */
+  async function reservePaths(
+    v: RunView,
+    stage: StageInstance,
+    leaseId: LeaseId,
+  ): Promise<
+    { ok: true; held: HeldReservation | undefined } | { ok: false; refusal: Refused | undefined }
+  > {
+    const port = reservations;
+    const wanted = port ? pathsToReserve(v, engine.config(v.configDigest), stage) : undefined;
+    if (!port || !wanted) return { ok: true, held: undefined };
+    const { repository, paths, holder, partition } = wanted;
+    const result = await askPaths((signal) =>
+      port.reserve(
+        {
+          key: leaseId,
+          repository,
+          paths,
+          holder,
+          ttlMs: ttl,
+          purpose: `${v.runId}: ${stage.id}'s partition ${partition}`.slice(0, 200),
+        },
+        signal,
+      ),
+    );
+    if (result?.ok)
+      return {
+        ok: true,
+        held: { reservationId: result.value.reservationId, repository, holder, paths },
+      };
+    if (result && result.error.code === "conflict" && result.error.conflicts.length > 0) {
+      const c = conflictBlock(result.error.conflicts, v.runId, clock());
+      const noted = await engine.handle({
+        key: `paths-conflict:${leaseId}`,
+        stream: runStream(v.runId),
+        actor: SYSTEM.scheduler,
+        body: {
+          type: "reservation_conflict",
+          stage,
+          paths: c.paths,
+          ...(c.conflictsWith === undefined ? {} : { conflictsWith: c.conflictsWith }),
+          holders: c.holders,
+          retryAt: c.retryAt,
+        } as unknown as Json,
+      });
+      if (!noted.ok)
+        onError(new Error(`path conflict for ${leaseId} not recorded: ${noted.error}`));
+      return { ok: false, refusal: undefined };
+    }
+    const why = result ? result.error.message : "the context service didn't answer";
+    return {
+      ok: false,
+      refusal: refuse("unavailable", `The attempt's paths couldn't be reserved now: ${why}`, {
+        retryAfterMs: heartbeatMs,
+      }),
+    };
+  }
+
+  /** Renews a lease's reservation with the lease. One it no longer holds is reported only. */
+  async function keepPaths(held: HeldReservation) {
+    const port = reservations;
+    if (!port) return;
+    const { reservationId, repository, holder } = held;
+    const kept = await askPaths((signal) =>
+      port.heartbeat({ reservationId, repository, holder }, signal),
+    );
+    if (kept && !kept.ok)
+      onError(new Error(`path reservation ${reservationId} wasn't renewed: ${kept.error.message}`));
+  }
+
+  /**
+   * Gives a lease's reservation back. One that can't be given back now (no port, or it didn't
+   * answer) lapses on its own, one lease length after its last renewal.
+   */
+  async function releasePaths(held: HeldReservation, reason: string) {
+    const port = reservations;
+    if (!port) return;
+    const { reservationId, repository, holder } = held;
+    const freed = await askPaths((signal) =>
+      port.release({ reservationId, repository, holder, reason }, signal),
+    );
+    if (freed && !freed.ok)
+      onError(
+        new Error(`path reservation ${reservationId} wasn't released: ${freed.error.message}`),
+      );
+  }
+
   // ── Live sessions (ADR-0020 §5) ────────────────────────────────────────────────────────────
 
   /**
@@ -3210,6 +3377,7 @@ export function createDispatcher(options: DispatcherOptions) {
         return notTheRuns();
       }
       await extendAccess(rec, renewed.lease.expires);
+      if (rec.reservation) await keepPaths(rec.reservation);
       const guidance = await guidanceFor(v, rec);
       const renewal: LeaseRenewal = {
         leaseId: rec.leaseId,
@@ -3774,6 +3942,13 @@ export function createDispatcher(options: DispatcherOptions) {
     /** What is kept for a worker between its calls: its grant and its check (tests, the node list). */
     admitted: (worker: NodeId) => grants.get(worker),
     claimRun,
+    /**
+     * The path reservations attempts take from now on (`DispatcherOptions.reservations`), for a
+     * port built once the dispatcher exists (`factory up`'s, over the context service).
+     */
+    reserveThrough(port: PathReservations | undefined) {
+      reservations = port;
+    },
     sweep,
     blobs,
     blackboard,

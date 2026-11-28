@@ -17,6 +17,8 @@ export * from "./observe.ts";
 export * from "./overlay.ts";
 export * from "./partition-overlap.ts";
 export * from "./replay.ts";
+export * from "./reservations.ts";
+export * from "./reservations-context.ts";
 export * from "./scheduler.ts";
 export * from "./scripted.ts";
 export * from "./simple.ts";

@@ -116,6 +116,11 @@ export async function coordinatorFor(
     engine?: SetupOptions["engine"];
     gates?: SetupOptions["gates"];
     specsFrom?: string;
+    /**
+     * Runs on each coordinator process once it is built, before a restart's startup sweep: what
+     * `factory up` attaches after the scheduler exists (the path reservations, P2-40b).
+     */
+    afterStart?(t: Awaited<ReturnType<typeof setup>>): void | Promise<void>;
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -145,7 +150,12 @@ export async function coordinatorFor(
     dataPlane: plane.plane,
     broker: broker.broker,
   };
-  const start = (store: EventStore, blobs = memoryBlobStore()) =>
+  const start = async (store: EventStore, blobs = memoryBlobStore()) => {
+    const started = await build(store, blobs);
+    await options.afterStart?.(started);
+    return started;
+  };
+  const build = (store: EventStore, blobs: ReturnType<typeof memoryBlobStore>) =>
     setup({
       factory,
       clock,
