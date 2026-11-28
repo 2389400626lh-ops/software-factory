@@ -1,13 +1,15 @@
 /**
  * The weekly findings schedule (`wireFindings`, P2-44): one `findings.reported` per window, however
- * often the schedule starts in it; the report stored as Markdown and JSON blobs; a failed write
- * retried in the same window; nothing after close. The store is the real event store (coreSource
- * over memoryStore), and the clock is injected.
+ * often the schedule starts in it, the store's key keeping it to one; a later mining that saw other
+ * content is the same report, not a failure; the report stored as Markdown and JSON blobs; a failed
+ * write retried in the same window; nothing after close. The store is the real event store
+ * (coreSource over memoryStore), and the clock is injected.
  */
-import type { EventId, FactoryEvent } from "@agentrail/contracts";
+import type { EventId, FactoryEvent, LedgerEntry } from "@agentrail/contracts";
 import { coreSource } from "@agentrail/server";
 import { type BlobStore, memoryBlobStore, memoryStore } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
+import { makeEntry } from "../../ledger/test/findings-ledgers.ts";
 import { type FindingsSource, wireFindings } from "../src/up-findings.ts";
 
 // 2026-11-25 is a Wednesday: the last whole week is Monday 16 to Monday 23 November.
@@ -61,8 +63,9 @@ describe("the weekly findings schedule", () => {
   it("records one report per window, however often the schedule starts in it", async () => {
     const t = await setup();
     const first = t.schedule();
-    expect(await first.tick()).toMatchObject({ status: "recorded", reportId: WEEK });
-    // A restart: a new schedule over the same store, started in the same week.
+    expect(await first.tick()).toMatchObject({ status: "reported", reportId: WEEK });
+    // A restart: a new schedule over the same store, started in the same week. Its mining is the
+    // same content, so the store answers with the earlier event and records nothing.
     const restarted = t.schedule();
     expect(await restarted.start()).toMatchObject({ status: "reported", reportId: WEEK });
     // The first schedule, still running, looks again later in the week.
@@ -70,6 +73,25 @@ describe("the weekly findings schedule", () => {
     expect(await first.tick()).toMatchObject({ status: "reported", reportId: WEEK });
     await restarted.close();
     await first.close();
+    expect(await t.reports()).toHaveLength(1);
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("a later mining that saw other content is the window's report, not a failure", async () => {
+    const t = await setup();
+    await t.schedule().tick();
+    // After a restart the ledger holds an entry the first mining didn't see: the report's content
+    // differs, and the store refuses it under the same key.
+    const late: LedgerEntry = makeEntry({ n: "9", at: "2026-11-19T09:00:00.000Z" });
+    const restarted = t.schedule({
+      source: {
+        append: (facts) => t.source.append(facts),
+        ledger: async () => [late],
+      } satisfies FindingsSource,
+    });
+    expect(await restarted.tick()).toMatchObject({ status: "reported", reportId: WEEK });
+    await restarted.close();
+    expect(t.warnings).toEqual([]);
     expect(await t.reports()).toHaveLength(1);
   });
 
@@ -110,7 +132,7 @@ describe("the weekly findings schedule", () => {
     // Wednesday 2 December: the week to 30 November is complete.
     t.setNow(WEDNESDAY + 7 * DAY);
     expect(await schedule.tick()).toMatchObject({
-      status: "recorded",
+      status: "reported",
       reportId: "findings_2026-11-23_2026-11-30",
     });
     await schedule.close();
@@ -131,7 +153,7 @@ describe("the weekly findings schedule", () => {
     expect(await schedule.tick()).toMatchObject({ status: "failed", reportId: WEEK });
     expect(t.warnings).toEqual([`Could not record the findings report ${WEEK}: disk full`]);
     expect(await t.reports()).toHaveLength(0);
-    expect(await schedule.tick()).toMatchObject({ status: "recorded", reportId: WEEK });
+    expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
     expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
     await schedule.close();
     expect(await t.reports()).toHaveLength(1);
@@ -142,7 +164,6 @@ describe("the weekly findings schedule", () => {
     let broken = true;
     const source: FindingsSource = {
       append: (facts) => t.source.append(facts),
-      events: (query) => t.source.events(query),
       ledger: async (query) => {
         if (broken) throw new Error("store busy");
         return t.source.ledger(query);
@@ -151,7 +172,7 @@ describe("the weekly findings schedule", () => {
     const schedule = t.schedule({ source });
     expect(await schedule.tick()).toMatchObject({ status: "failed" });
     broken = false;
-    expect(await schedule.tick()).toMatchObject({ status: "recorded", reportId: WEEK });
+    expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
     await schedule.close();
   });
 

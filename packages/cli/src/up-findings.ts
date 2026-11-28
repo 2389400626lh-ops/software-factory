@@ -1,19 +1,21 @@
 /**
  * The weekly findings report on the coordinator's timer (Phase 2, P2-44; architecture plan §5.12,
  * step 1 "Mine"). Once a week, after the week ends, it mines the ledger for the last whole week
- * (`mineFindings`), stores the report as Markdown and as JSON blobs, and records one
+ * (`mineFindings`), stores the report as Markdown and JSON blobs, and records one
  * `findings.reported` in the stream `findings`.
  *
- * One window is one report. The report's id comes from its window, the event's key comes from the
- * id, and a window already recorded in the log (by this process or an earlier one) is found, not
- * recorded again. So a restart, a second start in the same week, or a retried schedule records
- * one report. A failed write is retried by the next tick, which is the same window.
+ * One window is one report, and the store keeps it to one. The event's key comes from the report
+ * id, which comes from the window. The store answers a repeated append with the same key and the
+ * same content with the earlier event, and records nothing. A repeated append with other content
+ * (the ledger changed since the report was mined) is refused with `key-conflict`: the window has
+ * its report, so that is not a failure either. So a restart, a second start in the same week, or a
+ * retried schedule records one report, and costs one mining pass per process, with no log scan.
+ * A failed write is a warning, and the next tick retries the same window.
  *
  * `wireFindings` is wired by the lead from `up-agents.ts`: start it once the coordinator's store
  * is open and its listeners are up, and close it before the store is released.
  */
 
-import type { EventId } from "@agentrail/contracts";
 import {
   completedWeek,
   type FindingsThresholdsInput,
@@ -30,7 +32,7 @@ import type { BlobStore } from "@agentrail/workflow";
 export const FINDINGS_INTERVAL_MS = 3_600_000;
 
 /** What the schedule reads and writes: the coordinator's source of the same store. */
-export type FindingsSource = Pick<CoreSource, "append" | "events" | "ledger">;
+export type FindingsSource = Pick<CoreSource, "append" | "ledger">;
 
 export type FindingsOptions = {
   source: FindingsSource;
@@ -48,8 +50,7 @@ export type FindingsOptions = {
 
 /** What one tick did for the week it looked at. */
 export type FindingsTick =
-  | { status: "recorded"; reportId: string; window: FindingsWindow }
-  /** This window already has its report (recorded now or earlier). */
+  /** The window has its report: recorded now, or by an earlier run. */
   | { status: "reported"; reportId: string; window: FindingsWindow }
   | { status: "failed"; reportId: string; window: FindingsWindow; error: string }
   /** `close` has run. */
@@ -66,30 +67,19 @@ export type FindingsSchedule = {
 
 const noop = () => {};
 
+/** The store's answer to a second report under the same key with other content. */
+const KEY_CONFLICT = /: key-conflict$/;
+
 export function wireFindings(options: FindingsOptions): FindingsSchedule {
   const { source, blobs, onWarning } = options;
   const now = options.now ?? Date.now;
   const intervalMs = options.intervalMs ?? FINDINGS_INTERVAL_MS;
-  /** Report ids this process has seen recorded: the log is read once per window, not per tick. */
+  /** Report ids this process has seen reported: a window is mined once per process. */
   const seen = new Set<string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   // Ticks run one at a time, so two ticks in one window never both record.
   let chain: Promise<unknown> = Promise.resolve();
-
-  /** Whether the log already holds the report for `reportId`. */
-  async function recorded(reportId: string): Promise<boolean> {
-    let after: EventId | undefined;
-    for (;;) {
-      const page = await source.events({ limit: 1000, ...(after === undefined ? {} : { after }) });
-      if (!page.ok) throw new Error(`reading the event log: ${page.error}`);
-      for (const event of page.events) {
-        if (event.type === "findings.reported" && event.payload.reportId === reportId) return true;
-      }
-      if (page.events.length < 1000) return false;
-      after = page.events[page.events.length - 1]?.id;
-    }
-  }
 
   async function record(window: FindingsWindow, reportId: string): Promise<void> {
     const entries = await source.ledger({ from: window.from, to: window.to });
@@ -110,7 +100,6 @@ export function wireFindings(options: FindingsOptions): FindingsSchedule {
         stream: "findings",
         actor: { kind: "system", component: "scheduler" },
         at: now(),
-        // The key makes a repeated append of the same report a no-op in the store.
         key: `findings:${reportId}`,
       },
     ]);
@@ -122,15 +111,17 @@ export function wireFindings(options: FindingsOptions): FindingsSchedule {
     const reportId = findingsReportId(window);
     if (seen.has(reportId)) return { status: "reported", reportId, window };
     try {
-      if (await recorded(reportId)) {
+      await record(window, reportId);
+      seen.add(reportId);
+      return { status: "reported", reportId, window };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // The window has a report recorded with other content, by an earlier run whose mining saw a
+      // different ledger. That report stands.
+      if (KEY_CONFLICT.test(message)) {
         seen.add(reportId);
         return { status: "reported", reportId, window };
       }
-      await record(window, reportId);
-      seen.add(reportId);
-      return { status: "recorded", reportId, window };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
       onWarning(`Could not record the findings report ${reportId}: ${message}`);
       return { status: "failed", reportId, window, error: message };
     }
