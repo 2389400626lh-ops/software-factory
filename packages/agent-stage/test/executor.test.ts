@@ -1,6 +1,7 @@
 // The executor on the local sandbox provider, with the fake harness replaying recorded Claude
 // Code and Codex output, a local bare repository as the forge and a fake git proxy in front of it.
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2538,6 +2539,156 @@ describe("attempt timeouts", () => {
       retryable: true,
       error: { code: "cleanup_timeout" },
     });
+    expectCleanedUp();
+  });
+});
+
+describe("live guidance", () => {
+  const cases = [
+    {
+      harness: "claude-code",
+      mode: "interrupt",
+      stdout: "claude/simple.jsonl",
+      id: CLAUDE_SIMPLE,
+      resume: "--resume",
+    },
+    {
+      harness: "claude-code",
+      mode: "next_turn",
+      stdout: "claude/simple.jsonl",
+      id: CLAUDE_SIMPLE,
+      resume: "--resume",
+    },
+    {
+      harness: "codex",
+      mode: "interrupt",
+      stdout: "codex/simple.jsonl",
+      id: CODEX_SESSION,
+      resume: "resume",
+    },
+    {
+      harness: "codex",
+      mode: "next_turn",
+      stdout: "codex/simple.jsonl",
+      id: CODEX_SESSION,
+      resume: "resume",
+      invalid: true,
+    },
+  ] as const;
+  for (const fixture of cases) {
+    const { harness, mode, stdout, id, resume } = fixture;
+    const invalid = "invalid" in fixture;
+    test(`continues the recorded ${harness} session with ${mode} guidance and ${invalid ? "rejects invalid" : "validates"} outputs`, async () => {
+      const triage = await hostFile("triage.json", JSON.stringify(invalid ? {} : TRIAGE));
+      const fake = await fakeHarness({
+        dir,
+        harness,
+        sessionId: id,
+        knobs: { FAKE_HARNESS_DELAY_MS: "100" },
+        turns: [
+          { prompt: HEADINGS.workItem, stdout },
+          {
+            prompt: "Guidance from Alice",
+            stdout,
+            run: writeOutput(triage, "triage.json"),
+          },
+        ],
+      });
+      let guidance: ((value: import("@agentrail/workflow").LiveGuidance) => void) | undefined;
+      const deliveries: unknown[] = [];
+      const input = hooks({
+        session: {
+          onGuidance(fn) {
+            guidance = fn;
+            return () => {
+              guidance = undefined;
+            };
+          },
+          delivered(value) {
+            deliveries.push(value);
+          },
+        },
+        onEvent(event) {
+          if (event.type === "session.started" && event.turn === 1)
+            guidance?.({
+              id: "g1",
+              mode,
+              at: "2026-11-27T10:00:00Z",
+              from: { kind: "user", id: "alice", displayName: "Alice" },
+              message: "Please finish the triage artifact.",
+            });
+        },
+      });
+      const result = await createAgentStageExecutor(deps(fake.factory)).run(
+        triageRequest({
+          harness,
+          limits: { maxTurns: 2 },
+          ...(harness === "codex" ? { model: "openai/gpt-5.4" } : {}),
+        }),
+        input,
+      );
+      if (invalid)
+        expect(result).toMatchObject({ kind: "failed", error: { code: "output_invalid" } });
+      else expect(result).toMatchObject({ kind: "submitted", artifacts: [{ name: "triage" }] });
+      expect(deliveries).toEqual([
+        { id: "g1", outcome: mode === "interrupt" ? "interrupted" : "next_turn" },
+      ]);
+      const turns = await fake.recorded();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]?.args).toContain(resume);
+      expect(turns[1]?.args).toContain(id);
+      expect(turns[1]?.prompt).toContain("Please finish the triage artifact.");
+    });
+  }
+
+  test("a preview command runs after setup and readiness is checked before publication", async () => {
+    const reserve = await import("node:net").then(({ createServer }) => createServer());
+    reserve.listen(0, "127.0.0.1");
+    await once(reserve, "listening");
+    const addr = reserve.address();
+    if (!addr || typeof addr === "string") throw new Error("test port unavailable");
+    await new Promise<void>((resolve) => reserve.close(() => resolve()));
+    const { port } = addr;
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const marker = await hostFile("published", "");
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: `Preview port: ${port}`,
+          stdout: "claude/simple.jsonl",
+          run: `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done; ${writeOutput(triage, "triage.json")}`,
+        },
+      ],
+    });
+    const attempt = triageRequest({
+      runner: {
+        name: "preview",
+        spec: {
+          setup: ["printf ready > preview-ready"],
+          preview: {
+            port,
+            ready_path: "/preview-ready",
+            command: `test -f preview-ready && python3 -m http.server ${port} --bind 127.0.0.1`,
+          },
+        },
+      },
+    });
+    const h = hooks({
+      session: {
+        onGuidance: () => () => {},
+        delivered() {},
+        async preview(opened, target) {
+          expect(opened).toBe(port);
+          expect(await (await fetch(new URL("/preview-ready", target))).text()).toBe("ready");
+          await writeFile(marker, "yes");
+          return { ok: true, value: { url: "http://preview.test:7400/" } };
+        },
+      },
+    });
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(attempt, h);
+    expect(outcome.kind).toBe("submitted");
     expectCleanedUp();
   });
 });

@@ -54,6 +54,7 @@ import {
 } from "./worker-deadline.ts";
 import { memoryOutbox, type OutboxEntry, type WorkerOutbox } from "./worker-outbox.ts";
 import { attemptPreview, type PreviewPublisher } from "./worker-preview.ts";
+import { createWorkerSession } from "./worker-session.ts";
 
 export type WorkerRunnerOptions = {
   service: WorkerService;
@@ -99,6 +100,7 @@ type Attempt = {
   timer?: unknown;
   done: Promise<void>;
   previewExpires: number;
+  armPreview?(): void;
 };
 
 /** The same attempt: a fanout's branches share a stage id and may share an attempt number. */
@@ -186,7 +188,10 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     );
   }
 
-  async function renew(attempt: Attempt): Promise<boolean> {
+  async function renew(
+    attempt: Attempt,
+    receive: ReturnType<typeof createWorkerSession>["receive"],
+  ): Promise<boolean> {
     if (attempt.lost) return false;
     const deadline = attempt.deadline;
     if (deadline?.passed(at())) {
@@ -197,8 +202,12 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     const previewSent = performance.now();
     const r = await service.renew(worker, attempt.assignment.lease.fence);
     if (r.ok) {
-      attempt.previewExpires = previewSent + r.value.ttlMs;
+      if (!attempt.deadline) {
+        attempt.previewExpires = previewSent + r.value.ttlMs;
+        attempt.armPreview?.();
+      }
       if (deadline && n !== undefined && deadline.renewed(n, at(), r.value.ttlMs)) arm(attempt);
+      if (!attempt.lost) receive(r.value.guidance ?? []);
       return !attempt.lost;
     }
     if (r.error.code === "stale_fence" || r.error.code === "not_allowed") {
@@ -288,8 +297,9 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     const { request, lease } = attempt.assignment;
     const alive = () =>
       !attempt.controller.signal.aborted &&
-      performance.now() < attempt.previewExpires &&
-      !attempt.deadline?.passed(at());
+      (attempt.deadline
+        ? !attempt.deadline.passed(at())
+        : performance.now() < attempt.previewExpires);
     const preview =
       options.previews && service.previewOpened
         ? attemptPreview({
@@ -302,20 +312,61 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
             onError,
           })
         : undefined;
-    const session = preview && {
-      onGuidance: () => () => {},
-      delivered() {},
-      preview: preview.preview,
-      previewFailed: preview.previewFailed,
+    let previewTimer: ReturnType<typeof setTimeout> | undefined;
+    if (preview && !attempt.deadline) {
+      attempt.armPreview = () => {
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(
+          () => {
+            if (alive()) attempt.armPreview?.();
+            else void preview.close().catch(onError);
+          },
+          Math.max(1, Math.ceil(attempt.previewExpires - performance.now())),
+        );
+        previewTimer.unref();
+      };
+      attempt.armPreview();
+    }
+    const sendEvents = service.sessionEvents?.bind(service);
+    const sendGuidance = service.guidanceDelivered?.bind(service);
+    const session = createWorkerSession({
+      ...(sendEvents
+        ? {
+            sendEvents: (events) => sendEvents(worker, lease.fence, events),
+          }
+        : {}),
+      ...(sendGuidance
+        ? {
+            async sendGuidance(batch) {
+              const result = await sendGuidance(worker, lease.fence, batch);
+              return result.ok || result.error.code === "stale_fence";
+            },
+          }
+        : {}),
+      timers,
+    });
+    const live = {
+      onGuidance: session.onGuidance,
+      delivered: session.delivered,
+      ...(preview
+        ? {
+            preview: preview.preview,
+            previewFailed: preview.previewFailed,
+            closePreview: preview.close,
+          }
+        : {}),
     };
     let outcome: AgentStageOutcome;
     try {
       outcome = await options.executor.run(request, {
         signal: attempt.controller.signal,
         heartbeatMs: lease.heartbeatMs,
-        heartbeat: () => renew(attempt),
+        async heartbeat() {
+          return renew(attempt, session.receive);
+        },
+        ...(service.sessionEvents ? { onEvent: session.onEvent } : {}),
         lease: { leaseId: lease.leaseId, fence: lease.fence },
-        ...(session ? { session } : {}),
+        session: live,
       });
     } catch (error) {
       outcome = {
@@ -325,7 +376,10 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         usage: { costUsd: 0 },
       };
     }
+    clearTimeout(previewTimer);
+    delete attempt.armPreview;
     await preview?.close().catch(onError);
+    await session.finish();
     if (attempt.timer !== undefined) timers.clear(attempt.timer);
     attempt.timer = undefined;
     if (stopping && attempt.controller.signal.aborted && !attempt.lost) {
