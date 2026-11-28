@@ -225,3 +225,32 @@ it("projects preview lifetimes and serves only referenced report blobs; matches 
   ]);
   h.close();
 });
+
+it("closes an open live session before sending a frame after the viewer loses read access", async () => {
+  let publish: ((event: SessionEvent) => void) | undefined;
+  const h = await teamApp({
+    wave4: {
+      session: () =>
+        new ReadableStream({
+          start(controller) {
+            publish = (event) => controller.enqueue(event);
+          },
+        }),
+    },
+  });
+  const response = await h.peer(routes.runSession.replace(":id", runId));
+  const reader = response.body?.getReader();
+  if (!reader || !publish) throw Error("missing live stream");
+  try {
+    publish(sample);
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('"seq":1');
+    const directory = teamDirectory();
+    for (const member of directory.users) member.status = "deactivated";
+    h.directory(directory);
+    publish({ ...sample, seq: 2 });
+    expect((await reader.read()).done).toBe(true);
+  } finally {
+    await reader.cancel();
+    h.close();
+  }
+});
