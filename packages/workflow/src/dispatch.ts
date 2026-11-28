@@ -146,7 +146,8 @@
  *   to the coordinator's in-memory ring (`DispatcherOptions.sessions`) only under a live lease
  *   that is still the run's, and the ring's stream for a lease ends where the lease's record is
  *   closed (`close`): a report, a release, an expiry, a reclaim, a cancel, and the sweep after a
- *   restart. An append reads the record last, so none lands after its stream ended.
+ *   restart. An append reads the record last, so none lands after its stream ended. A ring that
+ *   has `open` is told each lease when its assignment is handed out, under the same rule.
  * - **Previews** (ADR-0020 §3–§4, P2-40b). `previewOpened` records `preview.opened` under the
  *   lease's fence, once per `pv:<leaseId>:<port>`, for a port and a plain `http(s)` origin that
  *   carries no credential, path or query; `previewClosed` records a preview's failure
@@ -406,11 +407,16 @@ export type DispatcherOptions = {
   requestOptions?: AttemptRequestOptions;
   /**
    * The coordinator's in-memory ring of live harness events (ADR-0020 §5, P2-41): the dispatcher
-   * appends what `sessionEvents` reports under a live fence, and ends a lease's stream in every
-   * transaction that ends the lease (P2-40b). The server reads the same ring (P2-47). Absent: no
-   * live session is kept.
+   * appends what `sessionEvents` reports under a live fence, and ends a lease's stream wherever
+   * the lease ends (P2-40b). The server reads the same ring (P2-47). Absent: no live session is
+   * kept.
+   *
+   * `open`, when the ring has it (`factory up`'s, P2-48): told the run's live agent lease when
+   * its assignment is handed out, so a viewer finds the stream before its first event. Never
+   * called for a lease that has ended, as nothing is appended for one: either would register
+   * the lease again after its `end`.
    */
-  sessions?: SessionEventRing;
+  sessions?: SessionEventRing & { open?(lease: { runId: string; leaseId: string }): void };
   /** This coordinator's node id, for the welcome. Default: the engine's. */
   node?: NodeId;
   leaseTtlMs?: number;
@@ -2509,6 +2515,7 @@ export function createDispatcher(options: DispatcherOptions) {
       // A hold placed while this was prepared took the attempt (R3e N1): this claim gets none.
       if (!done.ok) return yielded.has(done) ? undefined : done;
       handedOut.set(leaseId, done.value.confirmed);
+      await openSession(record);
       return ok({ claimId, lease: done.value.lease, request, access: done.value.access });
     } finally {
       h.done();
@@ -2986,6 +2993,24 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   // ── Live sessions (ADR-0020 §5) ────────────────────────────────────────────────────────────
+
+  /**
+   * Tells the ring a lease's stream is open, when its assignment is handed out (`sessions.open`).
+   * The lease's record is read last, with nothing awaited between it and the call, as an append
+   * does: a lease closed meanwhile (a cancel while it was handed over) is never opened after its
+   * stream ended. A ring that throws fails no grant.
+   */
+  async function openSession(rec: AccessRecord) {
+    const ring = options.sessions;
+    if (!ring?.open) return;
+    try {
+      const now = await records.get(rec.leaseId);
+      if (!now || now.closed || now.handingBack) return;
+      ring.open({ runId: rec.runId, leaseId: rec.leaseId });
+    } catch (error) {
+      onError(error);
+    }
+  }
 
   /**
    * The live guidance waiting under a lease, as its renewal carries it: what the run's row holds

@@ -54,16 +54,29 @@ const payloads = <T>(events: FactoryEvent[], type: string) =>
 type Sent = { guidanceId: string; message: string; mode: string; stage: unknown };
 type Delivered = { guidanceId: string; outcome: string; leaseId?: string };
 
-/** A ring that says which leases' streams were ended. */
+/**
+ * A ring that records every call made to it, in order, as `factory up`'s does (P2-48): P2-41's
+ * ring, and `open`, which names a run's live lease before its first event.
+ */
 function watchedRing() {
   const ring = createSessionEventRing();
   const ended: string[] = [];
+  const calls: string[] = [];
   return {
     ended,
+    calls,
     ring: {
       ...ring,
+      open(lease: { runId: string; leaseId: string }) {
+        calls.push(`open ${lease.runId} ${lease.leaseId}`);
+      },
+      append(...args: Parameters<typeof ring.append>) {
+        calls.push(`append ${args[0].leaseId} ${args[1].length}`);
+        return ring.append(...args);
+      },
       end(leaseId: string) {
         ended.push(leaseId);
+        calls.push(`end ${leaseId}`);
         ring.end(leaseId);
       },
     },
@@ -486,6 +499,81 @@ describe("sessionEvents: the live stream, kept only under a live fence", () => {
     expect(seen).toHaveLength(2);
     // Nothing of it is in the log.
     expect((await c.t.events(runId)).some((e) => e.type.startsWith("harness."))).toBe(false);
+  });
+
+  it("opens a lease's stream when its assignment is handed out, and never after it ended", async () => {
+    const { c, alice, runId, a, calls } = await running();
+    // Before any event: the grant alone names the run's live lease.
+    expect(calls).toEqual([`open ${runId} ${a.lease.leaseId}`]);
+    // A claim that finds nothing ready opens nothing, and a renewal doesn't open it again.
+    expect(await alice.claim("a-idle")).toEqual({ ok: true, value: null });
+    expect((await alice.renew(a.lease.fence)).ok).toBe(true);
+    expect(await alice.live.sessionEvents?.(alice.node, a.lease.fence, [event(1)])).toEqual({
+      ok: true,
+      value: { accepted: 1 },
+    });
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    expect((await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).ok).toBe(true);
+    const whole = [
+      `open ${runId} ${a.lease.leaseId}`,
+      `append ${a.lease.leaseId} 1`,
+      `end ${a.lease.leaseId}`,
+    ];
+    expect(calls).toEqual(whole);
+    // Whatever the lease's worker sends afterwards reaches the ring in no form: an append or an
+    // open after `end` would register the lease again.
+    expect(await alice.live.sessionEvents?.(alice.node, a.lease.fence, [event(2)])).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect((await alice.renew(a.lease.fence)).ok).toBe(false);
+    expect((await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).ok).toBe(true);
+    await c.sweep();
+    expect(calls.filter((call) => !call.startsWith("end "))).toEqual(whole.slice(0, 2));
+    expect(calls.some((call) => call.startsWith("end ") && call !== whole[2])).toBe(false);
+  });
+
+  it("opens each lease of a reclaimed attempt, and none again after a restart", async () => {
+    const { c, alice, runId, a, calls } = await running();
+    c.clock.now += 7_000;
+    await c.sweep();
+    const again = await alice.assigned("a-2");
+    expect(calls).toEqual([
+      `open ${runId} ${a.lease.leaseId}`,
+      `end ${a.lease.leaseId}`,
+      `open ${runId} ${again.lease.leaseId}`,
+    ]);
+    // A restart inside the lease grants nothing, so it opens nothing: the lease's next batch
+    // names it to the new process's ring.
+    await c.restart();
+    await alice.hello();
+    expect((await alice.renew(again.lease.fence)).ok).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(await alice.live.sessionEvents?.(alice.node, again.lease.fence, [event(1)])).toEqual({
+      ok: true,
+      value: { accepted: 1 },
+    });
+    expect(calls.at(-1)).toBe(`append ${again.lease.leaseId} 1`);
+  });
+
+  it("hands out the assignment even when the ring's open throws", async () => {
+    const errors: unknown[] = [];
+    const ring = {
+      ...createSessionEventRing(),
+      open() {
+        throw new Error("the ring is broken");
+      },
+    };
+    const c = await coordinatorFor({ ttlMs: 6_000, sessions: ring });
+    c.errors.length = 0;
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await c.submit();
+    await c.t.drain();
+    const a = await alice.assigned("a-1");
+    expect(a.lease.leaseId).toMatch(/:g1e1$/);
+    errors.push(...c.errors);
+    expect(String(errors[0])).toContain("the ring is broken");
   });
 
   it("without a ring, keeps nothing and says so", async () => {
