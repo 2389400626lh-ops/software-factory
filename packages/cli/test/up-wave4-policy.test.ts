@@ -11,10 +11,10 @@ import { join } from "node:path";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseArgs } from "../src/args.ts";
+import { parseArgs, TEAM_POLICY_USAGE_LINES, USAGE } from "../src/args.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
-import { parseTeamPolicyArgs, teamPolicyCommand } from "../src/team-policy.ts";
+import { parseTeamPolicyArgs, TEAM_POLICY_USAGE, teamPolicyCommand } from "../src/team-policy.ts";
 import { liveSessions } from "../src/up-wave4-sessions.ts";
 import { type Checkout, checkout, OWNER } from "./wave4/support.ts";
 
@@ -67,6 +67,11 @@ async function coordinator() {
 }
 
 describe("the team policy in factory up", () => {
+  it("lists factory team policy in the help, as team-policy.ts spells it", () => {
+    expect(TEAM_POLICY_USAGE_LINES.join("\n")).toBe(TEAM_POLICY_USAGE);
+    for (const line of TEAM_POLICY_USAGE_LINES) expect(USAGE).toContain(line);
+  });
+
   it("a team's coordinator serves version 0, then an admin's PUT", async () => {
     const { socket } = await coordinator();
     expect(await onSocket(socket, "GET")).toEqual({ status: 200, json: { version: 0 } });
