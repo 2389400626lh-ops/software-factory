@@ -67,6 +67,8 @@ it("serializes policy writers with the current directory and replays exactly the
   for (const spec of [
     { unknown: true },
     { floors: { gates: Array(2).fill({ kind: "command", enforcement: "advisory" }) } },
+    // P2-R1 M8: a never_auto pattern the decider's matcher can't use (too many expansions).
+    { floors: { never_auto: { paths: ["docs/**", `${"{one,two}/".repeat(10)}*.md`] } } },
   ]) {
     await expect(
       core.handle({ ...update, body: { ...update.body, policy: { ...policy, spec } } }),

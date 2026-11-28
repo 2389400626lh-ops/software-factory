@@ -7,6 +7,7 @@ import {
   validate,
 } from "@agentrail/contracts";
 import type { Domain } from "@agentrail/core";
+import { parseGlobs } from "../../gates/src/glob.ts";
 import { digestOf } from "../../workflow/src/canonical.ts";
 import type { DirectorySnapshot } from "./domain.ts";
 import { directoryView } from "./view.ts";
@@ -79,6 +80,17 @@ export function policyDomain(): Domain<PolicyCommand, { teamPolicy: TeamPolicyRe
           });
         seen.add(gate.kind);
       }
+      // Each never_auto pattern with the matcher the decider applies it with (P2-R1 M8): one it
+      // can't parse would send every change to a person, so it is refused here instead.
+      const paths = parsed.value.spec.floors?.never_auto?.paths ?? [];
+      const { invalid } = parseGlobs(paths);
+      if (invalid.length > 0)
+        throw new PolicyError("invalid_policy", {
+          problems: invalid.map((bad) => ({
+            pointer: `/spec/floors/never_auto/paths/${paths.indexOf(bad.pattern)}`,
+            message: `can't be matched: ${bad.error}`,
+          })),
+        });
       if (
         body.reason !== undefined &&
         (typeof body.reason !== "string" || !body.reason.length || [...body.reason].length > 500)

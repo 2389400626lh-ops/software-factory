@@ -228,7 +228,12 @@ export async function buildRequest(
     stage: cur.stage,
     agent,
     harness: r.harness,
-    ...(r.model === undefined ? {} : { model: r.model }),
+    // The model the decider checked (P2-R1 H4): the stage's, else the harness default the run's
+    // config pinned under a policy that restricts models, so a worker whose harness registry has
+    // another default can't run a model the policy never checked.
+    ...((r.model ?? config.harnessModels?.[r.harness]) === undefined
+      ? {}
+      : { model: (r.model ?? config.harnessModels?.[r.harness]) as string }),
     permissions: r.permissions,
     ...(r.profile !== undefined && profileSpec
       ? { profile: { name: r.profile, spec: profileSpec } }

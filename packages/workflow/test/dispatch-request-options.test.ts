@@ -11,10 +11,13 @@ import { describe, expect, it } from "vitest";
 import {
   type AttemptContext,
   type AttemptProfileResolution,
+  type CompiledFactory,
+  type CompiledWorkflow,
   compileFactory,
+  configDigestOf,
   type FactoryDocument,
 } from "../src/index.ts";
-import { coordinatorFor, ofType, settle } from "./dispatch-harness.ts";
+import { coordinatorFor, implementFactory, ofType, settle } from "./dispatch-harness.ts";
 import { factoryYaml, loadAgent, runnerYaml } from "./fixture.ts";
 
 const flow: FactoryDocument = {
@@ -148,5 +151,44 @@ describe("a profile that doesn't resolve", () => {
     ]);
     expect(ofType(events, "stage.retry_scheduled")).toHaveLength(1);
     expect(statuses(events)).not.toContain("failed");
+  });
+});
+
+describe("the model on the request (P2-R1 H4)", () => {
+  /** The one workflow with `harnessModels` pinned, as compile pins it under a model policy. */
+  async function pinned(harnessModels?: Record<string, string>): Promise<CompiledFactory> {
+    const factory = await implementFactory();
+    const base = factory.get("acme.implement") as CompiledWorkflow;
+    const { configDigest: _old, ...config } = {
+      ...base,
+      ...(harnessModels ? { harnessModels } : {}),
+    };
+    const workflow: CompiledWorkflow = { ...config, configDigest: configDigestOf(config) };
+    return {
+      workflows: [workflow],
+      intake: factory.intake,
+      get: (n) => (n === "acme.implement" ? workflow : undefined),
+    };
+  }
+
+  it("names the harness default the run's config pinned when the stage names no model", async () => {
+    const c = await coordinatorFor({
+      factory: await pinned({ "claude-code": "anthropic/claude-sonnet-5-5" }),
+    });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await c.submit();
+    const assigned = await alice.assigned("c-1");
+    expect(assigned.request.harness).toBe("claude-code");
+    expect(assigned.request.model).toBe("anthropic/claude-sonnet-5-5");
+  });
+
+  it("names no model when nothing pinned one, as before", async () => {
+    const c = await coordinatorFor({ factory: await pinned() });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    await c.submit();
+    const assigned = await alice.assigned("c-1");
+    expect("model" in assigned.request).toBe(false);
   });
 });
