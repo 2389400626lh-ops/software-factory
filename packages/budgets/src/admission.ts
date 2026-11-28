@@ -44,7 +44,7 @@ import { type UtcWindow, utcDayWindow, utcMonthWindow } from "./spend.ts";
 type WindowName = "daily" | "monthly";
 
 /** One scope to check: its limits, and which deltas and reservations it covers. */
-type ScopeCheck = {
+export type ScopeCheck = {
   scope: BudgetScope;
   limits: Record<WindowName, number | undefined>;
   covers(item: { repo?: string; workflow: string; groups: readonly string[] }): boolean;
@@ -87,7 +87,7 @@ function hasOwnKey<T extends object>(record: T | undefined, key: string): boolea
 }
 
 /** The scopes to check, in order: workflow, each group in the order given, factory, team. */
-function scopeChecks(input: BudgetAdmissionInput): ScopeCheck[] {
+export function scopeChecks(input: BudgetAdmissionInput): ScopeCheck[] {
   const checks: ScopeCheck[] = [];
   const workflowBudget = hasOwnKey(input.factory?.workflows, input.workflow)
     ? input.factory?.workflows?.[input.workflow]

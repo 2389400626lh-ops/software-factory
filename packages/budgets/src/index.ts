@@ -37,3 +37,4 @@ export {
   utcDayWindow,
   utcMonthWindow,
 } from "./spend.ts";
+export { type BudgetWindowsInput, budgetWindows } from "./windows.ts";
