@@ -10,8 +10,17 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { createLocalProvider } from "@agentrail/sandbox/local";
-import type { AgentDefinition, AgentStageOutcome, AgentStageRequest } from "@agentrail/workflow";
+import {
+  type AgentDefinition,
+  type AgentStageOutcome,
+  type AgentStageRequest,
+  type FactoryDocument,
+  memoryBlobStore,
+  scriptedExecutor,
+  TASKS_BYTES,
+} from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { setup as coordinatorSetup, REPO } from "../../workflow/test/fixture.ts";
 import { LINE_TOO_LONG } from "../src/commands.ts";
 import {
   type AgentStageDeps,
@@ -27,9 +36,11 @@ import { SETUP_OUTPUT_LIMIT } from "../src/setup.ts";
 import { type FakeGitProxy, startFakeGitProxy } from "./fake-git-proxy.ts";
 import {
   baseRequest,
+  boundaryTasks,
   CLAUDE_DOCS,
   CLAUDE_SIMPLE,
   CODEX_SESSION,
+  expandingTasks,
   FAKE_TOKEN,
   type FakeTurn,
   fakeHarness,
@@ -598,6 +609,149 @@ describe("a factory/tasks output (P2-49)", () => {
     const turns = await fake.recorded();
     expect(turns).toHaveLength(3);
     expect(turns[1]?.prompt).toContain("`tasks`: `.factory-out/tasks.json` is not valid JSON");
+    expectCleanedUp();
+  });
+
+  /** A planner that writes the task list, and the spawn stage that creates a run per task. */
+  const planFlow: FactoryDocument = {
+    file: ".factory/workflows/plan.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.plan", version: 1 },
+      spec: {
+        artifacts: { triage: { type: "factory/triage" }, tasks: { type: "factory/tasks" } },
+        stages: [
+          { id: "triage", kind: "agent", outputs: ["triage"] },
+          { id: "plan", kind: "agent", agent: "planner", inputs: ["triage"], outputs: ["tasks"] },
+          { id: "fan", kind: "spawn", template: "acme.task", from: "tasks", max_children: 20 },
+        ],
+      },
+    },
+  };
+  const taskFlow: FactoryDocument = {
+    file: ".factory/workflows/task.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.task", version: 1 },
+      spec: {
+        artifacts: { change: { type: "git/change" } },
+        stages: [
+          {
+            id: "implement",
+            kind: "agent",
+            agent: "implementer",
+            permissions: "workspace_write",
+            outputs: ["change"],
+          },
+        ],
+      },
+    },
+  };
+
+  test("stores a list at the read limit so that the coordinator reads it and plans every child (P2-F81)", async () => {
+    // P2-R1b finding 6's boundary case: 262,000 bytes as written, 262,485 indented, with 262,144
+    // read. Through collection here, the coordinator's read of the stored blob, and the
+    // submission that the spawn stage plans from.
+    const tasks = boundaryTasks();
+    const written = JSON.stringify({ tasks });
+    expect(Buffer.byteLength(written)).toBe(262_000);
+    const file = await hostFile("boundary.json", written);
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(file, "tasks.json"),
+        },
+      ],
+    });
+    // A coordinator whose `plan` stage is run by this executor, in this test's sandbox, on the
+    // coordinator's own blob store; its other stages are scripted.
+    const stored = memoryBlobStore();
+    const scripted = scriptedExecutor({ blobs: stored, triage: { risk: "low" } });
+    const real = createAgentStageExecutor(deps(fake.factory, { blobs: stored }));
+    let collected: AgentStageOutcome | undefined;
+    const t = await coordinatorSetup({
+      docs: [planFlow, taskFlow],
+      blobs: stored,
+      scheduler: {
+        executor: {
+          async run(request, attempt) {
+            if (request.stage.id !== "plan") return scripted.run(request, attempt);
+            const { runId, stage, outputs } = request;
+            collected = await real.run({ ...tasksRequest(), runId, stage, outputs }, attempt);
+            return collected;
+          },
+        },
+      },
+    });
+    const parent = await t.submit({ workflow: "acme.plan", dedupeKey: `${REPO}#81` });
+    await t.drain();
+    // Collection: the artifact is the list, on one line, within what the coordinator reads.
+    if (!collected) throw new Error("the plan stage never ran");
+    const artifact = kind(collected, "submitted").artifacts.find((a) => a.name === "tasks");
+    expect(artifact).toMatchObject({ type: "factory/tasks", mediaType: "application/json" });
+    expect(artifact?.sizeBytes).toBe(262_001);
+    expect(artifact?.sizeBytes).toBeLessThanOrEqual(TASKS_BYTES);
+    // Blob loading: what is stored is that many bytes, and reads back as the list.
+    const blob = await stored.get(artifact?.hash ?? "");
+    expect(blob?.content.byteLength).toBe(artifact?.sizeBytes);
+    expect(JSON.parse(new TextDecoder().decode(blob?.content))).toEqual({ tasks });
+    // Submission: the coordinator took the outcome, read the list and planned a child per task.
+    const events = await t.events(parent);
+    const planned = events.filter((e) => e.type === "spawn.planned");
+    expect(planned).toHaveLength(1);
+    const plan = planned[0]?.payload as { tasks?: string; children: { task: string }[] };
+    expect(plan.tasks).toBe(artifact?.hash);
+    expect(plan.children.map((c) => c.task)).toEqual(tasks.map((task) => task.id));
+    const created = (await t.events()).filter(
+      (e) => e.type === "run.created" && (e.payload as { parentRunId?: string }).parentRunId,
+    );
+    expect(created).toHaveLength(14);
+    expect((await t.view(parent)).status).not.toBe("failed");
+    expectCleanedUp();
+  });
+
+  test("asks the agent to shorten a list that is too large as stored, though its file was within the limit", async () => {
+    // Each task's params holds a number written `1e20`, which JSON stores in full: the file is
+    // 262,080 bytes and the list 262,319 as stored, more than is read of it.
+    const large = expandingTasks();
+    expect(Buffer.byteLength(large.written)).toBeLessThanOrEqual(TASKS_BYTES);
+    const tooLarge = await hostFile("large.json", large.written);
+    const good = await hostFile("tasks.json", JSON.stringify({ tasks: boundaryTasks() }));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(tooLarge, "tasks.json"),
+        },
+        {
+          prompt: HEADINGS.followUp,
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(good, "tasks.json"),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(tasksRequest(), hooks()),
+      "submitted",
+    );
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.prompt).toContain(
+      "`tasks`: the task list is 262319 bytes as it is stored (JSON on one line), and at most 262144 are read: shorten it (fewer tasks, or shorter titles, bodies and params).",
+    );
+    expect(outcome.artifacts[0]?.sizeBytes).toBe(262_001);
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual({
+      tasks: boundaryTasks(),
+    });
     expectCleanedUp();
   });
 });

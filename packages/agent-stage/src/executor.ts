@@ -75,7 +75,7 @@ import {
   planOutputs,
   QUESTION_FILE,
   type QuestionOutput,
-  tasksJson,
+  storedTasks,
   triageJson,
 } from "./outputs.ts";
 import { permissionPolicy } from "./permissions.ts";
@@ -1705,7 +1705,15 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
           continue;
         }
-        contents.push({ output, content: tasksJson(checked.value) });
+        // The limit holds for the bytes the artifact stores, which the coordinator reads, not
+        // only for the file as written (P2-F81): a list too large as stored is fixed in the
+        // follow-up turn, never submitted for the coordinator to find unreadable.
+        const stored = storedTasks(checked.value);
+        if (!stored.ok) {
+          problems.push(...stored.problems.map((p) => `\`${output.name}\`: ${p}.`));
+          continue;
+        }
+        contents.push({ output, content: stored.value });
       } else {
         if (text.trim() === "") {
           problems.push(`\`${output.name}\`: \`${file}\` is empty.`);

@@ -338,3 +338,33 @@ export function baseRequest(input: {
 }
 
 export const FAKE_TOKEN = "test-token-ghs-0000000000000000";
+
+/**
+ * P2-R1b finding 6's boundary case: 14 tasks that are 262,000 bytes as an agent writes them on
+ * one line (`JSON.stringify({ tasks })`), within the 262,144 bytes read of a task list, and
+ * 262,485 bytes indented with two spaces, past it.
+ */
+export function boundaryTasks(): { id: string; title: string; body: string }[] {
+  return Array.from({ length: 14 }, (_, i) => ({
+    id: `task_${i + 1}`,
+    title: `Task ${i + 1}`,
+    body: "x".repeat(i === 13 ? 18_680 : 18_669),
+  }));
+}
+
+/**
+ * A list whose file is within the limit and whose stored JSON isn't, even on one line: each
+ * task's `params` holds a number written `1e20` (four bytes), which JSON stores in twenty-one.
+ * `written` is the file, 262,080 bytes; the list is 262,319 bytes as stored.
+ */
+export function expandingTasks() {
+  const tasks = boundaryTasks().map((t, i) => ({
+    ...t,
+    body: i === 13 ? t.body.slice(200) : t.body,
+    params: { n: 1e20 },
+  }));
+  const written = `{"tasks":[${tasks
+    .map((t) => `{"id":"${t.id}","title":"${t.title}","body":"${t.body}","params":{"n":1e20}}`)
+    .join(",")}]}`;
+  return { tasks, written };
+}
