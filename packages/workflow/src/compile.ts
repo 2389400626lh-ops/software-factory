@@ -145,6 +145,29 @@ export type CompiledFactory = {
   intake: IntakeMapping[];
   /** The highest version of `name`, or that exact version. */
   get(name: string, version?: number): CompiledWorkflow | undefined;
+  /**
+   * The built-in workflows the team policy refuses, left out of `workflows` (P2-F82): a submit
+   * or an intake source that names one is refused with why. Absent or empty: none.
+   */
+  leftOut?: LeftOutBuiltin[];
+};
+
+/**
+ * A built-in workflow left out under a team policy that refuses it (P2-F82, ADR-0019). The
+ * repository can't change a built-in, so a refusal in the built-in's own file doesn't fail the
+ * compile: the built-in is left out with a warning, and what names it is refused. A refusal at
+ * one of the repository's files (factory.yaml's defaults) is still an error. A repository
+ * workflow that `extends` the built-in is compiled, or refused, on its own merits.
+ */
+export type LeftOutBuiltin = {
+  /** `name@version`. */
+  workflow: string;
+  /** `builtin:<name>@<version>`. */
+  file: string;
+  /** What the policy refuses in its own file: compile's `team_policy_*` errors there. */
+  refusals: CompileError[];
+  /** One sentence naming the built-in and the policy's rules, for a warning or a refusal. */
+  message: string;
 };
 
 export type CompileOptions = {
@@ -165,6 +188,12 @@ export type CompileOptions = {
   onFloor?: (raise: FloorRaise) => void;
   /** How messages name the policy (`factory validate` names the file). Default `team policy v<n>`. */
   policyLabel?: string;
+  /**
+   * Called with each built-in workflow the team policy refuses, as compile leaves it out
+   * (`CompiledFactory.leftOut`), whether or not the factory compiles in the end: `factory up`
+   * logs it and `factory validate --team-policy` reports it as a warning.
+   */
+  onLeftOut?: (left: LeftOutBuiltin) => void;
   /**
    * P2-F76 (P2-R1 H4): the harness registry, the model a harness runs when no layer names one
    * (`defaultHarnessModel` in @agentrail/agent-stage). Under a policy that restricts models, a
@@ -327,8 +356,20 @@ export async function compileFactory(
   }
   checkSpawnCycles(defined, err);
 
+  const leftOut: LeftOutBuiltin[] = [];
+  const policyOn =
+    options.teamPolicy !== undefined &&
+    options.teamPolicy.version > 0 &&
+    options.teamPolicy.policy !== undefined;
   for (const { entry, definition } of defined) {
     const before = errors.length;
+    // A built-in under a team policy: its raises are held until it is known to be kept, since
+    // one left out runs nothing the raises would apply to.
+    const held: FloorRaise[] = [];
+    const mayLeaveOut = entry.builtin && policyOn;
+    const entryOptions: CompileOptions = mayLeaveOut
+      ? { ...options, onFloor: (r) => held.push(r) }
+      : options;
     const result = await compileOne(entry, definition, {
       workflows: defined,
       gates,
@@ -341,11 +382,28 @@ export async function compileFactory(
       factoryDefaults,
       ...(budgets === undefined ? {} : { budgets }),
       ...(factory === undefined ? {} : { factoryFile: factory.file }),
-      options,
+      options: entryOptions,
       err: (path, code, message) => err(entry.file, path, code, message),
       errAt: err,
     });
-    if (result && errors.length === before) compiled.push(result);
+    // What the policy refuses in the built-in's own file, the repository can't change: the
+    // built-in is left out, with why, instead of failing every compile (P2-F82). A refusal at the
+    // repository's own files (factory.yaml's defaults, a gate in .factory/gates/) stays an error,
+    // and so does anything that isn't the policy's. The intake mapping stays, so what names the
+    // built-in is refused with why.
+    const added = errors.slice(before);
+    const own = mayLeaveOut
+      ? added.filter((e) => e.file === entry.file && e.code.startsWith("team_policy_"))
+      : [];
+    if (own.length > 0) {
+      errors.splice(before, added.length, ...added.filter((e) => !own.includes(e)));
+      const left = leftOutBuiltin(entry.file, definition, dedupe(own), options);
+      leftOut.push(left);
+      options.onLeftOut?.(left);
+    } else {
+      for (const r of held) options.onFloor?.(r);
+      if (result && errors.length === before) compiled.push(result);
+    }
     for (const source of definition.spec.intake?.sources ?? [])
       intake.push({ type: source.type, workflow: definition.metadata.name });
   }
@@ -356,6 +414,7 @@ export async function compileFactory(
     value: {
       workflows: compiled,
       intake,
+      ...(leftOut.length === 0 ? {} : { leftOut }),
       get(name, version) {
         const matches = compiled.filter(
           (w) => w.pin.name === name && (version === undefined || w.pin.version === version),
@@ -363,6 +422,28 @@ export async function compileFactory(
         return matches.sort((a, b) => b.pin.version - a.pin.version)[0];
       },
     },
+  };
+}
+
+/** What a left-out built-in's warning and refusals say: the built-in, and each rule it breaks. */
+function leftOutBuiltin(
+  file: string,
+  definition: WorkflowDefinition,
+  refusals: CompileError[],
+  options: CompileOptions,
+): LeftOutBuiltin {
+  const workflow = `${definition.metadata.name}@${definition.metadata.version}`;
+  const label = options.policyLabel ?? `team policy v${options.teamPolicy?.version ?? 0}`;
+  const shown = refusals
+    .slice(0, 3)
+    .map((e) => `${e.code}: ${e.message}`)
+    .join("; ");
+  const more = refusals.length > 3 ? `; and ${refusals.length - 3} more` : "";
+  return {
+    workflow,
+    file,
+    refusals,
+    message: `the built-in workflow ${workflow} is left out under ${label}, which refuses it (${shown}${more}); a work item or intake source that names it is refused`,
   };
 }
 

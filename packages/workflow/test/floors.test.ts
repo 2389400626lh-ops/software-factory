@@ -57,6 +57,17 @@ async function compiledUnder(spec: TeamPolicySpec, docs: FactoryDocument[] = [])
 const refusals = (errors: CompileError[]) =>
   errors.filter((e) => e.code.startsWith("team_policy_"));
 
+/**
+ * What the policy refuses in the built-in workflow, which compile leaves out instead of failing
+ * on (P2-F82): the factory compiles without it, and its refusals are on `leftOut`.
+ */
+function builtinRefusals(result: Awaited<ReturnType<typeof compileUnder>>["result"]) {
+  if (!result.ok) throw new Error(JSON.stringify(result.error, null, 2));
+  expect(result.value.get("dev.issue-to-pr")).toBeUndefined();
+  expect(result.value.leftOut?.map((l) => l.workflow)).toEqual(["dev.issue-to-pr@1"]);
+  return result.value.leftOut?.[0]?.refusals ?? [];
+}
+
 describe("the pin", () => {
   it("writes the policy's version, digest and rules into the config, so configDigest covers them", async () => {
     const plain = (await compileWith()).get("dev.issue-to-pr");
@@ -161,10 +172,8 @@ describe("gate floors", () => {
       { floors: { gates: [{ kind: "builtin.dedupe", enforcement: "advisory", required: true }] } },
       [],
     );
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
     // open_pr, mark_ready and merge all apply the change.
-    expect(refusals(result.error).map((e) => [e.file, e.path, e.code])).toEqual([
+    expect(builtinRefusals(result).map((e) => [e.file, e.path, e.code])).toEqual([
       ["builtin:dev.issue-to-pr@1", "/spec/stages/4/id", "team_policy_required_gate"],
       ["builtin:dev.issue-to-pr@1", "/spec/stages/6/id", "team_policy_required_gate"],
       ["builtin:dev.issue-to-pr@1", "/spec/stages/7/id", "team_policy_required_gate"],
@@ -220,12 +229,12 @@ describe("gate floors", () => {
       dedupe,
       overlay({ stages: [{ id: "implement", gates: { add: ["dedupe"] } }] }),
     ]);
-    expect(inStage.result.ok).toBe(false);
-    if (!inStage.result.ok)
-      // Only the built-in workflow (which has no dedupe gate) is refused, not the overlay.
-      expect(new Set(refusals(inStage.result.error).map((e) => e.file))).toEqual(
-        new Set(["builtin:dev.issue-to-pr@1"]),
-      );
+    // Only the built-in workflow (which has no dedupe gate) is refused, not the overlay: the
+    // built-in is left out, and the overlay compiles.
+    expect(new Set(builtinRefusals(inStage.result).map((e) => e.file))).toEqual(
+      new Set(["builtin:dev.issue-to-pr@1"]),
+    );
+    expect(inStage.result.ok && inStage.result.value.get("web.issue-to-pr")).toBeTruthy();
   });
 });
 
@@ -309,17 +318,15 @@ describe("approval floors", () => {
     const guarded = await compileUnder({
       floors: { approvals: { before_effectors: ["github.open_pull_request"] } },
     });
-    expect(guarded.result.ok).toBe(false);
-    if (!guarded.result.ok)
-      expect(refusals(guarded.result.error)).toEqual([
-        {
-          file: "builtin:dev.issue-to-pr@1",
-          path: "/spec/stages/4/effector",
-          code: "team_policy_approval_before",
-          message:
-            "stage open_pr runs github.open_pull_request, which team policy v4 lets run only after an approval of change with no when; no earlier approval stage binds to it",
-        },
-      ]);
+    expect(builtinRefusals(guarded.result)).toEqual([
+      {
+        file: "builtin:dev.issue-to-pr@1",
+        path: "/spec/stages/4/effector",
+        code: "team_policy_approval_before",
+        message:
+          "stage open_pr runs github.open_pull_request, which team policy v4 lets run only after an approval of change with no when; no earlier approval stage binds to it",
+      },
+    ]);
     // The merge comes after the review, whose templated policy binds to the change either way.
     const merge = await compileUnder({
       floors: { approvals: { before_effectors: ["github.merge_pull_request"] } },
@@ -387,14 +394,12 @@ describe("what the policy allows", () => {
       [],
       { harnessModel: registry },
     );
-    expect(result.ok).toBe(false);
-    if (!result.ok)
-      expect(refusals(result.error).map((e) => [e.path, e.message])).toEqual([
-        [
-          "/spec/gates/ai_review/model",
-          "gate ai_review: model openai/* isn't allowed by team policy v4 (it allows providers anthropic; models anthropic/*)",
-        ],
-      ]);
+    expect(builtinRefusals(result).map((e) => [e.path, e.message])).toEqual([
+      [
+        "/spec/gates/ai_review/model",
+        "gate ai_review: model openai/* isn't allowed by team policy v4 (it allows providers anthropic; models anthropic/*)",
+      ],
+    ]);
   });
 
   it("allows what is listed, a stage's own value included", async () => {
@@ -410,10 +415,8 @@ describe("what the policy allows", () => {
     const { result } = await compileUnder({ allow: { providers: ["openai"] } }, [], {
       harnessModel: registry,
     });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
     // Every agent stage runs claude-code's default; the judge names openai/*, which is allowed.
-    expect(refusals(result.error).map((e) => [e.path, e.message])).toEqual(
+    expect(builtinRefusals(result).map((e) => [e.path, e.message])).toEqual(
       ["triage", "plan", "implement"].map((id, i) => [
         `/spec/stages/${i === 0 ? 0 : i === 1 ? 1 : 3}/id`,
         `stage ${id} names no model, so it runs harness claude-code's default: model anthropic/claude-sonnet-5-5 isn't allowed by team policy v4 (it allows providers openai)`,
@@ -439,11 +442,9 @@ describe("what the policy allows", () => {
 
   it("refuses a stage with no model when compile doesn't know its harness's default (H4)", async () => {
     const { result } = await compileUnder({ allow: { models: ["anthropic/*", "openai/*"] } });
-    expect(result.ok).toBe(false);
-    if (!result.ok)
-      expect(refusals(result.error).map((e) => e.message)).toContain(
-        "stage triage names no model, and compile doesn't know the default model of harness claude-code: team policy v4 allows only models anthropic/*, openai/*, so it can't run unchecked",
-      );
+    expect(builtinRefusals(result).map((e) => e.message)).toContain(
+      "stage triage names no model, and compile doesn't know the default model of harness claude-code: team policy v4 allows only models anthropic/*, openai/*, so it can't run unchecked",
+    );
   });
 
   it("refuses a judge that names no model while the policy restricts models (H4)", async () => {

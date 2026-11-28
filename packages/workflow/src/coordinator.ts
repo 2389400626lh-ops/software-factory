@@ -213,8 +213,13 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       "dev.issue-to-pr";
     const [name, version] = named.split("@") as [string, string | undefined];
     const found = factory.get(name, version === undefined ? undefined : Number(version));
-    return found
-      ? { ok: true, value: found }
+    if (found) return { ok: true, value: found };
+    // A built-in the team policy refuses is left out of the compile (P2-F82): say why.
+    const left = factory.leftOut?.find((l) =>
+      version === undefined ? l.workflow.startsWith(`${name}@`) : l.workflow === named,
+    );
+    return left
+      ? fail("team_policy_refused", `${named}: ${left.message}`)
       : fail("unknown_workflow", `no workflow ${named} in this factory`);
   }
 

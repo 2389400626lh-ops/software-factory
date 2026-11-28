@@ -10,6 +10,10 @@
  *   `factory validate --team-policy` compiles with it too, so the two agree by construction: the
  *   same template selection (the built-in workflows are compiled whether or not anything uses
  *   them, as on the coordinator), the same effectors (`effectorNames`), and the harness registry.
+ * - **A built-in the policy refuses is left out** (P2-F82): the repository can't change it, so
+ *   instead of failing every compile it is left out of the compiled factory (`leftOut`), with a
+ *   warning naming it and the policy's rules (`warn`), and a submit or intake source naming it is
+ *   refused with that reason. A repository workflow that `extends` it compiles on its own merits.
  * - **Admission** needs no wiring: `budgetPolicy()` from @agentrail/budgets admits, and the
  *   engine's budget book is part of its run domain. In team mode the engine reads the team policy
  *   through its `teamPolicy` option, the view of P2-47's policy domain (`wirePolicy`).
@@ -17,7 +21,10 @@
  * The lead calls it in `up-agents.ts` where the coordinator is created:
  *
  * ```ts
- * const admission = wireAdmission({ documents, loadAgent: agentLoader(factoryDir), effectors });
+ * const admission = wireAdmission({
+ *   documents, loadAgent: agentLoader(factoryDir), effectors,
+ *   warn: (message) => log.warn(message), // each built-in left out under a policy
+ * });
  * const coordinator = createCoordinator({ engine, factory, estimator, history, scheduler, ...admission });
  * ```
  */
@@ -29,6 +36,7 @@ import {
   type CoordinatorOptions,
   compileFactory,
   type FactoryDocument,
+  type LeftOutBuiltin,
   type LoadAgent,
   type Result,
   type TeamPolicyView,
@@ -45,6 +53,11 @@ export type AdmissionInput = {
   loadAgent: LoadAgent;
   /** The effector names `factory up` compiles with (`effectorNames`). */
   effectors: readonly string[];
+  /**
+   * Told once per compile of each built-in workflow the team policy refuses and so leaves out
+   * (P2-F82), with a sentence naming the built-in and the policy's rules.
+   */
+  warn?: (message: string) => void;
 };
 
 /**
@@ -61,21 +74,30 @@ export function effectorNames(documents: readonly FactoryDocument[]): string[] {
 /**
  * The coordinator's compile under a team policy (P2-R1 M1): `factory up`'s documents, agents and
  * effectors, the built-in templates as compile includes them by default, and the harness registry
- * the executor picks a stage's model from when no layer names one (P2-R1 H4). `report` only
- * names the policy in messages and hears each raise, for `factory validate`; it changes nothing
- * compile decides.
+ * the executor picks a stage's model from when no layer names one (P2-R1 H4). A built-in the
+ * policy refuses is left out, not an error (P2-F82): `input.warn` and `report.onLeftOut` hear
+ * each. `report` only names the policy in messages and hears each raise and each built-in left
+ * out, for `factory validate`; it changes nothing compile decides.
  */
 export function compileUnderPolicy(
   input: AdmissionInput,
   policy: TeamPolicyView,
-  report: Pick<CompileOptions, "onFloor" | "policyLabel"> = {},
+  report: Pick<CompileOptions, "onFloor" | "onLeftOut" | "policyLabel"> = {},
 ): Promise<Result<CompiledFactory, CompileError[]>> {
+  const onLeftOut =
+    input.warn === undefined && report.onLeftOut === undefined
+      ? undefined
+      : (left: LeftOutBuiltin) => {
+          input.warn?.(`factory: ${left.message}`);
+          report.onLeftOut?.(left);
+        };
   return compileFactory(input.documents, {
     loadAgent: input.loadAgent,
     effectors: input.effectors,
     teamPolicy: policy,
     harnessModel: defaultHarnessModel,
     ...(report.onFloor === undefined ? {} : { onFloor: report.onFloor }),
+    ...(onLeftOut === undefined ? {} : { onLeftOut }),
     ...(report.policyLabel === undefined ? {} : { policyLabel: report.policyLabel }),
   });
 }
