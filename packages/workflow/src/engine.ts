@@ -57,7 +57,7 @@ import {
   type RunCommand,
   StalePolicy,
 } from "./decide.ts";
-import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
+import { LEASE_COMMANDS, type RunViews, runDomain, SYSTEM } from "./domain.ts";
 import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
 import {
   checkConnections,
@@ -411,8 +411,10 @@ export function workflowEngine(options: WorkflowEngineOptions) {
    * answer even after the lease ended, whatever command it would be built into now.
    */
   async function handle(command: Command<Json>, fence?: Fence, request?: { digest: Sha256 }) {
-    // An agent stage's outcome comes only from the worker holding the attempt's lease.
-    if (fence === undefined && (command.body as { type?: unknown }).type === "agent_outcome")
+    // An agent stage's outcome, and what it reports of its live session, come only from the
+    // worker holding the attempt's lease.
+    const type = (command.body as { type?: unknown }).type;
+    if (fence === undefined && (type === "agent_outcome" || LEASE_COMMANDS.has(type as string)))
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
@@ -442,8 +444,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   }
 
   /**
-   * A fanout branch's outcome or blackboard note (P2-37), under the branch's own lease (P2-R3d
-   * H3). It is admitted in the transaction that records it, as a run's own lease admits its
+   * A fanout branch's outcome or blackboard note (P2-37), or what it reports of its live session
+   * (`LEASE_COMMANDS`, P2-40b), under the branch's own lease (P2-R3d H3). It is admitted in the transaction that records it, as a run's own lease admits its
    * outcome: core reads the receipt first (an identical retry gets its first answer, even after
    * the lease ended), then the branch lease's row (its exact fence, and its current expiry, which
    * a renewal made meanwhile moved later), and the decider records it only while the run's branch
@@ -459,7 +461,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       stage?: { branch?: unknown };
     };
     if (
-      (body.type !== "agent_outcome" && body.type !== "blackboard_append") ||
+      (body.type !== "agent_outcome" &&
+        body.type !== "blackboard_append" &&
+        !LEASE_COMMANDS.has(body.type as string)) ||
       !isBranchLease(fence.stream) ||
       runStreamOfLease(fence.stream) !== command.stream ||
       fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
@@ -513,6 +517,17 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (!deps.teamPolicy) return undefined;
       const views = (await core.projections("")) as Record<string, unknown>;
       return deps.teamPolicy.view(views) ?? { version: 0 };
+    },
+    /**
+     * Wave 4 (P2-40b): the team's directory as the store holds it now, with `runId`'s run as the
+     * same transaction read it: what the dispatcher answers a preview's viewer from, and names a
+     * guidance's sender by. Undefined directory: solo mode, or a team with no directory yet.
+     */
+    async directoryAnd(
+      runId: string,
+    ): Promise<{ directory: DirectoryView | undefined; run: RunView | null }> {
+      const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
+      return { directory: deps.directory?.view(views), run: views.run as RunView | null };
     },
     /** Wave 4 (ADR-0019 §6): the budget book as the store holds it now (P2-47's budgets route). */
     async budgetBook(): Promise<BudgetBook> {

@@ -89,7 +89,7 @@ import type {
 import type { Fact, Json } from "@agentrail/core";
 import { parseGlobs } from "@agentrail/gates";
 import { budgetBookOf, dayWindow, monthWindow } from "./budget-book.ts";
-import { digestOf, gitChangeHash } from "./canonical.ts";
+import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
 import {
   type ChangeStats,
   classify,
@@ -169,6 +169,8 @@ import { durationMs } from "./simple.ts";
 import {
   type ApprovalRecord,
   type ArtifactRecord,
+  agentAttempt,
+  agentAttempts,
   type BranchRecord,
   branchStage,
   type Current,
@@ -179,9 +181,11 @@ import {
   foldRun,
   isIssueStatus,
   isReviewResponse,
+  type LeaseRecord,
   type LineComment,
   latestPull,
   type PassRecord,
+  pendingGuidance,
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
   type RunView,
@@ -358,6 +362,17 @@ export type RunCommand =
     }
   /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
   | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
+  /**
+   * Wave 4 (ADR-0020 §5, P2-40b): what a worker's executor did with the live guidance its lease's
+   * renewals carried, under the lease it holds (core checks it in this command's transaction).
+   * Each guidance still waiting under that lease gets its `session.guidance_delivered`, once.
+   */
+  | {
+      type: "guidance_delivered";
+      stage: StageInstance;
+      leaseId: string;
+      delivered: { id: string; outcome: GuidanceOutcome }[];
+    }
   | {
       type: "action";
       action: RunActionRequest;
@@ -372,6 +387,18 @@ export type RunCommand =
        */
       authenticatedBy?: DirectoryAuthentication;
     };
+
+/** What an executor did with a guidance (`GuidanceDelivery.outcome`). */
+export type GuidanceOutcome = "interrupted" | "next_turn" | "injected" | "unsupported";
+
+/** The longest live guidance a person may send (ADR-0020 §5). */
+export const LIVE_GUIDANCE_CHARS = 4000;
+
+/**
+ * The most live guidance one lease may have waiting. More is refused until the worker reports
+ * some delivered: every renewal's answer carries all of it, and the run's row keeps it.
+ */
+export const LIVE_GUIDANCE_PENDING = 16;
 
 export type DomainDeps = {
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
@@ -528,6 +555,8 @@ type M = {
    * log records, never a process's cache.
    */
   reread?: boolean;
+  /** The key of the command being decided: what a live guidance's id is made from. */
+  key?: string;
   facts: Fact[];
 };
 
@@ -794,6 +823,8 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
   // A run's reservation ends in the transaction of its final status, and nowhere else.
   if (TERMINAL.has(to)) releaseBudget(m);
+  // Nothing of a live session outlasts the run: each lease's end closed its own already.
+  if (TERMINAL.has(to)) for (const g of [...(m.s.guidance ?? [])]) endSession(m, g.leaseId);
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
@@ -877,6 +908,45 @@ function block(
     true,
     deadline,
   );
+}
+
+// ─── Leases, and what ends with them (ADR-0020) ───────────────────────────────────────────────
+
+/**
+ * What ends with an attempt's lease, in the transaction that ends it (ADR-0020 §5): guidance still
+ * waiting under it is recorded `not_delivered`, so the timeline says so and the person can send it
+ * again. Every path that ends a lease goes through `releaseLease` or `expireLease`.
+ */
+function endSession(m: M, leaseId: string) {
+  for (const g of pendingGuidance(m.s, leaseId))
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: "not_delivered",
+      leaseId,
+    });
+}
+
+/** `lease.released`, and what ends with the lease. */
+function releaseLease(
+  m: M,
+  lease: Pick<LeaseRecord, "leaseId" | "epoch">,
+  reason: "completed" | "waiting" | "canceled" | "handed_over",
+) {
+  emit(m, "lease.released", {
+    leaseId: lease.leaseId,
+    runId: m.s.runId,
+    epoch: lease.epoch,
+    reason,
+  });
+  endSession(m, lease.leaseId);
+}
+
+/** `lease.expired` (its worker stopped renewing it, or another lease replaced it), likewise. */
+function expireLease(m: M, lease: Pick<LeaseRecord, "leaseId" | "epoch">) {
+  emit(m, "lease.expired", { leaseId: lease.leaseId, runId: m.s.runId, epoch: lease.epoch });
+  endSession(m, lease.leaseId);
 }
 
 // ─── Budget admission (ADR-0019 §6) ───────────────────────────────────────────────────────────
@@ -2001,12 +2071,11 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const stage = stageDef(m, cmd.stage.id);
   if (stage?.kind !== "agent") return;
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: cur.lease.epoch,
-    reason: o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(
+    m,
+    cur.lease,
+    o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
+  );
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   // The resume bundle rides on the attempt's stage.completed (and a question's input_requested).
   const resume = "resume" in o ? o.resume : undefined;
@@ -3414,7 +3483,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
   if (b.phase === "leased") {
     const old = b.lease;
     if (!old || old.leaseId !== body.replaces) return;
-    emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+    expireLease(m, old);
   } else if (b.phase !== "ready") return;
   const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
   const pool = b.pool ?? r.pool;
@@ -3498,12 +3567,7 @@ function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" 
   const { def, b } = at;
   const body = branchAgent(def);
   const o = cmd.outcome;
-  emit(m, "lease.released", {
-    leaseId: cmd.leaseId,
-    runId: m.s.runId,
-    epoch: at.b.lease.epoch,
-    reason: o.kind === "canceled" ? "canceled" : "completed",
-  });
+  releaseLease(m, at.b.lease, o.kind === "canceled" ? "canceled" : "completed");
   if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
   const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
@@ -4029,13 +4093,7 @@ function cancelBranches(m: M) {
   for (const b of f.branches) {
     if (b.phase === "done") continue;
     const instance = branchStage(f, b);
-    if (b.lease)
-      emit(m, "lease.released", {
-        leaseId: b.lease.leaseId,
-        runId: m.s.runId,
-        epoch: b.lease.epoch,
-        reason: "canceled",
-      });
+    if (b.lease) releaseLease(m, b.lease, "canceled");
     if (b.started === b.attempt) stageCompleted(m, instance, "canceled");
     emit(m, "fanout.branch_completed", {
       runId: m.s.runId,
@@ -4312,6 +4370,99 @@ function authorize(
   );
 }
 
+/**
+ * A live guidance's id, from the key of the action that sent it, so a retried submission names the
+ * same guidance. Without a key (a preview of the decision, which records nothing) it is made from
+ * the run's position in its log.
+ */
+function guidanceIdOf(m: M) {
+  return `g_${sha256Hex(`guidance:${m.s.runId}:${m.key ?? m.s.lastEventId}`).slice(0, 32)}`;
+}
+
+/**
+ * Live guidance (ADR-0020 §5): `session.guidance_sent` for each agent attempt of the run that
+ * holds a lease now: the run's attempt, or each leased branch of its fanout, which all get the
+ * same words, so one branch is never steered apart from its siblings. `authorize` and
+ * `requireSteerer` have checked who sends it, against the directory this transaction read. It
+ * changes nothing else: the attempt's report, its gates and the approval of what it submits go
+ * through the same checks as any other attempt's (ADR-0020 §7).
+ */
+function guideLive(m: M, message: string, mode: string, actor: Principal) {
+  if (actor.kind !== "user" || m.actor.kind !== "user")
+    refuse("not_eligible", "Only a person can guide a running attempt.");
+  if (mode !== "interrupt" && mode !== "next_turn")
+    refuse("invalid_decision", "Live guidance is sent as interrupt or next_turn.");
+  const text = typeof message === "string" ? message.trim() : "";
+  if (text === "") refuse("reason_required", "Guidance needs a message.");
+  if (text.length > LIVE_GUIDANCE_CHARS)
+    refuse(
+      "invalid_decision",
+      `Live guidance is at most ${LIVE_GUIDANCE_CHARS.toLocaleString("en-US")} characters.`,
+    );
+  const running = agentAttempts(m.s).filter((a) => a.phase === "leased" && a.lease !== undefined);
+  if (running.length === 0)
+    refuse(
+      "not_applicable",
+      "Live guidance needs a running agent attempt, and none of this run's is running now.",
+    );
+  for (const a of running)
+    if (pendingGuidance(m.s, a.lease?.leaseId ?? "").length >= LIVE_GUIDANCE_PENDING)
+      refuse(
+        "not_applicable",
+        `The attempt already has ${LIVE_GUIDANCE_PENDING} guidance messages waiting; send more once it has taken them.`,
+      );
+  const id = guidanceIdOf(m);
+  for (const a of running)
+    emit(m, "session.guidance_sent", {
+      runId: m.s.runId,
+      stage: a.stage,
+      guidanceId: a.stage.branch === undefined ? id : `${id}.${a.stage.branch}`,
+      message: text,
+      mode,
+    });
+}
+
+const GUIDANCE_OUTCOMES: ReadonlySet<string> = new Set([
+  "interrupted",
+  "next_turn",
+  "injected",
+  "unsupported",
+] satisfies GuidanceOutcome[]);
+
+/**
+ * The attempt `stage` names, only while it holds `leaseId` (ADR-0020). Core admitted the worker's
+ * command under that lease's row in this transaction; an attempt that no longer holds it here (a
+ * cancel, a reclaim, a newer lease) records nothing, and no receipt says it did (`LeaseLapsed`).
+ */
+function leased(m: M, stage: StageInstance, leaseId: string, what: string) {
+  if (agentAttempt(m.s, stage)?.lease?.leaseId !== leaseId)
+    refuse(
+      LEASE_LAPSED,
+      `The attempt no longer holds the lease ${leaseId}, so ${what} isn't recorded.`,
+    );
+}
+
+/**
+ * What the executor did with each guidance (ADR-0020 §5): `session.guidance_delivered`, once per
+ * guidance still waiting under the lease. One already recorded, one sent under another lease and
+ * one never sent are passed over, so a retry changes nothing.
+ */
+function onGuidanceDelivered(m: M, cmd: Extract<RunCommand, { type: "guidance_delivered" }>) {
+  leased(m, cmd.stage, cmd.leaseId, "its guidance report");
+  for (const d of Array.isArray(cmd.delivered) ? cmd.delivered : []) {
+    if (!GUIDANCE_OUTCOMES.has(d?.outcome)) continue;
+    const g = pendingGuidance(m.s, cmd.leaseId).find((x) => x.guidanceId === d.id);
+    if (!g) continue;
+    emit(m, "session.guidance_delivered", {
+      runId: m.s.runId,
+      stage: g.stage,
+      guidanceId: g.guidanceId,
+      outcome: d.outcome,
+      leaseId: cmd.leaseId,
+    });
+  }
+}
+
 function startPassAgain(m: M, reason: string) {
   const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
   if (!pass) refuse("not_applicable", "There is no gate pass to run again.");
@@ -4403,6 +4554,8 @@ function act(
         return;
       }
       requireSteerer(m, actor);
+      // Guidance for the attempt running now (ADR-0020 §5): recorded, and delivered on renewals.
+      if (action.live !== undefined) return guideLive(m, action.message, action.live, actor);
       const cur = s.current;
       if (cur.kind !== "blocked" || cur.reason !== "gate_failed" || cur.stage === undefined)
         refuse("not_applicable", "Guidance applies to a run blocked on a failed gate.");
@@ -4517,13 +4670,7 @@ function act(
         );
       const cur = s.current;
       if (cur.kind === "agent") {
-        if (cur.lease)
-          emit(m, "lease.released", {
-            leaseId: cur.lease.leaseId,
-            runId: s.runId,
-            epoch: cur.lease.epoch,
-            reason: "canceled",
-          });
+        if (cur.lease) releaseLease(m, cur.lease, "canceled");
         if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
       if (cur.kind === "fanout") cancelBranches(m);
@@ -4655,7 +4802,12 @@ export function decideRun(
    * Wave 4 (ADR-0019): what else the command's transaction read: the team policy (when the engine
    * has one) and the budget book.
    */
-  extra: { teamPolicy?: TeamPolicyView; book?: BudgetBook } = {},
+  extra: {
+    teamPolicy?: TeamPolicyView;
+    book?: BudgetBook;
+    /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
+    key?: string;
+  } = {},
 ): Decision {
   if (body.type === "intake")
     return {
@@ -4670,7 +4822,10 @@ export function decideRun(
     (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
   if (!config) {
     // A worker's report or note is refused for now, never answered as decided (R3f M2).
-    const worker = body.type === "agent_outcome" || body.type === "blackboard_append";
+    const worker =
+      body.type === "agent_outcome" ||
+      body.type === "blackboard_append" ||
+      body.type === "guidance_delivered";
     return {
       refusal: {
         code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
@@ -4693,6 +4848,7 @@ export function decideRun(
         : deps.approvals,
     ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
     ...(extra.book ? { book: extra.book } : {}),
+    ...(extra.key === undefined ? {} : { key: extra.key }),
     facts: [],
   };
   try {
@@ -4745,7 +4901,7 @@ export function decideRun(
         if (cur.phase === "leased") {
           const old = cur.lease;
           if (!old || old.leaseId !== body.replaces) break;
-          emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+          expireLease(m, old);
         }
         const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
         const pool = cur.pool ?? r.pool;
@@ -4786,12 +4942,7 @@ export function decideRun(
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
           // A branch's worker is gone: the branch is offered again; the others go on.
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.expired", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) expireLease(m, at.b.lease);
           break;
         }
         const cur = m.s?.current;
@@ -4802,11 +4953,7 @@ export function decideRun(
           TERMINAL.has(m.s.status)
         )
           break;
-        emit(m, "lease.expired", {
-          leaseId: cur.lease.leaseId,
-          runId: m.s.runId,
-          epoch: cur.lease.epoch,
-        });
+        expireLease(m, cur.lease);
         // The worker is gone: infrastructure, so the factory's owner owns the wait.
         wait(m, "stalled", ownerOf(m), {
           reason: "lease_expired",
@@ -4818,23 +4965,12 @@ export function decideRun(
       case "lease_released": {
         if (body.stage.branch !== undefined) {
           const at = m.s ? branchIn(m, body.stage) : undefined;
-          if (at?.b.lease?.leaseId === body.leaseId)
-            emit(m, "lease.released", {
-              leaseId: body.leaseId,
-              runId: m.s.runId,
-              epoch: at.b.lease.epoch,
-              reason: "handed_over",
-            });
+          if (at?.b.lease?.leaseId === body.leaseId) releaseLease(m, at.b.lease, "handed_over");
           break;
         }
         const cur = m.s?.current;
         if (cur?.kind === "agent" && cur.lease?.leaseId === body.leaseId)
-          emit(m, "lease.released", {
-            leaseId: body.leaseId,
-            runId: m.s.runId,
-            epoch: cur.lease.epoch,
-            reason: "handed_over",
-          });
+          releaseLease(m, cur.lease, "handed_over");
         break;
       }
       case "agent_outcome":
@@ -4935,6 +5071,10 @@ export function decideRun(
         break;
       case "integrate_result":
         if (m.s) onIntegrated(m, body);
+        break;
+      case "guidance_delivered":
+        if (!m.s) return { refusal: { code: LEASE_LAPSED, message: "There is no such run." } };
+        onGuidanceDelivered(m, body);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };

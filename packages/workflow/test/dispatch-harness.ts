@@ -21,6 +21,7 @@ import {
   type SchedulerOptions,
   type WorkerGrant,
   type WorkerHello,
+  type WorkItemRequest,
 } from "../src/index.ts";
 import {
   fakeBroker,
@@ -30,7 +31,7 @@ import {
   hookedStore,
   manualTimers,
 } from "./dispatch-fakes.ts";
-import { factoryYaml, loadAgent, runnerYaml, setup } from "./fixture.ts";
+import { factoryYaml, loadAgent, runnerYaml, type SetupOptions, setup } from "./fixture.ts";
 
 /**
  * One agent stage that pushes a change: one attempt per run, and the run ends with it. `limits`:
@@ -109,6 +110,12 @@ export async function coordinatorFor(
     heldFor?: SchedulerOptions["heldFor"];
     /** What the coordinator adds to each request (P2-46: a resolved profile, the context). */
     requestOptions?: SchedulerOptions["requestOptions"];
+    /** The coordinator's ring of live harness events (ADR-0020 §5); a restart keeps the option. */
+    sessions?: SchedulerOptions["sessions"];
+    /** Workflow engine options (the team's directory), and scripted gate passes, in order. */
+    engine?: SetupOptions["engine"];
+    gates?: SetupOptions["gates"];
+    specsFrom?: string;
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -146,6 +153,9 @@ export async function coordinatorFor(
       blobs,
       ...(options.core ? { core: options.core } : {}),
       ...(options.ttlMs === undefined ? {} : { leaseTtlMs: options.ttlMs }),
+      ...(options.engine ? { engine: options.engine } : {}),
+      ...(options.gates ? { gates: options.gates } : {}),
+      ...(options.specsFrom ? { specsFrom: options.specsFrom } : {}),
       scheduler: {
         localWorker: false,
         access,
@@ -154,6 +164,7 @@ export async function coordinatorFor(
         onError: (e) => errors.push(e),
         ...(options.heldFor ? { heldFor: options.heldFor } : {}),
         ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
+        ...(options.sessions ? { sessions: options.sessions } : {}),
       },
     });
   let t = await start(hooked.store);
@@ -181,12 +192,13 @@ export async function coordinatorFor(
       t = await start(t.store, t.blobs);
       await sweep();
     },
-    submit() {
+    submit(extra: Partial<WorkItemRequest> = {}) {
       runs += 1;
       return t.submit({
         workflow: options.workflow ?? "acme.implement",
         dedupeKey: `acme/app#${100 + runs}`,
         source: { type: "github.issue", externalId: `#${100 + runs}`, deliveryId: `w-${runs}` },
+        ...extra,
       });
     },
     /** The latest lease granted for the run, and its record. */
@@ -261,6 +273,10 @@ export function workerFor(c: Reach, node: NodeId) {
       return r.value;
     },
     renew: (fence: Fence) => service().renew(node, fence),
+    /** The Wave 4 calls of the worker protocol (ADR-0020), as this worker. */
+    get live() {
+      return service();
+    },
     pushes: (fence: Fence) => service().pushes(node, fence),
     release: (fence: Fence) => service().release(node, fence, "shutdown"),
     report: (fence: Fence, outcome: AgentStageOutcome) =>

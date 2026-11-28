@@ -136,12 +136,24 @@
  *   run, is refused. A fanout's branches are the run's attempts, one leased per claim. The lease's
  *   record keeps the scope the claim asked for (P2-R3a M2), so after a restart too a retry with
  *   another scope is refused before anything is handed back.
+ * - **Live sessions** (ADR-0020 §5, P2-40b). A renewal's answer carries the live guidance people
+ *   sent the lease's attempt (`session.guidance_sent`) that no report has said delivered yet,
+ *   oldest first, again on every renewal until `guidanceDelivered` records what the executor did
+ *   with it: `session.guidance_delivered`, once per guidance, under the lease's fence in the
+ *   transaction that records it, receipt first, so a retry changes nothing and a stale fence
+ *   records nothing. Guidance still waiting when the lease ends is recorded `not_delivered` by the
+ *   decider, in the transaction that ends it. `sessionEvents` appends an attempt's harness events
+ *   to the coordinator's in-memory ring (`DispatcherOptions.sessions`) only under a live lease
+ *   that is still the run's, and the ring's stream for a lease ends where the lease's record is
+ *   closed (`close`): a report, a release, an expiry, a reclaim, a cancel, and the sweep after a
+ *   restart. An append reads the record last, so none lands after its stream ended.
  * - **MCP** (Wave 3b, `WorkerHello.mcp`): an attempt whose task profile names MCP servers goes
  *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
  *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
+import type { HarnessEvent } from "@agentrail/harness";
 import type { StoreTransaction } from "@agentrail/store";
 import { canonical, gitChangeHash, hashBytes, sha256Hex } from "./canonical.ts";
 import type {
@@ -154,9 +166,11 @@ import type {
   GitProxy,
   GitPushRecord,
   GitSession,
+  GuidanceDelivery,
   LeaseGrant,
   LeaseId,
   LeaseRenewal,
+  LiveGuidance,
   ProducedArtifact,
   PushEvidence,
   ReleaseAccepted,
@@ -168,7 +182,13 @@ import type {
   WorkerService,
   WorkerWelcome,
 } from "./contract.ts";
-import { LEASE_LAPSED, MCP_PROVIDER, poolRunsMcp } from "./decide.ts";
+import {
+  type GuidanceOutcome,
+  LEASE_LAPSED,
+  LIVE_GUIDANCE_PENDING,
+  MCP_PROVIDER,
+  poolRunsMcp,
+} from "./decide.ts";
 import {
   type AccessRecord,
   acceptHeadIn,
@@ -210,6 +230,7 @@ import {
   type AgentAttempt,
   agentAttempt,
   agentAttempts,
+  pendingGuidance,
   type RunView,
   sameStageInstance,
   TERMINAL,
@@ -430,6 +451,14 @@ const SWEEPER = "coordinator-sweep";
 /** The longest a claim's handover may take, whatever the lease's TTL (R1e). */
 const HANDOVER_CAP_MS = 10_000;
 const GRANT_KINDS: readonly GrantKind[] = ["git", "model", "dataPlane", "broker"];
+/** The most harness events or guidance outcomes one call carries (the worker's batch size). */
+const SESSION_BATCH = 64;
+const GUIDANCE_OUTCOMES: ReadonlySet<string> = new Set([
+  "interrupted",
+  "next_turn",
+  "injected",
+  "unsupported",
+] satisfies GuidanceOutcome[]);
 
 type Refused = { ok: false; error: WorkerRefusal };
 
@@ -1735,6 +1764,8 @@ export function createDispatcher(options: DispatcherOptions) {
       );
       if (!marked.ok) return "not-authority";
       forget(record);
+      // The lease is over, however it ended: so is its live stream (ADR-0020 §5).
+      options.sessions?.end(leaseId);
       how.freed?.();
       const rec = marked.value;
       const owed = (rec?.unrevoked ?? []).filter((kind) => !busy.includes(kind));
@@ -2940,6 +2971,81 @@ export function createDispatcher(options: DispatcherOptions) {
     return claimFor(worker, claim, signal, runId);
   }
 
+  // ── Live sessions (ADR-0020 §5) ────────────────────────────────────────────────────────────
+
+  /**
+   * The live guidance waiting under a lease, as its renewal carries it: what the run's row holds
+   * (`session.guidance_sent` not yet reported delivered), oldest first, each with its sender's
+   * name from the directory when it has one.
+   */
+  async function guidanceFor(v: RunView | null, rec: AccessRecord): Promise<LiveGuidance[]> {
+    const waiting = pendingGuidance(v, rec.leaseId).slice(0, LIVE_GUIDANCE_PENDING);
+    if (waiting.length === 0) return [];
+    let names: Awaited<ReturnType<WorkflowEngine["directoryAnd"]>>["directory"];
+    try {
+      names = (await engine.directoryAnd(rec.runId)).directory;
+    } catch (error) {
+      onError(error);
+    }
+    return waiting.map((g) => {
+      const name = g.from.kind === "user" ? names?.user(g.from.id)?.displayName : undefined;
+      return {
+        id: g.guidanceId,
+        message: g.message,
+        from: g.from,
+        ...(name ? { fromName: name } : {}),
+        mode: g.mode,
+        at: g.at,
+      };
+    });
+  }
+
+  /** The shape of a harness event, as far as keeping it needs (`WORKER_ROUTES.sessionEvents`). */
+  const harnessEvent = (e: unknown): e is HarnessEvent => {
+    const x = e as { type?: unknown; seq?: unknown; turn?: unknown } | null;
+    return (
+      typeof x === "object" &&
+      x !== null &&
+      typeof x.type === "string" &&
+      Number.isSafeInteger(x.seq) &&
+      Number.isSafeInteger(x.turn)
+    );
+  };
+
+  /** A guidance report as recorded: each id once, with its outcome. Undefined: it doesn't validate. */
+  function deliveries(given: unknown): GuidanceDelivery[] | undefined {
+    if (!Array.isArray(given) || given.length > SESSION_BATCH) return undefined;
+    const out = new Map<string, GuidanceDelivery>();
+    for (const item of given as unknown[]) {
+      const d = item as { id?: unknown; outcome?: unknown } | null;
+      if (
+        typeof d !== "object" ||
+        d === null ||
+        typeof d.id !== "string" ||
+        d.id === "" ||
+        d.id.length > 128 ||
+        typeof d.outcome !== "string" ||
+        !GUIDANCE_OUTCOMES.has(d.outcome)
+      )
+        return undefined;
+      if (!out.has(d.id)) out.set(d.id, { id: d.id, outcome: d.outcome as GuidanceOutcome });
+    }
+    return [...out.values()];
+  }
+
+  /**
+   * What a worker sent under its lease beside its outcome, and the log didn't take: a lease that
+   * ended, or that the run's attempt no longer names, is `stale_fence`; anything else is passed
+   * on, never answered as done.
+   */
+  async function unrecordedUnder(rec: AccessRecord, error: string, what: string): Promise<Refused> {
+    if (error === "stale-fence")
+      return stale((await records.get(rec.leaseId)) ?? rec, "The lease has ended.");
+    if (error === "key-conflict")
+      return refuse("invalid_report", `Something else was recorded for ${what}.`);
+    return unrecorded(error, `${what} isn't recorded`);
+  }
+
   // ── The service ────────────────────────────────────────────────────────────────────────────
 
   const service: WorkerService = {
@@ -3019,17 +3125,21 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       if (!rec.renewed) forget(rec);
       // The attempt isn't the run's any more (a cancel, a timeout): stop it, and its access goes.
-      if (!current(await engine.view(rec.runId), rec)) {
+      const v = await engine.view(rec.runId);
+      if (!current(v, rec)) {
         await close(rec, "canceled", { live: true, release: true });
         return notTheRuns();
       }
       await extendAccess(rec, renewed.lease.expires);
+      const guidance = await guidanceFor(v, rec);
       const renewal: LeaseRenewal = {
         leaseId: rec.leaseId,
         expiresAt: renewed.lease.expires,
         // The time this renewal gave: the TTL, or less near the hard cap, so the worker's own
         // deadline never passes it.
         ttlMs: renewed.granted,
+        // What people sent this attempt and no report has said delivered (ADR-0020 §5).
+        ...(guidance.length > 0 ? { guidance } : {}),
       };
       return ok(renewal);
     },
@@ -3136,6 +3246,72 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       const released: ReleaseAccepted = { leaseId };
       return ok(released);
+    },
+
+    /**
+     * An attempt's harness events, for people watching it (ADR-0020 §5): appended to the ring
+     * only under a live lease the caller holds that is still the run's. The lease's record is
+     * read last, with nothing awaited between it and the append: a close marks the record before
+     * it ends the lease's stream, so no batch lands after its stream ended.
+     */
+    async sessionEvents(worker, fence, events) {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec || rec.closed || rec.handingBack) return stale(rec, "The lease has ended.");
+      if (!Array.isArray(events) || events.length > SESSION_BATCH || !events.every(harnessEvent))
+        return refuse(
+          "invalid_report",
+          `A batch is at most ${SESSION_BATCH} harness events, each with its type, seq and turn.`,
+        );
+      if (!(await live(fence)).live) return stale(rec, "The lease has ended.");
+      if (!current(await engine.view(rec.runId), rec)) return notTheRuns();
+      const ring = options.sessions;
+      const now = await records.get(rec.leaseId);
+      if (!now || now.closed || now.handingBack) return stale(now ?? rec, "The lease has ended.");
+      if (!ring) return ok({ accepted: 0 });
+      const { runId, stage, leaseId } = rec;
+      return ok({ accepted: ring.append({ runId, stage, leaseId }, events) });
+    },
+
+    /**
+     * What the executor did with the guidance this lease's renewals carried (ADR-0020 §5):
+     * `session.guidance_delivered`, once per guidance still waiting under the lease. Core admits
+     * it under the lease's row in the transaction that records it, receipt first: an identical
+     * retry gets its first answer even after the lease ended, and anything new under a lease
+     * that ended, or that the run's attempt no longer names, records nothing (`stale_fence`).
+     */
+    async guidanceDelivered(worker, fence, delivered) {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec)
+        return refuse("stale_fence", "This coordinator granted no such lease.", {
+          reason: "expired",
+        });
+      const list = deliveries(delivered);
+      if (!list)
+        return refuse(
+          "invalid_report",
+          `A guidance report names at most ${SESSION_BATCH} guidance ids, each with what became of it.`,
+        );
+      if (list.length === 0) return ok({ recorded: 0 });
+      const handled = await recordOutcome(
+        {
+          key: `guidance:${rec.leaseId}:${sha256Hex(canonical(list))}`,
+          stream: runStream(rec.runId),
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "guidance_delivered",
+            stage: rec.stage,
+            leaseId: rec.leaseId,
+            delivered: list,
+          } as unknown as Json,
+        },
+        fence,
+      );
+      if (!handled.ok) return unrecordedUnder(rec, handled.error, "the guidance report");
+      return ok({ recorded: handled.ids.length });
     },
   };
 

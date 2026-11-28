@@ -34,6 +34,9 @@
  * - Workers may send only `agent_outcome`, with their lease's fence, and a fanout branch's
  *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
  *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).
+ * - Wave 4 (P2-40b, ADR-0020): a worker also sends, under its lease, what its executor did with
+ *   live guidance (`guidance_delivered`). The decider is given the command's key, which a live
+ *   guidance's id is made from.
  * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
  *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
  *   throws `LeaseLapsed` (P2-R3a H9, P2-R3d H3), which undoes that transaction: nothing is
@@ -89,6 +92,13 @@ export function effectActor(p: { kind: string; effect: string; approvalId?: stri
     : SYSTEM.effects;
 }
 
+/**
+ * What a worker sends under its attempt's lease beside its outcome (ADR-0020, P2-40b): core admits
+ * each under that lease's row, receipt first, in the transaction that decides it, and the decider
+ * records it only while the run's attempt still names the lease.
+ */
+export const LEASE_COMMANDS: ReadonlySet<string> = new Set(["guidance_delivered"]);
+
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
     projections: {
@@ -125,7 +135,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         now,
         deps,
         deps.directory?.view(read),
-        { ...(policy ? { teamPolicy: policy } : {}), book: bookIn(read) },
+        { ...(policy ? { teamPolicy: policy } : {}), book: bookIn(read), key: command.key },
       );
       // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
       // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
@@ -259,11 +269,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         body: { type: "timer_fired", timerId: p.timerId, purpose: p.purpose },
       };
     },
-    // An attempt's outcome, and a fanout branch's note, which only a branch's lease writes.
+    // An attempt's outcome and what it did with its live guidance (ADR-0020), and a fanout
+    // branch's note, which only a branch's lease writes.
     workerCommand(command) {
       const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
       return (
         body.type === "agent_outcome" ||
+        LEASE_COMMANDS.has(body.type as string) ||
         (body.type === "blackboard_append" && typeof body.stage?.branch === "string")
       );
     },
@@ -275,7 +287,9 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
       const branch = body.stage?.branch;
       return (
-        (body.type === "agent_outcome" || body.type === "blackboard_append") &&
+        (body.type === "agent_outcome" ||
+          body.type === "blackboard_append" ||
+          LEASE_COMMANDS.has(body.type as string)) &&
         typeof branch === "string" &&
         isBranchLease(lease) &&
         lease === `${command.stream}/${branch}`

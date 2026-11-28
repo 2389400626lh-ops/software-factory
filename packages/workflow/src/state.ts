@@ -246,6 +246,22 @@ export type LeaseRecord = {
   expiresAt: string;
 };
 
+/**
+ * A person's live guidance for a running attempt (ADR-0020 §5), from `session.guidance_sent` until
+ * its outcome is recorded (`session.guidance_delivered`). It belongs to the lease the attempt held
+ * when it was sent: a renewal of that lease carries it to the worker, and the transaction that ends
+ * the lease records it `not_delivered`.
+ */
+export type GuidanceRecord = {
+  guidanceId: string;
+  stage: StageInstance;
+  leaseId: string;
+  message: string;
+  mode: "interrupt" | "next_turn";
+  from: Principal;
+  at: string;
+};
+
 /** The requester's answer to an agent's question, with the question it answers. */
 export type Answer = { questionId: string; text: string; question?: string };
 
@@ -406,6 +422,11 @@ export type RunView = {
    * them. Absent for a merge recorded before Wave 3c.
    */
   mergeStats?: Record<string, RecordedStats>;
+  /**
+   * Wave 4 (ADR-0020 §5): live guidance sent to a running attempt and not yet reported delivered,
+   * oldest first. Absent when none waits.
+   */
+  guidance?: GuidanceRecord[];
 };
 
 /** A change's statistics as the log records them: its paths and size, or `unknown`. */
@@ -494,6 +515,10 @@ export function agentAttempts(v: RunView | null): AgentAttempt[] {
 /** The run's open agent attempt for exactly `stage` (its branch included), if it has one. */
 export const agentAttempt = (v: RunView | null, stage: StageInstance) =>
   agentAttempts(v).find((a) => sameStageInstance(a.stage, stage));
+
+/** The live guidance waiting under a lease, oldest first (ADR-0020 §5). */
+export const pendingGuidance = (v: RunView | null, leaseId: string): GuidanceRecord[] =>
+  (v?.guidance ?? []).filter((g) => g.leaseId === leaseId);
 
 function actorPrincipal(e: EventEnvelope): Principal {
   const a = e.actor;
@@ -1206,6 +1231,31 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ],
         digest: p.digest,
       };
+      break;
+    }
+    case "session.guidance_sent": {
+      const p = e.payload;
+      // It waits under the lease its attempt holds now; an attempt with none takes no guidance.
+      const leaseId = agentAttempt(s, p.stage)?.lease?.leaseId;
+      if (leaseId === undefined || s.guidance?.some((g) => g.guidanceId === p.guidanceId)) break;
+      s.guidance = [
+        ...(s.guidance ?? []),
+        {
+          guidanceId: p.guidanceId,
+          stage: p.stage,
+          leaseId,
+          message: p.message,
+          mode: p.mode,
+          from: actorPrincipal(e),
+          at: e.occurredAt,
+        },
+      ];
+      break;
+    }
+    case "session.guidance_delivered": {
+      const left = (s.guidance ?? []).filter((g) => g.guidanceId !== e.payload.guidanceId);
+      if (left.length > 0) s.guidance = left;
+      else delete s.guidance;
       break;
     }
     case "timer.fired":
