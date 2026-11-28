@@ -117,11 +117,12 @@ it("reads current spend and holds, streams the ring without resume, and limits r
     ),
   );
   const h = await teamApp({ wave4, source });
+  // In the order admission checks them (P2-49): workflow, groups, factory, team.
   expect(await (await h.peer(routes.budgets)).json()).toMatchObject({
     windows: [
       { scope: { kind: "workflow", name: "build" }, spentUsd: 0, reservedUsd: 0, holders: 0 },
-      { scope: { kind: "factory" }, spentUsd: 0, reservedUsd: 0, holders: 0 },
       { scope: { kind: "group", id: "app" }, spentUsd: 0.2, reservedUsd: 0.5, holders: 1 },
+      { scope: { kind: "factory" }, spentUsd: 0, reservedUsd: 0, holders: 0 },
       { scope: { kind: "team" }, window: "monthly", spentUsd: 0.2, reservedUsd: 0.5, holders: 1 },
     ],
   });
