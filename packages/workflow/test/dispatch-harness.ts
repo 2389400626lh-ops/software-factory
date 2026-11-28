@@ -58,7 +58,7 @@ const implementFlow = (limits?: Record<string, number>): FactoryDocument => ({
   },
 });
 
-async function implementFactory(limits?: Record<string, number>): Promise<CompiledFactory> {
+export async function implementFactory(limits?: Record<string, number>): Promise<CompiledFactory> {
   const compiled = await compileFactory([factoryYaml(), runnerYaml, implementFlow(limits)], {
     loadAgent,
   });
@@ -107,6 +107,8 @@ export async function coordinatorFor(
     workflow?: string;
     /** The worker a run is held for (R3e N1, `SchedulerOptions.heldFor`). */
     heldFor?: SchedulerOptions["heldFor"];
+    /** What the coordinator adds to each request (P2-46: a resolved profile, the context). */
+    requestOptions?: SchedulerOptions["requestOptions"];
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -151,6 +153,7 @@ export async function coordinatorFor(
         leaseMonotonic: () => mono.now,
         onError: (e) => errors.push(e),
         ...(options.heldFor ? { heldFor: options.heldFor } : {}),
+        ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
       },
     });
   let t = await start(hooked.store);

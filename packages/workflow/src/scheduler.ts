@@ -55,6 +55,7 @@ import type {
 import { changeStats, pullNumberOf, recordableStats } from "./decide.ts";
 import {
   createDispatcher,
+  type DispatcherOptions,
   type DispatchTimers,
   type LeaseAccess,
   LOCAL_GRANT,
@@ -92,6 +93,8 @@ export type SchedulerOptions = {
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
+  /** What the coordinator adds to each attempt's request: its resolved profile and context. */
+  requestOptions?: DispatcherOptions["requestOptions"];
   /** What approval resolvers look up (CODEOWNERS, teams). Changed paths are filled in here. */
   resolverInputs?(
     run: RunView,
@@ -211,6 +214,7 @@ export function createScheduler(options: SchedulerOptions) {
   const workers = createDispatcher({
     engine,
     resolveRepo: options.resolveRepo,
+    ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
     leaseTtlMs: ttl,
     heartbeatMs,
     ...(options.requestPrepareMs === undefined

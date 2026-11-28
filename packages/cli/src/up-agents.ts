@@ -130,6 +130,7 @@ import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
+import { wireContextPrompt } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
@@ -797,6 +798,10 @@ export async function prepareAgents(input: {
     throw error;
   }
   const contextService = context.attach(engine.core.handle);
+  // P2-42, P2-46 (ADR-0019 §8): each attempt's context pack and intent briefing, built when the
+  // coordinator builds its request, so a remote worker's prompt has them too. Another run's title
+  // isn't passed (`runTitle`): its requester may not be allowed to see it.
+  const contextPrompt = wireContextPrompt({ service: contextService, clock: now, onWarning: warn });
 
   // MCP (P2-30): the broker over the durable vault, and the supervised gateway. Its connection
   // routes are mounted once, by the server (`connections`), behind its authentication.
@@ -979,6 +984,7 @@ export async function prepareAgents(input: {
     observer,
     ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
+    ...(contextPrompt ? { requestOptions: { context: contextPrompt } } : {}),
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
     // A team's coordinator leaves every attempt to its workers, each lease with its own access.

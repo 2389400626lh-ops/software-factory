@@ -186,12 +186,14 @@ import {
 import {
   type AgentCurrent,
   AgentIOTimeout,
+  type AttemptRequestOptions,
   agentIO,
   agentPool,
   buildRequest,
   errorText,
   outcomeBlobs,
   type RepoInfo,
+  type RequestBuildError,
   requestBlobs,
   toBody,
 } from "./dispatch-request.ts";
@@ -360,6 +362,12 @@ export type BrokerRenewal =
 export type DispatcherOptions = {
   engine: WorkflowEngine;
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
+  /**
+   * What the coordinator adds to an attempt's request when it builds it (P2-46, ADR-0019 §7–§8):
+   * the resolved task profile's archive (`resources`) and the attempt's context (`context`).
+   * Absent: requests carry neither, as before Wave 4.
+   */
+  requestOptions?: AttemptRequestOptions;
   /** This coordinator's node id, for the welcome. Default: the engine's. */
   node?: NodeId;
   leaseTtlMs?: number;
@@ -2260,10 +2268,14 @@ export function createDispatcher(options: DispatcherOptions) {
   async function failRequest(
     h: Handover,
     lease: Ours,
-    error: { code: string; message: string },
+    error: RequestBuildError,
   ): Promise<Refused | undefined> {
     h.quiet();
-    const outcome = { kind: "failed", error, retryable: true, usage: { costUsd: 0 } };
+    // A request that can't be built is retried, unless its builder says retrying can't help: a
+    // resolved profile that doesn't match its lock (`lock_mismatch`) ends the attempt before any
+    // sandbox starts (ADR-0019 §7).
+    const { retryable = true, ...info } = error;
+    const outcome = { kind: "failed", error: info, retryable, usage: { costUsd: 0 } };
     const recorded = await recordOutcome(
       {
         key: `outcome:${lease.leaseId}`,
@@ -2348,10 +2360,19 @@ export function createDispatcher(options: DispatcherOptions) {
       const attempt: AgentAttempt = agentAttempt(fresh, cur.stage) ?? cur;
       const it: Ours = { fence, leaseId, stage: attempt.stage };
       options.onPreparing?.(worker);
-      let built: Result<AgentStageRequest> | undefined;
+      let built: Result<AgentStageRequest, RequestBuildError> | undefined;
       try {
         built = (
-          await h.step(() => buildRequest(engine, options.resolveRepo, fresh, attempt, h.signal))
+          await h.step(() =>
+            buildRequest(
+              engine,
+              options.resolveRepo,
+              fresh,
+              attempt,
+              h.signal,
+              options.requestOptions,
+            ),
+          )
         )?.value;
       } catch (error) {
         built = {
