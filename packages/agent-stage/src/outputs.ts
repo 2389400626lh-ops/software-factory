@@ -17,6 +17,11 @@
  * `tasksJson` is the list as the artifact stores it. The coordinator checks the list again when
  * the attempt reports and when the spawn stage plans from it, so a list nobody checked here still
  * creates nothing it shouldn't.
+ *
+ * The coordinator reads at most `TASKS_BYTES` of a task list, and that limit is on the bytes the
+ * artifact stores, not only on the file the agent wrote (P2-F81): `storedTasks` is the list as
+ * stored, or the sentence that says it is too large, so no list is submitted that the coordinator
+ * would then find unreadable.
  */
 import type { Identifier, RiskTier, SpawnTask } from "@agentrail/contracts";
 import {
@@ -205,9 +210,40 @@ export function checkTasks(
   return checked.ok ? { ok: true, value: checked.tasks } : checked;
 }
 
-/** The JSON the task list artifact stores: the schema's fields in a fixed order. */
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+
+/**
+ * The JSON the task list artifact stores: the schema's fields in a fixed order. Indented with two
+ * spaces, for a reader, wherever that is within what the coordinator reads of a task list
+ * (`TASKS_BYTES`, in UTF-8 bytes). A list the indentation alone would take past that limit is
+ * stored on one line instead (P2-F81): the same fields in the same order, which is about what
+ * the agent's own file took. One too large even so is refused where it is collected
+ * (`storedTasks`).
+ */
 export function tasksJson(tasks: readonly SpawnTask[]): string {
-  return taskListJson(tasks);
+  const indented = taskListJson(tasks);
+  if (utf8Bytes(indented) <= TASKS_BYTES) return indented;
+  return `${JSON.stringify(JSON.parse(indented))}\n`;
+}
+
+/**
+ * A checked task list as its artifact stores it (`tasksJson`), when the coordinator can read it:
+ * at most `TASKS_BYTES` UTF-8 bytes of the stored JSON. The file's own size is no proof of that:
+ * indentation adds to it, and so does a number written shorter than JSON stores it (`1e20`). The
+ * problem is a sentence the agent can act on.
+ */
+export function storedTasks(
+  tasks: readonly SpawnTask[],
+): { ok: true; value: string } | { ok: false; problems: string[] } {
+  const value = tasksJson(tasks);
+  const size = utf8Bytes(value);
+  if (size <= TASKS_BYTES) return { ok: true, value };
+  return {
+    ok: false,
+    problems: [
+      `the task list is ${size} bytes as it is stored (JSON on one line), and at most ${TASKS_BYTES} are read: shorten it (fewer tasks, or shorter titles, bodies and params)`,
+    ],
+  };
 }
 
 const QUESTION_KEYS = new Set(["question", "options"]);
