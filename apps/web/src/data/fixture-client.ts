@@ -42,6 +42,7 @@ import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
 import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
 import { OWNER as DEMO_OWNER, demoRuns, type Log, phase2Runs } from "./demo/scenarios.ts";
 import { DEMO_DIRECTORY, demoDirectory, demoNodes, demoNodeView, demoRoles } from "./demo/team.ts";
+import { wave4Runs } from "./demo/wave4.ts";
 import { createFixtureTeam } from "./fixture-team.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
@@ -152,7 +153,11 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     ? createDemoBackend({
         now: () => scheduler.now(),
         log,
-        runs: [...demoRuns(scheduler.now(), log), ...phase2Runs(scheduler.now(), log)],
+        runs: [
+          ...demoRuns(scheduler.now(), log),
+          ...phase2Runs(scheduler.now(), log),
+          ...wave4Runs(scheduler.now(), log),
+        ],
       })
     : createDemoBackend({ now: () => scheduler.now() });
   const nodeView = (): NodeView | undefined =>

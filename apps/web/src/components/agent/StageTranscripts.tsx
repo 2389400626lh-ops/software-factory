@@ -4,10 +4,9 @@
  * attempt without one says why: it is still running, or its worker stopped before writing it.
  */
 import { type ReactNode, useState } from "react";
-import type { AttemptTranscript } from "../../model/transcript.ts";
+import { type AttemptTranscript, attemptKey, attemptName } from "../../model/transcript.ts";
 
-const title = (t: AttemptTranscript) =>
-  `${t.stageId}${t.attempt > 1 ? ` · attempt ${t.attempt}` : ""}`;
+const title = (t: AttemptTranscript) => attemptName(t);
 
 function missing(t: AttemptTranscript): string {
   if (t.stalled) return "No transcript: the worker stopped before it could write one.";
@@ -29,12 +28,7 @@ export function StageTranscripts({
   return (
     <div className="sf-stack sf-transcripts">
       {rows.map((t) => (
-        <Attempt
-          key={`${t.stageId}#${t.attempt}`}
-          row={t}
-          startOpen={t === newest}
-          render={renderTranscript}
-        />
+        <Attempt key={attemptKey(t)} row={t} startOpen={t === newest} render={renderTranscript} />
       ))}
     </div>
   );
@@ -54,7 +48,7 @@ function Attempt({
   return (
     <details
       className="sf-transcript"
-      data-transcript={`${t.stageId}#${t.attempt}`}
+      data-transcript={attemptKey(t)}
       data-has-transcript={t.hash !== undefined}
       open={startOpen}
       onToggle={(e) => e.currentTarget.open && setOpened(true)}

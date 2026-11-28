@@ -4,16 +4,18 @@
  * disqualified, not hidden. Three views of the same data: the candidate table (ours), the race
  * (affectUI ParallelAttempts) and every generation (affectUI FanoutGrid).
  */
+
+import type { ArtifactView } from "@agentrail/contracts";
 import { useState } from "react";
-import { Section } from "@/components/bits";
-import { Button } from "@/components/ui/button";
-import { FanoutGrid, type FanoutTask } from "@/components/ui/fan-out-grid";
-import { type Attempt, ParallelAttempts } from "@/components/ui/parallel-attempts";
-import { SegmentedControl } from "@/components/ui/segmented-control";
-import { toast } from "@/components/ui/toaster";
-import { useNow } from "@/data/react";
-import { money } from "@/lib/format";
-import type { Candidate, RunDetail } from "@/model/types";
+import { Hash, Section } from "../../components/bits.tsx";
+import { Button } from "../../components/ui/button.tsx";
+import { FanoutGrid, type FanoutTask } from "../../components/ui/fan-out-grid.tsx";
+import { type Attempt, ParallelAttempts } from "../../components/ui/parallel-attempts.tsx";
+import { SegmentedControl } from "../../components/ui/segmented-control.tsx";
+import { toast } from "../../components/ui/toaster.tsx";
+import { useNow } from "../../data/react.tsx";
+import { money } from "../../lib/format.ts";
+import type { Candidate, FanoutState, RunDetail } from "../../model/types.ts";
 
 type View = "table" | "race" | "all";
 
@@ -73,11 +75,174 @@ export function toFanoutTask(c: Candidate): FanoutTask {
   return t;
 }
 
+const STRATEGY: Record<NonNullable<FanoutState["strategy"]>, string> = {
+  best_by: "the best score by the workflow's measure",
+  pareto: "the candidates no other beats on every measure",
+  judge: "a judge model's pick",
+  human: "a person's pick",
+};
+
+const BRANCH_STATE: Record<Candidate["status"], { text: string; s: string }> = {
+  queued: { text: "queued", s: "neutral" },
+  running: { text: "running", s: "running" },
+  passed: { text: "candidate", s: "pass" },
+  kept: { text: "kept", s: "pass" },
+  disqualified: { text: "out", s: "fail" },
+};
+
+/** The branches' artifacts by branch, oldest first (`stage.branch`). */
+export function artifactsByBranch(
+  artifacts: readonly ArtifactView[] = [],
+): Map<string, ArtifactView[]> {
+  const out = new Map<string, ArtifactView[]>();
+  for (const a of artifacts) {
+    const b = a.stage.branch;
+    if (!b) continue;
+    out.set(b, [...(out.get(b) ?? []), a]);
+  }
+  return out;
+}
+
+/**
+ * Any fanout that isn't a scored search (independent, blackboard or partitioned): each branch
+ * with what it reported, its gates, and what it produced. A branch's artifacts are its own
+ * candidates, never the run's: the run's artifacts are on the Decision tab once selection (and,
+ * for a partitioned fanout, `integrate`) has made one the run's.
+ */
+function BranchesView({ run, f }: { run: RunDetail; f: FanoutState }) {
+  const byBranch = artifactsByBranch(run.branchArtifacts);
+  const rows = [...f.candidates].sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+  return (
+    <div className="sf-fanout" data-fanout-kind="branches">
+      <p className="sf-run__meta">
+        <code>
+          {f.stageId ?? "fanout"} · {f.width} {f.width === 1 ? "branch" : "branches"}
+          {f.keep !== undefined ? ` · keeps ${f.keep}` : ""}
+        </code>
+        {f.strategy && <span>picked by {STRATEGY[f.strategy]}</span>}
+        {f.share === "blackboard" && <span>branches share a blackboard</span>}
+        <span className="sf-mono">{money(run.costUsd)} so far</span>
+      </p>
+      <div className="sf-fanout__grid">
+        <div className="sf-fanout__main">
+          <div className="sf-scroll-x">
+            <table className="sf-table sf-cands">
+              <caption className="sf-sr">Fanout branches</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Branch</th>
+                  <th scope="col">What it reports (not verified)</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Gates</th>
+                  <th scope="col">Diff</th>
+                  <th scope="col">Spent</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((c) => (
+                  <tr key={c.id} data-branch={c.id} data-status={c.status}>
+                    <th scope="row">
+                      <code>{c.id}</code>
+                      {c.runner && <span className="sf-muted"> · on {c.runner}</span>}
+                    </th>
+                    <td>{c.summary ?? <span className="sf-muted">–</span>}</td>
+                    <td>
+                      <span className="sf-s" data-s={BRANCH_STATE[c.status].s}>
+                        {BRANCH_STATE[c.status].text}
+                      </span>
+                    </td>
+                    <td>
+                      {c.disqualifiedBy ? (
+                        <span className="sf-s" data-s="fail">
+                          ✕ {c.disqualifiedBy.gate}
+                          {c.disqualifiedBy.reason && (
+                            <>
+                              <br />
+                              <span className="sf-mono">{c.disqualifiedBy.reason}</span>
+                            </>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="sf-mono">
+                          {c.gatesPassed}/{c.gatesTotal}
+                        </span>
+                      )}
+                    </td>
+                    <td className="sf-mono">{c.diffLines}</td>
+                    <td className="sf-mono">{money(c.costUsd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Section title="What each branch produced">
+            {byBranch.size === 0 ? (
+              <p className="sf-muted">No branch has produced anything yet.</p>
+            ) : (
+              <ul className="sf-plain sf-artifacts" data-branch-artifacts>
+                {[...byBranch].flatMap(([branch, list]) =>
+                  list.map((a) => (
+                    <li key={`${branch}:${a.name}:${a.hash}`} data-branch={branch}>
+                      <code>{branch}</code> <code>{a.name}</code>{" "}
+                      <span className="sf-muted">{a.type}</span> <Hash value={a.hash} />
+                      {a.git && (
+                        <span className="sf-muted">
+                          {" "}
+                          · <code>{a.git.ref}</code>
+                        </span>
+                      )}
+                      {a.supersededBy && (
+                        <span className="sf-muted"> · replaced by a newer version</span>
+                      )}
+                    </li>
+                  )),
+                )}
+              </ul>
+            )}
+            <p className="sf-muted">
+              A branch's work is a candidate. It becomes the run's only when it is selected
+              {f.strategy ? "" : " (or merged with the others)"}, and then it is checked and bound
+              for approval like any change.
+            </p>
+          </Section>
+        </div>
+        <aside className="sf-fanout__side">
+          {f.share === "blackboard" && (
+            <Section title="Blackboard · shared by siblings">
+              {f.blackboard.length === 0 ? (
+                <p className="sf-muted">No notes yet.</p>
+              ) : (
+                <ul className="sf-notes">
+                  {f.blackboard.map((n) => (
+                    <li key={n.id}>
+                      <code className="sf-muted">{n.candidateId}</code> {n.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Section>
+          )}
+          {f.selection && (
+            <Section title="Next">
+              <p className="sf-muted">{f.selection}</p>
+            </Section>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
 export function FanoutTab({ run }: { run: RunDetail }) {
-  const [view, setView] = useState<View>("table");
-  const now = useNow(1000);
   const f = run.fanout;
   if (!f) return null;
+  return f.kind === "branches" ? <BranchesView run={run} f={f} /> : <SearchView run={run} f={f} />;
+}
+
+/** A scored search over generations (perf.optimize): candidates, the race, every generation. */
+function SearchView({ run, f }: { run: RunDetail; f: FanoutState }) {
+  const [view, setView] = useState<View>("table");
+  const now = useNow(1000);
   const current = f.candidates
     .filter((c) => c.generation === f.generation)
     .sort((a, b) => rank(a) - rank(b) || (b.speedup ?? 0) - (a.speedup ?? 0));

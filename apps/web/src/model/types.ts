@@ -245,6 +245,8 @@ export type Candidate = {
   diffLines: number;
   /** Where it is being measured right now */
   runner?: string;
+  /** What the branch reported, in its own words (unverified) */
+  summary?: string;
   costUsd: number;
   startMs?: number;
   endMs?: number;
@@ -253,6 +255,17 @@ export type Candidate = {
 export type BlackboardNote = { id: string; candidateId: string; text: string; at: number };
 
 export type FanoutState = {
+  /**
+   * `search`: a scored search over generations (perf.optimize, with a baseline and a score per
+   * candidate). `branches`: any other fanout (independent, blackboard or partitioned), shown
+   * branch by branch with what each produced.
+   */
+  kind?: "search" | "branches";
+  /** The fanout stage */
+  stageId?: string;
+  share?: "none" | "blackboard";
+  strategy?: "best_by" | "pareto" | "judge" | "human";
+  keep?: number;
   generation: number;
   maxGenerations: number;
   width: number;
@@ -286,6 +299,11 @@ export type Readiness = { state: "ready" | "not_ready" | "pending"; headline: st
 export type StageRun = {
   stageId: string;
   attempt: number;
+  /**
+   * The fanout branch this attempt ran for (`stage.branch`, `b<n>`). A branch's attempt is the
+   * branch's, not the run's: it never names the run's sandbox or current artifacts.
+   */
+  branch?: string;
   kind: string;
   state: "running" | "succeeded" | "failed" | "canceled";
   startedAt: number;
@@ -314,6 +332,8 @@ export type StageRun = {
 export type StageTranscript = {
   stageId: string;
   attempt: number;
+  /** A fanout branch's attempt (`stage.branch`, `b<n>`): not the run's own */
+  branch?: string;
   /** `sha256:<hex>` of the JSON lines of harness events, in the blob store */
   hash: string;
 };
@@ -465,8 +485,14 @@ export type RunDetail = RunSummary & {
   };
   /** Agent runs (Milestone 1b): the work item as it was requested */
   request?: WorkItem;
-  /** Every artifact the run produced, oldest first: triage results, plans, changes */
+  /**
+   * Every artifact the run itself produced, oldest first: triage results, plans, changes. A fanout
+   * branch's artifacts (`stage.branch`) are never among them: they are candidates, kept in
+   * `branchArtifacts` until selection and `integrate` make one the run's (Wave 3, P2-R3a).
+   */
   artifactViews?: ArtifactView[];
+  /** Artifacts the fanout's branches produced, oldest first, for the Fanout tab */
+  branchArtifacts?: ArtifactView[];
   /** Every approval the run opened, oldest first, with what the viewer may do; the open one is last */
   approvalViews?: ApprovalView[];
   /** Reviewer IDs added by escalation, keyed by approval ID. */

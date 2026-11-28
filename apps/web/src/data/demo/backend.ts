@@ -620,7 +620,12 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         };
         out.push(item);
       }
-      if (r.run.status === "blocked" && r.run.blocked) {
+      // A run waiting on its dependencies' merges needs nobody (2d): it moves on its own
+      if (
+        r.run.status === "blocked" &&
+        r.run.blocked &&
+        r.run.blocked.reason !== "waiting_on_dependency"
+      ) {
         const owner = r.run.waiting?.owner ?? OWNER;
         const item: BlockedInboxItem = {
           id: `blocked:${r.run.id}`,

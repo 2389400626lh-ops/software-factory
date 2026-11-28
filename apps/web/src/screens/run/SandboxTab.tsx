@@ -11,6 +11,7 @@ import { useCaps, useFactory, useNow } from "@/data/react";
 import { clock, minutes, money, relative } from "@/lib/format";
 import { spendAgainst } from "@/model/estimate";
 import { limitRows } from "@/model/limits";
+import { attemptKey } from "@/model/transcript";
 import type { RunDetail } from "@/model/types";
 
 const ISOLATION: Record<string, string> = {
@@ -122,7 +123,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
           </thead>
           <tbody>
             {attempts.map((a) => (
-              <tr key={`${a.stageId}:${a.attempt}`}>
+              <tr key={attemptKey(a)} data-attempt={attemptKey(a)}>
                 <th scope="row">
                   <code>{a.stageId}</code>
                   {a.attempt > 1 && <span className="sf-muted"> attempt {a.attempt}</span>}

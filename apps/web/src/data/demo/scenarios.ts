@@ -84,9 +84,13 @@ export const fakeGit = (label: string) => hex(`git:${label}`, 40);
 export type Log = { next: number };
 
 type Actor = FactoryEvent["actor"];
-const COORDINATOR: Actor = { kind: "system", component: "coordinator" };
-const userActor = (p: Principal): Actor => ({ kind: "user", id: p.id });
-const agentActor = (runId: string): Actor => ({ kind: "agent", runId, harness: "claude-code" });
+export const COORDINATOR: Actor = { kind: "system", component: "coordinator" };
+export const userActor = (p: Principal): Actor => ({ kind: "user", id: p.id });
+export const agentActor = (runId: string): Actor => ({
+  kind: "agent",
+  runId,
+  harness: "claude-code",
+});
 
 /** One catalog event. The payload's shape is checked against the schema in the tests. */
 export function event(
@@ -240,7 +244,7 @@ export function estimateFor(risk: RiskTier, cls: string, runs = 14): CostEstimat
   };
 }
 
-type Spec = {
+export type Spec = {
   n: string;
   title: string;
   body: string;
@@ -254,7 +258,7 @@ type Spec = {
 };
 
 /** What every scenario starts from: the work item, the run and a finished triage stage. */
-type Draft = AgentRun & {
+export type Draft = AgentRun & {
   t0: number;
   spec: Spec;
   emit(
@@ -275,7 +279,7 @@ type Draft = AgentRun & {
   ): void;
 };
 
-function draft(log: Log, now: number, spec: Spec): Draft {
+export function draft(log: Log, now: number, spec: Spec): Draft {
   const id = `r_${spec.n}`;
   const t0 = now - spec.age * MIN;
   const requester = spec.requester ?? REQUESTER;
@@ -405,7 +409,7 @@ function draft(log: Log, now: number, spec: Spec): Draft {
 }
 
 /** Triage finished: its result is an artifact, and the run's class and risk are known. */
-function triaged(d: Draft): void {
+export function triaged(d: Draft): void {
   const id = d.run.id;
   d.done("triage", 1, 1, 0.09);
   d.transcripts?.push({ stage: { id: "triage", attempt: 1 }, hash: BLOB_HASH.transcriptTriage });
@@ -584,14 +588,14 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
   return bound;
 }
 
-const waiting = (owner: Principal, since: number, days = 7) => ({
+export const waiting = (owner: Principal, since: number, days = 7) => ({
   owner,
   since: iso(since),
   deadline: iso(since + days * 24 * 60 * MIN),
   onDeadline: "expires" as const,
 });
 
-const spend = (d: Draft, usd: number, activeMin: number) => {
+export const spend = (d: Draft, usd: number, activeMin: number) => {
   d.run.cost = { usd };
   d.run.time = { activeMs: activeMin * MIN, wallMs: d.spec.age * MIN };
   for (const c of d.evidence) {
@@ -600,8 +604,15 @@ const spend = (d: Draft, usd: number, activeMin: number) => {
   }
 };
 
-const finish = ({ t0: _t0, spec: _s, emit: _e, start: _st, done: _d, status: _x, ...run }: Draft) =>
-  run as AgentRun;
+export const finish = ({
+  t0: _t0,
+  spec: _s,
+  emit: _e,
+  start: _st,
+  done: _d,
+  status: _x,
+  ...run
+}: Draft) => run as AgentRun;
 
 /** A reviewed change, approved by the owner at `min`; the merge effector holds the approval. */
 function approveForMerge(d: Draft, bound: BoundArtifact, at: number, min: number): Actor {

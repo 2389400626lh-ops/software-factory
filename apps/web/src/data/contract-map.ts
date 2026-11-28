@@ -440,6 +440,13 @@ const BRANCH_STATUS: Record<FanoutBranchRow["state"], CandidateStatus> = {
   canceled: "disqualified",
 };
 
+/**
+ * A scored search (perf.optimize: a baseline to beat, a score per candidate, generations) or any
+ * other fanout (independent, blackboard or partitioned branches), which has neither.
+ */
+export const fanoutKind = (f: FanoutView): "search" | "branches" =>
+  f.baseline !== undefined || f.branches.some((b) => b.score !== undefined) ? "search" : "branches";
+
 export function toFanout(f: FanoutView, runStartedAt: number): FanoutState {
   const candidates: Candidate[] = f.branches.map((b) => {
     const c: Candidate = {
@@ -452,6 +459,7 @@ export function toFanout(f: FanoutView, runStartedAt: number): FanoutState {
       diffLines: b.diffLines ?? 0,
       costUsd: b.cost?.usd ?? 0,
     };
+    if (b.summary) c.summary = b.summary;
     if (b.score) {
       c.speedup = b.score.value;
       if (b.score.plusMinus !== undefined) c.ci = b.score.plusMinus;
@@ -464,6 +472,11 @@ export function toFanout(f: FanoutView, runStartedAt: number): FanoutState {
     return c;
   });
   return {
+    kind: fanoutKind(f),
+    stageId: f.stageId,
+    share: f.share,
+    ...(f.strategy ? { strategy: f.strategy } : {}),
+    ...(f.keep !== undefined ? { keep: f.keep } : {}),
     generation: f.iteration ?? 1,
     maxGenerations: f.maxIterations ?? f.iteration ?? 1,
     width: f.width,
@@ -479,6 +492,20 @@ export function toFanout(f: FanoutView, runStartedAt: number): FanoutState {
     })),
     selection: f.next ?? f.strategy ?? "",
   };
+}
+
+/**
+ * A run's artifacts split into its own and its fanout branches' (`stage.branch`). A branch's
+ * change is a candidate until selection and `integrate` record the run's own artifact, so it is
+ * never the run's current plan, change or "what the run produced" (Wave 3's carried item).
+ */
+export function splitBranchArtifacts<T extends { stage: { branch?: string } }>(
+  artifacts: readonly T[],
+): { own: T[]; branches: T[] } {
+  const own: T[] = [];
+  const branches: T[] = [];
+  for (const a of artifacts) (a.stage.branch ? branches : own).push(a);
+  return { own, branches };
 }
 
 /* ------------------------------------------------------------------ events */
@@ -1128,8 +1155,9 @@ const AGENT_STAGE: ReadonlySet<StageKind> = new Set<StageKind>(["agent"]);
  */
 export function stageRunsOf(events: readonly FactoryEvent[]): StageRun[] {
   const out: StageRun[] = [];
-  const find = (s: { id: string; attempt: number }) =>
-    out.find((r) => r.stageId === s.id && r.attempt === s.attempt);
+  // A fanout's branches share their stage's id and attempt: the branch tells them apart
+  const find = (s: { id: string; attempt: number; branch?: string }) =>
+    out.find((r) => r.stageId === s.id && r.attempt === s.attempt && r.branch === s.branch);
   for (const e of events) {
     if (e.type === "stage.started") {
       const p = e.payload;
@@ -1141,6 +1169,7 @@ export function stageRunsOf(events: readonly FactoryEvent[]): StageRun[] {
         state: "running",
         startedAt: ms(e.occurredAt),
       };
+      if (p.stage.branch) run.branch = p.stage.branch;
       if (p.harness) run.harness = p.harness;
       if (p.model) run.model = p.model;
       if (p.runner) run.runner = p.runner;
@@ -1341,7 +1370,12 @@ export function toRunDetail(
     : openQuestion(res.events);
   if (question) detail.question = question;
   if (res.workItem) detail.request = res.workItem;
-  if (res.artifacts) detail.artifactViews = res.artifacts;
+  if (res.artifacts) {
+    // A branch's artifacts are candidates, not the run's (P2-R3a): only the Fanout tab shows them
+    const { own, branches } = splitBranchArtifacts(res.artifacts);
+    detail.artifactViews = own;
+    if (branches.length > 0) detail.branchArtifacts = branches;
+  }
   if (res.approvals) {
     detail.approvalViews = res.approvals;
     const escalated = new Map<string, Set<string>>();
@@ -1363,6 +1397,7 @@ export function toRunDetail(
     detail.stageTranscripts = res.transcripts.map((t) => ({
       stageId: t.stage.id,
       attempt: t.stage.attempt,
+      ...(t.stage.branch ? { branch: t.stage.branch } : {}),
       hash: t.hash,
     }));
   } else {
@@ -1385,7 +1420,10 @@ export function toRunDetail(
   const stageRuns = stageRunsOf(res.events);
   if (stageRuns.length > 0) {
     detail.stageRuns = stageRuns;
-    const last = stageRuns.findLast((r) => r.runner !== undefined || r.leaseId !== undefined);
+    // The run's own sandbox: a fanout branch's sandbox is the branch's (the Fanout tab lists it)
+    const last = stageRuns.findLast(
+      (r) => r.branch === undefined && (r.runner !== undefined || r.leaseId !== undefined),
+    );
     if (last)
       detail.sandbox = {
         runner: last.runner ?? "",
