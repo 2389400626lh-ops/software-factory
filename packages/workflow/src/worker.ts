@@ -53,6 +53,7 @@ import {
   type WorkerClocks,
 } from "./worker-deadline.ts";
 import { memoryOutbox, type OutboxEntry, type WorkerOutbox } from "./worker-outbox.ts";
+import { attemptPreview, type PreviewPublisher } from "./worker-preview.ts";
 
 export type WorkerRunnerOptions = {
   service: WorkerService;
@@ -77,6 +78,7 @@ export type WorkerRunnerOptions = {
   /** How long a claim may wait at the coordinator. Default 25 s; 0 asks without waiting. */
   claimWaitMs?: number;
   newId?(): string;
+  previews?: PreviewPublisher;
   /** For attempts granted without a git session: Phase 1's own sessions, through this proxy. */
   gitProxy?: GitProxy;
   /** Rewrites a session's URL for the sandbox, to the relay's `/git/…` (ADR-0014). */
@@ -96,6 +98,7 @@ type Attempt = {
   deadline?: LeaseDeadline;
   timer?: unknown;
   done: Promise<void>;
+  previewExpires: number;
 };
 
 /** The same attempt: a fanout's branches share a stage id and may share an attempt number. */
@@ -191,8 +194,10 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       return false;
     }
     const n = deadline?.sent(at());
+    const previewSent = performance.now();
     const r = await service.renew(worker, attempt.assignment.lease.fence);
     if (r.ok) {
+      attempt.previewExpires = previewSent + r.value.ttlMs;
       if (deadline && n !== undefined && deadline.renewed(n, at(), r.value.ttlMs)) arm(attempt);
       return !attempt.lost;
     }
@@ -281,6 +286,28 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   async function execute(attempt: Attempt) {
     arm(attempt);
     const { request, lease } = attempt.assignment;
+    const alive = () =>
+      !attempt.controller.signal.aborted &&
+      performance.now() < attempt.previewExpires &&
+      !attempt.deadline?.passed(at());
+    const preview =
+      options.previews && service.previewOpened
+        ? attemptPreview({
+            publish: options.previews,
+            service,
+            worker,
+            lease,
+            signal: attempt.controller.signal,
+            alive,
+            onError,
+          })
+        : undefined;
+    const session = preview && {
+      onGuidance: () => () => {},
+      delivered() {},
+      preview: preview.preview,
+      previewFailed: preview.previewFailed,
+    };
     let outcome: AgentStageOutcome;
     try {
       outcome = await options.executor.run(request, {
@@ -288,6 +315,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         heartbeatMs: lease.heartbeatMs,
         heartbeat: () => renew(attempt),
         lease: { leaseId: lease.leaseId, fence: lease.fence },
+        ...(session ? { session } : {}),
       });
     } catch (error) {
       outcome = {
@@ -297,6 +325,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         usage: { costUsd: 0 },
       };
     }
+    await preview?.close().catch(onError);
     if (attempt.timer !== undefined) timers.clear(attempt.timer);
     attempt.timer = undefined;
     if (stopping && attempt.controller.signal.aborted && !attempt.lost) {
@@ -337,6 +366,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       lost: false,
       ...(deadline ? { deadline } : {}),
       done: Promise.resolve(),
+      previewExpires: performance.now() + Math.min(lease.remainingMs, lease.ttlMs),
     };
     attempts.set(lease.leaseId, attempt);
     attempt.done = execute(attempt)
