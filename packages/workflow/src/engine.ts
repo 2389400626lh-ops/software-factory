@@ -11,6 +11,12 @@
  * - `directory`: the directory's domain, composed into this engine beside the run domain
  *   (`composeDomains`), so the run decider reads the directory's projection in the transaction
  *   that decides each command (ADR-0015).
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - `teamPolicy`: the view of the team policy domain's projection (P2-47's, composed through
+ *   `domains`), read by the decider in the transaction that starts a run, and by the
+ *   coordinator, which compiles under it (`teamPolicy()`).
+ * - `budgetBook()`: the budget book as the store holds it now, for the budgets route.
  */
 import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
 import {
@@ -24,18 +30,21 @@ import {
   type Json,
 } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
+import { BUDGET_BOOK, budgetBookOf } from "./budget-book.ts";
 import { canonical } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
   ApprovalPolicies,
   BlobStore,
+  BudgetBook,
   BudgetPolicy,
   DirectoryView,
   Effector,
   GitChange,
   ProducedArtifact,
   Result,
+  TeamPolicyView,
 } from "./contract.ts";
 import {
   ConfigUnavailable,
@@ -46,6 +55,7 @@ import {
   type EngineApprovalPolicies,
   LeaseLapsed,
   type RunCommand,
+  StalePolicy,
 } from "./decide.ts";
 import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
 import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
@@ -71,6 +81,7 @@ function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined
   return undefined;
 }
 
+export * from "./budget-book.ts";
 export * from "./preflight.ts";
 
 export type WorkflowEngineOptions = {
@@ -126,6 +137,16 @@ export type WorkflowEngineOptions = {
     // biome-ignore lint/suspicious/noExplicitAny: each domain has its own command and view types.
     domain: Domain<any, any>;
   }[];
+  /**
+   * Wave 4 (ADR-0019, P2-40a): the team policy, as the view of a projection composed into this
+   * engine (P2-47's policy domain, through `domains`). `view` gets the projections of the
+   * transaction deciding a command (every global projection's row), and answers version 0, or
+   * undefined, before the first policy. The transaction that starts a run checks the run's pin
+   * against it (`stale_policy`). Absent: solo mode, no check.
+   */
+  teamPolicy?: {
+    view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
+  };
 };
 
 /** Whether the run is in its connection check: checking, or blocked on a missing connection. */
@@ -218,6 +239,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           },
         }
       : {}),
+    ...(options.teamPolicy ? { teamPolicy: { view: options.teamPolicy.view } } : {}),
   };
   const runs = runDomain(deps);
   // With a directory, one engine runs both domains, so a run command's transaction reads the
@@ -414,6 +436,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
       if (error instanceof ConfigUnavailable)
         return { ok: false, error: "config-unavailable" } as const;
+      if (error instanceof StalePolicy) return { ok: false, error: "stale-policy" } as const;
       throw error;
     }
   }
@@ -470,6 +493,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     async preview(runId: string, body: RunCommand, actor: Actor): Promise<Decision> {
       await prepare(runId);
       const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
+      const policy = deps.teamPolicy ? (deps.teamPolicy.view(views) ?? { version: 0 }) : undefined;
       return decideRun(
         body,
         views.run as RunView | null,
@@ -478,7 +502,21 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         clock(),
         deps,
         deps.directory?.view(views),
+        { ...(policy ? { teamPolicy: policy } : {}), book: budgetBookOf(views[BUDGET_BOOK]) },
       );
+    },
+    /**
+     * Wave 4 (ADR-0019): the team policy as the store holds it now (version 0 before the first),
+     * or undefined when this engine has none (solo mode). The coordinator compiles under it.
+     */
+    async teamPolicy(): Promise<TeamPolicyView | undefined> {
+      if (!deps.teamPolicy) return undefined;
+      const views = (await core.projections("")) as Record<string, unknown>;
+      return deps.teamPolicy.view(views) ?? { version: 0 };
+    },
+    /** Wave 4 (ADR-0019 §6): the budget book as the store holds it now (P2-47's budgets route). */
+    async budgetBook(): Promise<BudgetBook> {
+      return budgetBookOf((await core.projections(""))[BUDGET_BOOK]);
     },
     /**
      * A connection observation (P2-24): a grant was stored or changed, or may have been. Every

@@ -27,6 +27,10 @@
  *   base, so it is no `effect.*`. Its result comes back as an `integrate_result` command.
  * - The decider is given the directory as the command's transaction read it (`deps.directory`),
  *   when the directory's domain is composed into the same engine (ADR-0015).
+ * - Wave 4 (P2-40a, ADR-0019): the `budget` projection is the budget book (budget-book.ts),
+ *   global, read in every command's transaction; the decider is given it and the team policy
+ *   the transaction read (`deps.teamPolicy`). A start whose pinned policy is stale throws
+ *   `StalePolicy`, which undoes the transaction: the engine answers `stale-policy`.
  * - Workers may send only `agent_outcome`, with their lease's fence, and a fanout branch's
  *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
  *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).
@@ -37,6 +41,7 @@
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
+import { BUDGET_BOOK, bookIn, budgetBookProjection } from "./budget-book.ts";
 import {
   CONFIG_UNAVAILABLE,
   ConfigUnavailable,
@@ -47,12 +52,14 @@ import {
   LEASE_LAPSED,
   LeaseLapsed,
   type RunCommand,
+  STALE_POLICY,
+  StalePolicy,
 } from "./decide.ts";
 import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
-export type RunViews = { run: Json; active: Json };
+export type RunViews = { run: Json; active: Json; budget: Json };
 
 export const SYSTEM = {
   intake: { kind: "system", component: "intake" },
@@ -105,8 +112,11 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             : active;
         },
       },
+      [BUDGET_BOOK]: budgetBookProjection,
     },
     decide(command, views, now) {
+      const read = views as Readonly<Record<string, unknown>>;
+      const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
       const decision = decideRun(
         command.body as unknown as RunCommand,
         views.run as unknown as RunView | null,
@@ -114,7 +124,8 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         command.actor,
         now,
         deps,
-        deps.directory?.view(views as Readonly<Record<string, unknown>>),
+        deps.directory?.view(read),
+        { ...(policy ? { teamPolicy: policy } : {}), book: bookIn(read) },
       );
       // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
       // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
@@ -124,6 +135,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       // and answered as retryable.
       if ("refusal" in decision && decision.refusal.code === CONFIG_UNAVAILABLE)
         throw new ConfigUnavailable(decision.refusal.message);
+      // A start compiled under a replaced team policy (ADR-0019 §3): undone the same way, so the
+      // coordinator compiles again and resubmits under the same key.
+      if ("refusal" in decision && decision.refusal.code === STALE_POLICY)
+        throw new StalePolicy(decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {
