@@ -33,6 +33,7 @@ import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from ".
 import { MCP_SESSION_USAGE, type McpSessionArgs, parseMcpSession } from "./mcp-session.ts";
 import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
+import { parseRelayArgs, RELAY_USAGE, RELAY_USAGE_LINE, type RelayArgs } from "./relay-args.ts";
 import {
   parseReplicaArgs,
   REPLICA_USAGE,
@@ -91,6 +92,8 @@ export type Parsed =
   | { command: "simulate"; args: SimulateArgs }
   | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
+  | { command: "relay"; args: RelayArgs }
+  | { command: "relay-help" }
   | { command: "worker"; args: WorkerArgs }
   | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
@@ -123,6 +126,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
     const up = parseUpArgs(args);
     if (up === "help") return { command: "help" };
     return up.ok ? { command: "up", args: up.args } : { command: "error", message: up.message };
+  }
+  if (command === "relay") {
+    const relay = parseRelayArgs(args);
+    if (relay === "help") return { command: "relay-help" };
+    return relay.ok
+      ? { command: "relay", args: relay.args }
+      : { command: "error", message: relay.message };
   }
   if (command === "worker") {
     const worker = parseWorkerArgs(args);
@@ -273,6 +283,7 @@ Usage:
   ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
+  ${RELAY_USAGE_LINE}
   ${WORKER_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
   ${CONNECT_USAGE}
@@ -319,6 +330,7 @@ ${SIMULATE_USAGE}
 ${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}
+${RELAY_USAGE}
 ${WORKER_USAGE}
 ${REPLICA_USAGE}
 ${GATE_USAGE}
