@@ -11,6 +11,7 @@
     "./connections": "./src/oauth-handler.ts"
   },
   "dependencies": {
+    "@agentrail/blobs": "workspace:*",
     "@agentrail/net": "workspace:*",
     "jose": "6.2.18"
   },

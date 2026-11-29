@@ -49,6 +49,15 @@ export {
   publicJwks,
   SIGNING_ALG,
 } from "./keys.ts";
+export {
+  createFileKmsVaultStorage,
+  createKmsVault,
+  createMemoryKmsVaultStorage,
+  type KmsVault,
+  type KmsVaultStorage,
+  type VaultAddress,
+  type VaultRow,
+} from "./kms-vault.ts";
 export { type BrokerLease, leaseCap } from "./lease.ts";
 export type { OAuthError, OAuthErrorCode } from "./oauth.ts";
 export {
