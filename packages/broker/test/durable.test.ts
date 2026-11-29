@@ -62,9 +62,9 @@ it("authenticates the encrypted file with the injected Keychain key", async () =
   const bytes = readFileSync(path);
   expect(bytes.includes("test-token-grant")).toBe(false);
   expect(bytes.includes(TRACKER)).toBe(false);
-  expect((await (await openEncryptedVault(path, source)).get(grant))?.refreshToken.expose()).toBe(
-    "test-token-grant",
-  );
+  const legacy = await (await openEncryptedVault(path, source)).get(grant);
+  expect(legacy?.refreshToken.expose()).toBe("test-token-grant");
+  expect(legacy?.connectedAt).toBeUndefined();
   await expect(
     openEncryptedVault(path, { keychain: { getKey: async () => randomBytes(32) } }),
   ).rejects.toThrow();
@@ -194,16 +194,20 @@ async function setup(refreshGate?: () => Promise<void>, sharedKeys = false) {
       broker = await restart();
     },
     post: (request: Request) => broker.fetch(request),
+    connectedAt: () => broker.connectedAt(grant),
     end: () => broker.endRun("r"),
   };
 }
 
 it("restores rotated grants, active leases, pending revocations and tombstones after restart", async () => {
   const b = await setup();
+  const connectedAt = new Date(b.world.now() * 1000).toISOString();
+  expect(await b.connectedAt()).toBe(connectedAt);
   const first = await b.exchange();
   expect(first.status).toBe(200);
   const { access_token } = (await first.json()) as { access_token: string };
   await b.restart();
+  expect(await b.connectedAt()).toBe(connectedAt);
   expect((await b.exchange()).status).toBe(200);
   const revoked = await b.admin({ cmd: "lease.revoke", run: { id: "r", leaseId: b.lease.id } });
   expect(await revoked.json()).toMatchObject({ revoked: 2, pending: 0 });

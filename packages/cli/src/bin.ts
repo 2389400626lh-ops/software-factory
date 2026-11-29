@@ -8,10 +8,12 @@ import { parseArgs } from "./args.ts";
 import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
+import { gateResolve } from "./gate-resolve.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
+import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
@@ -47,7 +49,11 @@ if (parsed.command === "connect") {
     console.log,
     console.error,
   );
-} else if (parsed.command === "gate" || parsed.command === "ledger") {
+} else if (
+  parsed.command === "gate" ||
+  parsed.command === "gate-resolve" ||
+  parsed.command === "ledger"
+) {
   const sqliteDriver = await sqlite();
   const io = {
     openStore: (path: string) => openSqlite(sqliteDriver, path),
@@ -65,6 +71,8 @@ if (parsed.command === "connect") {
       credentials: () => platformCredentialStore(),
       signal: abort.signal,
     });
+  } else if (parsed.command === "gate-resolve") {
+    process.exitCode = await gateResolve(parsed.args, { ...io, env: process.env });
   } else process.exitCode = await ledgerImport(parsed.args, io);
 } else if (parsed.command === "plan") {
   const abort = new AbortController();
@@ -84,6 +92,16 @@ if (parsed.command === "connect") {
     cwd: process.cwd(),
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
+  });
+} else if (parsed.command === "relay") {
+  process.exitCode = await relay(parsed.args, {
+    cwd: process.cwd(),
+    env: process.env,
+    serve: process.versions.bun ? serveBun : serveNode,
+    sqlite,
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    stop: stopSignal(),
   });
 } else if (parsed.command === "worker") {
   process.exitCode = await worker(parsed.args, {

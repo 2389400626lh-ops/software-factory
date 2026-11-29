@@ -5,6 +5,11 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./outbound": "./src/outbound.ts",
+    "./outbound-transport": "./src/outbound-transport.ts"
+  },
+  "dependencies": {
+    "@agentrail/workflow": "workspace:*"
   }
 }

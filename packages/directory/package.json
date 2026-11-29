@@ -7,8 +7,9 @@
   "exports": "./src/index.ts",
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
-    "@agentrail/workflow": "workspace:*",
-    "@agentrail/core": "workspace:*"
+    "@agentrail/core": "workspace:*",
+    "@agentrail/gates": "workspace:*",
+    "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {
     "fast-check": "4.11.0"

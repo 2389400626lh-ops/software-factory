@@ -46,7 +46,8 @@ function bindingList(value: unknown) {
 const commentFields: Fields = {
   text,
   line: optional((value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1),
-  quote: optional((value) => typeof value === "string"),
+  quote: optional((v) => typeof v === "string" && v.length >= 1 && v.length <= 500),
+  path: optional((v) => typeof v === "string" && v.length >= 1 && v.length <= 512),
 };
 const gateBinding = { gate: matches(IDENTIFIER), artifactHash: matches(SHA256), reason: text };
 const actionFields: Record<RunActionRequest["kind"], Fields> = {

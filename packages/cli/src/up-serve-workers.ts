@@ -55,21 +55,23 @@ import {
   soloDirectory,
 } from "@agentrail/directory";
 import { createDataPlaneClient, createNetClient, type NetClient } from "@agentrail/net";
+import type { McpGateway } from "@agentrail/sandbox/gateway";
 import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import type { LeaseMcpAccess } from "@agentrail/sync";
 import {
   type CoreLog,
   errorResponse,
   fileNodeKeys,
   type PeerAddress,
   type PeerAuthenticator,
-  type PeerListener,
   type PeerSeen,
   reauthenticateWith,
   SYNC_ROUTES,
   type SyncRoutes,
   sourceLog,
   syncError,
+  syncPeerHandler,
   syncRoutes,
   syncServer,
   tailnetAuthenticator,
@@ -96,8 +98,6 @@ import {
   type WorkflowEngine,
   type WorkflowEngineOptions,
 } from "@agentrail/workflow";
-import type { McpGateway } from "../../sandbox/src/gateway.ts";
-import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
 import {
   type CoordinatorIdentity,
   coordinatorIdentity,
@@ -291,6 +291,7 @@ export function gitReach(_request: AgentStageRequest, _worker: WorkerGrant): "lo
  */
 export function serveWorkersAccess(input: {
   plan: ServeWorkersPlan;
+  store: EventStore;
   gitProxy: GitProxy;
   gitCredential: NonNullable<LeaseAccess["git"]>["credential"];
   model: NonNullable<LeaseAccess["model"]>;
@@ -303,6 +304,7 @@ export function serveWorkersAccess(input: {
 
 function leaseAccessOf(input: {
   plan: ServeWorkersPlan;
+  store: EventStore;
   gitProxy: GitProxy;
   gitCredential: NonNullable<LeaseAccess["git"]>["credential"];
   model: NonNullable<LeaseAccess["model"]>;
@@ -374,9 +376,14 @@ function leaseAccessOf(input: {
             installGrant: (grant) => plane.installGrant(grant),
             renewGrant: async (id, expiresAt) =>
               noted(id, await plane.renewGrant(id, expiresAt), ["not_found"]),
-            revokeGrant: (id) => {
+            async revokeGrant(id) {
+              const leaseId = leaseOfId("dp:", id);
+              const cap =
+                leaseId !== undefined
+                  ? await input.store.transaction(async (tx) => (await accessIn(tx, leaseId))?.cap)
+                  : undefined;
               lost.delete(id);
-              return plane.revokeGrant(id);
+              return cap === undefined ? plane.revokeGrant(id) : plane.revokeGrant(id, cap);
             },
           },
         }
@@ -842,55 +849,50 @@ export async function startServeWorkers(input: {
   plan.lost ??= new Set();
   const lost = surfaceLostAccess(input.scheduler.workers, input.store, plan.lost);
   const workers = input.mcp ? input.mcp.service(lost) : lost;
-  const serve = async (listener: PeerListener, authenticator: PeerAuthenticator) => {
-    const routes: SyncRoutes[] = [
+  const onError = (error: unknown) =>
+    input.warn(`sync route: ${(error as Error)?.message ?? String(error)}`);
+  const router = (authenticator: PeerAuthenticator) => ({
+    routes: [
       syncRoutes({ log, blobs, onPeer }),
-      // Without `reauthenticate` every tailnet worker's claim is refused (R1a-H8).
+      // Without reauthentication, a tailnet worker's claim is refused (R1a-H8).
       workerRoutes(known.observe(workers), {
         reauthenticate: reauthenticateWith(authenticator),
       }),
-    ];
-    const handler = syncServer({
-      authenticator,
-      routes,
-      onError: (error) => input.warn(`sync route: ${(error as Error)?.message ?? String(error)}`),
-    });
-    const up = await listener.listen(
-      (caller, request) =>
-        ready
-          ? handler(caller, request)
-          : Promise.resolve(
-              errorResponse(syncError("unavailable", "The coordinator is starting.")),
-            ),
-      stop.signal,
-    );
-    closing.push(up.closed);
-    return up.address;
-  };
+    ],
+    onError,
+  });
+  const starting = () =>
+    Promise.resolve(errorResponse(syncError("unavailable", "The coordinator is starting.")));
 
   try {
     const addresses: PeerAddress[] = [];
     // 3. Acquire the listeners before changing the model route that existing grants use.
     // The sync handlers wait for the data plane before serving workers.
     const tailnet = plan.tailnet;
-    addresses.push(
-      await serve(
-        unixListener({ socketPath: plan.socketPath }),
-        unixAuthenticator({ roles: ["worker", "replica"], pools: input.pools }),
-      ),
+    const unixAuth = unixAuthenticator({ roles: ["worker", "replica"], pools: input.pools });
+    const unixHandler = syncServer({ authenticator: unixAuth, ...router(unixAuth) });
+    const unix = await unixListener({ socketPath: plan.socketPath }).listen(
+      (caller, request) => (ready ? unixHandler(caller, request) : starting()),
+      stop.signal,
     );
+    closing.push(unix.closed);
+    addresses.push(unix.address);
     if (tailnet) {
-      const directory = directoryNow(input.store, input.owner);
-      addresses.push(
-        await serve(
-          tailnetListener({ net: tailnet.net, stateDir: input.stateDir, port: tailnet.syncPort }),
-          tailnetAuthenticator({
-            whois: (addr) => tailnet.net.whois(addr),
-            directory,
-            keys: fileNodeKeys(join(input.stateDir, "node-keys.json")),
-          }),
-        ),
-      );
+      const authenticator = tailnetAuthenticator({
+        whois: (addr) => tailnet.net.whois(addr),
+        directory: directoryNow(input.store, input.owner),
+        keys: fileNodeKeys(join(input.stateDir, "node-keys.json")),
+      });
+      const handle = syncPeerHandler(router(authenticator));
+      const exposed = await tailnetListener({
+        net: tailnet.net,
+        stateDir: input.stateDir,
+        port: tailnet.syncPort,
+        authenticator,
+        onError,
+      }).listen((peer, request) => (ready ? handle(peer, request) : starting()), stop.signal);
+      closing.push(exposed.closed);
+      addresses.push(exposed.address);
     }
     // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it. It
     // serves replicas and device enrollment only: it has no data plane for a worker's sandboxes,

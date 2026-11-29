@@ -10,7 +10,7 @@ What it does:
 - **A notification when a new item needs you.** Clicking it opens that run in the window. Several new items at once give one summary notification, which opens the inbox. The app keeps one notification at a time (the click handler can't tell which was clicked; see below), and saves what it is about in `notification.json`, so clicking one left in Notification Center after a quit relaunches the app into that run.
 - **Launch at login** (prepared, untested): `"launchAtLogin": true` in `settings.json` registers the app with SMAppService at start, `false` removes it, no key leaves login items alone. Never in a dev build. macOS registers only a signed app, so this has not run yet; there is no menu item until it has.
 - **Deep links:** `agentrail://runs/<run id>` (optionally `?tab=gates` and the other run tabs) and `agentrail://inbox`. A dev build uses `agentrail-dev://`.
-- **Demo mode:** sample data with no GitHub (`factory up --demo`, in memory). Turn it on with `bun run --cwd apps/mac dev -- --demo` (which sets `AGENTRAIL_DEMO=1`), or with "Use demo data" in the menu (saved in `settings.json`, so an installed app keeps it). Electrobun's launcher doesn't pass command-line arguments to the app, so `open … --args --demo` does nothing. Demo data adds no inbox items while it plays, so in demo mode the app posts one notification at start; "Send a test notification" in the menu posts another.
+- **Demo mode:** sample data with no GitHub (`factory up --demo`, in memory). Turn it on with `bun run --cwd apps/mac dev -- --demo`, or with "Use demo data" in the menu (saved in `settings.json`, so an installed app keeps it). Electrobun's launcher doesn't pass command-line arguments to the app, so `open … --args --demo` does nothing. Demo data adds no inbox items while it plays, so in demo mode the app posts one notification at start; "Send a test notification" in the menu posts another.
 
 ## Run it
 
@@ -39,6 +39,23 @@ bun run --cwd apps/mac build             # app bundle + DMG (ad-hoc signed)
 - **What the app shows** is also written to `~/Library/Application Support/co.agentrail.factory/status.json`: the engine state and URL, the menu-bar title, the items, the last notification and the last page opened. Use it for scripts and support.
 
 The first `dev` or `build` downloads Electrobun's toolchain (Hutch 0.30.0, Bun 1.4.4, the Electrobun 2.0.7 core; ≈120 MB) from Electrobun's GitHub Releases into `apps/mac/.hutch-home/`, checking each SHA-256. Set `HUTCH_HOME` to share one copy between checkouts. Nothing is installed outside the repo, and `electrobun init` (which would install Hutch globally) is never run.
+
+## Team connections
+
+The dev launcher accepts these connection options. In the installed app, set the same strings in the `connectionArgs` array in `settings.json` and reopen the app. Use absolute paths in installed settings.
+
+```sh
+bun run --cwd apps/mac dev -- --mode coordinator --project-dir /path/to/project --state-dir /path/to/project/.factory-local
+bun run --cwd apps/mac dev -- --replica --state-dir /path/to/replica
+bun run --cwd apps/mac dev -- --mode remote --coordinator-url https://factory.example.ts.net
+```
+
+- **Solo** starts the usual local engine. Without an explicit mode, the app recognizes a coordinator or replica by its CLI metadata in the selected state directory.
+- **Coordinator** supervises `factory up --agents --serve-workers`. Supply the project containing the factory configuration and its initialized team state. It accepts repeatable `--repo owner/name` and optional `--tailnet-socket /path/to/socket`.
+- **Replica** attaches to a running `factory replica`. Point `--state-dir` at the replica's own directory. If its browser port differs from the CLI default of 7348, also pass `--replica-url http://127.0.0.1:<port>`.
+- **Remote** connects directly to the coordinator's web origin using the machine's tailnet identity. The coordinator must expose its web listener and admit that user. The menu displays sign-in or access guidance on refusal.
+
+For a local team connection the menu reads through `<state-dir>/owner.sock` (override with `--owner-socket`). The window spends a one-time login link on the matching loopback origin. Choose **Open Factory** for a fresh browser session after expiry. Replica health is checked every 15 seconds while connected. A copy is marked stale if the last sync is unknown, older than a minute, or behind by any commits.
 
 ## Check the web app in WebKit
 

@@ -15,6 +15,13 @@
  * callbacks listen on the coordinator's loopback, so tailnet callers use the device flow.
  * A replica never mounts a working connection service.
  */
+
+import { type Broker, type GrantKey, grantId, type UpstreamResource } from "@agentrail/broker";
+import {
+  type ConnectionHost,
+  connectionHandler,
+  type Provider,
+} from "@agentrail/broker/connections";
 import {
   type AccessAction,
   type AccessError,
@@ -23,11 +30,6 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
-import type { Broker } from "../../broker/src/broker.ts";
-import type { Provider } from "../../broker/src/oauth-discovery.ts";
-import { type ConnectionHost, connectionHandler } from "../../broker/src/oauth-handler.ts";
-import type { UpstreamResource } from "../../broker/src/upstream.ts";
-import type { GrantKey } from "../../broker/src/vault.ts";
 import { type Caller, denied, type ServerEnv } from "./team.ts";
 
 export interface ConnectionsOptions {
@@ -37,7 +39,7 @@ export interface ConnectionsOptions {
    */
   host: Omit<ConnectionHost, "authorize" | "solo">;
   /** The running broker, whose grants `connections` reports. */
-  broker: Pick<Broker, "preflight">;
+  broker: Pick<Broker, "preflight"> & Partial<Pick<Broker, "connectedAt">>;
   /** The subject team connections are stored under: the factory's bot (`bot:<team>`). */
   teamSubject: `bot:${string}`;
   /** Told after a grant is stored, so blocked runs re-check (`engine.connectionsChanged()`). */
@@ -77,6 +79,8 @@ export function connectionRoutes(
   helpers: Helpers,
 ) {
   const { error } = helpers;
+  // Compatibility for hosts exposing only preflight.
+  const grantTimes = new Map<string, string>();
 
   app.get(TEAM_API_ROUTES.connections, async (c) => {
     const caller = helpers.caller(c);
@@ -102,7 +106,23 @@ export function connectionRoutes(
         ["own", ownScopes],
         ["team", teamScopes],
       ] as const) {
-        if (scopes) connections.push({ server: name, resource: provider.resource, scope, scopes });
+        const key: GrantKey = {
+          issuer: provider.issuer,
+          resource: provider.resource,
+          subject: scope === "own" ? own : options.teamSubject,
+        };
+        if (scopes) {
+          const connectedAt = options.broker.connectedAt
+            ? await options.broker.connectedAt(key)
+            : grantTimes.get(grantId(key));
+          connections.push({
+            server: name,
+            resource: provider.resource,
+            scope,
+            scopes,
+            ...(connectedAt && { connectedAt }),
+          });
+        } else grantTimes.delete(grantId(key));
       }
     }
     const flows: ConnectionsResponse["flows"] = browserAllowed(caller, solo)
@@ -139,20 +159,17 @@ export function connectionRoutes(
         const allowed = solo || (caller && (await helpers.stillMay(c, caller, action)));
         return allowed ? subject : undefined;
       },
-      ...(changed
-        ? {
-            async brokerFor(upstream: UpstreamResource) {
-              const broker = await options.host.brokerFor(upstream);
-              return {
-                async connect(key, grant) {
-                  const result = await broker.connect(key, grant);
-                  changed(key);
-                  return result;
-                },
-              };
-            },
-          }
-        : {}),
+      async brokerFor(upstream: UpstreamResource) {
+        const broker = await options.host.brokerFor(upstream);
+        return {
+          async connect(key, grant) {
+            const result = await broker.connect(key, grant);
+            if (!options.broker.connectedAt) grantTimes.set(grantId(key), new Date().toISOString());
+            changed?.(key);
+            return result;
+          },
+        };
+      },
     });
     const response = await handler(c.req.raw);
     if (response.status === 403) return denied(c, "role_required", action);

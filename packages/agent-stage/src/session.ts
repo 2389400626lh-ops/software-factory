@@ -8,7 +8,7 @@ import type {
   LiveGuidance,
   LiveSession,
 } from "@agentrail/workflow";
-import { previewTarget } from "../../workflow/src/worker-preview.ts";
+import { previewTarget } from "@agentrail/workflow";
 
 type GuidedTurn = { prompt: string; delivery: GuidanceDelivery[] };
 

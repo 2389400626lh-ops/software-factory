@@ -17,9 +17,9 @@ import {
   type PushRegistrationResponse,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import { allowedOutboundUrl } from "@agentrail/net/outbound";
+import { PushEndpointInUse, type PushSubscriptions } from "@agentrail/notify";
 import type { Context, Hono } from "hono";
-import { allowedOutboundUrl } from "../../net/src/outbound.ts";
-import { PushEndpointInUse, type PushSubscriptions } from "../../notify/src/push-subscriptions.ts";
 import { isRecord } from "./requests.ts";
 import type { Caller, ServerEnv } from "./team.ts";
 

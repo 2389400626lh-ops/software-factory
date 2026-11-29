@@ -7,13 +7,24 @@
   "exports": {
     ".": "./src/index.ts",
     "./serve-node": "./src/serve-node.ts",
-    "./serve-bun": "./src/serve-bun.ts"
+    "./serve-bun": "./src/serve-bun.ts",
+    "./body": "./src/body.ts"
   },
   "dependencies": {
+    "@agentrail/approvals": "workspace:*",
+    "@agentrail/broker": "workspace:*",
+    "@agentrail/budgets": "workspace:*",
+    "@agentrail/context": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/gates": "workspace:*",
     "@agentrail/ledger": "workspace:*",
+    "@agentrail/net": "workspace:*",
+    "@agentrail/notify": "workspace:*",
     "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
+    "@agentrail/workflow": "workspace:*",
     "@hono/node-server": "2.1.11",
     "hono": "4.13.21"
   },

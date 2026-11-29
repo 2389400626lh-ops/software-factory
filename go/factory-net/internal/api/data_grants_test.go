@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -166,6 +168,56 @@ func TestUnknownDataGrantTombstoneExpires(t *testing.T) {
 	})
 }
 
+func TestUnknownDataGrantUsesSuppliedRevocationCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := Config{StateDir: t.TempDir()}
+		s := New(config)
+		const path = "/data-plane/grants"
+		cap := time.Now().Add(12 * time.Hour)
+		body := fmt.Sprintf(`{"maxExpiresAt":%d}`, cap.UnixMilli())
+		callAPI(t, s.Handler(), "DELETE", path+"/long", "", 204)
+		callAPI(t, s.Handler(), "DELETE", path+"/long", body, 204)
+		// A legacy retry must preserve a longer deadline already on file.
+		callAPI(t, s.Handler(), "DELETE", path+"/long", "", 204)
+		s.Close(t.Context())
+
+		time.Sleep(7 * time.Hour)
+		s = New(config)
+		defer func() {
+			s.dataPlane = nil
+			s.Close(t.Context())
+		}()
+		s.dataPlane = &exposure{}
+		h := s.Handler()
+		install := func(expires time.Time, want int) {
+			t.Helper()
+			body := fmt.Sprintf(`{"id":"long","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`, expires.UnixMilli())
+			callAPI(t, h, "POST", path, body, want)
+		}
+		install(time.Now().Add(time.Minute), 409)
+		time.Sleep(time.Until(cap))
+		synctest.Wait()
+		install(time.Now().Add(time.Minute), 204)
+	})
+}
+
+func TestUnknownDataGrantClampsSuppliedRevocationCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(Config{})
+		defer s.Close(t.Context())
+		now := time.Now()
+		const path = "/data-plane/grants/unknown"
+		callAPI(t, s.Handler(), "DELETE", path, `{"maxExpiresAt":-1}`, 400)
+		callAPI(t, s.Handler(), "DELETE", path, `{"maxExpiresAt":9223372036854775807}`, 204)
+		s.mu.Lock()
+		cap := s.revokedGrants["unknown"].cap
+		s.mu.Unlock()
+		if want := now.Add(7 * 24 * time.Hour).UnixMilli(); cap != want {
+			t.Fatalf("revocation cap = %d, want %d", cap, want)
+		}
+	})
+}
+
 func TestDataGrantRevocationCapacityReservesLiveGrants(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := New(Config{})
@@ -236,4 +288,87 @@ func TestDataGrantRevocationWriteFailureCanBeRetried(t *testing.T) {
 	body := fmt.Sprintf(`{"id":"unknown","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`, expiry)
 	callAPI(t, restarted.Handler(), "POST", "/data-plane/grants", body, 409)
 	restarted.dataPlane = nil
+}
+
+func TestDataGrantRevocationWritesKeepLatestState(t *testing.T) {
+	s := New(Config{StateDir: t.TempDir(), Tailnet: newFake(runningStatus()), GitDataPort: 1})
+	t.Cleanup(func() { s.Close(t.Context()) })
+	h := s.Handler()
+	callAPI(t, h, "POST", "/data-plane", `{"port":81,"modelTarget":"http://127.0.0.1:1"}`, 201)
+	writing, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	var started atomic.Bool
+	s.writeGrantRevocations = func(path string, caps map[string]int64) error {
+		if !started.Swap(true) {
+			close(writing)
+			<-unblock
+		}
+		return writeGrantRevocations(path, caps)
+	}
+
+	const base = "/data-plane/grants"
+	expires := time.Now().Add(time.Minute).UnixMilli()
+	body := fmt.Sprintf(`{"id":"installed","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`, expires)
+	dispatch := func(method, path, body string) <-chan int {
+		status := make(chan int, 1)
+		go func() {
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(body)))
+			status <- res.Code
+		}()
+		return status
+	}
+	expectNoContent := func(status <-chan int) {
+		t.Helper()
+		select {
+		case code := <-status:
+			if code != 204 {
+				t.Fatalf("status %d, want 204", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("request did not finish")
+		}
+	}
+	first := dispatch("DELETE", base+"/unknown", "")
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first revoke did not reach the writer")
+	}
+	expectNoContent(dispatch("POST", base, body))
+	if s.revocationWriteMu.TryLock() {
+		s.revocationWriteMu.Unlock()
+		t.Fatal("file writes are not serialized")
+	}
+	second := dispatch("DELETE", base+"/installed", "")
+	if err := eventually(func() bool {
+		if !s.mu.TryLock() {
+			return false
+		}
+		defer s.mu.Unlock()
+		return s.revokedGrants["installed"] != nil
+	}); err != nil {
+		t.Fatal("revoke could not update memory during a write")
+	}
+	select {
+	case <-second:
+		t.Fatal("second revoke finished while the first write was blocked")
+	default:
+	}
+	release()
+	expectNoContent(first)
+	expectNoContent(second)
+
+	data, err := os.ReadFile(s.revocationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caps map[string]int64
+	if err := json.Unmarshal(data, &caps); err != nil {
+		t.Fatal(err)
+	}
+	if len(caps) != 2 || caps["unknown"] <= expires || caps["installed"] != expires {
+		t.Fatalf("persisted stale tombstones: %v", caps)
+	}
 }

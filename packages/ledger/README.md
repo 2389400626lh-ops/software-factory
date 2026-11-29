@@ -7,11 +7,12 @@ The run ledger and Insights v0 (architecture plan §5.2, §5.5, §5.10 item 7, �
 - **Insights v0**: pure functions over entries.
 
 ```ts
-import { entriesOf, exportJsonl, insights, ledgerProjection, parseJsonl, planImport } from "@agentrail/ledger";
+import { entriesFromStreams, exportJsonl, insights, ledgerStreamProjection, parseJsonl, planImport } from "@agentrail/ledger";
 
 // In a packages/core Domain:
-const domain = { projections: { ledger: ledgerProjection }, /* … */ };
-const entries = entriesOf((await engine.projections("any")).ledger);
+const domain = { projections: { ledgerStreams: ledgerStreamProjection }, /* … */ };
+const rows = await Promise.all(streamIds.map(async id => (await engine.projections(id)).ledgerStreams));
+const entries = entriesFromStreams(rows);
 
 const file = exportJsonl(entries);                       // stable bytes
 const { entries: incoming, problems } = parseJsonl(text); // bad lines reported, not fatal
@@ -36,7 +37,7 @@ verification. Examples: [`examples/ledger/ledger.jsonl`](../../examples/ledger/l
 | `attempts` | Agent stage executions, gate passes, retries |
 | `cost` | USD and tokens, total and by model (`unknown` when the stage did not name one) |
 | `byStage` | USD and active time per stage id, summed over the stage's attempts (from `stage.completed.usage`); absent when no stage reported usage |
-| `time` | `agentActiveMs`, `wallClockMs`, `approvalLatencyMs`, `humanReviewMs` (only when a client measured it) |
+| `time` | `agentActiveMs`, `wallClockMs`, `approvalLatencyMs`, `humanReviewMs` (elapsed request-to-human-decision time) |
 | `createdAt`, `finishedAt`, `updatedAt` | Run created; outcome determined (or last pass, while pending); latest event |
 | `provenance` | `coordinator` + node, or `github_action` + node, repo, workflow run id and attempt |
 
@@ -122,16 +123,28 @@ What the writers must do:
 
 ## The projection
 
-`ledgerProjection` fits packages/core's projection mechanism (`{ initial, appliesTo, reduce }`), as
-one global row rather than per stream: an entry joins a run's stream with its work item's stream,
-and imports arrive on their own stream. The row holds facts, not entries; `entriesOf(state)`
-derives entries on read. So the row is the same whichever way events from different streams
-interleave, and a rebuild (`factory replay`) gives the same entries (tested by property).
+`ledgerStreamProjection` keeps one JSON row per physical stream. Pass the distinct
+`LedgerStreamRow` values to `entriesFromStreams(rows, options?)`. Include work-item and import
+streams alongside the run streams. Work-item intake can also live on a run stream. Explicit
+classification takes precedence over the intake class. Run events for a given run belong to one
+physical stream. If multiple streams supply conflicting intake or classification values for
+one work item, the join orders those writes by HLC. To reproduce a different append order,
+pass `options.compareEventOrder(leftEventId, rightEventId)` using store positions. Core supplies
+no cross-stream append position to a projection reducer. A single import stream holds its winning
+entry for each imported ID. Core serializes that row on an import, and only the run row on a run event.
 
-The row grows with the number of runs, and every event rewrites it. That is fine for Phase 1's
-solo scale; a later version can split it per run once core supports cross-stream projections.
+`createIncrementalLedger()` provides an in-memory index. Feed events once in log order with
+`index.apply(event)` and read sorted entries with `index.entries(options?)`. Updates touch only
+the affected ID. Both readers take the same classifier and provenance options as `projectLedger`.
 
-`foldLedger(events)` and `projectLedger(events)` do the same without a store.
+Existing domains can continue using the global `ledgerProjection`, `entriesOf(state)`,
+`foldLedger(events)` and `projectLedger(events)`. Register the new projection under its own
+name. Existing stores need to build the new stream rows from history during migration.
+Core's version marker backfills global projections only.
+
+Review timing uses the wall clock from each approval request to its human decisions. Successive
+quorum votes extend the same window. A re-request starts a fresh window. Automatic approvals,
+expiry and input questions contribute no time. Negative durations clamp to zero.
 
 ## Export and import
 
@@ -174,7 +187,7 @@ pending): `from` inclusive, `to` exclusive.
 | `time.wallClockMs` | p50 and p90 over decided runs |
 | `time.agentActiveMs` | p50 and p90 over decided runs that report it |
 | `time.approvalLatencyMs` | p50 and p90 where a person decided: first `approval.requested` to the decision; for verify-only runs, the first satisfied pass to the merge or close |
-| `time.humanReviewMs` | Sum where measured; null when nothing measured it (no event carries it yet) |
+| `time.humanReviewMs` | Sum of elapsed human approval windows, or null when no window was measured |
 | `topFingerprints` | Per (gate, fingerprint): results, runs, task kinds, last seen. By count, then runs |
 | `flakyTests` | Per (gate, test): runs, last seen. A gate flagged flaky without test names has `test: null` |
 

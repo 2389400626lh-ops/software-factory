@@ -26,10 +26,10 @@ import {
   type WorkflowsResponse,
   type WorkItemCreated,
 } from "@agentrail/contracts";
+import type { TeamCommand } from "@agentrail/directory";
+import { BlobUnavailable } from "@agentrail/sync";
+import type { BlobStore, Coordinator, WorkItemRequest } from "@agentrail/workflow";
 import { type Context, Hono } from "hono";
-import type { TeamCommand } from "../../directory/src/index.ts";
-import { BlobUnavailable } from "../../sync/src/blobs.ts";
-import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { directoryCommand } from "./directory-request.ts";

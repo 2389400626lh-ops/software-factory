@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/relay"
+	"tailscale.com/client/tailscale/apitype"
 )
 
 const factoryCapability = "agentrail.dev/cap/factory"
@@ -59,7 +60,7 @@ func (m *MCPTarget) upstream() (relay.Upstream, bool) {
 
 func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 	var req DataPlaneRequest
-	if !readDataJSON(w, r, &req) {
+	if !readDataJSON(w, r, &req, false) {
 		return
 	}
 	if req.Port < 1 || req.Port > 65535 {
@@ -151,9 +152,14 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.U
 	plane := &planeHandler{}
 	plane.set(s.dataPlaneRoutes(model, mcp))
 	e := &exposure{
-		info:  Exposure{Port: req.Port, Target: req.ModelTarget},
-		ln:    ln,
-		srv:   &http.Server{Handler: plane, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)},
+		info: Exposure{Port: req.Port, Target: req.ModelTarget},
+		ln:   ln,
+		srv: &http.Server{
+			Handler:                      plane,
+			DisableGeneralOptionsHandler: true,
+			ReadHeaderTimeout:            10 * time.Second,
+			ErrorLog:                     log.New(io.Discard, "", 0),
+		},
 		plane: plane,
 		owner: req.Owner,
 	}
@@ -172,11 +178,19 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.U
 	return true, nil
 }
 
-func (s *Server) workerPeerID(r *http.Request) string {
+func (s *Server) tailnetPeer(r *http.Request) *apitype.WhoIsResponse {
 	ctx, cancel := context.WithTimeout(r.Context(), s.dialTimeout)
 	defer cancel()
 	who, err := s.tn.WhoIs(ctx, r.RemoteAddr)
 	if err != nil || who == nil || who.Node == nil || who.Node.StableID == "" {
+		return nil
+	}
+	return who
+}
+
+func (s *Server) workerPeerID(r *http.Request) string {
+	who := s.tailnetPeer(r)
+	if who == nil {
 		return ""
 	}
 	for _, raw := range who.CapMap[factoryCapability] {
@@ -194,9 +208,9 @@ func (s *Server) workerPeerID(r *http.Request) string {
 
 func (s *Server) stopDataPlane() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	e := s.dataPlane
 	if e == nil {
+		s.mu.Unlock()
 		return &apiError{http.StatusNotFound, CodeNotFound, "data plane is not active"}
 	}
 	_ = e.srv.Close()
@@ -205,7 +219,9 @@ func (s *Server) stopDataPlane() error {
 	for _, g := range s.grants {
 		s.removeDataGrant(g)
 	}
-	if !s.closing {
+	persist := !s.closing
+	s.mu.Unlock()
+	if persist {
 		if err := s.saveGrantRevocations(); err != nil {
 			s.logf("save data-plane revocations: %v", err)
 			return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "could not persist data-plane revocations"}

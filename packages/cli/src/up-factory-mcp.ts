@@ -10,6 +10,9 @@ import {
 } from "@agentrail/factory-mcp";
 import type { Dispatcher, LeaseAccess, WorkerGrant, WorkflowEngine } from "@agentrail/workflow";
 
+import metadata from "../package.json" with { type: "json" };
+import { type CoordinatorTools, coordinatorMcpHandler } from "./up-factory-mcp-tools.ts";
+
 type GitAccess = NonNullable<LeaseAccess["git"]>;
 
 /** Solo mode's in-process executor opens its own git session. Only the untrusted MCP
@@ -32,6 +35,7 @@ export function wireFactoryMcp(opts: {
   engine: WorkflowEngine;
   context: ContextService;
   dispatcher: Dispatcher;
+  coordinator?: CoordinatorTools;
   /** Default: the dispatcher's own `claimRun` (P2-32b). */
   claimRun?: ClaimRun;
 }) {
@@ -42,7 +46,9 @@ export function wireFactoryMcp(opts: {
   return {
     sessions,
     heldFor: sessions.heldFor,
-    handle: factoryMcpHandler({ ...opts, sessions }),
+    handle: opts.coordinator
+      ? coordinatorMcpHandler({ ...opts, sessions, version: metadata.version }, opts.coordinator)
+      : factoryMcpHandler({ ...opts, sessions }),
     async issueSession(body: unknown): Promise<Response> {
       const parsed = sessionRequest.safeParse(body);
       if (!parsed.success)

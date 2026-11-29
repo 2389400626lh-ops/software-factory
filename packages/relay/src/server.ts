@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { readBytes } from "@agentrail/server/body";
 import { Hono } from "hono";
-import { readBytes } from "./body.ts";
 import { authenticate, publicEd25519 } from "./signing.ts";
 import type { RelayStore } from "./storage.ts";
 

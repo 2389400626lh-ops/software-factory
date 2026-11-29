@@ -87,7 +87,7 @@ func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
 
 func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) {
 	var q dataGrantRequest
-	if !readDataJSON(w, r, &q) {
+	if !readDataJSON(w, r, &q, false) {
 		return
 	}
 	keys, valid := q.keys()
@@ -144,13 +144,7 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 	for _, k := range keys {
 		s.grantKeys[k] = g
 	}
-	g.timer = time.AfterFunc(time.Until(g.deadline), func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.grants[g.id] == g && !g.live(time.Now()) {
-			s.expireDataGrant(g)
-		}
-	})
+	g.timer = time.AfterFunc(time.Until(g.deadline), func() { s.expireDataGrant(g) })
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -158,7 +152,7 @@ func (s *Server) handleRenewDataGrant(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		ExpiresAt int64 `json:"expiresAt"`
 	}
-	if !readDataJSON(w, r, &q) {
+	if !readDataJSON(w, r, &q, false) {
 		return
 	}
 	s.mu.Lock()
@@ -192,20 +186,19 @@ func (s *Server) handleRevokeDataGrant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid data-plane grant ID")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing || s.revocationLoadErr != nil {
-		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable")
+	var q struct {
+		MaxExpiresAt int64 `json:"maxExpiresAt,omitempty"`
+	}
+	if !readDataJSON(w, r, &q, true) {
 		return
 	}
-	if g := s.grants[id]; g != nil {
-		s.removeDataGrant(g)
-	} else if s.revokedGrants[id] == nil {
-		if len(s.grants)+len(s.revokedGrants) >= maxGrantRevocations {
-			writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocation capacity reached")
-			return
-		}
-		s.rememberRevokedGrant(id, time.Now().Add(unknownGrantRevocationTTL).UnixMilli())
+	if q.MaxExpiresAt < 0 {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid data-plane revocation cap")
+		return
+	}
+	if err := s.revokeDataGrant(id, q.MaxExpiresAt); err != nil {
+		writeAPIError(w, err)
+		return
 	}
 	if err := s.saveGrantRevocations(); err != nil {
 		s.logf("save data-plane revocations: %v", err)
@@ -213,6 +206,35 @@ func (s *Server) handleRevokeDataGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) revokeDataGrant(id string, requestedCap int64) *apiError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.revocationLoadErr != nil {
+		return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable"}
+	}
+	if g := s.grants[id]; g != nil {
+		s.removeDataGrant(g)
+		return nil
+	}
+	now := time.Now()
+	cap := min(requestedCap, now.Add(maxUnknownRevocationTTL).UnixMilli())
+	if requestedCap == 0 {
+		// A bodyless retry of an existing revoke must leave its deadline alone.
+		if s.revokedGrants[id] != nil {
+			return nil
+		}
+		cap = now.Add(unknownGrantRevocationTTL).UnixMilli()
+	}
+	if cap <= now.UnixMilli() {
+		return nil
+	}
+	if s.revokedGrants[id] == nil && len(s.grants)+len(s.revokedGrants) >= maxGrantRevocations {
+		return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocation capacity reached"}
+	}
+	s.rememberRevokedGrant(id, cap)
+	return nil
 }
 
 // Caller holds s.mu.
@@ -226,9 +248,11 @@ func (s *Server) removeDataGrant(g *dataGrant) bool {
 	return !s.closing && s.rememberRevokedGrant(g.id, g.maxExpiresAt)
 }
 
-// Caller holds s.mu.
 func (s *Server) expireDataGrant(g *dataGrant) {
-	if s.removeDataGrant(g) {
+	s.mu.Lock()
+	revoked := s.grants[g.id] == g && !g.live(time.Now()) && s.removeDataGrant(g)
+	s.mu.Unlock()
+	if revoked {
 		if err := s.saveGrantRevocations(); err != nil {
 			s.logf("save expired data-plane grant revocation: %v", err)
 		}
@@ -245,16 +269,18 @@ func (s *Server) dataGrantFor(r *http.Request) context.Context {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	g := s.grantKeys[dataKey(peer, kind, value)]
 	if g == nil || s.closing {
+		s.mu.Unlock()
 		return nil
 	}
-	if !g.live(time.Now()) {
-		s.expireDataGrant(g)
-		return nil
+	live := g.live(time.Now())
+	s.mu.Unlock()
+	if live {
+		return g.ctx
 	}
-	return g.ctx
+	s.expireDataGrant(g)
+	return nil
 }
 
 func (g *dataGrant) live(now time.Time) bool {
@@ -298,10 +324,17 @@ func requestCapability(r *http.Request) (string, string) {
 	return "model", key
 }
 
-func readDataJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+func readDataJSON(w http.ResponseWriter, r *http.Request, target any, allowEmpty bool) bool {
+	if allowEmpty && (r.Body == nil || r.Body == http.NoBody) {
+		return true
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
-	if dec.Decode(target) != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
+	err := dec.Decode(target)
+	if allowEmpty && errors.Is(err, io.EOF) {
+		return true
+	}
+	if err != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid data-plane request")
 		return false
 	}

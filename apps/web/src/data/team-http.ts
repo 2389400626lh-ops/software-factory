@@ -48,7 +48,7 @@ import {
   PUSH_OFF,
 } from "./client.ts";
 
-/** The routes, as the web app's `TEAM_ROUTES` restates them. */
+/** The routes, used by the team client. */
 type Routes = {
   connect: string;
   connections: string;

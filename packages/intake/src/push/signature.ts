@@ -100,10 +100,13 @@ type AdapterOptions = {
   types: readonly string[];
   signatureHeader: string;
   mode?: "slack" | "pagerduty";
+  signaturePrefix?: string;
+  maxBodyBytes?: number;
   relay?: boolean;
   signedWindowMs?: number;
   maxAgeMs?: number;
   decode?: (bytes: Uint8Array) => Payload | undefined;
+  eventHeader?: string;
   inspect(body: Payload): EventProof | Refusal;
   parse(body: Payload, delivery: VerifiedDelivery): ParseResult;
 };
@@ -125,6 +128,8 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
       );
     const header = inbound.headers[options.signatureHeader];
     if (!header) return refuse("missing_signature", "Missing provider signature");
+    if (options.maxBodyBytes !== undefined && inbound.body.byteLength > options.maxBodyBytes)
+      return refuse("unsupported", "Provider payload is too large");
     const timestamp = inbound.headers["x-slack-request-timestamp"];
     if (options.mode === "slack" && !timestamp)
       return refuse("missing_signature", "Missing Slack signature timestamp");
@@ -132,7 +137,9 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
     const candidates = (options.mode === "pagerduty" ? header.split(",") : [header])
       .map((part) => part.trim())
       .flatMap((part) => {
-        const prefix = options.mode === "pagerduty" ? "v1=" : options.mode === "slack" ? "v0=" : "";
+        const prefix =
+          options.signaturePrefix ??
+          (options.mode === "pagerduty" ? "v1=" : options.mode === "slack" ? "v0=" : "");
         const hex = part.startsWith(prefix) ? part.slice(prefix.length) : "";
         return /^[0-9a-f]{64}$/i.test(hex) ? [Buffer.from(hex, "hex")] : [];
       });
@@ -162,15 +169,12 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
       options.mode === "slack" && timestamp && /^\d+$/.test(timestamp)
         ? epochSeconds(Number(timestamp))
         : proof.signedAt;
-    const claimed = inbound.headers["sentry-hook-resource"];
-    if (
-      options.provider === "sentry" &&
-      resource !== undefined &&
-      claimed !== undefined &&
-      claimed !== resource
-    )
+    const eventHeader =
+      options.eventHeader ?? (options.provider === "sentry" ? "sentry-hook-resource" : undefined);
+    const claimed = eventHeader === undefined ? undefined : inbound.headers[eventHeader];
+    if (resource !== undefined && claimed !== undefined && claimed !== resource)
       return {
-        ...refuse("inconsistent", "Sentry resource header disagrees with the signed payload"),
+        ...refuse("inconsistent", "Provider event header disagrees with the signed payload"),
         authenticated: true,
       };
 

@@ -93,6 +93,21 @@ describe("resolvePullRequest", () => {
     expect(entry?.outcome.value).toBe("accepted_untouched");
   });
 
+  it("records an Action resolution using the latest recorded head when omitted", async () => {
+    const { log, head, artifactHash } = await verifiedRun();
+    const result = await resolvePullRequest(log, {
+      repo: SLUG,
+      number: 7,
+      resolution: "merged",
+      observedVia: "action",
+    });
+    expect(result).toMatchObject({ ok: true, value: { to: "succeeded" } });
+    expect(log.events.at(-2)).toMatchObject({
+      type: "change.resolved",
+      payload: { headSha: head, artifactHash, observedVia: "action" },
+    });
+  });
+
   it("ends a closed PR's run as rejected", async () => {
     const { log, head } = await verifiedRun();
     const out = await resolvePullRequest(log, {

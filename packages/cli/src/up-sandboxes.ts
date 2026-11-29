@@ -22,11 +22,11 @@ import type { AgentStageDeps, SandboxEntry } from "@agentrail/agent-stage";
 import type { PoolSpec, StageInstance } from "@agentrail/contracts";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { serveProxy } from "@agentrail/model-proxy";
+import { loopbackHttpOrigin } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
+import type { McpGateway, ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { Result } from "@agentrail/workflow";
-import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
-import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { sshPool, sshSandboxes } from "./up-ssh.ts";
 
 export type AttemptContext = {

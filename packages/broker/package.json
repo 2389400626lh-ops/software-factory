@@ -6,9 +6,12 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/testing/index.ts"
+    "./testing/oauth-fixture": "./test/oauth-fixture.ts",
+    "./testing": "./src/testing/index.ts",
+    "./connections": "./src/oauth-handler.ts"
   },
   "dependencies": {
+    "@agentrail/net": "workspace:*",
     "jose": "6.2.18"
   },
   "devDependencies": {

@@ -11,7 +11,16 @@ import {
   type FindingsArgs,
   parseFindingsArgs,
 } from "./findings-args.ts";
-import { GATE_USAGE, GATE_USAGE_LINE, type GateRunArgs, parseGateArgs } from "./gate-args.ts";
+import {
+  GATE_RESOLVE_USAGE,
+  GATE_RESOLVE_USAGE_LINE,
+  GATE_USAGE,
+  GATE_USAGE_LINE,
+  type GateResolveArgs,
+  type GateRunArgs,
+  parseGateArgs,
+  parseGateResolveArgs,
+} from "./gate-args.ts";
 import { APP_USAGE } from "./github-app.ts";
 import {
   INIT_USAGE,
@@ -33,6 +42,7 @@ import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from ".
 import { MCP_SESSION_USAGE, type McpSessionArgs, parseMcpSession } from "./mcp-session.ts";
 import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
+import { parseRelayArgs, RELAY_USAGE, RELAY_USAGE_LINE, type RelayArgs } from "./relay-args.ts";
 import {
   parseReplicaArgs,
   REPLICA_USAGE,
@@ -91,9 +101,12 @@ export type Parsed =
   | { command: "simulate"; args: SimulateArgs }
   | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
+  | { command: "relay"; args: RelayArgs }
+  | { command: "relay-help" }
   | { command: "worker"; args: WorkerArgs }
   | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
+  | { command: "gate-resolve"; args: GateResolveArgs }
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
   | { command: "team"; args: TeamArgs }
@@ -124,6 +137,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
     if (up === "help") return { command: "help" };
     return up.ok ? { command: "up", args: up.args } : { command: "error", message: up.message };
   }
+  if (command === "relay") {
+    const relay = parseRelayArgs(args);
+    if (relay === "help") return { command: "relay-help" };
+    return relay.ok
+      ? { command: "relay", args: relay.args }
+      : { command: "error", message: relay.message };
+  }
   if (command === "worker") {
     const worker = parseWorkerArgs(args);
     if (worker === "help") return { command: "help" };
@@ -139,6 +159,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
       : { command: "error", message: replica.message };
   }
   if (command === "gate") {
+    if (args[0] === "resolve") {
+      const parsed = parseGateResolveArgs(args.slice(1));
+      if (parsed === "help") return { command: "help" };
+      return parsed.ok
+        ? { command: "gate-resolve", args: parsed.args }
+        : { command: "error", message: parsed.message };
+    }
     const gate = parseGateArgs(args);
     if (gate === "help") return { command: "help" };
     return gate.ok
@@ -273,12 +300,14 @@ Usage:
   ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
+  ${RELAY_USAGE_LINE}
   ${WORKER_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
   ${CONNECT_USAGE}
   ${MCP_SESSION_USAGE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
+  ${GATE_RESOLVE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
   ${FINDINGS_USAGE_LINE}
   ${TEAM_USAGE_LINE}
@@ -319,9 +348,11 @@ ${SIMULATE_USAGE}
 ${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}
+${RELAY_USAGE}
 ${WORKER_USAGE}
 ${REPLICA_USAGE}
 ${GATE_USAGE}
+${GATE_RESOLVE_USAGE}
 ${LEDGER_USAGE}
 ${FINDINGS_USAGE}
 ${TEAM_USAGE}

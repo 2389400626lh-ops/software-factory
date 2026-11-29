@@ -86,6 +86,7 @@ export interface Broker {
     key: GrantKey,
     grant: { refreshToken: Secret; scopes: readonly string[] },
   ): Promise<RevocationResult>;
+  connectedAt(key: GrantKey): Promise<string | undefined>;
   /** Removes a connection. Takes effect for active runs the same way `connect` does. */
   disconnect(key: GrantKey): Promise<RevocationResult>;
   /**
@@ -184,6 +185,7 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
   const broker: Broker = {
     async connect(key, grant) {
       const retired = await tokens.replaceGrant(key, {
+        connectedAt: new Date(now() * 1000).toISOString(),
         refreshToken: grant.refreshToken,
         scopes: [...grant.scopes],
       });
@@ -196,6 +198,10 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
         detail: { retired },
       });
       return retired;
+    },
+
+    async connectedAt(key) {
+      return (await vault.get(key))?.connectedAt;
     },
 
     async disconnect(key) {

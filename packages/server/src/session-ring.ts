@@ -1,5 +1,5 @@
 import type { SessionEvent } from "@agentrail/contracts";
-import { sessionEventQueue } from "../../workflow/src/worker-session.ts";
+import { sessionEventQueue } from "@agentrail/workflow";
 
 type SessionSubscription = { tail: readonly SessionEvent[]; close(): void };
 export interface LiveSessionRing {

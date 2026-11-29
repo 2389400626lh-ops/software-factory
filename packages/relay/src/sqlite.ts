@@ -1,3 +1,5 @@
+import { chmodSync, closeSync, fchmodSync, mkdirSync, openSync } from "node:fs";
+import { dirname } from "node:path";
 import type { SqliteOpen } from "@agentrail/store";
 import {
   type Delivery,
@@ -10,6 +12,15 @@ import {
 
 /** The caller selects @agentrail/store/sqlite-node or sqlite-bun (ADR-0007). */
 export function sqliteRelayStore(open: SqliteOpen, path: string): RelayStore & { close(): void } {
+  if (path !== ":memory:") {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const fd = openSync(path, "a", 0o600);
+    try {
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
+  }
   const db = open(path);
   function run(sql: string, ...args: unknown[]) {
     return db.prepare(sql).run(args);
@@ -29,6 +40,7 @@ export function sqliteRelayStore(open: SqliteOpen, path: string): RelayStore & {
     }
   }
   try {
+    if (path !== ":memory:") chmodSync(path, 0o600);
     atomic(() => {
       run(
         "CREATE TABLE IF NOT EXISTS relay_endpoint (id TEXT PRIMARY KEY, key TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0)",

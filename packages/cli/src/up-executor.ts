@@ -38,6 +38,8 @@ export type LaneExecutorOptions = {
   authorLogin?: string;
   /** Everything the executor needs that doesn't depend on the lane. */
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;
+  /** Solo waits for a saturated Git registry before the sandbox Git-open I/O deadline starts. */
+  gitAtCapacity?: () => boolean;
   /** Harness drivers for an attempt. Default: Claude Code and Codex (`defaultHarnesses`). */
   harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
   /**
@@ -76,6 +78,27 @@ const failed = (code: string, message: string, retryable: boolean): AgentStageOu
 export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
   const harnesses = options.harnesses ?? (() => defaultHarnesses());
   return leasedExecutor(async (request, hooks) => {
+    let gitCredential = options.deps.gitCredential;
+    if (options.gitAtCapacity?.()) {
+      const repo = request.repo.slug;
+      const registered = await gitCredential(repo, hooks.signal);
+      if (!registered.ok)
+        return failed("credential_unavailable", "Could not obtain a current git credential", true);
+      // Use the credential whose slot we just obtained for the first open. Refreshes
+      // continue through the registry, including if setup outlives this token.
+      let first = true;
+      gitCredential = async (slug, signal) => {
+        if (
+          first &&
+          slug === repo &&
+          registered.value.expiresAt > (options.deps.clock ?? Date.now)()
+        ) {
+          first = false;
+          return registered;
+        }
+        return options.deps.gitCredential(slug, signal);
+      };
+    }
     let token: string;
     try {
       if ("token" in options) token = await options.token(request);
@@ -137,6 +160,7 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
       outcome = await runAgentAttempt(
         {
           ...options.deps,
+          gitCredential,
           sandboxes: mcp?.deps.sandboxes ?? value.sandboxes,
           ...(mcp?.deps.mcpServers ? { mcpServers: mcp.deps.mcpServers } : {}),
           modelProxyUrl: value.modelProxyUrl,

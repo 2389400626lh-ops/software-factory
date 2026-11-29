@@ -1,0 +1,101 @@
+import { parseIntegrateTimer } from "../fanout.ts";
+import { parsePreflightTimer } from "../preflight.ts";
+import { parseConflictTimer } from "../reservations.ts";
+import { parseSpawnTimer } from "../spawn.ts";
+import { isReviewResponse } from "../state.ts";
+import { ownerOf } from "./access.ts";
+import { escalationTargets } from "./approvals.ts";
+import { stageCompleted } from "./artifacts.ts";
+import { admissionBlock, isAdmitTimer, readmit } from "./budget.ts";
+import type { RunCommand } from "./commands.ts";
+import { type DecisionContext, emit } from "./context.ts";
+import {
+  failCurrentEffect,
+  mergeChecksDeadline,
+  mergeChecksTimeout,
+  mergeChecksWait,
+  requestAgain,
+} from "./effects.ts";
+import { queueTimedOut, rollbackTimedOut, windowClosed } from "./live-effects.ts";
+import { status, WAITING } from "./status.ts";
+
+export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
+  const t = m.s.timers[cmd.timerId];
+  if (!t) return;
+  // A connection check's timer: the check itself goes through the outbox (domain.ts), and its
+  // result is decided on its own.
+  if (parsePreflightTimer(cmd.timerId)) return;
+  // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
+  if (parseIntegrateTimer(cmd.timerId)) return;
+  // A path conflict's timer: its firing alone offers the branch again (the fold, P2-40b).
+  if (parseConflictTimer(cmd.timerId)) return;
+  // A spawn stage's timer: its children are created through the outbox (domain.ts, P2-40b).
+  if (parseSpawnTimer(cmd.timerId)) return;
+  // The end of the window that refused the run's admission: admitted again by the same rule.
+  if (isAdmitTimer(cmd.timerId)) {
+    const refused = admissionBlock(m);
+    if (refused) readmit(m, refused);
+    return;
+  }
+  const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
+  if (retry) {
+    const fx = m.s.effects[retry[1] as string];
+    const current = m.s.current.kind === "effect" && m.s.current.key === fx?.key;
+    if (
+      fx &&
+      fx.status === "failed" &&
+      fx.retryable &&
+      (current || fx.stage.id === "revert" || isReviewResponse(fx, m.s.runId))
+    ) {
+      const wait = current ? mergeChecksWait(m, fx) : undefined;
+      if (wait && m.now >= mergeChecksDeadline(m, wait.startedAt))
+        failCurrentEffect(m, fx, mergeChecksTimeout(fx.error));
+      else requestAgain(m, fx);
+    }
+    return;
+  }
+  if (t.purpose === "verify_live_window") return windowClosed(m, t.timerId);
+  // The search itself goes through the outbox (domain.ts); its result is decided on its own.
+  if (t.purpose === "revert_watch") return;
+  const phase = /:(queue|rollback):\d+$/.exec(cmd.timerId);
+  if (phase?.[1] === "queue") return queueTimedOut(m, t.timerId);
+  if (phase?.[1] === "rollback") return rollbackTimedOut(m, t.timerId);
+  if (t.approvalId !== undefined) {
+    const a = m.s.approvals[t.approvalId];
+    if (a?.status !== "open") return;
+    const eligible = a.quorum.flatMap((q) => q.eligible ?? []);
+    const to = eligible.length > 0 ? eligible : [ownerOf(m)];
+    if (t.purpose === "approval_reminder")
+      emit(m, "approval.reminder_sent", { runId: m.s.runId, approvalId: a.approvalId, to });
+    else if (t.purpose === "approval_escalation")
+      emit(m, "approval.escalated", {
+        runId: m.s.runId,
+        approvalId: a.approvalId,
+        to: escalationTargets(m, a) ?? to,
+      });
+    else if (t.purpose === "approval_expiry") {
+      const policy = m.config.approvals[a.policy];
+      const outcome = policy?.timeout?.on_expire === "reject" ? "rejected" : "expired";
+      emit(m, "approval.expired", { runId: m.s.runId, approvalId: a.approvalId, outcome });
+      for (const other of Object.values(m.s.timers))
+        if (other.open && other.approvalId === a.approvalId)
+          emit(m, "timer.canceled", { timerId: other.timerId, reason: "approval_closed" });
+      stageCompleted(m, a.stage, "failed", undefined, {
+        code: "approval_expired",
+        message: `Approval ${a.policy} ran out of time.`,
+      });
+      status(m, outcome, {
+        reason: "approval_expired",
+        detail: `Approval ${a.policy} ran out of time.`,
+        stage: a.stage,
+      });
+    }
+    return;
+  }
+  // A wait's timer is canceled when the wait ends, so one that fires ends the run.
+  if (WAITING.has(m.s.status))
+    status(m, "expired", {
+      reason: "wait_expired",
+      detail: "Nobody acted before the wait's deadline.",
+    });
+}

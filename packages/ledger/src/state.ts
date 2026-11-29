@@ -116,6 +116,9 @@ export type RunFacts = {
   lastPassCompletedMs?: number;
   gates: Record<string, GateFacts>;
   approval: {
+    /** Request time, advanced through the latest human vote for each still-open approval. */
+    windows?: Record<string, number>;
+    humanReviewMs?: number;
     requestedMs?: number;
     decidedMs?: number;
     human: boolean;

@@ -1,6 +1,7 @@
 export type * from "./contract.ts";
 export {
   createFilePushSubscriptions,
+  PushEndpointInUse,
   type PushRegistration,
   type PushSubscription,
   type PushSubscriptions,

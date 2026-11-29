@@ -2,13 +2,20 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { IntakeEventReceivedPayload } from "@agentrail/contracts";
 import {
+  type Connection,
+  createGitHubCommentAdapter,
+  createGitHubCommentPoller,
   createPushIntake,
+  GITHUB_ISSUE_COMMENT,
+  type GitHubCommentCoordinator,
+  githubCommentPermission,
   type InboundDelivery,
   openPushAdmissionStore,
   type PushAdapter,
   type PushIntakeOptions,
+  reader,
+  repository,
 } from "@agentrail/intake";
-import type { Coordinator, DirectoryView } from "@agentrail/workflow";
 import {
   createLinearEffectors,
   createLinearSessionAdapter,
@@ -17,10 +24,11 @@ import {
   type LinearClient,
   type LinearInstallation,
   pollLinearSessions,
-} from "../../linear/src/index.ts";
-import { type RelayConnection, type RelayEndpoint, relayClient } from "../../relay/src/client.ts";
-import { serveHooks } from "../../server/src/hooks.ts";
-import type { Serve } from "../../server/src/serve.ts";
+} from "@agentrail/linear";
+import { type RelayConnection, type RelayEndpoint, relayClient } from "@agentrail/relay/client";
+import type { Serve } from "@agentrail/server";
+import { serveHooks } from "@agentrail/server";
+import { type Coordinator, type DirectoryView, durationMs } from "@agentrail/workflow";
 import { intakeCursor } from "./up-intake-cursor.ts";
 
 type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
@@ -28,24 +36,29 @@ type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
   hooks?: { serve: Serve; port: number; hostname?: string };
   relays?: readonly { connection: RelayConnection; endpoint: RelayEndpoint }[];
   linear?: LinearInstallation & { sourceId: string; client: LinearClient; poll?: boolean };
+  github?: Connection & { repos: readonly string[]; botLogin?: string };
   now?: () => number;
   onWarning?: (message: string) => void;
 };
 
+type IntakeCoordinator = Pick<Coordinator, "recordIntake" | "submitWorkItem"> &
+  Partial<GitHubCommentCoordinator>;
+
 type IntakeRuntime = {
   /** What new deliveries go to: factory up's gated coordinator, refused while it starts or drains. */
-  coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem">;
+  coordinator: IntakeCoordinator;
   /**
    * What startup's replay of pending admissions goes to (P2-R3f H1). Startup has checked the
    * store's authority, and no listener is open yet, so this is the coordinator itself: the gated
    * one is closed until startup ends, and a pending admission (a delivery refused during the last
    * shutdown, say) would otherwise stop every start. Default: `coordinator`.
    */
-  replay?: Pick<Coordinator, "recordIntake" | "submitWorkItem">;
+  replay?: IntakeCoordinator;
   directory: () => RequesterDirectory | Promise<RequesterDirectory>;
 };
 
-type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles">;
+type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles"> &
+  Partial<Pick<DirectoryView, "mode" | "user">>;
 
 const linearSessionTypes = new Set<string>([LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED]);
 // Allow for both provider clock skew and delayed visibility of sessions and prompts.
@@ -77,15 +90,36 @@ function auditRecord(
  * Signing secrets and endpoint keys are supplied by the coordinator's private configuration. */
 export function wireIntake(options: IntakeOptions) {
   const { linear, stateDir, now = Date.now, onWarning = () => {} } = options;
-  const sources = options.sources.filter(({ type }) => /^(sentry|pagerduty|linear)\./.test(type));
+  const { github } = options;
+  const stopPermissions = new AbortController();
+  const sources = options.sources.filter(
+    ({ type }) => type === GITHUB_ISSUE_COMMENT || /^(sentry|pagerduty|linear)\./.test(type),
+  );
+  const commentSources = sources.filter(({ type }) => type === GITHUB_ISSUE_COMMENT);
+  if (commentSources.length && !github)
+    throw Error("GitHub comment sources need a GitHub connection");
+  const commentOptions = github?.botLogin ? { botLogin: github.botLogin } : {};
   const adapters: Record<string, PushAdapter> = Object.create(null);
   if (linear) adapters[linear.sourceId] = createLinearSessionAdapter(linear);
+  for (const source of commentSources)
+    if (source.id) adapters[source.id] = createGitHubCommentAdapter(commentOptions);
   for (const source of sources) {
     if (linearSessionTypes.has(source.type) && (!linear || source.id !== linear.sourceId))
       throw Error("Linear session sources need a configured app installation");
   }
 
-  const compiled = createPushIntake({ ...options, sources, adapters });
+  const compiled = createPushIntake({
+    ...options,
+    sources,
+    adapters,
+    ...(github && {
+      githubCommentPermission:
+        options.githubCommentPermission ??
+        githubCommentPermission(
+          reader(github, { until: 0, failures: 0 }, now, stopPermissions.signal, onWarning).get,
+        ),
+    }),
+  });
   if (!compiled.ok) throw Error(compiled.error.join("\n"));
   const intake = compiled.value;
   const routeTypes = new Map<string, string>();
@@ -93,8 +127,12 @@ export function wireIntake(options: IntakeOptions) {
     if (id && !routeTypes.has(id)) routeTypes.set(id, type);
   }
   const hookSources = new Set(options.sourceSecrets?.map(({ sourceId }) => sourceId));
-  for (const id of routeTypes.keys()) {
-    if (!hookSources.has(id) && !(linear?.sourceId === id && linear.poll))
+  for (const [id, type] of routeTypes) {
+    if (
+      !hookSources.has(id) &&
+      type !== GITHUB_ISSUE_COMMENT &&
+      !(linear?.sourceId === id && linear.poll)
+    )
       throw Error(`No signing credentials for intake source ${id}`);
   }
   const effectors = linear ? createLinearEffectors(linear.client, linear) : [];
@@ -231,6 +269,41 @@ export function wireIntake(options: IntakeOptions) {
       },
     );
 
+    const commentPollers = github
+      ? commentSources.flatMap((source) => {
+          const sourceId = source.id as string; // createPushIntake validated every source ID.
+          const filterRepo = source.filter?.repo;
+          const lookbackMs = durationMs(
+            typeof source.filter?.maxAge === "string" ? source.filter.maxAge : undefined,
+          );
+          const repos = typeof filterRepo === "string" ? [filterRepo] : github.repos;
+          return [...new Set(repos.map(repository))].map((repo) => {
+            const poller = createGitHubCommentPoller({
+              ...github,
+              ...commentOptions,
+              sourceId,
+              repo,
+              ...(lookbackMs === undefined ? {} : { lookbackMs }),
+              cursorPath: join(
+                stateDir,
+                `github-comments-${sourceId}-${encodeURIComponent(`${github.host}/${repo}`)}.json`,
+              ),
+              now,
+              receive: async (event, at) =>
+                intake.processPolledGitHubComment(event, at, await directory(), coordinator, store),
+            });
+            polls.push({
+              sourceId,
+              async run() {
+                const result = await poller.poll();
+                if (!result.ok) throw Error(result.error.message);
+              },
+            });
+            return poller;
+          });
+        })
+      : [];
+
     if (linear?.poll) {
       const { client, sourceId, organizationId, appUserId } = linear;
       const cursor = intakeCursor(
@@ -304,6 +377,8 @@ export function wireIntake(options: IntakeOptions) {
       close() {
         closing ??= (async () => {
           stop.abort();
+          stopPermissions.abort();
+          for (const poller of commentPollers) poller.stop();
           try {
             await hooks?.close();
           } finally {

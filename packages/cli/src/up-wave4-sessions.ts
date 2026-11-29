@@ -12,7 +12,7 @@
  * granted, and `end` in every transaction that ends one.
  */
 import { sessionFromRing } from "@agentrail/server";
-import { createSessionEventRing } from "../../workflow/src/worker-session.ts";
+import { createSessionEventRing } from "@agentrail/workflow";
 
 type BaseRing = ReturnType<typeof createSessionEventRing>;
 

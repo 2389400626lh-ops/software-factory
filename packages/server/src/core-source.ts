@@ -1,22 +1,18 @@
-/**
- * A ReadModelSource over packages/core's event log (stored by packages/store).
- *
- * What core provides today: the append-only log with gapless per-node ids, HLCs, receipts and a
- * generic projection mechanism, but no catalog projections (runs, inbox, evidence). So this
- * adapter pages through the log in append order (`historyPage`) and folds each catalog event
- * into the server's own projection (projection.ts). The fold is in memory and rebuilt at open;
- * for a local factory that is cheap, and it can move into core as real projections later.
- *
- * Writes go through `engine.handle` with a small pass-through domain whose commands carry
- * catalog facts, so every append is validated against the catalog schema and committed with a
- * receipt (a repeated command key is a no-op). Wave 2's run machine will write through its own
- * domain on the same store; `sync()` (or `pollMs`) picks those events up.
- */
-import { type Actor, type FactoryEvent, type Principal, validate } from "@agentrail/contracts";
+/** The server's incremental read models over the durable core event log. */
+import { gunzipSync, gzipSync } from "node:zlib";
+import {
+  type Actor,
+  type EventEnvelope,
+  type FactoryEvent,
+  loadSchemas,
+  type Principal,
+  validate,
+  validateRef,
+} from "@agentrail/contracts";
 import { type Domain, type EngineOptions, engine, type Handled } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import type { PolicyBook } from "./projection.ts";
-import { projectionSource, type ReadModelSource } from "./source.ts";
+import { projectionSource, type ReadModelSource, type SourceSnapshot } from "./source.ts";
 
 /** A catalog event before the engine gives it an id, clock and stream position. */
 export interface CatalogFact {
@@ -46,6 +42,8 @@ export class CoreAppendError extends Error {
 }
 
 export interface CoreSourceOptions {
+  /** Skip shared checkpoint writes for one-shot readers. */
+  readOnly?: boolean;
   /** The local node id that appends (default "local"). */
   node?: string;
   identity?: EngineOptions["identity"];
@@ -65,11 +63,31 @@ const passThrough: Domain<Body, Record<string, never>> = {
   accepts: (event) => validate("Event", event).ok,
 };
 
+// The catalog selects a single schema by event type. Other domains can commit envelopes
+// with the same type, so check the selected branch before handing its payload to a reducer.
+const catalog = loadSchemas().find((entry) => entry.kind === "Event");
+if (!catalog) throw new Error("Event catalog is missing");
+const branches = catalog.schema.allOf as {
+  if: { properties: { type: { const: string } } };
+  then: { $ref: string };
+}[];
+const eventSchemas = new Map(
+  branches.map((b) => [b.if.properties.type.const, catalog.id + b.then.$ref]),
+);
+function catalogEvent(event: EventEnvelope): event is FactoryEvent {
+  const ref = eventSchemas.get(event.type);
+  return ref !== undefined && validateRef(ref, event).ok;
+}
+
+// Bump the key when the reducer or snapshot format changes. The log remains authoritative.
+const CHECKPOINT = "server-read-models/v3";
+interface Checkpoint {
+  cursor: number | string;
+  skipped: number;
+  state: SourceSnapshot;
+}
+
 export async function coreSource(store: EventStore, options: CoreSourceOptions = {}) {
-  const inner = projectionSource({
-    ...(options.owner ? { owner: options.owner } : {}),
-    ...(options.policies ? { policies: options.policies } : {}),
-  });
   let at: number | undefined;
   const writer = engine(
     store,
@@ -78,8 +96,62 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     () => at ?? Date.now(),
     options.identity ? { identity: options.identity } : {},
   );
-  let cursor: number | string = 0;
-  let skipped = 0;
+  const projectionOptions = {
+    validateEvents: false,
+    ...(options.owner ? { owner: options.owner } : {}),
+    ...(options.policies ? { policies: options.policies } : {}),
+  };
+  function warn(error: unknown) {
+    if (options.onError) options.onError(error);
+    else console.warn("Server read-model checkpoint unavailable", error);
+  }
+  async function* historyThrough(end: number | string) {
+    let position: number | string = 0;
+    while (BigInt(position) < BigInt(end)) {
+      const page = await writer.historyPage(position, 256);
+      if (!page.length) throw new Error("Checkpoint exceeds stored history");
+      for (const row of page) {
+        position = row.position;
+        if (catalogEvent(row.event)) yield row.event;
+        if (BigInt(position) === BigInt(end)) return;
+      }
+    }
+  }
+  async function restore() {
+    try {
+      const raw = await writer.checkpoint(CHECKPOINT);
+      if (raw !== undefined) {
+        const { cursor, skipped, state }: Checkpoint = JSON.parse(
+          gunzipSync(Buffer.from(raw, "base64")).toString(),
+        );
+        const inner = projectionSource(projectionOptions, {
+          state,
+          history: () => historyThrough(cursor),
+        });
+        return { inner, cursor, skipped };
+      }
+    } catch (error) {
+      warn(error);
+    }
+    return { inner: projectionSource(projectionOptions), cursor: 0, skipped: 0 };
+  }
+  const restored = await restore();
+  const inner = restored.inner;
+  let { cursor, skipped } = restored;
+  let pending = 0;
+
+  async function checkpoint() {
+    if (pending === 0 || options.readOnly) return;
+    try {
+      await writer.saveCheckpoint(CHECKPOINT, cursor, () => {
+        const data: Checkpoint = { cursor, skipped, state: inner.snapshot() };
+        return gzipSync(JSON.stringify(data), { level: 1 }).toString("base64");
+      });
+    } catch (error) {
+      warn(error);
+    }
+    pending = 0;
+  }
 
   // One reader at a time: concurrent syncs would race on the cursor.
   let chain: Promise<unknown> = Promise.resolve();
@@ -92,19 +164,22 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   /** Reads events committed since the last sync and folds them. Returns how many were new. */
   function sync() {
     return serial(async () => {
+      queued = false;
       let added = 0;
       while (true) {
-        const page = await store.transaction((tx) => tx.historyPage(cursor, 256));
+        const page = await writer.historyPage(cursor, 256);
         const events: FactoryEvent[] = [];
-        for (const { position, event } of page) {
-          cursor = position;
+        for (const { event } of page) {
           // The engine's own events (effect results) are not catalog events; skip them.
-          if (validate("Event", event).ok) events.push(event as FactoryEvent);
+          if (catalogEvent(event)) events.push(event);
           else skipped++;
         }
         added += inner.append(events);
+        cursor = page.at(-1)?.position ?? cursor;
+        pending += page.length;
         if (page.length < 256) break;
       }
+      if (pending >= Math.max(256, Math.ceil((inner.size() + skipped) / 16))) await checkpoint();
       return added;
     });
   }
@@ -136,13 +211,24 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     });
   }
 
-  await sync();
+  // Coalesce bursts. Clear the flag when the reader starts so a commit racing the last
+  // page can still schedule the next read.
+  let queued = false;
+  function wake() {
+    if (queued) return;
+    queued = true;
+    void sync().catch((error) => options.onError?.(error));
+  }
+  const unsubscribe = writer.subscribe(wake);
+  try {
+    await sync();
+    await serial(checkpoint);
+  } catch (error) {
+    unsubscribe();
+    throw error;
+  }
   const timer =
-    options.pollMs && options.pollMs > 0
-      ? setInterval(() => {
-          sync().catch((error) => options.onError?.(error));
-        }, options.pollMs)
-      : undefined;
+    options.pollMs && options.pollMs > 0 ? setInterval(wake, options.pollMs) : undefined;
   timer?.unref?.();
 
   const source: ReadModelSource = inner.source;
@@ -160,7 +246,8 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     /** Stops polling. The caller closes the store. */
     async close() {
       if (timer) clearInterval(timer);
-      await chain;
+      unsubscribe();
+      await serial(checkpoint);
     },
   };
 }

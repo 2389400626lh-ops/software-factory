@@ -2,6 +2,12 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Phase 3 Wave 1c
+
+Run limits accept an optional nonnegative integer `max_tokens`. Workflow approval overrides
+can add or remove static approvers with a `ListPatch`. Plan comments on API decisions and in `approval.decided` events may include
+a file `path` alongside the line and quote.
+
 ## Unreleased (Wave 4, P2-49: where a run's conflict is)
 
 Additive. `run-summary.schema.json`'s `BlockedInfo` gains `paths` (strings, at least one), as `run.status_changed`'s `blocked.paths` already has it: Git's conflicting files for a fanout's merge (P2-37), or a branch's partition paths that overlap another holder's path reservation (P2-40b). The server's projection copies it into `RunSummary.blocked` and the blocked Inbox item.

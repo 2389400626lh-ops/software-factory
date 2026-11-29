@@ -74,3 +74,5 @@ export function connectionHandler(host: ConnectionHost) {
     });
   };
 }
+
+export type { Provider } from "./oauth-discovery.ts";

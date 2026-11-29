@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engine } from "@agentrail/core";
-import { createNetClient, type WhoIs } from "@agentrail/net";
+import { createNetClient, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
 import { openSqlite } from "@agentrail/store";
 import type { DirectoryView } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -25,8 +25,9 @@ import {
   type SyncErrorBody,
   sameRef,
   sourceLog,
+  syncError,
+  syncPeerHandler,
   syncRoutes,
-  syncServer,
   type TransportCaller,
   tailnetAuthenticator,
   tailnetListener,
@@ -300,19 +301,19 @@ describe("the tailnet transport", () => {
           action === "read_restricted" && maintainers.has(principal.id),
       } as unknown as DirectoryView;
       const signals: { path: string; signal: AbortSignal }[] = [];
-      const serve = syncServer({
-        authenticator: tailnetAuthenticator({
-          whois: net.whois,
-          directory: () => directory,
-          keys: memoryNodeKeys(),
-        }),
+      const authenticator = tailnetAuthenticator({
+        whois: net.whois,
+        directory: () => directory,
+        keys: memoryNodeKeys(),
+      });
+      const serve = syncPeerHandler({
         routes: [syncRoutes({ log: sourceLog(coordinator, "worker-1"), clock: () => time.now })],
       });
       const stop = new AbortController();
-      const up = await tailnetListener({ net, stateDir: dir, port: 7443 }).listen(
-        (caller, request) => {
+      const up = await tailnetListener({ net, stateDir: dir, port: 7443, authenticator }).listen(
+        (peer, request) => {
           signals.push({ path: request.path, signal: request.signal });
-          return serve(caller, request);
+          return serve(peer, request);
         },
         stop.signal,
       );
@@ -414,6 +415,79 @@ describe("the tailnet transport", () => {
     TIMEOUT,
   );
 
+  it("refuses unknown peers and wrong roles from headers alone", async () => {
+    let socketPath = "";
+    const net = {
+      async expose({ port, target }: { port: number; target: string }) {
+        socketPath = target.slice("unix:".length);
+        return { ok: true, value: { port, target, tls: "none" } } as const;
+      },
+      unexpose: async () => ({ ok: true, value: undefined }) as const,
+      status: async () =>
+        ({
+          ok: true,
+          value: JSON.parse(golden("status-running.json")),
+        }) as const,
+    };
+    const seen: string[] = [];
+    const worker: WhoIs = JSON.parse(golden("whois-tagged.json"));
+    const authenticator = tailnetAuthenticator({
+      whois: async (addr) => {
+        seen.push(addr);
+        return addr === "100.64.0.2:1234"
+          ? { ok: true, value: worker }
+          : { ok: false, error: { code: "not_found", message: "unknown peer" } };
+      },
+      directory: () => {
+        throw Error("unknown peer has no directory entry");
+      },
+      keys: memoryNodeKeys(),
+    });
+    const stop = new AbortController();
+    const listening = await tailnetListener({
+      net,
+      stateDir: dir,
+      port: 7443,
+      authenticator,
+    }).listen(async () => {
+      throw Error("the handler must not receive unauthorized data");
+    }, stop.signal);
+    try {
+      const status = (addr: string, expectContinue: boolean) =>
+        new Promise<number | undefined>((resolve, reject) => {
+          const request = httpRequest(
+            {
+              socketPath,
+              method: "GET",
+              path: SYNC_ROUTES.log,
+              headers: {
+                "content-length": "10",
+                [REMOTE_ADDR_HEADER]: addr,
+                [NODE_HEADER]: worker.node.hostName,
+                ...(expectContinue ? { expect: "100-continue" } : {}),
+              },
+            },
+            (response) => {
+              response.resume();
+              response.once("end", () => resolve(response.statusCode));
+            },
+          );
+          request.once("error", reject);
+          request.once("continue", () =>
+            request.destroy(Error("server accepted an unauthorized body")),
+          );
+          request.setTimeout(1000, () => request.destroy(Error("server waited for the body")));
+          request.flushHeaders();
+        });
+      expect(await status("100.64.0.1:1234", false)).toBe(401);
+      expect(await status("100.64.0.2:1234", true)).toBe(403);
+      expect(seen).toEqual(["100.64.0.1:1234", "100.64.0.2:1234"]);
+    } finally {
+      stop.abort();
+      await listening.closed;
+    }
+  });
+
   it("fails to listen, cleanly, when factory-net refuses the exposure or isn't on the tailnet", async () => {
     const refusing = {
       expose: async () =>
@@ -422,8 +496,13 @@ describe("the tailnet transport", () => {
       status: async () => ({ ok: false, error: { code: "unreachable", message: "down" } }) as const,
     };
     const handle = async () => okResponse(null);
+    const authenticator = {
+      async authenticate() {
+        return { ok: false, error: syncError("forbidden", "denied") } as const;
+      },
+    };
     await expect(
-      tailnetListener({ net: refusing, stateDir: dir, port: 7443 }).listen(
+      tailnetListener({ net: refusing, stateDir: dir, port: 7443, authenticator }).listen(
         handle,
         new AbortController().signal,
       ),
@@ -434,7 +513,7 @@ describe("the tailnet transport", () => {
         ({ ok: true, value: { port: 7443, target: "unix:/x", tls: "none" } }) as const,
     };
     await expect(
-      tailnetListener({ net: offline, stateDir: dir, port: 7443 }).listen(
+      tailnetListener({ net: offline, stateDir: dir, port: 7443, authenticator }).listen(
         handle,
         new AbortController().signal,
       ),

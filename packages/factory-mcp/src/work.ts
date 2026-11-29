@@ -1,3 +1,4 @@
+import type { BlackboardPage } from "@agentrail/sync";
 import {
   type Dispatcher,
   gitChangeHash,
@@ -13,7 +14,6 @@ import {
 } from "@agentrail/workflow";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { z } from "zod";
-import type { BlackboardPage } from "../../sync/src/contract.ts";
 import type { Session } from "./sessions.ts";
 
 /**

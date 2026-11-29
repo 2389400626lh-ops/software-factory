@@ -4,7 +4,7 @@ Rules for every agent (and human) working in this repo. Claude Code reads this t
 
 ## What this is
 
-An open-source, local-first software factory: agents do work, verification gates check it, and humans approve exactly the artifact that gets applied. The design is in [docs/architecture-plan.md](docs/architecture-plan.md). The current phase's task board is [docs/phase-2/plan.md](docs/phase-2/plan.md) (Phase 1's is [docs/phase-1/plan.md](docs/phase-1/plan.md), Phase 0's [docs/phase-0/plan.md](docs/phase-0/plan.md)).
+An open-source, local-first software factory: agents do work, verification gates check it, and humans approve exactly the artifact that gets applied. The design is in [docs/architecture-plan.md](docs/architecture-plan.md). The current phase's task board is [docs/phase-3/plan.md](docs/phase-3/plan.md) (Phase 2's is [docs/phase-2/plan.md](docs/phase-2/plan.md), Phase 1's [docs/phase-1/plan.md](docs/phase-1/plan.md), Phase 0's [docs/phase-0/plan.md](docs/phase-0/plan.md)).
 
 ## Toolchain
 
@@ -12,7 +12,7 @@ An open-source, local-first software factory: agents do work, verification gates
 - Node 24 is not the machine default. In each new shell, run `source ~/.nvm/nvm.sh && nvm use` before anything that starts Node (Vitest, `tsc`).
 - TypeScript 7, strict. Code must be **runtime-neutral**: no `Bun.*` APIs and no `node:*` modules Bun lacks (such as `node:sqlite`) outside an adapter file that has a twin for the other runtime.
 - Only erasable TypeScript syntax (`erasableSyntaxOnly`): no `enum`, no `namespace`, no constructor parameter properties. Relative imports carry the `.ts` extension. This keeps the source runnable by Node's type stripping.
-- Workspace packages are named `@agentrail/<name>`, are `private`, and export their `src/index.ts` directly. There is no build step inside the workspace.
+- Workspace packages are named `@agentrail/<name>`, are `private`, and export their `src/index.ts` directly. There is no build step inside the workspace. Always import other workspace packages by `@agentrail/<name>` (declared in `package.json`), never via cross-package relative paths (`../../<pkg>/src/...`).
 - Go code lives under `go/`. Each module's `go.mod` sets its Go version (factory-net needs Go 1.27.4 because of tsnet); with Go 1.24+ installed, the toolchain downloads the right version automatically.
 - Tests run twice: under Vitest on Node (`bun run test`) and under Bun's own runner (`bun run test:bun`). Import from `vitest`, and use only what `bun test` also supports: `describe`, `it`, `expect`, `beforeEach`/`afterEach`, `vi.fn`, `vi.spyOn`. No `vi.mock` of modules; inject dependencies instead.
 

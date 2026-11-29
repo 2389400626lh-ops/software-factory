@@ -1,15 +1,22 @@
-import type { InboundDelivery } from "../../intake/src/contract.ts";
-import { readBytes } from "../../relay/src/body.ts";
+import { readBytes } from "./body.ts";
 import type { Serve, ServeOptions } from "./serve.ts";
 
 type HookOutcome = "accepted" | "unauthorized" | "rejected" | "unavailable";
+
+type WebhookDelivery = {
+  transport: "webhook";
+  sourceId: string;
+  receivedAt: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+};
 
 type HookOptions = {
   sources: ReadonlySet<string>;
   now?: () => number;
   maxPendingBodies?: number;
   bodyDeadline?: () => AbortSignal;
-  receive(delivery: InboundDelivery): Promise<HookOutcome>;
+  receive(delivery: WebhookDelivery): Promise<HookOutcome>;
 };
 
 const statuses: Record<HookOutcome, number> = {

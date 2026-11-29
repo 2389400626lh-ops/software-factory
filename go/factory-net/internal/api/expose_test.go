@@ -119,6 +119,7 @@ func privateServer(t *testing.T, name string) (string, func()) {
 // Started again, it exposes the same port to its new socket.
 func TestExposeTakesOverOnlyAPortWhoseTargetIsGone(t *testing.T) {
 	tn := newFake(runningStatus())
+	tn.whois["127.0.0.1"] = whoisAlice()
 	server := New(Config{Tailnet: tn})
 	t.Cleanup(func() { server.Close(t.Context()) })
 	h := server.Handler()

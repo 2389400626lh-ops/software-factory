@@ -7,7 +7,15 @@ import { type EventEnvelope, validate } from "@agentrail/contracts";
 import { type Domain, engine, type Json } from "@agentrail/core";
 import { openSqlite } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
-import { entriesOf, type LedgerState, ledgerProjection, projectLedger } from "../src/index.ts";
+import {
+  entriesFromStreams,
+  entriesOf,
+  type LedgerState,
+  type LedgerStreamRow,
+  ledgerProjection,
+  ledgerStreamProjection,
+  projectLedger,
+} from "../src/index.ts";
 import { exampleEvents, gatePass, hash, makeLog, resolve, startRun } from "./support.ts";
 
 // The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
@@ -19,10 +27,10 @@ const sqliteOpen = (
 
 type Body = { type: string; typeVersion: number; payload: Json };
 
-const domain: Domain<Body, { ledger: Json }> = {
-  // The ledger's state is plain JSON; core types projection rows as Json.
+const domain: Domain<Body, { ledger: LedgerState; ledgerStreams: LedgerStreamRow }> = {
   projections: {
-    ledger: ledgerProjection as unknown as Domain<Body, { ledger: Json }>["projections"]["ledger"],
+    ledgerStreams: ledgerStreamProjection,
+    ledger: ledgerProjection,
   },
   decide: (command) => [command.body],
   accepts: (event) => validate("Event", event).ok,
@@ -72,8 +80,14 @@ describe("the ledger as a core projection", () => {
       expect(result, `${event.id} ${event.type}`).toMatchObject({ ok: true });
     }
 
-    const live = (await factory.projections("run:r_v1")).ledger as unknown as LedgerState;
+    const live = (await factory.projections("run:r_v1")).ledger;
     const history = await factory.history();
+    const rows = await Promise.all(
+      [...new Set(history.map((e) => e.stream))].map(
+        async (stream) => (await factory.projections(stream)).ledgerStreams,
+      ),
+    );
+    expect(JSON.stringify(entriesFromStreams(rows))).toBe(JSON.stringify(projectLedger(history)));
     expect(entriesOf(live)).toEqual(projectLedger(history));
     expect(entriesOf(live).map((e) => [e.runId, e.outcome.value])).toEqual([
       ["r_8f2c", "accepted_untouched"],

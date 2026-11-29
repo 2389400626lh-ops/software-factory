@@ -377,6 +377,17 @@ describe("one credential per run", () => {
     expect(await registry.lookup(token)).toMatchObject({ ok: false, reason: "revoked" });
   });
 
+  it("defaults a missing per-run token cap and respects an explicit zero", async () => {
+    const registry = new RunRegistry({ now: () => 1 });
+    await registry.issue({ ...grant(), budget: {} });
+    expect(registry.maxTokens("run-1")).toBe(50_000_000);
+    expect(registry.reserve("run-1", "test-model", 50_000_000, 1)).toMatchObject({
+      code: "budget",
+    });
+    await registry.issue(grant({ runId: "zero", budget: { maxTokens: 0 } }));
+    expect(registry.reserve("zero", "test-model", 0, 1)).toMatchObject({ code: "budget" });
+  });
+
   it("says why a reservation was refused", async () => {
     const registry = new RunRegistry({ now: () => 1 });
     await registry.issue(grant({ budget: { maxTokens: 10 }, expiresAt: 1 }));

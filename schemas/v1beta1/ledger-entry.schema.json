@@ -504,7 +504,7 @@
           "minimum": 0
         },
         "humanReviewMs": {
-          "description": "Time people spent reviewing, when a client measured it. No catalog event carries it yet.",
+          "description": "Elapsed time waiting for human approval across approval stages and revisions, in milliseconds.",
           "type": "integer",
           "minimum": 0
         },

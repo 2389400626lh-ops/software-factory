@@ -1,6 +1,15 @@
 # Software factory: architecture and build plan
 
-**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0 · **Revision 4:** 2026-11-25
+**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0 · **Revision 4:** 2026-11-25 · **Revision 5:** 2026-11-29, post-Phase-2 audit
+
+**Revision 5** (2026-11-29, audit after Phase 2 Wave 5 / PR #23) reconciles the plan with what Phases 0–2 actually built, records what was deferred or missed, and adds a pre-Phase-3 stabilization and live-validation gate in [docs/phase-3/plan.md](phase-3/plan.md):
+
+- **Zero live runs yet:** Phases 0, 1 and 2 are code-complete on recorded/synthetic fixtures and fakes (PRs #1–#22 merged; PR #23 ready to merge), but **no live agent, forge, tailnet, OAuth, Slack, Linear, Sentry, PagerDuty, or Apple Developer signing check has run**. Phase 3 Wave 0 gates on completing those live checks and closing open OSS/release blockers before starting multi-tenant hosted work.
+- **Team policy (§3.3):** lives on the coordinator as versioned events (`team_policy.set`) edited by admins; each run pins the version it was compiled under (ADR-0019).
+- **Peer sync & coordinator authority (§5.9):** Phase 2 has **one coordinator per team**, its only writer, with restart recovery and read-only trusted replicas for maintainers/admins; workers report through a fenced RPC (`WorkerService`) rather than writing their own event streams (ADR-0013, ADR-0014, ADR-0018). `factory coordinator promote`, standby handoff/recovery, safe backup restores and the HTTPS worker data plane move to **Phase 3**. The webhook relay reads deliveries in plaintext in Phase 2 (ADR-0017); encrypted / customer-ingress relay moves to **Phase 3**.
+- **Previews & joining (§5.10, §8):** Phase 2 delivers live previews during an attempt's lease and joining via live event streaming + guidance turns. **Take control / release** and **on-demand review previews** move to **Phase 3** (ADR-0020).
+- **Omitted Phase 1/2 items carried into Phase 3:** `factory relay serve` CLI wiring (library exists in `packages/relay`, not exposed in `packages/cli`), Mac app team-mode/auth support and Apple signing/notarization/license audit (Milestone 1c), GitHub issue/PR comment commands (§8), Gemini CLI harness, TypeScript SDK, remaining Factory MCP tools (`ask`, `propose_action`, `resources.request`, off-host route), restricted artifacts/context & tombstoning (`artifact.tombstoned`), `factory apply` / `factory pack` / `factory.lock` / `factory gate resolve`, and the first cloud microVM provider (E2B or Vercel Sandbox).
+- **Technical debt & scaling carry-over into Phase 3 Wave 1:** 102 cross-package relative (`../../`) imports bypassing workspace `package.json` dependencies (including 5 undeclared CLI dependencies), monolith decomposition (`decide.ts` 5.9k lines, `dispatch.ts` 4.3k lines, `executor.ts` 2.0k lines, `up-agents.ts` 1.8k lines), splitting the single-row ledger projection (`packages/ledger/src/projection.ts`) and populating `humanReviewMs`, moving `packages/server/src/projection.ts` into core projections (removing full-log startup validation & polling), unifying `TEAM_API_ROUTES` into `API_ROUTES`, freezing `v1beta1`, and cleaning up unused contract exports/schema fields.
 
 **Revision 3** records what Phase 0 decided and corrected. The decisions live in [`docs/decisions/`](decisions/) and the summary in the [Phase 0 report](phase-0/report.md). Where an older sketch below disagrees, these win:
 
@@ -403,8 +412,8 @@ The numeric thresholds are suggested defaults, not sourced standards.
 
 | Layer | Where it lives | Typical contents |
 |---|---|---|
-| 1. Pack defaults | Installed with `factory pack add dev@1.3`, pinned in `factory.lock` | Starter templates, gate kinds, artifact types, effectors |
-| 2. Team policy | On the coordinator (peer or hosted), edited by admins | **Floors** (for example, `secret_scan` is always `hard_mandatory`), allowed providers and models, budgets, the never-auto list |
+| 1. Pack defaults | Installed with `factory pack add dev@1.3`, pinned in `factory.lock` *(Phase 3; built-in `dev.issue-to-pr` ships in Phase 1–2)* | Starter templates, gate kinds, artifact types, effectors |
+| 2. Team policy | On the coordinator, as versioned events (`team_policy.set`) edited by admins; each run pins the version it was compiled under (ADR-0019) | **Floors** (for example, `secret_scan` is always `hard_mandatory`), allowed harnesses/providers/models/profiles, team-wide budgets, the never-auto list |
 | 3. Repo config | `.factory/` | Workflows that `extends:` a pack template and override stages or gates by `id` |
 | 4. Run parameters | Labels, the API or the UI form | Only the values a workflow declares in its `params` schema, such as the budget or pool |
 
@@ -1152,22 +1161,21 @@ Subagents inside one harness (Claude Code's, for example) share that harness's b
 
 ### 5.9 Syncing peer machines over a VPN tunnel
 
-**Topology.** One **designated** coordinator: an always-on peer such as a Mac mini or a $5 VM, one laptop for very small teams, or the hosted service. Every other machine runs a worker. There is no leader election and no Raft: in rqlite and dqlite the minority side of a partition can't write, so an offline laptop would freeze.
+**Topology.** Phase 2 has **one coordinator per team**, its only writer (ADR-0018). Every other machine runs a worker or a read-only trusted replica. There is no leader election and no Raft: in rqlite and dqlite the minority side of a partition can't write, so an offline laptop would freeze.
 
-**Event streams**
+**Event streams and worker reports (revised in ADR-0013, ADR-0014, ADR-0018)**
 
-- Each node appends only to its own stream (`node:seq`).
-- The coordinator ingests node streams idempotently by `event_id` and builds the team stream.
-- Peers keep a **read replica** of the team stream, so they can browse offline and the team can fail over.
+- Only the coordinator writes commits to the hash-chained event log (events, command receipts, and queue changes per transaction).
+- **Workers do not write event streams:** they call the coordinator's fenced `WorkerService` RPC and buffer offline reports in a local outbox.
+- **Trusted read replicas** (maintainers, admins, and tagged replica nodes) pull chained commits from the coordinator to browse offline. Filtered read projections for viewers are Phase 3 (ADR-0013).
 
 **While a node is offline**
 
-- A worker keeps running work it already holds leases for.
-- When it reconnects, it sends the missing sequence range.
-- If a lease expired and the work ran twice, that is recorded as a conflict event, and the UI shows both.
+- A worker keeps running work it already holds leases for, bounded by self-lapsing grants (data plane, git proxy, broker) that expire on the enforcing process's clock.
+- When it reconnects, it retries its buffered report; if the lease expired and the work ran twice, that is recorded as `lease.conflict_detected`.
 - Approvals are sequenced only by the coordinator.
 
-**Changing coordinator.** `factory coordinator promote` bumps the epoch, which fences out the old coordinator. Every peer already holds the team stream.
+**Changing coordinator.** A restart recovers everything on the single coordinator in Phase 2. Promoting a standby (`factory coordinator promote`), planned handoff, operator-fenced recovery, and safe restores from backup are **Phase 3** (ADR-0018 appendix; must solve P2-R0b's four problems).
 
 **Is this native's SQLite approach?** Same idea, different topology. We use none of native's code or schema.
 
@@ -1175,8 +1183,8 @@ Subagents inside one harness (Claude Code's, for example) share that harness's b
 - **native:** one SQLite file behind one stdio process on one machine. Other machines can't connect, and team mode goes through native's hosted service.
 - **Ours:** each process owns its own SQLite file, and no file is ever shared.
   - The coordinator owns the team store.
-  - Each worker keeps a small local store with its own outgoing events (its buffer while offline) and its read replica of the team stream.
-  - Machines exchange events over HTTPS or the tailnet. They never open each other's database or use a network filesystem.
+  - Each worker keeps a local outbox; each trusted replica keeps its own read-only SQLite copy of the coordinator's commit log.
+  - Machines exchange commits and RPCs over the tailnet (or HTTPS with Ed25519 device keys for replica sync; an HTTPS data plane for remote workers is Phase 3). They never open each other's database or use a network filesystem.
 - **Hosted:** the coordinator's store becomes Postgres. Workers keep SQLite.
 
 Each SQLite file still has a single writer, as SQLite requires. That's fine, because only the process that owns a file ever writes to it.
@@ -1188,13 +1196,13 @@ Each SQLite file still has a single writer, as SQLite requires. That's fine, bec
 
 **Transport**
 
-- Phase 2: an HTTP push/pull of event ranges, resumable from an offset.
+- Phase 2: an HTTP push/pull of chained commits, resumable from an offset.
 - Phase 5, if worker counts grow: embedded NATS JetStream, one domain per node, with leases in NATS KV.
 - Litestream for backup only, not for sync.
 
 **Network layers. None is required.**
 
-1. **Baseline:** workers make outbound HTTPS or WebSocket connections to the coordinator. Works behind any NAT.
+1. **Baseline:** outbound HTTPS with Ed25519 device keys serves replica sync and enrollment in Phase 2; an HTTPS data plane for remote workers is **Phase 3**.
 2. **Detected Tailscale:**
    - If peers already run Tailscale, use the tailnet address and authorize with `WhoIs`, which returns the user, node and capability map. Factory roles can live in tailnet grants.
    - Workers are **tagged nodes**. They get no user identity, which is correct: a worker is not a person.
@@ -1206,7 +1214,7 @@ Each SQLite file still has a single writer, as SQLite requires. That's fine, bec
 1. **Polling** the GitHub and Linear APIs. Zero setup, 30–60 s latency.
 2. **Slack Socket Mode** (outbound WebSocket).
 3. **Tailscale Funnel or Cloudflare Tunnel.**
-4. **Our hosted relay:** stores signed webhooks, forwards them encrypted end-to-end to the coordinator's key, and buffers them while the coordinator sleeps.
+4. **Webhook relay (ADR-0017):** stores signed webhooks and buffers them while the coordinator sleeps. In Phase 2 the relay reads delivery bodies in plaintext (the coordinator verifies provider signatures and never trusts relay timestamps); at-rest encryption or customer-controlled ingress and the `factory relay serve` CLI subcommand move to **Phase 3**.
 
 **Limits to plan around**
 
@@ -1233,7 +1241,7 @@ Each SQLite file still has a single writer, as SQLite requires. That's fine, bec
    - **Approvals**: quorum progress and the audit trail.
    - **Timeline**: narrative, compact or raw view.
    - **Trace**: tokens and cost.
-   - **Sandbox**: take control or release.
+   - **Sandbox**: watch the attempt and send it guidance; open its preview (Phase 2). Take control or release is Phase 3 (ADR-0020).
 5. **Workflows:** versions, gate statistics, and the autonomy panel with promote, demote and kill switch.
 6. **Review queues:** spot audits of auto-approved runs, and LLM-judge calibration.
 7. **Insights:**
@@ -1585,17 +1593,17 @@ The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([wa
 
 | Area | Warp today | We ship (phase) | Meaningfully better |
 |---|---|---|---|
-| Definition | `factory.yaml` file tree at `v1alpha1`; atomic apply; runs pinned; the validator needs network | `.factory/` with JSON Schema, offline `validate`, `plan` diff, atomic apply, run pinning (P1) | Offline validation; `simulate`; a stable `v1` with migrations |
-| Triggers | About 25 GitHub events, Slack, Linear _or_ Jira, Teams, GitLab, Azure DevOps, cron, signed webhooks. No dedupe. Unlabeled assignments silently dropped | GitHub, cron, API (P1); Slack, Linear, Sentry, PagerDuty, webhooks (P2); Jira, GitLab, Azure DevOps, Teams (P3–5) | Every event logged with its match reason, plus replay; dedupe; Linear _and_ Jira; self-managed forges |
-| Orchestration | Foreman plus workers. Blueprint transitions "are not Boolean expressions evaluated by a rules engine" ([Blueprints](https://docs.warp.dev/factories/blueprints/)). Only idle and setup timeouts | Declarative stage graph with CEL conditions, revision loops, `spawn`, retries, timeouts, budgets (P1); parallel fan-out (P2) | LLM classifies, rules route; limits declared rather than implied |
-| Execution | Warp-hosted Linux Docker, macOS and Windows VMs. Egress allowlist off by default. Self-hosted workers are Enterprise-only and still pay the platform fee | Docker/Podman, SSH VM, one microVM provider (P1); pools and routing (P2); more providers and Kubernetes (P3–5); macOS (P5) | Bring your own compute on every plan, no platform fee; default-deny egress; no credentials in the sandbox |
-| Harnesses | Warp Agent, Claude Code, Codex, Pi, set per worker. Third-party ones need the Scale plan and API keys | Claude Code, Codex (P1); OpenCode, Pi, Gemini CLI (P2); any ACP agent (P3) | Every harness on every plan; harness chosen per stage |
-| Skills and MCP | SKILL.md factory-wide or per worker, with pinned external skills. MCP over stdio or HTTP with pre-authorized OAuth. No per-tool allowlist | Pinned skills from the git catalog or ARR, with harness-level tool allowlists (P1); per-task ARR resolution, a gateway enforcing tool allowlists, per-requester OAuth, preflight checks (P2) | Minimal context per task; allowlists enforced outside the harness |
+| Definition | `factory.yaml` file tree at `v1alpha1`; atomic apply; runs pinned; the validator needs network | `.factory/` with JSON Schema, offline `validate`, `plan` diff, run pinning (P1); `factory apply`, `factory pack`, `factory.lock` and frozen `v1beta1` (P3) | Offline validation; `simulate`; a stable `v1` with migrations |
+| Triggers | About 25 GitHub events, Slack, Linear _or_ Jira, Teams, GitLab, Azure DevOps, cron, signed webhooks. No dedupe. Unlabeled assignments silently dropped | GitHub, cron, API (P1); Slack, Linear, Sentry, PagerDuty, webhooks (P2); GitHub comment commands, GitLab, Bitbucket (P3); Jira, Azure DevOps, Teams (P5) | Every event logged with its match reason, plus replay; dedupe; Linear _and_ Jira; self-managed forges |
+| Orchestration | Foreman plus workers. Blueprint transitions "are not Boolean expressions evaluated by a rules engine" ([Blueprints](https://docs.warp.dev/factories/blueprints/)). Only idle and setup timeouts | Declarative stage graph with CEL conditions, revision loops, retries, timeouts, budgets (P1); `spawn` and parallel `fanout` (P2); `loop` and `wait` stages (P4) | LLM classifies, rules route; limits declared rather than implied |
+| Execution | Warp-hosted Linux Docker, macOS and Windows VMs. Egress allowlist off by default. Self-hosted workers are Enterprise-only and still pay the platform fee | Docker/Podman, SSH VM (P1); pools and routing (P2); first cloud microVM provider (E2B/Vercel) and hosted pools (P3); Kubernetes (P5); macOS (P5) | Bring your own compute on every plan, no platform fee; default-deny egress; no credentials in the sandbox |
+| Harnesses | Warp Agent, Claude Code, Codex, Pi, set per worker. Third-party ones need the Scale plan and API keys | Claude Code, Codex (P1); OpenCode, Pi (P2); Gemini CLI and any ACP agent (P3) | Every harness on every plan; harness chosen per stage |
+| Skills and MCP | SKILL.md factory-wide or per worker, with pinned external skills. MCP over stdio or HTTP with pre-authorized OAuth. No per-tool allowlist | Pinned skills from the git catalog or ARR, with harness-level tool allowlists (P1); per-task ARR resolution, a gateway enforcing tool allowlists, per-requester OAuth, preflight checks (P2); mid-run `resources.request` (P3) | Minimal context per task; allowlists enforced outside the harness |
 | Verification | LLM scorers on a 10% sample of completed runs, label only. Benchmarks (Early Access). Self-improvement PRs. The default worker reviews itself, and review "is advisory" | Deterministic, fail-closed gates in a verifier sandbox, plus an advisory independent judge (P1); replay evals and judge calibration (P4); self-improvement as a gated workflow, with a replay eval before the PR and a watch after merging (P4) | Gates block; `fail_to_pass`; judges calibrated against people; self-improvement that is evaluated before review and can't loosen policy |
 | Human in the loop | Spec approval, questions, merge (through branch protection). Personal "Waiting on you". Gates have no approver field | Approval stages with resolvers, separation of duties and hash binding (P1); quorum, timeout ladder, Slack and mobile (P2) | A team-wide Inbox; approvals defined as policy |
 | Outputs | PRs, multi-repo PRs (not atomic), thread replies, screenshots and video. No outbound run webhooks | PR, comment, merge effectors (P1); thread replies and outbound webhooks (P2); coordinated multi-repo changes (P4) | Effectors kept separate from agents |
-| Observability | Runs page with timeline, cost, child runs and transcripts. PR-only dashboard (Autonomy, cycle time, cost per PR) | Run detail with stage rail, gates, evidence, approvals, timeline, trace and cost; Insights from the ledger (P1) | Cost per accepted outcome by kind of task; review minutes; works across domains |
-| API, SDK, CLI | REST, Python and TS SDKs, `oz` CLI. Factory MCP for local agents with no scopes and no locking | CLI and REST (P1); TS SDK and scoped factory MCP with leased claims (P2) | Developers' own sessions submit into the same gates |
+| Observability | Runs page with timeline, cost, child runs and transcripts. PR-only dashboard (Autonomy, cycle time, cost per PR) | Run detail with stage rail, gates, evidence, approvals, timeline, trace and cost; Insights from the ledger (P1); `humanReviewMs` populated (P3) | Cost per accepted outcome by kind of task; review minutes; works across domains |
+| API, SDK, CLI | REST, Python and TS SDKs, `oz` CLI. Factory MCP for local agents with no scopes and no locking | CLI and REST (P1); scoped factory MCP with leased claims on loopback (P2); TS SDK and off-host Factory MCP route (P3) | Developers' own sessions submit into the same gates |
 | Team and security | Roles Enterprise-only; SAML on Scale; Analytics API is the only audit trail | Roles and separation of duties on every plan (P2); SSO and audit export (P3) | The event log is the audit trail |
 | Deployment | Control plane hosted only | Laptop (P1), peers (P2), hosted and hybrid (P3) | Same product local and hosted |
 | Non-code | Engineering-first; incident recipe is read-only; metrics PR-only | SRE and DevOps packs (P4), then PM and design | Domain-neutral core |
@@ -1609,8 +1617,8 @@ The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([wa
 | **One clear readiness answer** | Milestone 1b: "Ready to merge" or "Blocked by `protected_paths`" at the top of the evidence card and the check run, derived from the gates. Not a score: gates stay the authority |
 | **Undo is one click** | Milestone 1b: a `revert` effector for a merged change, approved like any other effect, feeding the ledger's `reverted` outcome |
 | **Cost per change, shown up front** | Milestone 1b: the run's budget and an estimate next to the model choice; actual cost on the card |
-| **A live preview per task** (with a branched database when needed) | Phase 2: preview URLs from a run's sandbox (`exposedPorts`), a database branch as a runner option later |
-| **Join a running agent and steer it** | Phase 2: the Run detail's Sandbox tab (take control or release, §5.10) plus sending guidance into a live session |
+| **A live preview per task** (with a branched database when needed) | Phase 2: preview URLs during an attempt's lease (`exposedPorts`); Phase 3: on-demand review previews and database branches (ADR-0020) |
+| **Join a running agent and steer it** | Phase 2: watching live harness events and sending guidance turns in the Sandbox tab; Phase 3: take control / release (ADR-0020) |
 | **Non-engineers request work** | Milestone 1b: the web app's New work item form, written for people who don't read diffs; plan review is their main screen |
 
 Not adopted: an AI "merge readiness" score as the decision. A judge stays advisory until calibrated (§5.5).
@@ -1637,7 +1645,7 @@ We adopt:
 | **A cap on concurrent runs**, so labelling ten issues doesn't start ten sandboxes on a laptop, with queued time not counted against the run's time limit | Milestone 1b: per-pool and global concurrency in the scheduler |
 | **Agents write their output early** (a first draft, then the final version), so stopping at a turn or budget limit still leaves a result | Milestone 1b: the default agents' instructions |
 | **Requirements broken into ordered tasks:** an agent proposes tasks with dependencies; code checks them (schema, no cycles, a cap) before creating any; a task starts only when the ones it depends on have merged (not merely closed); child runs keep the parent's requester and risk floor | Phase 2: the `spawn` stage and fan-out partitions |
-| **Comment commands:** a comment from an admitted requester on an issue or PR becomes guidance for the open run, or a new work item | Phase 2: intake |
+| **Comment commands:** a comment from an admitted requester on an issue or PR becomes guidance for the open run, or a new work item | Phase 3 Wave 1 *(missed in Phase 2; see [docs/phase-3/plan.md](phase-3/plan.md))* |
 
 Not adopted: auto-merge on a green build without a person, and running small local models for implementation. Local models could fit triage first, if we route to them.
 
@@ -1657,22 +1665,22 @@ Not adopted: auto-merge on a green build without a person, and running small loc
 
 The durations assume about three engineers through Phase 2 and four to five after that. They are our estimates. Each phase ends with exit criteria, not a date.
 
-### Phase 0: contracts and spikes (2–3 weeks)
+### Phase 0: contracts and spikes (2–3 weeks) — *built (2026-11-24); live checks & v1beta1 freeze still open*
 
 - **Schemas:** v1beta1 JSON Schemas for `factory.yaml`, WorkflowTemplate, Gate, ApprovalPolicy, Runner, TaskProfile, and the event catalog.
 - **Skeleton:** event store, reducer, outbox and timers on SQLite and Postgres, with property tests for replay determinism.
 - **Spikes, each ending in a go/no-go decision record:**
   1. **Harness driver:** Rivet Sandbox Agent vs the thin exec driver vs adapted T3 adapters, for Claude Code and Codex in Docker. Measure event fidelity, resume after the box is destroyed, and usage reporting.
-  2. **Harness isolation:** does `--setting-sources user` really suppress repo `CLAUDE.md`, hooks and `.mcp.json`? Does a throwaway `HOME` work for Codex and OpenCode? Is the `system/init` check reliable? (Currently unverified.)
+  2. **Harness isolation:** does `--setting-sources user` really suppress repo `CLAUDE.md`, hooks and `.mcp.json`? Does a throwaway `HOME` work for Codex and OpenCode? Is the `system/init` check reliable? (Still unverified against live CLIs.)
   3. **ARR:** self-host it, publish two profile bundles, render with `pull --strict --output json` for both harnesses, measure its footprint, and test whether one ARR can serve many tenants.
-  4. **Sandboxes:** Docker, SSH and E2B (or Vercel) through our interface. Decide build vs ComputeSDK for each adapter. Test rehydrating through git.
+  4. **Sandboxes:** Docker, SSH and E2B (or Vercel) through our interface. Decide build vs ComputeSDK for each adapter. Test rehydrating through git. *(Cloud microVM provider deferred to Phase 3.)*
   5. **Networking:** `tsnet` sidecar plus `WhoIs` identity. Headscale `ControlURL`.
   6. **Gateway:** agentgateway CEL tool filtering plus a prototype of our broker's token exchange.
   7. **Runtime:** a Bun-compiled binary running SQLite, Hono and one sandbox provider's SDK on macOS and Linux; the same suite on Node LTS; a TypeScript CEL library against the official conformance suite.
 
-**Exit:** decision records written; schemas frozen at v1beta1; the driver choice made.
+**Exit:** decision records written (`docs/decisions/0001`–`0009`); `phase0:e2e` 15/15 passed. **Still open:** `v1beta1` freeze waits on the `$id` domain decision; ADR-0001 (L1–L6) and ADR-0002 (C1–C4) live checks remain unrun.
 
-### Phase 1: solo factory, release 0.1 (8 weeks)
+### Phase 1: solo factory, release 0.1 (8 weeks) — *code built on fixtures (PRs #2–#18); live checks, 1c signing & dogfooding still open*
 
 **Milestone 1a, "Verify", ships first (weeks 1–3 of Phase 1)**
 
@@ -1681,14 +1689,14 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - An evidence card as a GitHub check run.
 - Run ledger and Insights v0: acceptance and cost per kind of task.
 - Works on PRs from _any_ agent, matched by label or bot author.
-- Runs from `factory up` on a laptop, or as a GitHub Action (`factory gate run --pr N`) with ledger records uploaded as artifacts and importable later.
+- Runs from `factory up` on a laptop, or as a GitHub Action (`factory gate run --pr N`) with ledger records uploaded as artifacts and importable later. *(Action-only PR close/merge resolution, `factory gate resolve`, carried to Phase 3.)*
 
 **Milestone 1c, the Mac app** (Revision 4; runs alongside 1b)
 
 - A native macOS shell around the same web UI. **ADR-0010 chose Electrobun 2.0.7** (Bun main process, the system WebKit; 92 MB installed against Electron's 252 MB), with conditions: notification clicks through a small FFI delegate until Electrobun reports them, launch at login through SMAppService, signing and notarization tested with the owner's Developer ID, every screen checked in WebKit, and the shipped binaries' licenses confirmed. Electron is the fallback, then Swift. The engine runs as a supervised `factory up` sidecar.
 - Menu-bar icon with the "Needs you" count; native notifications for approvals, questions and blocked runs; a window hosting the web UI; deep links to a run.
 - Runs and supervises `factory up` (start at login, restart on crash, logs); GitHub App credentials in the Keychain.
-- Signed with a Developer ID, notarized, auto-updating; a DMG download.
+- **Not yet done (carried to Phase 3 Wave 0/1):** Developer ID signing, notarization, Gatekeeper verification, auto-update feed, confirming Electrobun/Hutch shipped binary licenses in `THIRD_PARTY.md`, real click & login-item tests, and **team-mode support** (currently `apps/mac` assumes solo unauthenticated loopback HTTP and breaks after `factory team init`).
 
 **Milestone 1b, solo vertical slice**
 
@@ -1701,7 +1709,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Workflows that `extends:` a pack template; `factory plan` and `factory explain` (§3.3).
 - Intake: GitHub label or assignment (polling by default), the UI's "New work item", and cron.
 - The full `dev.issue-to-pr` workflow (§3), with approvals in the UI and through GitHub review.
-- Sandboxes: Docker/Podman, SSH VM, and one microVM provider.
+- Sandboxes: Docker/Podman and SSH VM. *(One cloud microVM provider deferred to Phase 3.)*
 - Harnesses: Claude Code and Codex.
 - Effectors: open PR, comment and merge with the bot identity, through the git proxy (branch-prefix enforcement).
 - Resources: the git-catalog resolver, ARR pinned bundles optional, and harness-level tool allowlists.
@@ -1709,24 +1717,22 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Plan review as its own screen (comments to the agent, approval bound to the plan's hash); a readiness headline on the evidence card; a one-click `revert` effector for merged changes (§8, from LightSprint).
 - Budgets per run, with a cost estimate shown before the run starts. OpenTelemetry spans.
 
-**Exit:**
+**Exit (engineering complete on fixtures; live & release exit unmet):**
 
-- We dogfood it on this repo for 2 weeks, with 50 or more runs in the ledger.
-- A new solo user goes from `init` to a first merged PR in under 30 minutes (target).
-- A red-team issue (prompt injection asking for secrets or a push to `main`) fails safely.
+- Red-team suite (51 Docker attacks) passes on Node and Bun in CI.
+- **Unmet:** 1a live verification on a real repo; first live Claude Code & Codex runs; 2 weeks / 50+ dogfooding runs on this repo (`.factory/` agent workflow and example GH Actions remain inert); `v0.1.0` untagged/unpublished.
 
-### Phase 2: team on peer machines, release 0.2 (8 weeks)
+### Phase 2: team on peer machines, release 0.2 (8 weeks) — *code built on fixtures (PRs #19–#22 merged, PR #23 ready); live checks & pilot still open*
 
 - **Coordinator and workers:**
-  - split into separate processes
-  - leases with heartbeats and epoch fencing
-  - per-node event streams and the sync protocol
-  - read replicas on peers
-  - `coordinator promote`
+  - split into separate processes (`factory up --serve-workers`, `factory worker`, `factory replica`)
+  - leases with heartbeats and fenced RPCs (`WorkerService`)
+  - single coordinator writer with hash-chained commit log and read-only trusted replicas on peers (ADR-0013, ADR-0014, ADR-0018)
+  - ~~`coordinator promote`~~ *(deferred to Phase 3)*
 - **Network:**
   - Tailscale detection plus `WhoIs` identity
   - the `tsnet` sidecar, which also works with Headscale
-  - the hosted webhook relay (store-and-forward, end-to-end encrypted)
+  - the webhook relay library (`packages/relay`, plaintext store-and-forward per ADR-0017; `factory relay serve` CLI command and encryption/hosting carried to Phase 3)
   - Slack Socket Mode
 - **People:**
   - users and roles (admin, maintainer, requester, approver, viewer)
@@ -1734,7 +1740,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
   - CODEOWNERS, team and static resolvers
   - approval quorum and timeout ladder
   - Slack approval cards for low tier, and mobile web push
-- **Intake:** Slack, Linear (`actor=app`), Sentry and PagerDuty webhooks.
+- **Intake:** Slack, Linear (`actor=app`), Sentry and PagerDuty webhooks. *(GitHub issue/PR comment commands missed; carried to Phase 3.)*
 - **Credentials and MCP:**
   - the broker
   - agentgateway with run JWTs and `tools/list` filtering
@@ -1746,52 +1752,77 @@ The durations assume about three engineers through Phase 2 and four to five afte
   - pinned bundles with fail-closed lock checks
   - the content-addressed mirror
   - text-skill search within policy
-- **Team context service v1:** records, relations, context packs, intent briefing, path reservations.
-- **Preview environments:** a preview URL per run from its sandbox; joining a running agent session to steer it (§8, from LightSprint).
-- **Several agents on one task** (§5.8): `fanout` (independent, blackboard or partitioned), the `integrate` stage, and selection policies.
-- **Team policy floors** on the coordinator (§3.3).
+- **Team context service v1:** records, relations, context packs, intent briefing, path reservations. *(Restricted context records/artifacts and tombstoning carried to Phase 3.)*
+- **Preview environments:** a preview URL per run during the attempt's lease; watching live events and sending guidance turns (§8, ADR-0020). *(Take control and on-demand review previews deferred to Phase 3.)*
+- **Several agents on one task** (§5.8): `fanout` (independent, blackboard or partitioned), the `integrate` stage, and `spawn` with dependency ordering.
+- **Team policy floors** on the coordinator (§3.3, ADR-0019).
 - **Artifact sync to peers** (§2.5): manifests travel with the event stream; bytes are fetched on first view.
-- **Self-improvement, step 1:** a weekly findings report mined from the ledger. No agent, and no changes.
-- **Factory MCP** with scoped session tokens and leased claims, so developers' own sessions can submit to gates.
-- **Budgets** per workflow and per team. Outbound webhooks. OpenCode and Pi harnesses.
+- **Self-improvement, step 1:** a weekly findings report mined from the ledger (`factory findings`). No agent, and no changes.
+- **Factory MCP** with scoped session tokens and leased claims on loopback, so developers' own sessions can submit to gates. *(Off-host route, `ask`, `propose_action`, `resources.request` and TS SDK carried to Phase 3.)*
+- **Budgets** per workflow, group, repo and team. Outbound webhooks. OpenCode and Pi harnesses. *(Gemini CLI harness carried to Phase 3.)*
 
-**Exit:**
+**Exit (fixture evidence ready in PR #23; live checks & pilot unmet):**
 
-- 3–5 design-partner teams (3–15 engineers) running on peers for 4 weeks.
-- No credential ever present in a sandbox, verified by injection tests.
-- A coordinator restart and a laptop going offline mid-run both recover without lost or duplicated effects.
+- **Fixture evidence complete (PR #23):** credential custody matrix (`docs/phase-2/exit-credentials.md`, 34 × 12) and cross-process recovery matrix (`docs/phase-2/exit-recovery.md`, EXIT-R1 to EXIT-R4 fixed); CI sharded with headroom.
+- **Unmet:** PR #23 merge; Slack app reinstall (`channels:history`, `groups:history`, `im:history`); all live checks (two machines on a tailnet, hosted Tailscale enrollment, Slack/Linear/Sentry/PagerDuty/OAuth live runs, OpenCode/Pi live checks, native Linux/rootless Docker, SSH preview `PermitOpen`); 3–5 design-partner teams running on peers for 4 weeks; `packages/cli/package.json` still `0.1.0`.
 
-### Phase 3: hosted beta (8 weeks)
+### Phase 3: stabilization, peer resilience, and hosted beta (10–12 weeks)
+
+Full task board and audit backlog: [docs/phase-3/plan.md](phase-3/plan.md).
+
+**Wave 0 — Pre-Phase-3 gate: live validation, release hygiene & owner decisions (must pass before Wave 2+)**
+
+- Merge PR #23 and complete the overdue live checks from Phases 0, 1 and 2 (ADR-0001/0002 live Claude Code & Codex checks, 1a/1b live repo run + dogfooding switch-on, 2a/2b/2c/2d live tailnet/Slack/Linear/OAuth/OpenCode/Pi checks).
+- Resolve public/OSS release blockers before publishing: affectUI Pro source (40 files in `apps/web/src/components/ui/`), `v1beta1` schema `$id` domain & freeze, personal email in git history, `actions/attest-build-provenance` public-repo requirement, CLI/product naming, license/open-core split, `packages/cli` version bump to `0.2.0`, `docs/design-partners.md` contact channel, and Electrobun/Hutch binary license audit (`THIRD_PARTY.md`).
+- Clean up stale local/repo state (124 worktrees, stale status headers in Phase 1/2 plans).
+
+**Wave 1 — Phase 1/2 carry-over fixes, missing wires & architecture paydown**
+
+- **Missing wires & broken seams:** wire `factory relay serve` in `packages/cli`; update `apps/mac` for team mode/owner socket + Apple Developer ID signing/notarization/auto-update (Milestone 1c completion); implement GitHub comment commands (§8); add `factory gate resolve` for Action-only PR resolution; fix `factory-mcp` hardcoded `0.0.0` version, off-host route and missing §5.8 tools (`ask`, `propose_action`, `resources.request`, `describe/call`); populate `ConnectionView.connectedAt` and `humanReviewMs`; fix cancelled auto-merge 24h wait (`up-reviews.ts`); add `max_tokens` schema limit; fix solo 1,024-token cap retry & unassigned Phase 2 review lows (P2-R2c N5/N6/N8, Wave 3/4/5 accepted lows, local serial `gateway-stack` audit flake, Docker Desktop preview image pull UX & Vite `allowedHosts` guidance).
+- **Package boundaries & monolith decomposition:** eliminate all 102 cross-package relative (`../../`) imports and declare the 5 missing workspace deps in `packages/cli/package.json` (`broker`, `linear`, `mcp-gateway`, `relay`, `resources`); decompose monoliths (`packages/workflow/src/decide.ts` 5.9k lines, `dispatch.ts` 4.3k lines, `packages/agent-stage/src/executor.ts` 2.0k lines, `packages/cli/src/up-agents.ts` 1.8k lines, `packages/server/src/projection.ts` 1.3k lines).
+- **Persistence & API scaling (mandatory before multi-tenant Postgres):** split `packages/ledger/src/projection.ts` out of its single global row; move `packages/server/src/projection.ts` into core projections with append notifications (removing full-log startup validation and polling in `core-source.ts`); benchmark and optimize Postgres budget-book backfill and Phase 1 migration; unify `TEAM_API_ROUTES` into `API_ROUTES` and clean up unused contract types / reserved schema fields (P2-R3 L5); split the ~1 MB web bundle.
+
+**Wave 2 — Peer resilience & deferred Phase 2 capabilities**
+
+- **Coordinator promotion, handoff & safe recovery (ADR-0018 appendix):** `factory coordinator promote`, planned handoff where the retiring coordinator serves its log until the successor holds the final commit, full capability fencing, whole-log hash chain with non-colliding writer ids, standby blob readiness, and safe `factory backup` / restore.
+- **Previews & interactive control (ADR-0020):** on-demand review previews (fresh sandbox from change head during approval), take control / release with pusher attribution, and database branching option.
+- **Transport, isolation & developer ergonomics:** HTTPS worker data plane (unblocking remote workers without Tailscale); restricted artifacts/context with role-gating and `artifact.tombstoned` retention (§2.5); filtered read projections for non-maintainer replicas (ADR-0013); directory admin gaps (`update_user`, `reactivate_user`, `set_default_role`, non-owner admin node tokens/`forget`); team policy `dryRun`; `factory apply` / `factory pack add` / `factory.lock`; TypeScript SDK; Gemini CLI and ACP harness drivers; first cloud microVM provider (E2B or Vercel Sandbox); optional `factory up`/`worker` supervision of `factory-net`.
+
+**Wave 3+ — Hosted beta**
 
 - **Multi-tenancy:**
   - multi-tenant Postgres with row-level security
   - S3/R2 blobs, with a customer-bucket option for transcripts
   - per-tenant KMS envelope encryption
 - **Workers:**
-  - hosted pools on two providers
+  - hosted pools on two providers (e.g., E2B/Vercel + Modal/Fly)
   - bring-your-own workers (customer VMs or VPC, outbound only)
   - bring-your-own provider accounts
 - **Identity and audit:** SSO (OIDC/SAML), org and team hierarchy, audit log export from the event log.
-- **Hosted services:** hosted ARR (per-tenant instance or namespaces, decided in Phase 0) and the relay folded into the platform.
+- **Hosted services:** hosted ARR (per-tenant instance or namespaces, informed by ADR-0003) and the hosted relay folded into the platform with at-rest encryption or customer-controlled ingress (ADR-0017).
 - **Operations:** metering and billing (pass-through model costs), SLOs, status page, incident runbook.
 - **Migration:** `factory export` and `import` between solo, peer and hosted.
 - **More forges:** GitLab and Bitbucket intake, adapting T3's source-control packages.
 
 **Exit:**
 
+- All Phase 0–2 live checks and 4-week peer design-partner pilot completed (or folded into early hosted partners).
+- `v1beta1` frozen and public/private release pipeline verified end to end.
 - 10 teams on hosted or hybrid.
-- A peer team migrates to hosted with its full history.
+- A peer team migrates to hosted with its full history (`factory export` / `import`).
 - External penetration test passed.
 
 ### Phase 4: beyond code, and earned autonomy (10 weeks)
 
+**Prerequisites from Phase 3:** restricted artifacts & context role-gating (required before SRE production logs / DevOps secrets), `humanReviewMs` in the ledger (required for review-minute basket metric), and compiler support for `loop` and `wait` stage kinds (currently rejected in `packages/workflow/src/compile.ts:584`) plus `spawn.inputs` transport (currently refused at compile).
+
 - **Domain packs:**
-  - **Perf** (§4.1): the `loop` stage kind, the `bench` runner class, and the `differential_test`, `aa_noise` and `bench_compare` gates. It can move earlier for a design partner who needs it, since it reuses the dev pack.
-  - **SRE:** read-only investigations with the citation gate, approved runbook actions, and spawned dev fixes.
+  - **Perf** (§4.1): the `loop` and `wait` stage kinds, the `bench` runner class (`cpu_governor`, `cpu_pinning`, `idle_timeout` — currently unreferenced in `runner.schema.json`), and the `differential_test`, `aa_noise` and `bench_compare` (`fresh_measurements`, `reps`) gates. It can move earlier for a design partner who needs it, since it reuses the dev pack.
+  - **SRE:** read-only investigations with the citation gate, approved runbook actions, and spawned dev fixes (requires `spawn.inputs` and restricted artifacts).
   - **DevOps:** plan/apply with OPA, Checkov, Infracost and change windows; two-person rule; credentials released only after approval.
   - **PM:** specs into issue sets; spawns dev work.
   - **Design:** Figma branch plus Storybook PR; visual diff, axe and token lint.
-- **Autonomy engine:** shadow and auto modes, promotion and demotion, sampled audits, kill switch.
+- **Autonomy engine:** shadow and auto modes, promotion and demotion, sampled audits, kill switch (`promote_when`, `demote_on`, `audit_sample`, `min_runs`, `human_agreement`, `reverts_14d` — reserved in `workflow-template.schema.json`, currently 0 production references).
 - **Replay evals and benchmarks**, and a judge calibration queue.
 - **Self-improvement, step 2:** the `meta.improve` workflow (§5.12), starting with context records, profile resources and per-stage models.
 
@@ -1808,6 +1839,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Azure DevOps, Forgejo, Jira and Teams.
 - ID-JAG enterprise authorization; SCIM; data residency.
 - An optional Temporal backend behind the `Orchestrator` seam.
+- Multi-repo coordinated changes and optional live kill-switch for withdrawn models on in-flight runs (ADR-0019 open question).
 
 ### Why this order
 
@@ -1822,15 +1854,19 @@ The durations assume about three engineers through Phase 2 and four to five afte
 
 | Risk | Mitigation | Retired by |
 |---|---|---|
-| Rivet Sandbox Agent is young and has already moved repos | `HarnessDriver` seam; thin exec driver as fallback; T3's Codex/ACP clients copied in as a backstop | Phase 0 spike |
-| Our own interpreter gets durable-execution edge cases wrong | Coarse stages; idempotency keys on every effect; property and chaos tests (kill coordinator or worker mid-effect); `Orchestrator` seam to Temporal or DBOS | Phase 1–2 exit tests |
+| Rivet Sandbox Agent is young and has already moved repos | `HarnessDriver` seam; thin exec driver as fallback; T3's Codex/ACP clients copied in as a backstop | Phase 0 spike *(thin exec chosen provisionally; live checks still open)* |
+| **Zero live verification across Phases 0–2** | All harnesses, GitHub App, tailnet, Slack, Linear, OAuth/CIMD, and signing were tested only on fakes/synthetic fixtures. Gate Phase 3 Wave 2+ behind Wave 0 live checks | Phase 3 Wave 0 |
+| Our own interpreter gets durable-execution edge cases wrong | Coarse stages; idempotency keys on every effect; property and chaos tests (kill coordinator or worker mid-effect); `Orchestrator` seam to Temporal or DBOS | Phase 1–2 fixture exit tests *(live provider commit timing still unverified)* |
+| **Single-row ledger & in-memory server projections** | `packages/ledger/src/projection.ts` rewrites one global row per event; `packages/server/src/core-source.ts` folds & validates the whole log in memory at startup and polls. Must be refactored before multi-tenant Postgres | Phase 3 Wave 1 |
+| **Monolith files & 102 cross-package relative imports** | `decide.ts` (5.9k lines), `dispatch.ts` (4.3k lines), `executor.ts` (2.0k lines), `up-agents.ts` (1.8k lines) and 102 `../../` imports caused 4–7 review rounds per wave. Decompose and enforce workspace boundaries | Phase 3 Wave 1 |
+| **Public/OSS release blockers** | 40 affectUI Pro source files in public tree, personal Gmail in git history, `actions/attest-build-provenance` needing public repo, unfrozen `v1beta1` `$id` domain, unconfirmed Electrobun/Hutch binary licenses | Phase 3 Wave 0 |
 | ARR maturity and footprint (10 services; renamed, relicensed and moved within 8 months; no service accounts) | `ResourceResolver` with git-catalog and mirror backends; contribute service accounts upstream; ARR never in the sandbox | Phase 0 spike; Phase 2 |
-| Harness isolation flags don't do what the docs imply | Test in Phase 0; check the `system/init` manifest on every run; repo config untrusted by default | Phase 0 |
-| Vendor terms for unattended use; Claude Code is proprietary | Install harnesses at run time; bring-your-own API keys; legal review before marketing subscription use | Before Phase 3 |
-| Tailscale limits (6 free users; proprietary control server) | VPN is never required; Headscale and NetBird paths; outbound HTTPS baseline | Phase 2 |
-| SQLite and Postgres behave differently | Query builder for both dialects; full suite on both in CI; PGlite as a fallback | Continuous |
+| Harness isolation flags don't do what the docs imply | Test in Phase 0; check the `system/init` manifest on every run; repo config untrusted by default | **Still open** (Phase 3 Wave 0 live checks C1–C4) |
+| Vendor terms for unattended use; Claude Code is proprietary | Install harnesses at run time; bring-your-own API keys; legal review before marketing subscription use | Before Phase 3 hosted launch |
+| Tailscale limits (6 free users; proprietary control server) | VPN is never required; Headscale and NetBird paths; outbound HTTPS baseline *(HTTPS worker data plane still needed in Phase 3 Wave 2)* | Phase 2 (replicas) / Phase 3 Wave 2 (workers) |
+| SQLite and Postgres behave differently | Query builder for both dialects; full suite on both in CI; PGlite as a fallback *(budget-book backfill & large-log migration unbenchmarked on Postgres)* | Continuous / Phase 3 Wave 1 |
 | Gaps in the TypeScript stack: CEL libraries less mature than cel-go; Bun's Node compatibility | Runtime-neutral code; CI on both Bun and Node; the CEL conformance suite in CI, with cel-go in Wasm as the fallback | Phase 0 |
-| Webhook ingress for local installs | Polling by default; relay; Socket Mode | Phase 2 |
+| Webhook ingress for local installs | Polling by default; relay; Socket Mode *(`factory relay serve` CLI command missing — Phase 3 Wave 1; relay encryption — Phase 3 Wave 3)* | Phase 2 / Phase 3 |
 | LLM-judge cost and noise | Advisory by default; sampling; calibration before promotion | Phase 4 |
 | Gateway or broker becomes the new attack surface | Rule of Two invariants as automated tests; injection red-team on every release; short-lived, audience-bound tokens | Every phase |
 | T3 Code churn | Copy code at pinned SHAs; provenance file; never track main | Continuous |
@@ -1838,13 +1874,14 @@ The durations assume about three engineers through Phase 2 and four to five afte
 | Self-improvement drifts, or games its own metrics | One change per proposal; a held-out eval set; the `no_loosening` gate; a basket of metrics; a person always approves; a watch after merging | Phase 4 |
 | Optimization agents game the benchmark, or noise produces false winners | The yardstick is approved and locked before the search; measurement runs outside the agent's sandbox; held-out inputs; an A/A noise check; fresh measurements to confirm | Phase 4 |
 
-**Decisions that are yours to make:**
+**Decisions that are yours to make (updated 2026-11-29):**
 
-1. **License and business model.** Options: Apache-2.0 for everything (the most adoption), or open core with hosted multi-tenancy, SSO and the relay as commercial. AGPL would scare away the platform teams we want. This affects how we treat native-style contributors and how we price against Warp's per-agent-hour fee.
-2. **First cloud sandbox provider.** E2B (pause and resume, egress lists, `Secret.fill`) or Vercel Sandbox (fork, `networkPolicy`, credentials injection, usage reports on `stop()`).
-3. **Team size and timeline.** The phases above assume about 3 engineers early.
-4. **Hosted ARR:** one instance per tenant or shared with namespaces. The Phase 0 spike informs it.
+1. **License and business model.** Apache-2.0 + DCO is set on the repo (2026-11-24), and affectUI Pro is approved inside binaries only. Still open: open-core split for hosted multi-tenancy/SSO/relay, and how to remove/replace the 40 affectUI Pro source files before making the repo public.
+2. **Schema `$id` domain and `v1beta1` freeze.** Confirm `https://schemas.agentrail.dev/factory/v1beta1/` (or name another) so `v1beta1` can freeze and tag.
+3. **First cloud sandbox provider.** E2B (pause and resume, egress lists, `Secret.fill`) or Vercel Sandbox (fork, `networkPolicy`, credentials injection, usage reports on `stop()`).
+4. **Hosted ARR:** ADR-0003 rated self-hosted ARR optional and default/hosted no-go; decide whether design partners or hosted tenants need ARR at all.
 5. **Name**, CLI command and config directory. `factory` and `.factory/` are placeholders and collide with Factory.ai's branding.
+6. **Phase 1 & 2 operational defaults & release timing:** Apple Developer ID for Mac app signing/notarization, relay hosting & privacy terms, live-run approval & credentials, design-partner contact channel in `docs/design-partners.md`, and whether live guidance excludes the sender from approving (ADR-0020) or a withdrawn model kills in-flight runs (ADR-0019).
 
 ---
 

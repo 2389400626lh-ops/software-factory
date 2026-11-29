@@ -107,7 +107,7 @@ type Admission =
 const unavailable = () =>
   errorResponse(syncError("unavailable", "this node couldn't answer", { retryAfterMs: 1000 }));
 
-/** Serves Unix and tailnet HTTP within the shared sync limits. */
+/** Serves HTTP on the owner-only Unix listener within the shared sync limits. */
 export function serveHttp(
   handle: (caller: TransportCaller, request: InboundPeerRequest) => Promise<PeerResponse>,
   callerOf: (headers: Record<string, string>) => TransportCaller,

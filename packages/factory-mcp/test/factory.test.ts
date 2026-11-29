@@ -8,6 +8,7 @@ import type { GitProxy } from "@agentrail/workflow";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it } from "vitest";
+import { z } from "zod";
 import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import { forgeRepository, git as runGit } from "../../agent-stage/test/support.ts";
 import { runAsync } from "../../cli/src/main.ts";
@@ -22,7 +23,7 @@ import {
   fakeModelTokens,
 } from "../../workflow/test/dispatch-fakes.ts";
 import { START, setup } from "../../workflow/test/fixture.ts";
-import { factorySessions, TOOLS } from "../src/index.ts";
+import { type FactoryMcpOptions, factoryMcpHandler, factorySessions, TOOLS } from "../src/index.ts";
 
 const origin = "http://127.0.0.1:7358";
 const url = new URL("/mcp", origin);
@@ -37,6 +38,7 @@ async function client(token: string, handle: URL | ((r: Request) => Promise<Resp
     }),
   );
   return {
+    version: c.getServerVersion()?.version,
     list: async () => (await c.listTools()).tools.map((t) => t.name),
     async call(name: string, args: Record<string, unknown> = {}) {
       const r = await c.callTool({ name, arguments: args });
@@ -138,6 +140,266 @@ async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: 
   const token = await wiring.sessions.issue(grant);
   return { t, ctx, clock, runId, other, grant, token, wire, plane, ...wiring };
 }
+
+function configured(f: Awaited<ReturnType<typeof fixture>>, options: Partial<FactoryMcpOptions>) {
+  return factoryMcpHandler({
+    origin,
+    engine: f.t.engine,
+    dispatcher: f.t.scheduler.workers,
+    sessions: f.sessions,
+    context: f.ctx.service,
+    ...options,
+  });
+}
+
+it("advertises its package version and accepts a coordinator version override", async () => {
+  const f = await fixture();
+  for (const [handle, version] of [
+    [f.handle, "0.2.0"],
+    [configured(f, { version: "test-release" }), "test-release"],
+  ] as const) {
+    const c = await client(f.token, handle);
+    expect(c.version).toBe(version);
+    await c.close();
+  }
+});
+
+it("authenticates a configured HTTPS destination and checks Origin against that destination", async () => {
+  const f = await fixture();
+  const remote = "https://coordinator.example.test";
+  const other = "https://other.example.test";
+  const handle = configured(f, { allowedOrigins: [remote] });
+  const request = (dest: string, from?: string, token?: string) =>
+    new Request(`${dest}/mcp`, {
+      method: "POST",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        ...(token && { authorization: `Bearer ${token}` }),
+        ...(from && { origin: from }),
+      },
+    });
+  expect((await f.handle(request(remote, remote, f.token))).status).toBe(403);
+  expect((await handle(request(remote, remote, f.token))).status).toBe(200);
+  expect((await handle(request(remote, undefined, f.token))).status).toBe(200);
+  for (const [dest, from] of [
+    [remote, other],
+    [remote, origin],
+    [origin, remote],
+    [other, other],
+  ] as const)
+    expect((await handle(request(dest, from, f.token))).status).toBe(403);
+  expect((await handle(request(remote, remote))).status).toBe(401);
+  expect((await handle(request(remote, remote, "test-token-unknown".padEnd(43, "x")))).status).toBe(
+    401,
+  );
+  f.clock.now = f.grant.expiresAt;
+  expect((await handle(request(remote, remote, f.token))).status).toBe(401);
+});
+
+it.each(["ask", "propose_action"] as const)(
+  "requires context.record to record %s under a live lease",
+  async (name) => {
+    const f = await fixture();
+    const calls: string[] = [];
+    const handle = configured(f, {
+      onAsk: async () => {
+        calls.push("ask");
+        return { ok: true, questionId: "q1" };
+      },
+      onProposeAction: async () => {
+        calls.push("propose_action");
+        return { ok: true, proposalId: "p1" };
+      },
+    });
+    const session = await client(
+      await f.sessions.issue({ ...f.grant, scopes: ["work.claim", name] }),
+      handle,
+    );
+    try {
+      const { claim } = await session.call("work.claim", { key: "lease" });
+      const args =
+        name === "ask"
+          ? { question: "Which branch?" }
+          : { action: "github.comment", summary: "Post result" };
+      expect(await session.call(name, { ...args, leaseId: claim.leaseId, key: "record" })).toEqual({
+        ok: false,
+        error: "scope_required",
+        scope: "context.record",
+      });
+      expect(calls).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  },
+);
+
+it("records bounded questions and action proposals only under the caller's live lease", async () => {
+  const f = await fixture();
+  const records: unknown[] = [];
+  const handle = configured(f, {
+    onAsk: async (args, session) => {
+      records.push([args, session.runId]);
+      return { ok: true, questionId: "q1" };
+    },
+    onProposeAction: async (args, session) => {
+      records.push([args, session.runId]);
+      return { ok: true, proposalId: "p1" };
+    },
+  });
+  const c = await client(f.token, handle);
+  const rival = await client(await f.sessions.issue(f.grant), handle);
+  const unwired = await client(f.token, f.handle);
+  const claim = (await c.call("work.claim", { key: "lease" })).claim;
+  const base = { leaseId: claim.leaseId, key: "record" };
+  const ask = {
+    ...base,
+    question: "Which branch?",
+    options: ["stable", "main"],
+    context: "Release",
+  };
+  const propose = {
+    ...base,
+    action: "github.comment",
+    summary: "Post result",
+    params: { body: "Verified" },
+  };
+  try {
+    for (const [name, args, receipt, error] of [
+      ["ask", ask, { ok: true, questionId: "q1" }, "ask_unavailable"],
+      ["propose_action", propose, { ok: true, proposalId: "p1" }, "propose_action_unavailable"],
+    ] as const) {
+      expect(await rival.call(name, args)).toEqual({ ok: false, error: "unknown_claim" });
+      expect(await unwired.call(name, args)).toEqual({ ok: false, error });
+      expect(await c.call(name, args)).toEqual(receipt);
+    }
+    await expect(c.call("ask", { ...ask, options: ["x".repeat(4097)] })).rejects.toThrow();
+    await expect(c.call("propose_action", { ...propose, action: "post this!" })).rejects.toThrow();
+    await expect(
+      c.call("propose_action", { ...propose, params: { body: "x".repeat(65537) } }),
+    ).rejects.toThrow();
+    f.clock.now = claim.expiresAt;
+    expect(await c.call("ask", ask)).toEqual({ ok: false, error: "unknown_claim" });
+    expect(await c.call("propose_action", propose)).toEqual({ ok: false, error: "unknown_claim" });
+    expect(records).toEqual([
+      [ask, f.runId],
+      [propose, f.runId],
+    ]);
+  } finally {
+    await Promise.all([c.close(), rival.close(), unwired.close()]);
+  }
+});
+
+it("returns approved text skills and routes every MCP request to a new stage", async () => {
+  const f = await fixture();
+  const searches: unknown[] = [];
+  const c = await client(
+    f.token,
+    configured(f, {
+      onRequestResources: async (args, session) => {
+        searches.push([args, session.runId]);
+        return {
+          ok: true,
+          skills: [
+            { name: "review", text: "Read the patch." },
+            { name: "follow-up", text: "Check the tests." },
+          ],
+        };
+      },
+    }),
+  );
+  try {
+    expect(await c.call("resources.request", { kind: "skill", query: "review", max: 1 })).toEqual({
+      ok: true,
+      skills: [{ name: "review", text: "Read the patch." }],
+    });
+    expect(await c.call("resources.request", { kind: "mcp", query: "search" })).toEqual({
+      ok: false,
+      error: "requires_new_stage",
+      message:
+        "Adding a new MCP server requires a harness restart in a new stage with policy approval.",
+    });
+    await expect(
+      c.call("resources.request", { kind: "skill", query: "review", max: 0 }),
+    ).rejects.toThrow();
+    expect(searches).toEqual([[{ kind: "skill", query: "review", max: 1 }, f.runId]]);
+  } finally {
+    await c.close();
+  }
+});
+
+it("discovers and invokes registered tools only with the wrapper and target scopes", async () => {
+  const f = await fixture();
+  const calls: unknown[] = [];
+  const definition = {
+    name: "lookup",
+    description: "Read a record",
+    inputSchema: z.strictObject({ id: z.string() }),
+  };
+  const description = {
+    name: "lookup",
+    description: "Read a record",
+    inputSchema: expect.objectContaining({
+      type: "object",
+      required: ["id"],
+      properties: { id: { type: "string" } },
+    }),
+  };
+  const handle = configured(f, {
+    extraTools: [
+      {
+        ...definition,
+        scope: "context.get",
+        call: async (args, s) => {
+          calls.push([args, s.runId]);
+          return "found";
+        },
+      },
+    ],
+  });
+  const parent = await client(f.token, handle);
+  const childToken = await f.sessions.child(f.token, {
+    ...f.grant,
+    expiresAt: f.grant.expiresAt - 1,
+    scopes: ["tools.describe", "tools.call"],
+  });
+  const child = await client(childToken, handle);
+  const narrow = await client(
+    await f.sessions.child(f.token, {
+      ...f.grant,
+      expiresAt: f.grant.expiresAt - 1,
+      scopes: ["context.get"],
+    }),
+    handle,
+  );
+  try {
+    expect(await parent.list()).not.toContain("lookup");
+    expect(await parent.call("tools.describe")).toEqual({ tools: [description] });
+    expect(await parent.call("tools.describe", { name: "lookup" })).toEqual({
+      tools: [description],
+    });
+    expect(await child.call("tools.describe")).toEqual({ tools: [] });
+    expect(await child.call("tools.describe", { name: "lookup" })).toEqual({ tools: [] });
+    const args = { name: "lookup", arguments: { id: "one" } };
+    expect(await parent.call("tools.call", args)).toBe("found");
+    expect(await parent.call("tools.call", { ...args, arguments: { id: 2 } })).toMatchObject({
+      ok: false,
+    });
+    expect(await child.call("tools.call", args)).toEqual({ ok: false, error: "tool_unavailable" });
+    for (const name of [
+      "tools.describe",
+      "tools.call",
+      "ask",
+      "resources.request",
+      "propose_action",
+    ])
+      await expect(narrow.call(name)).rejects.toThrow("Tool unavailable");
+    expect(calls).toEqual([[{ id: "one" }, f.runId]]);
+  } finally {
+    await Promise.all([parent.close(), child.close(), narrow.close()]);
+  }
+});
 
 it("stores hashed bearers, survives restart and enforces every child boundary", async () => {
   const f = await fixture();

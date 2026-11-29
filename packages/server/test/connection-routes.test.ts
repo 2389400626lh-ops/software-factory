@@ -1,8 +1,9 @@
 // TEAM_API_ROUTES.connect and connections (P2-38): P2-29's handler behind the team middleware,
 // over the broker's synthetic MCP authorization server (packages/broker/test/oauth-fixture.ts).
+
+import { oauthFixture } from "@agentrail/broker/testing/oauth-fixture";
 import { type ConnectionsResponse, TEAM_API_ROUTES } from "@agentrail/contracts";
 import { afterEach, describe, expect, it } from "vitest";
-import { oauthFixture } from "../../broker/test/oauth-fixture.ts";
 import type { ConnectionsOptions } from "../src/index.ts";
 import { PORT } from "./helpers.ts";
 import { ALICE, OWNER_ID, soloApp, type TeamApp, teamApp, teamDirectory } from "./team-app.ts";
@@ -89,6 +90,22 @@ describe("connection routes", () => {
     expect(await (await solo(TEAM_API_ROUTES.connections)).json()).toMatchObject({
       connections: [{ scope: "own" }, { scope: "team" }],
     });
+    const before = (await (await solo(TEAM_API_ROUTES.connections)).json()) as ConnectionsResponse;
+    const created = before.connections[0]?.connectedAt;
+    expect(created).toEqual(expect.any(String));
+    const restarted = soloApp({
+      connections: {
+        host: { ...f.rt, servers: new Map([["tracker", f.config]]) },
+        teamSubject: TEAM_BOT,
+        broker: await f.restartBroker(),
+      },
+    });
+    expect(await (await restarted(TEAM_API_ROUTES.connections)).json()).toMatchObject({
+      connections: [
+        { scope: "own", connectedAt: created },
+        { scope: "team", connectedAt: created },
+      ],
+    });
     const off = await teamApp();
     apps.push(off);
     expect((await off.peer(TEAM_API_ROUTES.connections)).status).toBe(404);
@@ -163,8 +180,17 @@ describe("connection routes", () => {
     ]);
     expect(h.changed).toEqual([`user:${ALICE}`]);
     const after = (await (await h.peer(TEAM_API_ROUTES.connections)).json()) as ConnectionsResponse;
+    expect(new Date(after.connections[0]?.connectedAt ?? "").toISOString()).toBe(
+      after.connections[0]?.connectedAt,
+    );
     expect(after.connections).toEqual([
-      { server: "tracker", resource: h.f.config.resource, scope: "own", scopes: ["read", "write"] },
+      {
+        server: "tracker",
+        resource: h.f.config.resource,
+        scope: "own",
+        scopes: ["read", "write"],
+        connectedAt: expect.any(String),
+      },
     ]);
     // Someone else's own connection is not theirs to see.
     const owners = (await (
@@ -223,6 +249,7 @@ describe("connection routes", () => {
         server: "tracker",
         resource: h.f.config.resource,
         scope: "team",
+        connectedAt: expect.any(String),
         scopes: ["read", "write"],
       },
     ]);

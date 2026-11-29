@@ -24,7 +24,12 @@ import { readFileSync } from "node:fs";
 import type { Principal } from "@agentrail/contracts";
 import { createDataPlaneClient } from "@agentrail/net";
 import type { CoreSource } from "@agentrail/server";
-import { compileFactory, type FactoryDocument, type GitProxy } from "@agentrail/workflow";
+import {
+  compileFactory,
+  type FactoryDocument,
+  type GitProxy,
+  memoryStore,
+} from "@agentrail/workflow";
 import { createMemoryVault, generateSigningKey, secret } from "../../../broker/src/index.ts";
 import { factoryYaml, loadAgent, runnerYaml, setup } from "../../../workflow/test/fixture.ts";
 import type { UpArgs } from "../../src/up-args.ts";
@@ -208,8 +213,10 @@ const refused = async () => ({
   error: { code: "none", message: "no git in this test" },
 });
 // No git: this test's attempt reports no change, so it needs no session.
+const store = memoryStore();
 const { git: _git, ...access } = serveWorkersAccess({
   plan,
+  store,
   gitProxy: { open: refused, pushes: refused, close: async () => {} } as unknown as GitProxy,
   gitCredential: refused,
   model: {
@@ -231,6 +238,7 @@ const clock = {
   },
 } as { now: number };
 t = await setup({
+  store,
   factory: compiled.value,
   clock,
   leaseTtlMs: config.ttlMs,

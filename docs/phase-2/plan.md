@@ -1,10 +1,10 @@
 # Phase 2: team on peer machines, release 0.2
 
-**Status:** designed (P2-00), revised (P2-00b) to answer the cross-vendor design review [P2-R0](../reviews/p2-r0-design.md), then revised again (P2-00c, 2026-11-25) to answer its re-check [P2-R0b](../reviews/p2-r0b-recheck.md). Each review's "Fix status" says how its findings were answered.
+**Status:** engineering complete on recorded/synthetic fixtures — Waves 1–5 merged to `main` (PRs #19–#23; Wave 5 merged at `ed600b8`, 2026-11-29). Originally designed (P2-00), revised (P2-00b) to answer [P2-R0](../reviews/p2-r0-design.md), and revised again (P2-00c) to answer [P2-R0b](../reviews/p2-r0b-recheck.md).
 
-**P2-00c's scope decision (the lead's):** Phase 2 has exactly **one coordinator per team**, the only writer; **workers**; and **trusted read-only replicas**, which browse offline but never promote. `factory coordinator promote`, standby promotion, the planned handoff, operator-fenced recovery, equal-epoch conflicts and standby blob readiness move to **Phase 3**. The architecture plan's Phase 2 exit criteria need only a coordinator restart and a laptop going offline to recover without lost or duplicated effects, and neither needs a second writer. ADR-0018's appendix keeps the deferred design.
+**P2-00c's scope decision (the lead's):** Phase 2 has exactly **one coordinator per team**, the only writer; **workers**; and **trusted read-only replicas**, which browse offline but never promote. `factory coordinator promote`, standby promotion, the planned handoff, operator-fenced recovery, equal-epoch conflicts and standby blob readiness moved to **Phase 3** ([docs/phase-3/plan.md](../phase-3/plan.md)). ADR-0018's appendix keeps the deferred design.
 
-`phase-2/wave-1` holds the plan, ADRs 0013–0018, the contracts, and the merged tasks: P2-03 to P2-12. P2-01a is building. P2-01b and P2-02 start from its merge. Phase 1's first live agent run still waits for the owner, and Phase 2's live checks come after it.
+**Exit still open:** live checks (Phase 0/1/2 real services, two machines on a tailnet, Slack app reinstall with `channels:history`/`groups:history`/`im:history`) and the 4-week design-partner pilot (3–5 teams). All Phase 2 carry-over fixes, missing wires, and technical debt are tracked in [docs/phase-3/plan.md](../phase-3/plan.md).
 
 The goal, scope and exit criteria are in [architecture-plan §9, Phase 2](../architecture-plan.md#phase-2-team-on-peer-machines-release-02-8-weeks). The design behind them is in §5.2, §5.3, §5.6–§5.9, §2.5, §3.3 and §5.12. This file is the task board.
 

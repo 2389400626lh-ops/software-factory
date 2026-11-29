@@ -62,7 +62,7 @@ function fileKey(path: string): Buffer {
 }
 
 interface Contents {
-  grants: Record<string, { token: string; scopes: readonly string[] }>;
+  grants: Record<string, { token: string; connectedAt?: string; scopes: readonly string[] }>;
   issuances: Record<string, Omit<Issuance, "accessToken"> & { accessToken: string }>;
 }
 const version = Buffer.from("ARV1");
@@ -104,11 +104,21 @@ export async function openEncryptedVault(
   return {
     async get(id) {
       const row = load().grants[grantId(id)];
-      return row && { refreshToken: secret(row.token), scopes: row.scopes };
+      return (
+        row && {
+          refreshToken: secret(row.token),
+          scopes: row.scopes,
+          ...(row.connectedAt !== undefined && { connectedAt: row.connectedAt }),
+        }
+      );
     },
     async put(id, grant) {
       update(({ grants }) => {
-        grants[grantId(id)] = { token: grant.refreshToken.expose(), scopes: grant.scopes };
+        grants[grantId(id)] = {
+          token: grant.refreshToken.expose(),
+          scopes: grant.scopes,
+          ...(grant.connectedAt !== undefined && { connectedAt: grant.connectedAt }),
+        };
       });
     },
     async delete(id) {

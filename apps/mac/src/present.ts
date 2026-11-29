@@ -1,5 +1,7 @@
 /** What the menu bar and the notifications say. Plain functions, so they're tested. */
-import type { InboxItem } from "@agentrail/contracts";
+import type { InboxItem, NodeView } from "@agentrail/contracts";
+import type { Mode } from "./config.ts";
+import type { WatchState } from "./inbox.ts";
 import type { EngineStatus } from "./supervisor.ts";
 
 /** The menu-bar title: the count of items that need the owner, or why there's no count. */
@@ -86,4 +88,31 @@ export function noticeFor(added: readonly InboxItem[]): Notice | undefined {
     body: `${titles.join(", ")}${more}`,
     path: "/",
   };
+}
+
+/** Same freshness window as the web app's replica banner. */
+export function connectionLine(
+  mode: Mode,
+  state: WatchState,
+  node?: NodeView,
+  now = Date.now(),
+): string {
+  if (state === "auth-required" || state === "forbidden") {
+    const hint =
+      mode === "remote"
+        ? "Check your tailnet sign-in and team role"
+        : "Check the owner socket and team role";
+    return `${mode} · ${state === "forbidden" ? "Access refused" : "Sign-in required"} · ${hint}`;
+  }
+  if (state === "retrying") return `${mode} · Connection lost, reconnecting…`;
+  if (state === "copying" || node?.baseline === "copying")
+    return `${mode} · Copying replica history…`;
+  if (node?.role === "replica") {
+    const age = now - Date.parse(node.syncedAt ?? "");
+    const lag = node.lagCommits ?? 0;
+    if (!Number.isFinite(age) || age > 60_000 || lag > 0)
+      return `${mode} · Stale replica · ${lag} commits behind · ${Number.isFinite(age) ? `synced ${Math.max(0, Math.floor(age / 1000))} s ago` : "last sync unknown"}`;
+    return `${mode} · Replica up to date`;
+  }
+  return `${mode} · ${state}`;
 }
