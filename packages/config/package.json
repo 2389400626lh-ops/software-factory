@@ -1,0 +1,15 @@
+{
+  "name": "@agentrail/config",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "tar-stream": "^2.1.4",
+    "yaml": "2.8.1"
+  }
+}

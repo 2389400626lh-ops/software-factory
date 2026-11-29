@@ -146,6 +146,8 @@ if (parsed.command === "connect") {
   });
 } else if (
   parsed.command === "node" ||
+  parsed.command === "pack" ||
+  parsed.command === "apply" ||
   parsed.command === "validate" ||
   parsed.command === "init" ||
   parsed.command === "simulate" ||

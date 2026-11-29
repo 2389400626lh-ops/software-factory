@@ -1,3 +1,5 @@
+import { parseArgs as parseOptions } from "node:util";
+import type { ApplyArgs } from "./apply.ts";
 import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import {
   EXPLAIN_USAGE,
@@ -41,6 +43,7 @@ import {
 import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
 import { MCP_SESSION_USAGE, type McpSessionArgs, parseMcpSession } from "./mcp-session.ts";
 import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
+import type { PackArgs } from "./pack.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import { parseRelayArgs, RELAY_USAGE, RELAY_USAGE_LINE, type RelayArgs } from "./relay-args.ts";
 import {
@@ -82,6 +85,8 @@ import {
 } from "./worker-args.ts";
 
 export type Parsed =
+  | { command: "apply"; args: ApplyArgs }
+  | { command: "pack"; args: PackArgs }
   | { command: "mcp-session"; args: McpSessionArgs }
   | { command: "connect"; args: ConnectArgs }
   | { command: "node"; args: NodeArgs }
@@ -118,6 +123,42 @@ export type Parsed =
 
 const ALL_KINDS: readonly string[] = [...KINDS, ...RECORD_KINDS];
 
+function configCommand(command: "apply" | "pack", args: string[]): Parsed {
+  if (args.includes("--help") || args.includes("-h")) return { command: "help" };
+  const op = command === "pack" ? args.shift() : "apply";
+  try {
+    if (op !== "apply" && op !== "add" && op !== "verify" && op !== "list")
+      throw new Error("expected pack add, verify or list");
+    if (command === "pack" && op === "apply") throw new Error("unknown pack command");
+    const { values, positionals } = parseOptions({
+      args,
+      allowPositionals: true,
+      options: {
+        dir: { type: "string", default: "." },
+        ...(op === "apply"
+          ? { "dry-run": { type: "boolean" as const }, json: { type: "boolean" as const } }
+          : {}),
+        ...(op === "add" ? { "lock-only": { type: "boolean" as const } } : {}),
+      },
+    });
+    const dir = values.dir as string;
+    if (op === "verify" || op === "list") {
+      if (positionals.length) throw new Error("unexpected pack argument");
+      return { command: "pack", args: { op, dir } };
+    }
+    const [source] = positionals;
+    if (!source || positionals.length !== 1) throw new Error("expected exactly one source");
+    return op === "apply"
+      ? {
+          command: "apply",
+          args: { source, dir, dryRun: !!values["dry-run"], json: !!values.json },
+        }
+      : { command: "pack", args: { op, source, dir, lockOnly: !!values["lock-only"] } };
+  } catch (error) {
+    return { command: "error", message: String(error) };
+  }
+}
+
 export function parseArgs(argv: readonly string[]): Parsed {
   const args = [...argv];
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
@@ -127,6 +168,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "apply" || command === "pack") return configCommand(command, args);
   if (command === "mcp") return parseMcpSession(args);
   if (command === "connect") return parseConnect(args);
   if (command === "node") return parseNodeArgs(args);
@@ -290,6 +332,9 @@ export function parseArgs(argv: readonly string[]): Parsed {
 export const USAGE = `factory: the software factory CLI
 
 Usage:
+  factory pack add <source> [--dir <repo>] [--lock-only]
+  factory pack list|verify [--dir <repo>]
+  factory apply <file-or-dir> [--dir <repo>] [--dry-run] [--json]
   factory validate [dir] [--json] [--team-policy <file|->]
   factory validate <file.yaml> [--kind <Kind>] [--json]
   ${NODE_USAGE}
@@ -313,6 +358,16 @@ Usage:
   ${TEAM_USAGE_LINE}
   ${TEAM_POLICY_USAGE_LINES.join("\n  ")}
   ${LOGIN_USAGE_LINE}
+
+pack      Install a directory or tar archive containing pack.yaml or pack.json, or a YAML/JSON
+          bundle. A manifest has name, version, optional description, and files with path and
+          sha256. Bundles include each file's text in content. File paths are relative to
+          .factory/. JSON config and approval-policies are installed as YAML and approvals/.
+          --lock-only writes factory.lock after validation. verify checks installed bytes.
+
+apply     Validate the combined .factory tree and report creates, updates and unchanged files.
+          --dry-run produces the same plan without publishing. TeamPolicy is saved locally as
+          team-policy.json and used for validation. The coordinator policy is set separately.
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           For a factory that runs agents (one with .factory/agents/, or a workflow that extends
