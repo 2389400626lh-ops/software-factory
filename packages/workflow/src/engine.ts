@@ -332,7 +332,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (config)
         return options.restrictedArtifacts
           ? options.store.transaction((tx) =>
-              executionArtifacts(tx, run, config, options.blobs, clock()),
+              executionArtifacts(tx, run, config, options.blobs, clock(), options.store.readOnly),
             )
           : resolveRestrictedOutputs(run, config);
     }

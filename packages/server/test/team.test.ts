@@ -536,7 +536,7 @@ describe("event disclosure", () => {
     const app = createApp({ ...h.options, blobs: { get }, port: () => PORT });
     const blob = () =>
       app.fetchOn("tailnet")(wire(API_ROUTES.blob.replace(":hash", manifest.hash)));
-    expect(await (await blob()).json()).toMatchObject({ code: "restricted" });
+    expect(await (await blob()).json()).toEqual({ ok: false, error: { code: "not_found" } });
     expect(get).not.toHaveBeenCalled();
     h.role("maintainer");
     expect(await (await blob()).text()).toBe("fixture");

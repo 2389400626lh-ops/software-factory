@@ -28,9 +28,7 @@ export function coordinatorRetention(
       }),
     (work) =>
       engine.core.retentionTransaction(async (tx, now, append) => {
-        const ledger = await referenceLedger(tx);
-        const last = (await tx.history()).at(-1);
-        ledger.inventory(last?.id);
+        const ledger = await referenceLedger(tx, { inventory: true });
         return work({
           ledger,
           now,

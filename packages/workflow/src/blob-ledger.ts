@@ -25,20 +25,46 @@ export type ContentReference = {
 export type BlobRead =
   | { state: "live" | "missing" | "lapsed" }
   | { state: "tombstoned"; tombstone: TombstoneInfo };
-export function blobLedger() {
-  const hashes = new Map<Sha256, Map<EventId, ContentReference>>();
-  const classes = new Map<Sha256, Sensitivity>();
-  const holds = new Map<Sha256, Set<string>>();
-  const expired = new Map<string, { info: TombstoneInfo; order: number }>();
-  const legacy = new Map<Sha256, { info: TombstoneInfo; order: number }>();
-  const parents = new Map<Sha256, Set<Sha256>>();
-  const citations = new Map<EventId, Set<Sha256>>();
-  const runHolds = new Map<string, Set<Sha256>>();
-  const ordered: ContentReference[] = [];
+type OrderedTombstone = { info: TombstoneInfo; order: number };
+export type BlobLedgerSnapshot = {
+  hashes: [Sha256, ContentReference[]][];
+  classes: [Sha256, Sensitivity][];
+  holds: [Sha256, string[]][];
+  expired: [string, OrderedTombstone][];
+  legacy: [Sha256, OrderedTombstone][];
+  parents: [Sha256, Sha256[]][];
+  citations: [EventId, Sha256[]][];
+  runHolds: [string, Sha256[]][];
+  ordered: ContentReference[];
+  team?: PolicySource;
+  repositories: [string, PolicySource][];
+  order: number;
+};
+
+function restoreSets<K, V>(entries: [K, V[]][] = []) {
+  return new Map(entries.map(([key, values]) => [key, new Set(values)]));
+}
+
+function saveSets<K, V>(entries: Map<K, Set<V>>): [K, V[]][] {
+  return [...entries].map(([key, values]) => [key, [...values]]);
+}
+
+export function blobLedger(saved?: BlobLedgerSnapshot) {
+  const hashes = new Map<Sha256, Map<EventId, ContentReference>>(
+    saved?.hashes.map(([hash, refs]) => [hash, new Map(refs.map((ref) => [ref.refEvent, ref]))]),
+  );
+  const classes = new Map<Sha256, Sensitivity>(saved?.classes);
+  const holds = restoreSets<Sha256, string>(saved?.holds);
+  const expired = new Map<string, OrderedTombstone>(saved?.expired);
+  const legacy = new Map<Sha256, OrderedTombstone>(saved?.legacy);
+  const parents = restoreSets<Sha256, Sha256>(saved?.parents);
+  const citations = restoreSets<EventId, Sha256>(saved?.citations);
+  const runHolds = restoreSets<string, Sha256>(saved?.runHolds);
+  const ordered = saved?.ordered.slice() ?? [];
   let checkedThrough: EventId | undefined;
-  let team: PolicySource | undefined;
-  const repositories = new Map<string, PolicySource>();
-  let order = 0;
+  let team = saved?.team;
+  const repositories = new Map<string, PolicySource>(saved?.repositories);
+  let order = saved?.order ?? 0;
   const key = (r: Pick<ContentReference, "refEvent" | "sha256">) => r.refEvent + "|" + r.sha256;
   function tombstone(ref: ContentReference) {
     return legacy.get(ref.sha256) ?? expired.get(key(ref));
@@ -145,6 +171,20 @@ export function blobLedger() {
     return { state: lapsed ? "lapsed" : "missing" };
   }
   return {
+    snapshot: (): BlobLedgerSnapshot => ({
+      hashes: [...hashes].map(([hash, group]) => [hash, [...group.values()]]),
+      classes: [...classes],
+      holds: saveSets(holds),
+      expired: [...expired],
+      legacy: [...legacy],
+      parents: saveSets(parents),
+      citations: saveSets(citations),
+      runHolds: saveSets(runHolds),
+      ordered: ordered.slice(),
+      ...(team && { team }),
+      repositories: [...repositories],
+      order,
+    }),
     /** The fenced writer attests that references, nested members and holds
      * were completely inventoried at this cut. Invalidate before rebuilding. */
     inventory(through: EventId | undefined) {

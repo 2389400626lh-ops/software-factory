@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { contextModel } from "@agentrail/context";
 import { type EventEnvelope, type Principal, type Sha256, validate } from "@agentrail/contracts";
-import { type Json, orderedCommits, storedRole } from "@agentrail/core";
+import { type CommitRef, commitRef, type Json, sameTip, storedRole } from "@agentrail/core";
 import { type DirectorySnapshot, directoryDomain, directoryView } from "@agentrail/directory";
 import { createProjection, recordView } from "@agentrail/server";
-import { journal } from "@agentrail/store";
+import { type EventStore, journal } from "@agentrail/store";
 import {
   FILTERED_BOOTSTRAP_STREAM,
   type FilteredInputs,
+  filteredBootstrapDomain,
   filteredGrant,
   filteredRoutes,
   type InboundPeerRequest,
@@ -25,6 +26,61 @@ import {
 } from "@agentrail/workflow";
 
 type Bootstrap = Parameters<typeof publishFilteredTransaction>[1];
+type SourceCheckpoint = { sourcePosition: number; sourceChain: Sha256 };
+const sourceKey = (stream: string) => "filtered/v1/" + stream;
+
+/** Only a verified recovery cut may authorize the synchronous domain decision to replace a stream. */
+export function coordinatorFilteredDomain(store: EventStore) {
+  let permit: { stream: string; cut: CommitRef } | undefined;
+  const domain = filteredBootstrapDomain(
+    (old, cut) => permit?.stream === old.stream && sameTip(permit.cut, cut),
+  );
+  return {
+    ...domain,
+    async replaceAfterRecovery(old: Bootstrap, begin: (cut: CommitRef) => Promise<void>) {
+      const cut = await store.transaction(async (tx) => {
+        const role = await storedRole(tx);
+        if (role?.role !== "coordinator" || role.lifecycle || role.authority.how !== "recovery")
+          return;
+        const log = journal(tx);
+        const adopted = await log.find(role.authority.adopted.writer, role.authority.adopted.seq);
+        const oldCut = await log.find(old.cut.writer, old.cut.seq);
+        const head = await log.head();
+        if (
+          !adopted ||
+          adopted.chain !== role.authority.adopted.chain ||
+          !oldCut ||
+          oldCut.chain !== old.cut.chain ||
+          !head
+        )
+          throw Error("filtered recovery cut unavailable");
+        // A stream begun on this recovered history already has a new identity.
+        if (oldCut.position > adopted.position) return;
+        const raw = await tx.get("checkpoint", sourceKey(old.stream));
+        const checkpoint: SourceCheckpoint | undefined = raw ? JSON.parse(raw) : undefined;
+        if (checkpoint && checkpoint.sourcePosition <= head.position) {
+          const chain =
+            checkpoint.sourcePosition === head.position
+              ? head.chain
+              : JSON.parse((await log.body(checkpoint.sourcePosition)) ?? "null")?.chain;
+          if (chain === checkpoint.sourceChain) return;
+        }
+        // A promoted standby may never have served this stream. Without its watermark,
+        // the adopted prefix cannot prove what the former coordinator had published.
+        return commitRef(head as CommitRef);
+      });
+      if (!cut) return false;
+      permit = { stream: old.stream, cut };
+      try {
+        await begin(cut);
+        return true;
+      } finally {
+        permit = undefined;
+      }
+    },
+  };
+}
+
 function rowsAtCut(owner: Principal) {
   let clock = 0;
   const runs = createProjection({ owner, now: () => clock });
@@ -33,7 +89,7 @@ function rowsAtCut(owner: Principal) {
   const ledger = blobLedger();
   const artifacts = new Map<string, FilteredInputs["artifacts"][number]>();
   let snapshot: DirectorySnapshot | null = null;
-  return (events: readonly EventEnvelope[]): FilteredInputs => {
+  function apply(events: readonly EventEnvelope[]) {
     for (const event of events) {
       const parsed = validate("Event", event);
       if (!parsed.ok) continue;
@@ -73,6 +129,8 @@ function rowsAtCut(owner: Principal) {
         }
       }
     }
+  }
+  function rows(): FilteredInputs {
     const summaries = runs.listRuns();
     return {
       runs: summaries.map((r) => ({
@@ -108,7 +166,8 @@ function rowsAtCut(owner: Principal) {
       ...(snapshot && { directory: snapshot }),
       publicHash: (h) => ledger.classification(h) === "normal",
     };
-  };
+  }
+  return { apply, rows };
 }
 
 /** Only authenticated fixed-view peers reach this handler. Bootstrap is journaled
@@ -117,6 +176,12 @@ function rowsAtCut(owner: Principal) {
 export function coordinatorFiltered(engine: WorkflowEngine, node: string, owner: Principal) {
   const { store, blobs } = engine.options;
   const stream = FILTERED_BOOTSTRAP_STREAM;
+  const domain = engine.options.domains?.find((entry) => entry.prefix === stream)?.domain as
+    | Partial<ReturnType<typeof coordinatorFilteredDomain>>
+    | undefined;
+  let cached:
+    | { stream: string; checkpoint: SourceCheckpoint; fold: ReturnType<typeof rowsAtCut> }
+    | undefined;
   const inspect = async () =>
     ((await engine.core.projections(stream)) as unknown as { filteredBootstrap: Bootstrap | null })
       .filteredBootstrap;
@@ -133,6 +198,13 @@ export function coordinatorFiltered(engine: WorkflowEngine, node: string, owner:
       const id = randomUUID();
       await write(id, { kind: "begin", stream: id, cut });
       book = await inspect();
+    } else {
+      const replaces = book.stream;
+      const replaced = await domain?.replaceAfterRecovery?.(book, async (cut) => {
+        const id = randomUUID();
+        await write(id, { kind: "begin", stream: id, cut, replaces });
+      });
+      if (replaced) book = await inspect();
     }
     if (!book) throw Error("filtered inventory unavailable");
     if (!book.sealed) {
@@ -159,22 +231,52 @@ export function coordinatorFiltered(engine: WorkflowEngine, node: string, owner:
     }
     if (!book?.sealed) throw Error("filtered inventory incomplete");
     const bootstrap = book;
-    await store.transaction(async (tx) => {
+    const next = await store.transaction(async (tx) => {
       const role = await storedRole(tx);
       if (role?.role !== "coordinator" || role.lifecycle) throw Error("not_coordinator");
-      const prior = JSON.parse(
-        (await tx.get("checkpoint", "filtered/v1/" + bootstrap.stream)) ?? "null",
-      ) as { sourcePosition: number } | null;
-      if (prior?.sourcePosition === (await journal(tx).head())?.position) return;
-      const fold = rowsAtCut(owner);
-      let pos = 0;
-      for await (const c of orderedCommits(tx)) {
-        pos++;
-        const rows = fold(c.events);
-        if (pos > (prior?.sourcePosition ?? 0))
-          await publishFilteredTransaction(tx, bootstrap, pos, async () => rows);
+      const raw = await tx.get("checkpoint", sourceKey(bootstrap.stream));
+      const prior: SourceCheckpoint | undefined = raw ? JSON.parse(raw) : undefined;
+      const log = journal(tx);
+      const head = await log.head();
+      if (!head) throw Error("missing baseline");
+      if (prior?.sourcePosition === head.position && prior.sourceChain === head.chain)
+        return cached;
+      if (prior && prior.sourcePosition >= head.position)
+        throw Error("filtered source discontinuity");
+      const warm =
+        cached?.stream === bootstrap.stream &&
+        cached.checkpoint.sourcePosition === prior?.sourcePosition &&
+        cached.checkpoint.sourceChain === prior?.sourceChain;
+      const fold = warm && cached ? cached.fold : rowsAtCut(owner);
+      // Advancing mutates the fold. Never reuse it if the enclosing transaction rolls back.
+      cached = undefined;
+      // After a process restart, rehydrate the fold once at the durable publication cut.
+      // Steady-state polls only hydrate and apply the new commits.
+      if (!warm && prior) {
+        for (let pos = 1; pos <= prior.sourcePosition; pos++) {
+          const body = await log.body(pos);
+          if (!body) throw Error("missing authoritative commit");
+          const { events } = JSON.parse(body) as { events: EventEnvelope["id"][] };
+          for (const id of events) {
+            const event = await tx.event(id);
+            if (!event) throw Error("missing authoritative event");
+            fold.apply([event]);
+          }
+        }
       }
+      for (let pos = (prior?.sourcePosition ?? 0) + 1; pos <= head.position; pos++) {
+        await publishFilteredTransaction(tx, bootstrap, pos, async (events) => {
+          fold.apply(events);
+          return fold.rows();
+        });
+      }
+      return {
+        stream: bootstrap.stream,
+        checkpoint: { sourcePosition: head.position, sourceChain: head.chain as Sha256 },
+        fold,
+      };
     });
+    cached = next;
     return publishedFilteredSnapshot(store, bootstrap.stream);
   }
   let publishing: ReturnType<typeof ensure> | undefined;

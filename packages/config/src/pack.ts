@@ -18,10 +18,11 @@ import { tarFiles } from "./tar.ts";
 import { attempt, put, regular, stat, transaction, type Validator } from "./transaction.ts";
 
 const MAX = 32 * 1024 * 1024;
+const REMOTE_PACK_URL = /^https?:\/\//i;
 async function sourceFiles(source: string) {
   let raw: unknown;
   let external: ((path: string) => Buffer | undefined) | undefined;
-  const remote = /^https?:\/\//.test(source);
+  const remote = REMOTE_PACK_URL.test(source);
   if (!remote && regular(source).isDirectory()) {
     const filename = ["pack.yaml", "pack.json", "pack.yml"].find((name) =>
       stat(join(source, name)),
@@ -33,6 +34,8 @@ async function sourceFiles(source: string) {
     let bytes: Buffer;
     if (remote) {
       const url = new URL(source);
+      if (url.protocol === "http:" && !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))
+        throw new Error("Remote pack URLs must use HTTPS");
       if (url.username || url.password || url.search || url.hash)
         throw new Error("Pack URL must not contain credentials, a query or a fragment");
       const response = await fetch(url, { redirect: "error" });
@@ -94,7 +97,7 @@ export function addPack(repo: string, source: string, validateTree: Validator, l
       let changed = false;
       for (const [path, bytes] of files)
         if (put(stage, path, bytes).action !== "unchanged") changed = true;
-      const pinnedSource = /^https?:\/\//.test(source)
+      const pinnedSource = REMOTE_PACK_URL.test(source)
         ? source
         : relative(repo, source).split(sep).join("/") || ".";
       const entry: LockedPack = { ...m, source: pinnedSource, integrity: hash };
