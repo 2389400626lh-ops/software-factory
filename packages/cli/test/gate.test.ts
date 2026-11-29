@@ -24,7 +24,7 @@ import {
 } from "../../verify/test/support.ts";
 import { parseArgs } from "../src/args.ts";
 import { explain } from "../src/explain.ts";
-import { type GateRuntime, gateRun, repoFromRemote } from "../src/gate.ts";
+import { type GateRuntime, gateRun, judgeFrom, repoFromRemote } from "../src/gate.ts";
 import { GATE_EXIT, type GateRunArgs, parseGateArgs } from "../src/gate-args.ts";
 import { allEvents, ledgerImport, openLog } from "../src/ledger.ts";
 import { parseLedgerArgs } from "../src/ledger-args.ts";
@@ -34,6 +34,32 @@ const sqliteOpen = (
     ? await import("@agentrail/store/sqlite-bun")
     : await import("@agentrail/store/sqlite-node")
 ).open;
+
+const judgeCatalog = [{ vendor: "openai", model: "reviewer" }];
+const judgeEnv = (url: string) => ({
+  FACTORY_JUDGE_PROXY_URL: url,
+  FACTORY_JUDGE_PROXY_TOKEN: "test-token-judge",
+  FACTORY_JUDGE_CATALOG: JSON.stringify(judgeCatalog),
+});
+
+describe("judge proxy URL", () => {
+  for (const url of ["http://127.0.0.1:7310", "http://[::1]:80", "https://judge.example/proxy"]) {
+    it(`accepts ${url}`, () => {
+      expect(judgeFrom(judgeEnv(url))).toMatchObject({ catalog: judgeCatalog });
+    });
+  }
+
+  for (const url of [
+    "http://127.0.0.1",
+    "http://localhost.example:7310",
+    "ftp://localhost:7310",
+    "invalid",
+  ]) {
+    it(`refuses ${url}`, () => {
+      expect(judgeFrom(judgeEnv(url))).toEqual(expect.stringContaining("FACTORY_JUDGE_PROXY_URL"));
+    });
+  }
+});
 
 const LABEL = ["factory:verify"];
 let repo: FixtureRepo;
@@ -72,6 +98,21 @@ function runtime(apiUrl: string, extra: Partial<GateRuntime> = {}) {
 }
 
 describe("factory gate run", () => {
+  it("reports a remote HTTP judge proxy as a configuration error before any request", async () => {
+    let requests = 0;
+    const apiUrl = "https://forge.example.test";
+    const io = runtime(apiUrl, {
+      env: { GITHUB_TOKEN: TOKEN, GITHUB_API_URL: apiUrl, ...judgeEnv("http://judge.example") },
+      fetch: async () => {
+        requests++;
+        throw new Error("unexpected request");
+      },
+    });
+    expect(await gateRun(args(3), io.rt)).toBe(GATE_EXIT.usage);
+    expect(io.errors()).toContain("FACTORY_JUDGE_PROXY_URL");
+    expect(requests).toBe(0);
+  });
+
   it("exits 0 when satisfied, writes the ledger entry and the job summary", async () => {
     const head = await repo.commit({ "src/app.txt": "two\n" });
     const gh = await fakeGitHub(repo, [

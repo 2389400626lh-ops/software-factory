@@ -1582,6 +1582,9 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
   async collect(): Promise<Step<Collected>> {
     const problems: string[] = [];
     const contents: Collected["contents"] = [];
+    // JSON escapes can hide credentials from the raw-text pass until keys and values are decoded.
+    const parseRedacted = (text: string): unknown =>
+      redactDeep(JSON.parse(text), this.guard.redact);
     // Precedence: question.json > no-op.md > stage outputs.
     const questionBytes = await this.readOutput(QUESTION_FILE);
     if (questionBytes !== undefined) {
@@ -1604,7 +1607,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       }
       let parsed: unknown;
       try {
-        parsed = JSON.parse(text);
+        parsed = parseRedacted(text);
       } catch (error) {
         return ok({
           problems: [],
@@ -1678,7 +1681,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       if (output.kind === "triage") {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(text);
+          parsed = parseRedacted(text);
         } catch (error) {
           problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
           continue;
@@ -1694,7 +1697,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
         // list the coordinator would refuse is fixed in the follow-up turn instead.
         let parsed: unknown;
         try {
-          parsed = JSON.parse(text);
+          parsed = parseRedacted(text);
         } catch (error) {
           problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
           continue;
