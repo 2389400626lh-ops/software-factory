@@ -660,6 +660,7 @@ async function compileOne(
    */
   const agentBody = async (
     stage: AgentStage,
+    stageIndex: number,
     path: (...rest: Array<string | number>) => Array<string | number>,
     idPath: Array<string | number>,
   ) => {
@@ -681,9 +682,14 @@ async function compileOne(
         continue;
       }
       if (producer === undefined) continue;
-      const source = stages.find((s) => s.id === producer);
+      const sourceIndex = stages.findIndex((s) => s.id === producer);
+      const source = stages[sourceIndex];
       if (source === undefined) {
         ctx.err(path("inputs", j), "unknown-stage", `input ${input} names no stage ${producer}`);
+        continue;
+      }
+      if (sourceIndex >= stageIndex) {
+        ctx.err(path("inputs", j), "input-order", `input ${input} must name an earlier stage`);
         continue;
       }
       const outputs =
@@ -819,7 +825,7 @@ async function compileOne(
 
   for (const [i, stage] of stages.entries()) {
     if (stage.kind === "agent") {
-      await agentBody(stage, (...rest) => at(i, ...rest), at(i, "id"));
+      await agentBody(stage, i, (...rest) => at(i, ...rest), at(i, "id"));
       for (const [j, g] of (stage.gates ?? []).entries()) gate(g, at(i, "gates", j));
       if (
         stage.on_gate_fail &&
@@ -833,6 +839,7 @@ async function compileOne(
     } else if (stage.kind === "fanout") {
       await agentBody(
         { ...stage.stage, id: stage.id, kind: "agent" } as AgentStage,
+        i,
         (...rest) => at(i, "stage", ...rest),
         at(i, "id"),
       );

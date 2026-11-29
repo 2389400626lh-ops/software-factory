@@ -19,6 +19,7 @@ import {
   configDigestOf,
   type FactoryDocument,
   type RunConfig,
+  runStream,
   simpleApprovalPolicies,
 } from "../src/index.ts";
 import { factoryYaml, loadAgent, reviewer, runnerYaml, setup } from "./fixture.ts";
@@ -313,6 +314,56 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
         first.engine.deps.contents.stats(binding.hash),
       );
     }
+  });
+
+  it("retries each unreadable approval change after 30 seconds", async () => {
+    const factory = await compile([reviewOf(["a", "b"])]);
+    const first = await setup({ factory });
+    const runId = await first.submit({ workflow: "acme.review" });
+    await first.drain();
+    const { approvals, artifacts } = await first.view(runId);
+    expect(Object.values(approvals)).toMatchObject([{ status: "open" }]);
+    const commits = [artifacts.a?.git?.commit, artifacts.b?.git?.commit].sort();
+
+    const described: string[] = [];
+    let result: ChangeStats | undefined;
+    const restarted = await setup({
+      store: first.store,
+      blobs: first.blobs,
+      clock: first.clock,
+      factory,
+      engine: {
+        async describeChange(git) {
+          described.push(git.headSha);
+          return result;
+        },
+      },
+    });
+    const check = async (key: string) =>
+      expect(
+        await restarted.engine.handle({
+          key,
+          stream: runStream(runId),
+          actor: SYSTEM.coordinator,
+          body: { type: "dependency_check" },
+        }),
+      ).toMatchObject({ ok: true });
+
+    await check("first");
+    expect(described.sort()).toEqual(commits);
+    restarted.clock.now += 29_999;
+    await check("before-retry");
+    expect(described.sort()).toEqual(commits);
+
+    result = src;
+    restarted.clock.now += 1;
+    await check("retry");
+    const twice = [...commits, ...commits].sort();
+    expect(described.sort()).toEqual(twice);
+
+    restarted.clock.now += 30_000;
+    await check("after-success");
+    expect(described.sort()).toEqual(twice);
   });
 
   it("waits for a person when a pinned pattern can't be parsed: a restriction never reads as none (M8)", async () => {
