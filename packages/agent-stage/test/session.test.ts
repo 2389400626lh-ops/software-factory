@@ -4,7 +4,7 @@ import type { GuidanceDelivery, LiveGuidance, LiveSession } from "@agentrail/wor
 import { expect, it } from "vitest";
 import { liveGuidance, startPreview } from "../src/session.ts";
 
-it("interrupts behind queued next-turn guidance and preserves FIFO delivery", () => {
+function checkGuidanceTurn(secondMode: LiveGuidance["mode"]) {
   let receive: (guide: LiveGuidance) => void = () => {};
   const deliveries: GuidanceDelivery[] = [];
   const live: LiveSession = {
@@ -37,7 +37,7 @@ it("interrupts behind queued next-turn guidance and preserves FIFO delivery", ()
   guiding.begin(true);
   send("first", "next_turn");
   expect(interruptions).toBe(0);
-  send("second", "next_turn");
+  send("second", secondMode);
   send("third", "interrupt");
   expect(interruptions).toBe(1);
   const turn = guiding.next(guiding.end());
@@ -49,10 +49,18 @@ it("interrupts behind queued next-turn guidance and preserves FIFO delivery", ()
   expect(interruptions).toBe(1);
   expect(deliveries).toEqual([
     { id: "first", outcome: "next_turn" },
-    { id: "second", outcome: "next_turn" },
-    { id: "third", outcome: "interrupted" },
+    { id: "second", outcome: secondMode === "interrupt" ? "interrupted" : "next_turn" },
+    { id: "third", outcome: secondMode === "interrupt" ? "next_turn" : "interrupted" },
   ]);
   expect(guiding.next()).toBeUndefined();
+}
+
+it("interrupts behind queued next-turn guidance and preserves FIFO delivery", () => {
+  checkGuidanceTurn("next_turn");
+});
+
+it("delivers two queued interrupts together without interrupting their follow-up", () => {
+  checkGuidanceTurn("interrupt");
 });
 
 it("notes an unavailable preview without starting its command", async () => {

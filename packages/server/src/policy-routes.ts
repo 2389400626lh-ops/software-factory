@@ -139,6 +139,7 @@ export function policyRoutes(
     if (!(await source.hasRun(id))) return error(c, 404, "unknown run");
     if (helpers.replica || !opts.session) return error(c, 404, "live sessions unavailable");
     const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
+    if (signal.aborted) return error(c, 503, "session stream unavailable");
     const session = opts.session(id, signal);
     const end = `event: ${SESSION_STREAM_END}\ndata: {}\n\n`;
     const headers = {
@@ -175,7 +176,7 @@ export function policyRoutes(
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         },
         async flush(controller) {
-          if (!signal.aborted && (await helpers.mayRead(c)))
+          if ((await helpers.mayRead(c)) && !signal.aborted)
             controller.enqueue(encoder.encode(end));
         },
       },

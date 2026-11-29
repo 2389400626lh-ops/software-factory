@@ -79,6 +79,18 @@ export function LiveSession({ run }: { run: RunDetail }) {
   const attempts = runningAttempts(run);
   const { log, stream } = useLiveSession(run.id, runningKey(attempts));
   const state = sessionState(attempts.length > 0, stream);
+  return <LiveSessionPanel run={run} log={log} state={state} />;
+}
+
+export function LiveSessionPanel({
+  run,
+  log,
+  state,
+}: {
+  run: RunDetail;
+  log: SessionLog;
+  state: SessionState;
+}) {
   const caps = useCaps(run.requesterId);
   const guidance = liveGuidance(run, caps);
   return (
@@ -91,15 +103,14 @@ export function LiveSession({ run }: { run: RunDetail }) {
       }
     >
       <SessionView lines={log.lines} missed={log.missed} ended={state === "ended"} />
-      {guidance.enabled ? (
-        <GuidanceForm runId={run.id} stages={guidance.stages} />
-      ) : (
-        state !== "ended" && (
+      {state !== "ended" &&
+        (guidance.enabled ? (
+          <GuidanceForm runId={run.id} stages={guidance.stages} />
+        ) : (
           <p className="sf-muted" data-no-guidance>
             {guidance.reason}
           </p>
-        )
-      )}
+        ))}
     </Section>
   );
 }

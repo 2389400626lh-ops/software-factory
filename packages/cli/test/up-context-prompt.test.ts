@@ -370,6 +370,7 @@ describe("wireContextPrompt (P2-42)", () => {
     expect(loaded?.briefing?.omitted).toBe(2);
     const ctx = promptContextFor(stageRequest(), loaded);
     for (const prompt of [initialPrompt(ctx), resumePrompt(ctx)]) {
+      expect(prompt).toContain("12 other holders touch paths in acme/web:");
       expect(prompt).toContain("and 2 more holders not shown");
     }
     const entries = loaded?.briefing?.entries ?? [];

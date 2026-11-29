@@ -236,10 +236,12 @@ export function renderIntentBriefingSection(
     : briefing.entries;
   if (active.length === 0) return undefined;
 
-  const allRuns = active.every((entry) => entry.holder.kind === "run");
-  const noun = active.length === 1 ? (allRuns ? "run" : "holder") : allRuns ? "runs" : "holders";
-  const countPrefix = active.length === 1 ? `One other ${noun}` : `${active.length} other ${noun}`;
-  const verb = active.length === 1 ? "touches" : "touch";
+  const extra = Math.max(0, briefing.omitted ?? 0);
+  const total = active.length + extra;
+  const allRuns = extra === 0 && active.every((entry) => entry.holder.kind === "run");
+  const noun = allRuns ? "run" : "holder";
+  const countPrefix = total === 1 ? `One other ${noun}` : `${total} other ${noun}s`;
+  const verb = total === 1 ? "touches" : "touch";
   const header = hasOwnPaths
     ? `${countPrefix} ${verb} paths that overlap yours in ${briefing.repository}:`
     : `${countPrefix} ${verb} paths in ${briefing.repository}:`;
@@ -253,7 +255,7 @@ export function renderIntentBriefingSection(
     const untilPart = entry.expiresAt ? ` until ${entry.expiresAt}` : "";
     return `- ${holderLabel(entry.holder)}${titlePart} touches ${paths}${untilPart}`;
   });
-  const omitted = (briefing.omitted ?? 0) + active.length - lines.length;
+  const omitted = total - lines.length;
   if (omitted > 0) {
     lines.push(`- and ${omitted} more ${omitted === 1 ? "holder" : "holders"} not shown`);
   }

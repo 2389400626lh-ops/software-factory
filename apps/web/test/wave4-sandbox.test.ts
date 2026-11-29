@@ -7,14 +7,20 @@ import type { PreviewView } from "@agentrail/contracts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { LiveSession, SessionView } from "../src/components/agent/LiveSession.tsx";
+import {
+  LiveSession,
+  LiveSessionPanel,
+  SessionView,
+} from "../src/components/agent/LiveSession.tsx";
 import { Previews } from "../src/components/agent/Previews.tsx";
 import { BUDGET_RUN, FANOUT_RUN, PREVIEW_URL, SESSION_RUN } from "../src/data/demo/wave4.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
-import { addSessionEvent, emptySessionLog } from "../src/model/session.ts";
+import { addSessionEvent, emptySessionLog, type SessionState } from "../src/model/session.ts";
 import { SandboxTab } from "../src/screens/run/SandboxTab.tsx";
+import { FakeEventSource } from "./fake-server.ts";
 import { manualScheduler, NOW } from "./helpers.ts";
 import { renderWithin, textOf } from "./wave4-render.ts";
+import { meAs, world } from "./wave4-world.ts";
 
 const demo = (as: string) => {
   const client = createFixtureClient({ team: true, scheduler: manualScheduler() });
@@ -54,6 +60,34 @@ describe("live guidance in the Sandbox tab: steerers only", () => {
     expect(html).toContain("data-guidance-form");
     expect(textOf(html)).toContain("Guide implement's running branch now");
     expect(textOf(html)).toContain("every branch of the fanout running now (b3)");
+  });
+
+  it("closes the guidance form when the stream ends before run detail refreshes", async () => {
+    const { client } = world(meAs("u_marco"));
+    const run = await client.getRun(SESSION_RUN);
+    if (!run) throw new Error("no session run");
+    let state: SessionState = "connecting";
+    const close = client.watchSession(run.id, {
+      onEvent() {},
+      onState: (next) => {
+        state = next;
+      },
+    });
+    const render = () =>
+      renderWithin(client, () =>
+        createElement(LiveSessionPanel, { run, state, log: emptySessionLog() }),
+      );
+    try {
+      const source = FakeEventSource.latest();
+      source.open();
+      expect(await render()).toContain("data-guidance-form");
+      source.events.dispatchEvent(new Event("end"));
+      const ended = await render();
+      expect(ended).toContain('data-session-state="ended"');
+      expect(ended).not.toContain("data-guidance-form");
+    } finally {
+      close();
+    }
   });
 
   it("says ended, and offers no guidance, when no attempt is running", async () => {

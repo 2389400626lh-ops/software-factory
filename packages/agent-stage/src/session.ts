@@ -66,9 +66,9 @@ export function liveGuidance(
           live?.delivered({ id: guide.id, outcome: "unsupported" });
         return undefined;
       }
-      // Include everything through the interrupt in its follow-up turn. If the active turn
+      // Include everything through the last queued interrupt in its follow-up turn. If the active turn
       // finished naturally before the interrupt landed, its guidance still goes together.
-      const through = queue.findIndex((guide) => guide.mode === "interrupt");
+      const through = queue.findLastIndex((guide) => guide.mode === "interrupt");
       const guides = queue.splice(0, Math.max(1, through + 1));
       pendingInterrupt = undefined;
       const messages = guides.map((guide) => {
