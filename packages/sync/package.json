@@ -14,7 +14,10 @@
     "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {
+    "@agentrail/blobs": "workspace:*",
     "@agentrail/broker": "workspace:*",
-    "fast-check": "4.11.0"
+    "@types/pg": "^8.15.5",
+    "fast-check": "4.11.0",
+    "pg": "^8.16.3"
   }
 }
