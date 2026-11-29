@@ -69,6 +69,25 @@ describe("coreSource over a SQLite event log", () => {
     }
   });
 
+  it("reports the code and key when different facts reuse a key", async () => {
+    const store = await openSqlite(sqliteOpen, ":memory:");
+    try {
+      const source = await coreSource(store, { owner: OWNER });
+      const [fact, other] = demo().seed as [CatalogFact, CatalogFact, ...CatalogFact[]];
+      const key = "same-key";
+      await source.append([{ ...fact, key }]);
+      await expect(source.append([{ ...other, key }])).rejects.toMatchObject({
+        code: "key-conflict",
+        key,
+        message: `append ${key}: key-conflict`,
+      });
+      expect((await store.transaction((tx) => tx.history())).length).toBe(1);
+      await source.close();
+    } finally {
+      await store.close();
+    }
+  });
+
   it("refuses a fact that is not a valid catalog event", async () => {
     const store = await openSqlite(sqliteOpen, ":memory:");
     try {

@@ -670,13 +670,35 @@ async function compileOne(
           "unknown-artifact",
           `output ${out} isn't declared in spec.artifacts`,
         );
-    for (const [j, input] of (stage.inputs ?? []).entries())
-      if (!((input.split(".").pop() as string) in artifacts))
+    for (const [j, input] of (stage.inputs ?? []).entries()) {
+      const { name, producer } = taskSource(input);
+      if (!(name in artifacts)) {
         ctx.err(
           path("inputs", j),
           "unknown-artifact",
           `input ${input} isn't declared in spec.artifacts`,
         );
+        continue;
+      }
+      if (producer === undefined) continue;
+      const source = stages.find((s) => s.id === producer);
+      if (source === undefined) {
+        ctx.err(path("inputs", j), "unknown-stage", `input ${input} names no stage ${producer}`);
+        continue;
+      }
+      const outputs =
+        source.kind === "agent"
+          ? source.outputs
+          : source.kind === "fanout"
+            ? source.stage.outputs
+            : undefined;
+      if (!outputs?.includes(name))
+        ctx.err(
+          path("inputs", j),
+          "unknown-output",
+          `input ${input} names ${name}, which stage ${producer} doesn't output`,
+        );
+    }
     const name = stage.agent ?? stage.id;
     const loaded = await ctx.options.loadAgent(name);
     if (!loaded.ok)

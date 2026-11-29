@@ -115,3 +115,63 @@ describe("a gate stage checks the change the stage it names produced (P2-R1b 5)"
     expect((await second.checkLog()).matches).toBe(true);
   });
 });
+
+describe("qualified agent inputs", () => {
+  for (const equal of [false, true]) {
+    it(`reads the named producer after another stage overwrites its ${equal ? "deduplicated" : "distinct"} output`, async () => {
+      const consume = {
+        id: "consume",
+        kind: "agent",
+        inputs: [equal ? "polish.change" : "make.change"],
+        outputs: ["notes"],
+      };
+      const docs: FactoryDocument[] = [
+        {
+          file: ".factory/workflows/inputs.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "WorkflowTemplate",
+            metadata: { name: "acme.inputs", version: 1 },
+            spec: {
+              artifacts: { change: { type: "git/change" }, notes: { type: "doc/markdown" } },
+              stages: [
+                { id: "make", kind: "agent", outputs: ["change"] },
+                { id: "polish", kind: "agent", outputs: ["change"] },
+                ...(equal ? [{ id: "overwrite", kind: "agent", outputs: ["change"] }] : []),
+                consume,
+              ],
+            },
+          },
+        },
+      ];
+      const blobs = memoryBlobStore();
+      const inner = equal ? samePolish(blobs) : scriptedExecutor({ blobs });
+      const inputs: string[][] = [];
+      const t = await setup({
+        docs,
+        blobs,
+        scheduler: {
+          executor: {
+            run(req, hooks) {
+              if (req.stage.id === "consume") inputs.push(req.inputs.map((a) => a.hash));
+              return inner.run(req, hooks);
+            },
+          },
+        },
+      });
+      const runId = await t.submit({ workflow: "acme.inputs" });
+      await t.drain();
+      const v = await t.view(runId);
+      const first = v.versions.find((a) => a.name === "change" && a.stage.id === "make");
+      expect(first?.hash).toBeDefined();
+      expect(v.artifacts.change?.hash).not.toBe(first?.hash);
+      if (equal) expect(v.versions.some((a) => a.stage.id === "polish")).toBe(false);
+      expect(inputs).toEqual([[first?.hash]]);
+      const output = (await t.events(runId)).find(
+        (e) => e.type === "artifact.recorded" && e.payload.manifest.name === "notes",
+      );
+      expect(output).toMatchObject({ payload: { manifest: { derivedFrom: [first?.hash] } } });
+      expect(v.status).toBe("succeeded");
+    });
+  }
+});

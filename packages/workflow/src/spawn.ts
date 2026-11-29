@@ -108,11 +108,10 @@ export function producedBy(
 }
 
 /**
- * The task list a spawn stage plans from (P2-F77, M4): the run's current version of the output
- * or, for a qualified reference, what the stage it names produced (`producedBy`). Undefined: the
- * run has none.
+ * The artifact an output reference names: the run's current version or, for a qualified
+ * reference, the named stage's version (`producedBy`). Undefined when there is no match.
  */
-export function taskListOf(
+export function outputOf(
   run: Pick<RunView, "artifacts" | "versions" | "produced">,
   from: string,
 ): ArtifactRecord | undefined {
@@ -120,6 +119,9 @@ export function taskListOf(
   if (producer === undefined) return run.artifacts[name];
   return producedBy(run, producer, name);
 }
+
+/** Resolves the task list a spawn stage plans from. */
+export const taskListOf = outputOf;
 
 const jsonType = (v: unknown) => (Array.isArray(v) ? "array" : v === null ? "null" : typeof v);
 

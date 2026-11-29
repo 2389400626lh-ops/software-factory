@@ -13,7 +13,7 @@
  * domain on the same store; `sync()` (or `pollMs`) picks those events up.
  */
 import { type Actor, type FactoryEvent, type Principal, validate } from "@agentrail/contracts";
-import { type Domain, type EngineOptions, engine } from "@agentrail/core";
+import { type Domain, type EngineOptions, engine, type Handled } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import type { PolicyBook } from "./projection.ts";
 import { projectionSource, type ReadModelSource } from "./source.ts";
@@ -32,6 +32,18 @@ export interface CatalogFact {
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Body = { type: string; typeVersion: number; payload: Json };
+
+/** A core refusal of a catalog append, with the command key it refused. */
+export class CoreAppendError extends Error {
+  readonly code: Extract<Handled, { ok: false }>["error"];
+  readonly key: string;
+
+  constructor(key: string, code: CoreAppendError["code"]) {
+    super(`append ${key}: ${code}`);
+    this.code = code;
+    this.key = key;
+  }
+}
 
 export interface CoreSourceOptions {
   /** The local node id that appends (default "local"). */
@@ -111,7 +123,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
             body: { type: fact.type, typeVersion: fact.typeVersion, payload: fact.payload as Json },
             ...(fact.correlationId === undefined ? {} : { correlationId: fact.correlationId }),
           });
-          if (!result.ok) throw new Error(`append ${fact.key}: ${result.error}`);
+          if (!result.ok) throw new CoreAppendError(fact.key, result.error);
           ids.push(...result.ids);
         } finally {
           at = undefined;

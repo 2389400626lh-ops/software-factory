@@ -31,6 +31,7 @@ import {
   partitionBrief,
   renderBlackboard,
 } from "./fanout.ts";
+import { outputOf } from "./spawn.ts";
 import type { Current, RunView } from "./state.ts";
 
 export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
@@ -165,9 +166,9 @@ export async function buildRequest(
   const decls = config.definition.spec.artifacts ?? {};
   const inputs: ProducedArtifact[] = [];
   for (const ref of stage.inputs ?? []) {
-    const a = v.artifacts[ref.split(".").pop() as string];
+    const a = outputOf(v, ref);
     if (!a) continue;
-    const change = a.type === "git/change" ? gitChangeOf(v, a.hash) : undefined;
+    const change = a.type === "git/change" ? gitChangeOf(v, a.hash, a) : undefined;
     inputs.push(
       change ?? {
         name: a.name,
