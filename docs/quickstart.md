@@ -365,3 +365,5 @@ For any problem in `.factory/`, run `factory validate`: it names the file and li
 - **Change the gates and approvals.** Edit `.factory/workflows/dev.issue-to-pr.yaml`. The `gates:` list under `implement` sets which gates run. The `approvals:` block is solo mode: on a team, delete it, and approvals then exclude the requester, and high risk needs two people. Run `factory validate` and `factory plan` after each edit.
 - **Change what the agents do.** Edit `.factory/agents/*.md`.
 - **The design.** See the [architecture plan](architecture-plan.md).
+
+Setting up a team? Follow the [team quickstart](team-quickstart.md).
