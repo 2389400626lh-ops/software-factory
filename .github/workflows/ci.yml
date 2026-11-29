@@ -413,17 +413,40 @@ jobs:
       - name: Set up workspace
         uses: ./.github/actions/setup-workspace
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/factory-net/go.mod
+          cache-dependency-path: go/factory-net/go.sum
+
+      - name: Warm factory-net build cache
+        shell: bash
+        working-directory: go/factory-net
+        run: go build -p 2 -o /dev/null ./cmd/factory-net
+
+      - name: Pull the pinned MCP gateway image
+        shell: bash
+        run: |
+          image="$(node --input-type=module -e 'import { PINNED_GATEWAY_IMAGE } from "./packages/mcp-gateway/src/supervisor.ts"; console.log(PINNED_GATEWAY_IMAGE)')"
+          docker pull "$image"
+
       # Runs the Docker and SSH test files on both runners with the SSH fixture up.
       - name: Run the Docker and SSH conformance suite
         shell: bash
         run: bash scripts/ci/sandbox-suite.sh
 
   # The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy,
-  # model proxy and gates. Docker images are built here, so it runs once, in its own job.
+  # model proxy and gates. Each runner uses its own job for Docker and its own timeout.
   redteam:
-    name: Red-team suite (Docker)
+    name: Red-team suite (Docker) ${{ matrix.runner }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [node, bun]
+    env:
+      REDTEAM_SUITE: "1"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -443,11 +466,15 @@ jobs:
         shell: bash
         run: cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net
 
-      - name: Run the red-team suite
+      - name: Run the red-team suite on Vitest
+        if: matrix.runner == 'node'
         shell: bash
-        env:
-          REDTEAM_SUITE: "1"
         run: bun run test packages/redteam
+
+      - name: Run the red-team suite on Bun
+        if: matrix.runner == 'bun'
+        shell: bash
+        run: bun test packages/redteam
 
   # Hook: runs once spikes/gateway/run.sh exists (P0-08). Needs Docker. Runs on every pull request
   # and every push to main (docs/ci.md).

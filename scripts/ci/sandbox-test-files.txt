@@ -1,6 +1,8 @@
 packages/agent-stage/test/docker.test.ts
 packages/cli/test/review/p1-r1a-action.test.ts
 packages/cli/test/up-agents.test.ts
+packages/cli/test/up-mcp-f47.test.ts
+packages/cli/test/up-mcp.test.ts
 packages/cli/test/worker-docker-routes.test.ts
 packages/harness/test/conformance.sandbox.test.ts
 packages/sandbox/test/docker.test.ts

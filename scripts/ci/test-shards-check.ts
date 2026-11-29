@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { checkFixtureCoverage } from "./sandbox-coverage.ts";
 import { root, sandboxFiles, shardArgs } from "./test-shard.ts";
 
 function read(file: string): string {
@@ -95,70 +96,27 @@ function checkShards(
   console.log(`${name}: ${expected.size} files across ${shards.length} shards, each assigned once`);
 }
 
-function checkFixtureCoverage(discovered: Set<string>, covered: Set<string>): void {
-  const exemptFromImportedCommands = new Set<string>();
-  for (const line of read("sandbox-exempt.txt").split("\n")) {
-    if (!line.trim()) continue;
-    const file = /^(.+?) # \S/.exec(line.trim())?.[1];
-    if (
-      !file ||
-      !discovered.has(file) ||
-      covered.has(file) ||
-      exemptFromImportedCommands.has(file)
-    ) {
-      throw new Error(`Invalid or duplicate sandbox exemption: ${line}`);
-    }
-    exemptFromImportedCommands.add(file);
-  }
-
-  const fixture =
-    /\b(?:SANDBOX_REFERENCE_TESTS|SANDBOX_SSH_\w+|SF_P2_41_(?:SSH_PREVIEW|PREVIEW_IMAGE))\b|up-ssh-fixture\.ts/;
-  const provider = /\bcreate(?:Docker|Ssh)Provider\s*\(/;
-  const command = /\b(?:exec(?:File)?|spawn)(?:Sync)?\(\s*["'](?:docker|ssh)["']/;
-  const relativeImport = /\b(?:from\s*|import\s*(?:\(\s*)?)["'](\.\.?\/[^"'\r\n]+)["']/g;
-  for (const file of discovered) {
-    if (covered.has(file)) continue;
-    const source = readFileSync(join(root, file), "utf8");
-    const sources = [{ path: file, source }];
-    for (const [, specifier] of source.matchAll(relativeImport)) {
-      if (!specifier) continue;
-      const path = join(dirname(file), specifier);
-      if (existsSync(join(root, path))) {
-        sources.push({ path, source: readFileSync(join(root, path), "utf8") });
-      }
-    }
-
-    // The separate red-team job enables its own Docker cases. Other imports
-    // of production Docker APIs can be mocked, so scan those only for fixture gates.
-    const redteam =
-      file.startsWith("packages/redteam/test/") && source.includes("process.env.REDTEAM_SUITE");
-    const scanImportedCommands = !exemptFromImportedCommands.has(file);
-    const needsFixture = sources.some(
-      ({ path, source }) =>
-        fixture.test(source) ||
-        (!redteam &&
-          (path === file || (scanImportedCommands && path.includes("/test/"))) &&
-          (provider.test(source) || command.test(source))),
-    );
-    if (needsFixture) {
-      throw new Error(`Docker/SSH test missing from sandbox-test-files.txt: ${file}`);
-    }
-  }
-}
-
 function checkSandbox(discovered: Set<string>, sandbox: Set<string>): void {
   if (sandbox.size !== sandboxFiles.length)
     throw new Error("Duplicate entry in sandbox-test-files.txt");
   if (sandbox.size === 0) throw new Error("No sandbox tests listed");
-  const fixtureScript = read("../../packages/sandbox/fixtures/check.sh")
-    .split("\n")
-    .map((line) => line.trim());
-  if (
-    !fixtureScript.includes("done < scripts/ci/sandbox-test-files.txt") ||
-    !fixtureScript.includes(`bun run test --no-file-parallelism "\${tests[@]}"`) ||
-    !fixtureScript.includes(`bun test "\${tests[@]}"`)
-  ) {
-    throw new Error("Sandbox fixture must run the manifest on both runners, with Vitest serially");
+  const launch = spawnSync("bash", ["packages/sandbox/fixtures/check.sh", "--report-only"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (launch.status !== 0) throw new Error(`Sandbox invocation check failed: ${launch.stderr}`);
+  const dispatch = launch.stdout.split("\n");
+  for (const runner of ["Vitest", "Bun"]) {
+    const prefix = `sandbox-test-file ${runner} ./`;
+    const files = dispatch.filter((line) => line.startsWith(prefix));
+    const selected = new Set(files.map((line) => line.slice(prefix.length)));
+    if (selected.size !== files.length) throw new Error(`Duplicate sandbox ${runner} invocation`);
+    checkSameFiles(`Sandbox ${runner} invocation`, sandbox, selected);
+    if (
+      !dispatch.includes(`sandbox-test-gates ${runner} SANDBOX_REFERENCE_TESTS=1 MCP_UP_SUITE=1`)
+    ) {
+      throw new Error(`Sandbox ${runner} invocation must enable the reference and MCP tests`);
+    }
   }
 
   // The cross-uid checks require Linux and run after check.sh has built the image.
