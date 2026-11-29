@@ -39,6 +39,10 @@ The trusted coordinator can also issue an upstream credential with `sessions.iss
 | `work.get` | Read the session's work item. |
 | `work.claim` | Pass a retry key to claim the run's ready attempt. The reply includes the lease ID, heartbeat interval, output declarations, and the lease's `remoteUrl` when Git access was opened. |
 | `progress` | Renew that claim and optionally record a repository note attributed to the run. Supplying a message requires `context.record`. |
+| `ask` | Record a question under the session's live lease. Pass `leaseId`, a retry `key`, `question`, and optional `options` and `context`. The receipt contains `questionId`. |
+| `propose_action` | Submit a pending proposal for human review under the same lease rules. Supply an effector name in `action`, a `summary`, and optional structured `params`. The receipt contains `proposalId`. |
+| `resources.request` | Search approved text skills by `query` with `kind: "skill"` and optional `max` (1–32, default 8). Requests for an MCP server return `requires_new_stage`. |
+| `tools.describe`, `tools.call` | Discover extended tools, optionally by `name`, and invoke one with `name` and `arguments`. Each operation requires its own scope and the target's scope. |
 | `submit` | Submit the lease ID and declared outputs. For content, supply its name, media type and text. For a Git change, supply its name and the commit SHA pushed through the lease's git session. |
 | `context.search`, `context.get` | Read applicable team and repository records. Search accepts a limit and continuation cursor. |
 | `context.pack` | Assemble context and the work item within a token budget. |
@@ -48,6 +52,14 @@ The trusted coordinator can also issue an upstream credential with `sessions.iss
 | `blackboard.append` | Under that lease: a note (at most 2000 characters) over the revision read, omitted for an empty board. A note over an older revision is refused (`invalid_report`: read it again). The same note retried lands once and gets its first answer. |
 
 The dispatcher checks the fence, blob receipts and frozen Git push evidence when it records an outcome. The workflow runs the stage's configured gates. For Git delivery on the coordinator host, push from the developer's checkout to the returned `remoteUrl`, using `HEAD:<pushRef>` as the refspec. Submit the same commit SHA as the declared output's `headSha`. The URL contains a short-lived lease secret that can appear in the MCP client's tool transcript. It grants repository fetch and permits pushes only to the assigned ref. The proxy freezes pushes on submission and closes the session on lease cleanup. Keep the capability URL out of repository files and logs.
+
+## Coordinator hooks
+
+Pass `FactoryMcpOptions` to `factoryMcpHandler`. The initialize reply uses the package version unless the coordinator supplies `version`. For a tailnet or HTTPS listener, include its exact public origin in `allowedOrigins` and preserve the external request URL when forwarding to the handler. A browser Origin header must match that URL, even when both origins are configured. Every request requires the session bearer.
+
+Implement `onAsk(input, session, tx)` and `onProposeAction(input, session, tx)` to record questions and pending proposals. Use the supplied transaction to keep the write under the lease fence, deduplicate by session, operation and key, and apply the coordinator's redaction policy before persistence. Return a receipt or a structured refusal. Human review and execution are separate coordinator operations.
+
+Implement `onRequestResources(input, session)` to apply the run's profile and policy and return approved skills as `{ ok: true, skills: [{ name, text }] }`. Register long-tail tools in `extraTools` with a unique name, description, required session scope, Zod object input schema and scoped handler. The handler receives validated arguments, the session and an abort signal.
 
 ## Dispatcher integration
 
