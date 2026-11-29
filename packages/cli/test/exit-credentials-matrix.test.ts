@@ -1,25 +1,39 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 
 const root = new URL("../../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
-const matrix = read("docs/phase-2/exit-credentials.md");
+const matrixFile = new URL("docs/phase-2/exit-credentials.md", root);
+const matrix = readFileSync(matrixFile, "utf8");
 
-it("points the custody matrix at existing test names and source lines", () => {
+it("points the custody matrix at existing files, exact test names and source fragments", () => {
+  const links = matrix.matchAll(/(?:\]\(|^\[[a-z-]+\]: )((?:\.\.\/)+[^#\s)]+)/gm);
+  for (const [, target] of links) {
+    if (!target) throw Error("incomplete file link");
+    expect(existsSync(new URL(target, matrixFile)), `missing citation file ${target}`).toBe(true);
+  }
+
   const citations = [...matrix.matchAll(/[`"](packages\/[^:`"]+\.test\.ts):([^`"]+)[`"]/g)];
   expect(citations.length).toBeGreaterThan(0);
   for (const [, file, name] of citations) {
     if (!file || !name) throw Error("incomplete test citation");
-    expect(read(file).includes(name), `${file}:${name}`).toBe(true);
+    const source = read(file);
+    expect(
+      ["'", '"', "`"].some((quote) => source.includes(`${quote}${name}${quote}`)),
+      `${file}:${name}`,
+    ).toBe(true);
   }
 
-  const anchors = [...matrix.matchAll(/\]\(\.\.\/\.\.\/([^#\s)]+)#L(\d+)\)/g)];
-  // Inline links and reference definitions use different Markdown delimiters.
-  const definitions = matrix.matchAll(/^\[[a-z-]+\]: \.\.\/\.\.\/([^#\s]+)#L(\d+)/gm);
-  for (const [, file, line] of [...anchors, ...definitions]) {
-    if (!file || !line) throw Error("incomplete line reference");
-    const text = read(file).split("\n")[Number(line) - 1]?.trim() ?? "";
-    expect(text.length > 0 && !/^[{}()[\];,]+$/.test(text), `${file}:${line}`).toBe(true);
+  const definitions = matrix.matchAll(/^\[[a-z-]+\]: \.\.\/\.\.\/(\S+)(?: "([^"\n]+)")?$/gm);
+  for (const [, file, title] of definitions) {
+    if (!file) throw Error("incomplete reference definition");
+    if (file.endsWith(".test.ts")) {
+      expect(title?.startsWith(`${file}:`), `missing test citation for ${file}`).toBe(true);
+      continue;
+    }
+    const fragment = title?.match(/^Source: (.+)$/)?.[1];
+    if (!fragment?.trim()) throw Error(`missing source fragment for ${file}`);
+    expect(read(file).includes(fragment), `${file}: ${fragment}`).toBe(true);
   }
 });
 

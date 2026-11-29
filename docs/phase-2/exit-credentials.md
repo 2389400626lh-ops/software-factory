@@ -6,7 +6,7 @@
 
 ## Custody matrix
 
-Links in the cells resolve to exact tests or to source lines. **Not reachable** means the named source omits the credential at that boundary. The notes specify what is inferred. **Open** distinguishes an identified path from a gap in evidence. The next table resolves the individual output surfaces and names the inputs each test exercised. The browser column refers to a viewer of the factory, including preview and session traffic.
+Links in the evidence index open the test files and give the exact test names to search for. Source links give a searchable code fragment in the link title. **Not reachable** means the named source omits the credential at that boundary. The notes specify what is inferred. **Open** distinguishes an identified path from a gap in evidence. The next table resolves the individual output surfaces and names the inputs each test exercised. The browser column refers to a viewer of the factory, including preview and session traffic.
 
 | Credential | Intentional custody | Sandbox environment, files, processes and network | Worker files, environment and arguments | Streams and stored outputs | Replica | Viewer browser |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -53,11 +53,11 @@ A scan of a single sink proves the boundary for the values planted in that test.
 | --- | --- | --- |
 | Events and transcripts | [Docker output scan](#docker-output-scan) exercises upstream credentials and lease access. [Harness events](#harness-events) checks keys and values before event forwarding and transcript storage. | Open for unrecognized text on event paths outside the tested redaction boundaries. |
 | Live session ring and viewer SSE | [Executor output and SSE](#executor-output-and-sse) checks stored transcript, ring tail and a viewer response with a registered credential. [Viewer event disclosure](#viewer-event-disclosure) checks identity binding visibility live and on replay. | Open for unregistered, opaque text reaching a session producer outside the tested path. |
-| Context pack and briefing | The [factory up test](../../packages/cli/test/up-credential-text.test.ts) checks credentials acquired from the configured integration store and Git provider in a sibling assignment. The [coordinator test](../../packages/cli/test/up-context-prompt.test.ts#L178) checks the pack and reservation title for registered and shaped credentials before dispatch. The [recorded remote worker](../../packages/agent-stage/test/executor.test.ts#L3117) checks the issue, context, briefing and live guidance as received by the harness. | The worker redacts recognized shapes without an upstream credential. [Known credentials in prompts](#known-credentials-in-prompts) verifies refusal when the executor recognizes a registered credential. |
+| Context pack and briefing | The [factory up test](#configured-credentials) checks credentials acquired from the configured integration store and Git provider in a sibling assignment. The [coordinator test](#prompt-input-scrubbing) checks the pack and reservation title for registered and shaped credentials before dispatch. The [recorded remote worker](#prompt-input-scrubbing) checks the issue, context, briefing and live guidance as received by the harness. | The worker redacts recognized shapes without an upstream credential. [Known credentials in prompts](#known-credentials-in-prompts) verifies refusal when the executor recognizes a registered credential. |
 | Triage, task lists and questions | [Collection][structured-collection] sends files with credentials in decoded JSON keys or values back to the agent for correction and never stores the rejected output. [Structured output rejection](#structured-output-rejection) covers all three formats. [Executor output and SSE](#executor-output-and-sse) also checks that a rejected task list produces no artifact. | Open for opaque, unregistered credentials outside recognized shapes. |
 | Findings report | [Weekly findings](#weekly-findings) checks private work-item title and body against both report formats, with retained finding evidence. | Open for credential-bearing text in fields other than those plant points. |
 | Resume state | [Resume archive](#resume-archive) scans decoded archive entries and restored files in a fresh sandbox for a registered forge credential. [Resume state baseline](#resume-state-baseline) covers a Git URL and a forge token shape. | Open for arbitrary unregistered credential values. The [state archive][archive-state] uses the attempt’s redactor. |
-| Blackboard notes | The [Factory MCP note test](../../packages/factory-mcp/test/factory.test.ts#L433) checks the stored event and sibling read for the caller’s bearer, both branches’ Git URLs, a model token, a registered credential and a GitHub token shape. [Blackboard access](#blackboard-access) covers ordinary text. | The [factory up test](../../packages/cli/test/up-credential-text.test.ts) checks registered integration and Git credentials on append. The Factory MCP test retries against the stored receipt after a coordinator restart and appends a fresh note with the surviving lease’s factory-net URL. Custom proxy URLs of opaque shape are recognized by value while the issuing dispatcher holds the lease. |
+| Blackboard notes | The [Factory MCP note test](#blackboard-note-scrubbing) checks the stored event and sibling read for the caller’s bearer, both branches’ Git URLs, a model token, a registered credential and a GitHub token shape. [Blackboard access](#blackboard-access) covers ordinary text. | The [factory up test](#configured-credentials) checks registered integration and Git credentials on append. The Factory MCP test retries against the stored receipt after a coordinator restart and appends a fresh note with the surviving lease’s factory-net URL. Custom proxy URLs of opaque shape are recognized by value while the issuing dispatcher holds the lease. |
 | People outbox and dead letters | [People checkpoint](#people-checkpoint) observes the pre-send and failed-delivery checkpoints, checks retained delivery IDs and lifecycle body, and scans for the webhook signing key and receiver diagnostic. [People collection][people-collection] queues typed jobs and keeps signing and subscription configuration in the sender. | Evidence gap for private text already present in a queued inbox item. [Webhook projection][webhook-projection] retains the machine-readable status reason and the [outbox][outbox] retains the body. The test uses the normal reason codes. |
 | Logs and subprocess arguments | [Docker output scan](#docker-output-scan), [Cross-process isolation](#cross-process-isolation), [App creation redaction](#app-creation-redaction), [Keychain stdin](#keychain-stdin), [Gateway launcher custody](#gateway-launcher-custody). [Sandbox gateway launch][sandbox-gateway] sends route config through stdin. [Coordinator TLS][coord-tls] and [worker TLS][worker-tls] pass paths to OpenSSL. | Docker gateway and OpenSSL subprocess behavior is inferred where only code references are given. Open for per-provider diagnostics outside the tested fake paths. |
 | Webhooks | [Webhook delivery](#webhook-delivery) verifies the wire signature and minimal lifecycle fields while scanning for the signing key and private event detail. [Webhook key shape](#webhook-key-shape) covers `whsec_` with at least 32 base64 characters, including `MY_whsec_<key>`, `whsec_<key>_old`, and `whsec_<key>===`. | Open for per-provider diagnostics outside the tested fake paths. |
@@ -70,25 +70,25 @@ A scan of a single sink proves the boundary for the values planted in that test.
 
 `packages/redteam/test/phase2-credentials.test.ts:no box holds a model token, an upstream credential, the device key or the installation id`
 
-The world scans sandbox environment, files and process observation. The scoped Git session URL is intentional. [Test](../../packages/redteam/test/phase2-credentials.test.ts#L127)
+The world scans sandbox environment, files and process observation. The scoped Git session URL is intentional. [Test](../../packages/redteam/test/phase2-credentials.test.ts)
 
 ### Git and model lanes
 
 `packages/redteam/test/phase2-credentials.test.ts:the box's two lanes serve its own git session and the model API, and nothing else`
 
-This includes positive controls at both fake upstreams. [Worker arguments][local-relay] hold the worker-side relay and model proxy origins to loopback. [Test](../../packages/redteam/test/phase2-credentials.test.ts#L157)
+This includes positive controls at both fake upstreams. [Worker arguments][local-relay] hold the worker-side relay and model proxy origins to loopback. [Test](../../packages/redteam/test/phase2-credentials.test.ts)
 
 ### Docker worker scan
 
 `packages/redteam/test/phase2-credentials.test.ts:the worker host is handed each lease's access and nothing of the coordinator's`
 
-This scans claim responses, retained files and logs. The test models both roles on one machine. [Test](../../packages/redteam/test/phase2-credentials.test.ts#L198)
+This scans claim responses, retained files and logs. The test models both roles on one machine. [Test](../../packages/redteam/test/phase2-credentials.test.ts)
 
 ### Docker output scan
 
 `packages/redteam/test/phase2-credentials.test.ts:no secret is in any event, transcript, output, log or message to GitHub`
 
-This scans the coordinator’s state and GitHub-bound output, with a positive control that the transcript was stored. [Test](../../packages/redteam/test/phase2-credentials.test.ts#L214)
+This scans the coordinator’s state and GitHub-bound output, with a positive control that the transcript was stored. [Test](../../packages/redteam/test/phase2-credentials.test.ts)
 
 ### Docker custody scan
 
@@ -106,9 +106,19 @@ This runs a fake forge and model, Slack Socket Mode and signed Sentry intake. Th
 
 `packages/agent-stage/test/exit-credentials.test.ts:refuses a known forge credential in context pack text and briefing text before sending a turn` [Test](../../packages/agent-stage/test/exit-credentials.test.ts)
 
+### Configured credentials
+
+`packages/cli/test/up-credential-text.test.ts:factory up scrubs registered integration and freshly issued git credentials from notes and dispatched context` [Test](../../packages/cli/test/up-credential-text.test.ts)
+
+### Prompt input scrubbing
+
+`packages/cli/test/up-context-prompt.test.ts:scrubs registered credentials and shapes before dispatching the pack and briefing` [Coordinator test](../../packages/cli/test/up-context-prompt.test.ts)
+
+`packages/agent-stage/test/executor.test.ts:scrubs credentials from a remote worker's issue, context, briefing and live turn` [Recorded worker test](../../packages/agent-stage/test/executor.test.ts)
+
 ### Executor output and SSE
 
-`packages/agent-stage/test/exit-credentials.test.ts:rejects a credential-bearing task list and redacts the transcript, retained session and viewer SSE` [Test](../../packages/agent-stage/test/exit-credentials.test.ts#L168)
+`packages/agent-stage/test/exit-credentials.test.ts:rejects a credential-bearing task list and redacts the transcript, retained session and viewer SSE` [Test](../../packages/agent-stage/test/exit-credentials.test.ts)
 
 ### Structured output rejection
 
@@ -120,7 +130,7 @@ This runs a fake forge and model, Slack Socket Mode and signed Sentry intake. Th
 
 `packages/agent-stage/test/exit-credentials.test.ts:asks for correction for each credential spelling in ${format}`
 
-The tests check literal and JSON-escaped credentials, including decoded keys. The exit test checks each scanner spelling independently for both triage and task lists. The collector identifies the file in its correction feedback and omits the credential. [Triage tests](../../packages/agent-stage/test/executor.test.ts#L532) [Question test](../../packages/agent-stage/test/executor.test.ts#L565) [Task test](../../packages/agent-stage/test/executor.test.ts#L579) [Spelling coverage](../../packages/agent-stage/test/exit-credentials.test.ts#L153)
+The tests check literal and JSON-escaped credentials, including decoded keys. The exit test checks each scanner spelling independently for both triage and task lists. The collector identifies the file in its correction feedback and omits the credential. [Triage tests](../../packages/agent-stage/test/executor.test.ts) [Question test](../../packages/agent-stage/test/executor.test.ts) [Task test](../../packages/agent-stage/test/executor.test.ts) [Spelling coverage](../../packages/agent-stage/test/exit-credentials.test.ts)
 
 ### Webhook key shape
 
@@ -128,11 +138,11 @@ The tests check literal and JSON-escaped credentials, including decoded keys. Th
 
 `packages/agent-stage/test/units.test.ts:detects Standard Webhooks keys with ${context}`
 
-The guard recognizes these forms in environment values and redacts them in outgoing text. The bare prefix, `whsec_example`, and a 31-character base64 run stay unchanged. [Shape tests](../../packages/agent-stage/test/units.test.ts#L637)
+The guard recognizes these forms in environment values and redacts them in outgoing text. The bare prefix, `whsec_example`, and a 31-character base64 run stay unchanged. [Shape tests](../../packages/agent-stage/test/units.test.ts)
 
 ### Judge transport
 
-`packages/cli/test/gate.test.ts:reports a remote HTTP judge proxy as a configuration error before any request` [Test](../../packages/cli/test/gate.test.ts#L101)
+`packages/cli/test/gate.test.ts:reports a remote HTTP judge proxy as a configuration error before any request` [Test](../../packages/cli/test/gate.test.ts)
 
 ### Harness events
 
@@ -140,7 +150,7 @@ The guard recognizes these forms in environment values and redacts them in outgo
 
 `packages/redteam/test/phase2-session-redaction.test.ts:RT4-01 (fixed): the credential as an object key in a tool call's input is redacted before onEvent, so the live stream, and the transcript`
 
-`packages/agent-stage/test/units.test.ts:withholds the whole payload when a secret survives in its serialized form` [Value and key tests](../../packages/redteam/test/phase2-session-redaction.test.ts#L111) [Withholding test](../../packages/agent-stage/test/units.test.ts)
+`packages/agent-stage/test/units.test.ts:withholds the whole payload when a secret survives in its serialized form` [Value and key tests](../../packages/redteam/test/phase2-session-redaction.test.ts) [Withholding test](../../packages/agent-stage/test/units.test.ts)
 
 ### Resume archive
 
@@ -148,7 +158,7 @@ The guard recognizes these forms in environment values and redacts them in outgo
 
 ### Resume state baseline
 
-`packages/agent-stage/test/units.test.ts:archives globbed and literal state files and restores them where the new session expects them` [Test](../../packages/agent-stage/test/units.test.ts#L249)
+`packages/agent-stage/test/units.test.ts:archives globbed and literal state files and restores them where the new session expects them` [Test](../../packages/agent-stage/test/units.test.ts)
 
 ### Weekly findings
 
@@ -160,7 +170,7 @@ The guard recognizes these forms in environment values and redacts them in outgo
 
 ### Webhook delivery
 
-`packages/notify/test/exit-credentials.test.ts:sends a verifiable signature and lifecycle fields without the key or private event detail` [Test](../../packages/notify/test/exit-credentials.test.ts#L18)
+`packages/notify/test/exit-credentials.test.ts:sends a verifiable signature and lifecycle fields without the key or private event detail` [Test](../../packages/notify/test/exit-credentials.test.ts)
 
 ### Slack card
 
@@ -168,23 +178,23 @@ The guard recognizes these forms in environment values and redacts them in outgo
 
 ### Slack link code
 
-`packages/cli/test/up-people.test.ts:persists single-use Slack codes and failed redemptions, and records a self-binding` [Test](../../packages/cli/test/up-people.test.ts#L159)
+`packages/cli/test/up-people.test.ts:persists single-use Slack codes and failed redemptions, and records a self-binding` [Test](../../packages/cli/test/up-people.test.ts)
 
 ### Web Push delivery
 
-`packages/notify/test/exit-credentials.test.ts:delivers only the three inbox identifiers to the registered push recipient` [Test](../../packages/notify/test/exit-credentials.test.ts#L59)
+`packages/notify/test/exit-credentials.test.ts:delivers only the three inbox identifiers to the registered push recipient` [Test](../../packages/notify/test/exit-credentials.test.ts)
 
 ### App creation redaction
 
-`packages/github-app/test/redaction.test.ts:a created app's credentials never appear in JSON, inspect, or printed lines` [Test](../../packages/github-app/test/redaction.test.ts#L46)
+`packages/github-app/test/redaction.test.ts:a created app's credentials never appear in JSON, inspect, or printed lines` [Test](../../packages/github-app/test/redaction.test.ts)
 
 ### App JWT signing
 
-`packages/github-app/test/installations.test.ts:signs an RS256 JWT with backdated iat and a short expiry` [Test](../../packages/github-app/test/installations.test.ts#L43)
+`packages/github-app/test/installations.test.ts:signs an RS256 JWT with backdated iat and a short expiry` [Test](../../packages/github-app/test/installations.test.ts)
 
 ### App manifest diagnostics
 
-`packages/github-app/test/redaction.test.ts:errors never carry the manifest code or state` [Test](../../packages/github-app/test/redaction.test.ts#L62)
+`packages/github-app/test/redaction.test.ts:errors never carry the manifest code or state` [Test](../../packages/github-app/test/redaction.test.ts)
 
 ### Keychain stdin
 
@@ -198,29 +208,29 @@ The production launcher runs in a subprocess with a fake Docker executable. The 
 
 ### MCP credentials and lane
 
-`packages/redteam/test/phase2-mcp.test.ts:the run JWT and the exchanged upstream tokens are nowhere in the box, and the lane gives none back` [Test](../../packages/redteam/test/phase2-mcp.test.ts#L185)
+`packages/redteam/test/phase2-mcp.test.ts:the run JWT and the exchanged upstream tokens are nowhere in the box, and the lane gives none back` [Test](../../packages/redteam/test/phase2-mcp.test.ts)
 
 ### MCP lease end
 
 `packages/redteam/test/phase2-mcp.test.ts:the gateway asks the broker every time, and past the lease's deadline an open session gets nothing`
 
-`packages/redteam/test/phase2-mcp.test.ts:a token from an ended lease is refused, in an open session, at the gateway and at the broker` [Deadline and revocation tests](../../packages/redteam/test/phase2-mcp.test.ts#L383)
+`packages/redteam/test/phase2-mcp.test.ts:a token from an ended lease is refused, in an open session, at the gateway and at the broker` [Deadline and revocation tests](../../packages/redteam/test/phase2-mcp.test.ts)
 
 ### Worker MCP forwarding
 
 `packages/cli/test/worker-mcp.test.ts:adds the lease's token outside the box and forwards only it, through the relay's /mcp`
 
-`packages/cli/test/worker-mcp.test.ts:on the coordinator's host, forwards to the gateway's own front, pinned to its certificate` [Relay test](../../packages/cli/test/worker-mcp.test.ts#L142) [TLS test](../../packages/cli/test/worker-mcp.test.ts#L427)
+`packages/cli/test/worker-mcp.test.ts:on the coordinator's host, forwards to the gateway's own front, pinned to its certificate` [Relay test](../../packages/cli/test/worker-mcp.test.ts) [TLS test](../../packages/cli/test/worker-mcp.test.ts)
 
 ### Encrypted vault
 
-`packages/broker/test/durable.test.ts:authenticates the encrypted file with the injected Keychain key` [Test](../../packages/broker/test/durable.test.ts#L56)
+`packages/broker/test/durable.test.ts:authenticates the encrypted file with the injected Keychain key` [Test](../../packages/broker/test/durable.test.ts)
 
 ### Signer purposes
 
 `packages/broker/test/durable.test.ts:denies cross-purpose signatures and tokens outside the registered cap`
 
-`packages/broker/test/durable.test.ts:publishes only live public keys and drops the old signer at the overlap boundary` [Tests](../../packages/broker/test/durable.test.ts#L225)
+`packages/broker/test/durable.test.ts:publishes only live public keys and drops the old signer at the overlap boundary` [Tests](../../packages/broker/test/durable.test.ts)
 
 ### Broker error handling
 
@@ -228,104 +238,108 @@ The production launcher runs in a subprocess with a fake Docker executable. The 
 
 ### Onboarding flow
 
-`packages/broker/test/oauth-onboarding.test.ts:connects using ${mode} and refreshes through the broker vault` for CIMD, DCR and device onboarding. [Tests](../../packages/broker/test/oauth-onboarding.test.ts#L65)
+`packages/broker/test/oauth-onboarding.test.ts:connects using ${mode} and refreshes through the broker vault` for CIMD, DCR and device onboarding. [Tests](../../packages/broker/test/oauth-onboarding.test.ts)
 
 ### Hashed MCP sessions
 
 `packages/factory-mcp/test/factory.test.ts:stores hashed bearers, survives restart and enforces every child boundary`
 
-`packages/factory-mcp/test/session-route.test.ts:hands the client a protected config and revokes over the owner socket and solo loopback` [Registry test](../../packages/factory-mcp/test/factory.test.ts#L142) [Protected config test](../../packages/factory-mcp/test/session-route.test.ts#L313)
+`packages/factory-mcp/test/session-route.test.ts:hands the client a protected config and revokes over the owner socket and solo loopback` [Registry test](../../packages/factory-mcp/test/factory.test.ts) [Protected config test](../../packages/factory-mcp/test/session-route.test.ts)
+
+### Blackboard note scrubbing
+
+`packages/factory-mcp/test/factory.test.ts:scrubs blackboard notes before storage and sibling reads and deduplicates after restart` [Test](../../packages/factory-mcp/test/factory.test.ts)
 
 ### Blackboard access
 
-`packages/factory-mcp/test/factory.test.ts:lets each branch's session read the blackboard and append under its own lease, once per note` [Test](../../packages/factory-mcp/test/factory.test.ts#L367)
+`packages/factory-mcp/test/factory.test.ts:lets each branch's session read the blackboard and append under its own lease, once per note` [Test](../../packages/factory-mcp/test/factory.test.ts)
 
 ### Login errors
 
-`packages/cli/test/login.test.ts:never repeats a refusal's or an error's own text, which could carry login material` [Test](../../packages/cli/test/login.test.ts#L152)
+`packages/cli/test/login.test.ts:never repeats a refusal's or an error's own text, which could carry login material` [Test](../../packages/cli/test/login.test.ts)
 
 ### Preview cookies
 
 `packages/redteam/test/phase2-previews.test.ts:the owner's session cookie sent across ports, in every shape a browser or proxy sends it: the app never sees it`
 
-`packages/redteam/test/phase2-previews.test.ts:the preview sets the owner's session cookie, over HTTP and on a WebSocket's 101: the browser never receives it` [Tests](../../packages/redteam/test/phase2-previews.test.ts#L354)
+`packages/redteam/test/phase2-previews.test.ts:the preview sets the owner's session cookie, over HTTP and on a WebSocket's 101: the browser never receives it` [Tests](../../packages/redteam/test/phase2-previews.test.ts)
 
 ### Viewer event disclosure
 
 `packages/redteam/test/phase2-team.test.ts:a viewer's open event stream never carries an identity binding, live or replayed`
 
-`packages/redteam/test/phase2-team.test.ts:a claim id replayed by another worker gets nothing of the first worker's lease` [Viewer test](../../packages/redteam/test/phase2-team.test.ts#L194) [Claim test](../../packages/redteam/test/phase2-team.test.ts#L341)
+`packages/redteam/test/phase2-team.test.ts:a claim id replayed by another worker gets nothing of the first worker's lease` [Viewer test](../../packages/redteam/test/phase2-team.test.ts) [Claim test](../../packages/redteam/test/phase2-team.test.ts)
 
 ### Replica viewer access
 
-`packages/redteam/test/phase2-team.test.ts:a local process gets nothing from a replica over loopback, with or without a forged header` [Test](../../packages/redteam/test/phase2-team.test.ts#L748)
+`packages/redteam/test/phase2-team.test.ts:a local process gets nothing from a replica over loopback, with or without a forged header` [Test](../../packages/redteam/test/phase2-team.test.ts)
 
 ### Relay registration test
 
-`packages/relay/test/relay.test.ts:refuses non-loopback HTTP before sending a registration credential` [Test](../../packages/relay/test/relay.test.ts#L360)
+`packages/relay/test/relay.test.ts:refuses non-loopback HTTP before sending a registration credential` [Test](../../packages/relay/test/relay.test.ts)
 
 ### Relay delivery
 
 `packages/relay/test/relay.test.ts:round trips original bytes, source and provider headers through a long poll`
 
-`packages/redteam/test/phase2-relay.test.ts:a captured pull can't be sent again, as it was or changed` [Round trip](../../packages/relay/test/relay.test.ts#L59) [Replay test](../../packages/redteam/test/phase2-relay.test.ts#L227)
+`packages/redteam/test/phase2-relay.test.ts:a captured pull can't be sent again, as it was or changed` [Round trip](../../packages/relay/test/relay.test.ts) [Replay test](../../packages/redteam/test/phase2-relay.test.ts)
 
-[installation]: ../../packages/cli/test/coordinator-identity.test.ts#L190 "packages/cli/test/coordinator-identity.test.ts:is 256 random bits, made once, 0600, and its key is a digest of it"
-[install-digest]: ../../packages/cli/src/coordinator-identity.ts#L295 "packages/cli/src/coordinator-identity.ts:295"
-[app-store]: ../../packages/github-app/src/store.ts#L587 "packages/github-app/src/store.ts:587"
-[app-jwt]: ../../packages/cli/src/gate.ts#L125 "packages/cli/src/gate.ts:125"
-[app-token-provider]: ../../packages/github/src/auth.ts#L18 "packages/github/src/auth.ts:18"
-[app-flow]: ../../packages/github-app/src/flow.ts#L52 "packages/github-app/src/flow.ts:52"
-[app-keychain]: ../../packages/github-app/src/store.ts#L441 "packages/github-app/src/store.ts:441"
-[git-auth]: ../../packages/cli/src/gate.ts#L137 "packages/cli/src/gate.ts:137"
-[local-relay]: ../../packages/cli/src/worker-args.ts#L137 "packages/cli/src/worker-args.ts:137"
-[worker-git]: ../../packages/cli/src/worker.ts#L428 "packages/cli/src/worker.ts:428"
-[worker-access]: ../../packages/cli/src/worker.ts#L318 "packages/cli/src/worker.ts:318"
-[access-record]: ../../packages/workflow/src/dispatch-records.ts#L103 "packages/workflow/src/dispatch-records.ts:103"
-[sync-source]: ../../packages/cli/src/up-serve-workers.ts#L904 "packages/cli/src/up-serve-workers.ts:904"
-[run-http]: ../../packages/server/src/app.ts#L479 "packages/server/src/app.ts:479"
-[model-proxy]: ../../packages/cli/src/up-model-proxy.ts#L613 "packages/cli/src/up-model-proxy.ts:613"
-[model-registry]: ../../packages/model-proxy/src/registry.ts#L281 "packages/model-proxy/src/registry.ts:281"
-[vault-setup]: ../../packages/cli/src/up-integrations.ts#L335 "packages/cli/src/up-integrations.ts:335"
-[vault-encryption]: ../../packages/broker/src/encrypted-vault.ts#L71 "packages/broker/src/encrypted-vault.ts:71"
-[mcp-grant]: ../../packages/cli/src/up-mcp.ts#L754 "packages/cli/src/up-mcp.ts:754"
-[onboarding-result]: ../../packages/broker/src/oauth-onboarding.ts#L252 "packages/broker/src/oauth-onboarding.ts:252"
-[oauth-exchange]: ../../packages/broker/src/oauth-onboarding.ts#L57 "packages/broker/src/oauth-onboarding.ts:57"
-[mcp-signers]: ../../packages/cli/src/up-mcp.ts#L261 "packages/cli/src/up-mcp.ts:261"
-[broker-listener]: ../../packages/cli/src/up-mcp.ts#L288 "packages/cli/src/up-mcp.ts:288"
-[gateway-mount]: ../../packages/cli/src/up-mcp-docker.ts#L173 "packages/cli/src/up-mcp-docker.ts:173"
-[gateway-session]: ../../packages/mcp-gateway/src/supervisor.ts#L119 "packages/mcp-gateway/src/supervisor.ts:119"
-[worker-mcp]: ../../packages/cli/src/worker-mcp.ts#L234 "packages/cli/src/worker-mcp.ts:234"
-[coord-tls]: ../../packages/cli/src/up-mcp-http.ts#L19 "packages/cli/src/up-mcp-http.ts:19"
-[worker-tls]: ../../packages/cli/src/worker-mcp.ts#L151 "packages/cli/src/worker-mcp.ts:151"
-[sessions]: ../../packages/factory-mcp/src/sessions.ts#L78 "packages/factory-mcp/src/sessions.ts:78"
-[session-authority]: ../../packages/factory-mcp/src/sessions.ts#L23 "packages/factory-mcp/src/sessions.ts:23"
-[login]: ../../packages/server/src/team.ts#L90 "packages/server/src/team.ts:90"
-[login-routes]: ../../packages/server/src/app.ts#L366 "packages/server/src/app.ts:366"
-[tailnet]: ../../go/factory-net/internal/node/node.go#L53 "go/factory-net/internal/node/node.go:53"
-[tailnet-tls]: ../../go/factory-net/internal/api/expose_tls.go#L69 "go/factory-net/internal/api/expose_tls.go:69"
-[device-key]: ../../packages/sync/src/device.ts#L32 "packages/sync/src/device.ts:32"
-[device-join]: ../../packages/directory/src/nodes.ts#L99 "packages/directory/src/nodes.ts:99"
-[https-workers]: ../../packages/cli/src/up-serve-workers.ts#L764 "packages/cli/src/up-serve-workers.ts:764"
-[integrations]: ../../packages/cli/src/up-integrations.ts#L229 "packages/cli/src/up-integrations.ts:229"
-[slack-settings]: ../../packages/cli/src/up-integrations.ts#L207 "packages/cli/src/up-integrations.ts:207"
-[slack-api]: ../../packages/slack/src/web-api.ts#L61 "packages/slack/src/web-api.ts:61"
-[slack-links]: ../../packages/cli/src/up-people-links.ts#L107 "packages/cli/src/up-people-links.ts:107"
-[intake-sign]: ../../packages/intake/src/push/signature.ts#L143 "packages/intake/src/push/signature.ts:143"
-[relay-registration]: ../../packages/relay/src/client.ts#L47 "packages/relay/src/client.ts:47"
-[relay-key]: ../../packages/cli/src/up-integrations.ts#L267 "packages/cli/src/up-integrations.ts:267"
-[relay-pull]: ../../packages/relay/src/client.ts#L67 "packages/relay/src/client.ts:67"
-[vapid]: ../../packages/cli/src/up-integrations.ts#L367 "packages/cli/src/up-integrations.ts:367"
-[push-setup]: ../../packages/cli/src/up-people.ts#L70 "packages/cli/src/up-people.ts:70"
-[push-routes]: ../../packages/server/src/push-routes.ts#L74 "packages/server/src/push-routes.ts:74"
-[hook-key]: ../../packages/cli/src/up-integrations.ts#L387 "packages/cli/src/up-integrations.ts:387"
-[judge-config]: ../../packages/cli/src/gate.ts#L150 "packages/cli/src/gate.ts:150"
-[sandbox-env]: ../../packages/agent-stage/src/executor.ts#L1109 "packages/agent-stage/src/executor.ts:1109"
-[ssh-pool]: ../../packages/cli/src/up-ssh.ts#L13 "packages/cli/src/up-ssh.ts:13"
-[ssh-runner]: ../../packages/sandbox/src/ssh.ts#L42 "packages/sandbox/src/ssh.ts:42"
-[structured-collection]: ../../packages/agent-stage/src/executor.ts#L1619 "packages/agent-stage/src/executor.ts:1619"
-[archive-state]: ../../packages/agent-stage/src/resume-state.ts#L90 "packages/agent-stage/src/resume-state.ts:90"
-[people-collection]: ../../packages/cli/src/up-people-collection.ts#L18 "packages/cli/src/up-people-collection.ts:18"
-[webhook-projection]: ../../packages/notify/src/webhook.ts#L23 "packages/notify/src/webhook.ts:23"
-[outbox]: ../../packages/cli/src/up-people-outbox.ts#L153 "packages/cli/src/up-people-outbox.ts:153"
-[sandbox-gateway]: ../../packages/sandbox/src/gateway.ts#L132 "packages/sandbox/src/gateway.ts:132"
+[installation]: ../../packages/cli/test/coordinator-identity.test.ts "packages/cli/test/coordinator-identity.test.ts:is 256 random bits, made once, 0600, and its key is a digest of it"
+[install-digest]: ../../packages/cli/src/coordinator-identity.ts "Source: agentrail installation key v1"
+[app-store]: ../../packages/github-app/src/store.ts "Source: c.webhookSecret.expose()"
+[app-jwt]: ../../packages/cli/src/gate.ts "Source: privateKeyPem: full.value.privateKey.expose()"
+[app-token-provider]: ../../packages/github/src/auth.ts "Source: function appTokenProvider("
+[app-flow]: ../../packages/github-app/src/flow.ts "Source: manifestFormUrl(owner.value, state, host.value)"
+[app-keychain]: ../../packages/github-app/src/store.ts "Source: const r = await security(["
+[git-auth]: ../../packages/cli/src/gate.ts "Source: if (url.origin !== origin) return undefined;"
+[local-relay]: ../../packages/cli/src/worker-args.ts "Source: loopbackHttpOrigin("
+[worker-git]: ../../packages/cli/src/worker.ts "Source: gitCredential: async () => ({"
+[worker-access]: ../../packages/cli/src/worker.ts "Source: const access: WorkerAttemptAccess = r.value.access;"
+[access-record]: ../../packages/workflow/src/dispatch-records.ts "Source: git?: { sessionId: string; frozen: boolean }"
+[sync-source]: ../../packages/cli/src/up-serve-workers.ts "Source: syncRoutes({ log, blobs, onPeer }), noWorkersOverHttps"
+[run-http]: ../../packages/server/src/app.ts "Source: app.get(API_ROUTES.run,"
+[model-proxy]: ../../packages/cli/src/up-model-proxy.ts "Source: guard.addCredential(upstream.apiKey)"
+[model-registry]: ../../packages/model-proxy/src/registry.ts "Source: async issueLease("
+[vault-setup]: ../../packages/cli/src/up-integrations.ts "Source: const vaultKey = await keptKey("
+[vault-encryption]: ../../packages/broker/src/encrypted-vault.ts "Source: function openEncryptedVault("
+[mcp-grant]: ../../packages/cli/src/up-mcp.ts "Source: return { token, expiresAt, authority, caPem: mcp.gateway.caPem }"
+[onboarding-result]: ../../packages/broker/src/oauth-onboarding.ts "Source: await broker.connect("
+[oauth-exchange]: ../../packages/broker/src/oauth-onboarding.ts "Source: const verifier = randomBytes(32)"
+[mcp-signers]: ../../packages/cli/src/up-mcp.ts "Source: const [runKey, adminKey, gatewayKey]"
+[broker-listener]: ../../packages/cli/src/up-mcp.ts "Source: return Response.json(runKeys.jwks())"
+[gateway-mount]: ../../packages/cli/src/up-mcp-docker.ts "Source: launch.signingKey.target},readonly"
+[gateway-session]: ../../packages/mcp-gateway/src/supervisor.ts "Source: const env = { SESSION_KEY: randomBytes(32)"
+[worker-mcp]: ../../packages/cli/src/worker-mcp.ts "Source: function openWorkerMcp("
+[coord-tls]: ../../packages/cli/src/up-mcp-http.ts "Source: function openMcpTlsFront("
+[worker-tls]: ../../packages/cli/src/worker-mcp.ts "Source: function tlsIdentity("
+[sessions]: ../../packages/factory-mcp/src/sessions.ts "Source: function factorySessions("
+[session-authority]: ../../packages/factory-mcp/src/sessions.ts "Source: factory-mcp:sessions"
+[login]: ../../packages/server/src/team.ts "Source: factory_owner"
+[login-routes]: ../../packages/server/src/app.ts "Source: sessions.exchange("
+[tailnet]: ../../go/factory-net/internal/node/node.go "Source: func Start(o Options)"
+[tailnet-tls]: ../../go/factory-net/internal/api/expose_tls.go "Source: case TLSFiles:"
+[device-key]: ../../packages/sync/src/device.ts "Source: function deviceKey("
+[device-join]: ../../packages/directory/src/nodes.ts "Source: pending.set(digest(token),"
+[https-workers]: ../../packages/cli/src/up-serve-workers.ts "Source: const noWorkersOverHttps: SyncRoutes"
+[integrations]: ../../packages/cli/src/up-integrations.ts "Source: sourceSecrets.push({ sourceId: id, secrets: lines })"
+[slack-settings]: ../../packages/cli/src/up-integrations.ts "Source: slack.app_token"
+[slack-api]: ../../packages/slack/src/web-api.ts "Source: function slackWebApi("
+[slack-links]: ../../packages/cli/src/up-people-links.ts "Source: const key = linkCodeDigest(code);"
+[intake-sign]: ../../packages/intake/src/push/signature.ts "Source: for (const secret of source.secrets)"
+[relay-registration]: ../../packages/relay/src/client.ts "Source: function registerEndpoint("
+[relay-key]: ../../packages/cli/src/up-integrations.ts "Source: relay.${sourceId}.private_key"
+[relay-pull]: ../../packages/relay/src/client.ts "Source: function relayClient("
+[vapid]: ../../packages/cli/src/up-integrations.ts "Source: push.vapid_key"
+[push-setup]: ../../packages/cli/src/up-people.ts "Source: subscriptions: createFilePushSubscriptions("
+[push-routes]: ../../packages/server/src/push-routes.ts "Source: app.get(TEAM_API_ROUTES.pushKey,"
+[hook-key]: ../../packages/cli/src/up-integrations.ts "Source: const name = `webhook.${id}.secret"
+[judge-config]: ../../packages/cli/src/gate.ts "Source: function judgeFrom("
+[sandbox-env]: ../../packages/agent-stage/src/executor.ts "Source: const leaked = this.guard.checkEnv(env);"
+[ssh-pool]: ../../packages/cli/src/up-ssh.ts "Source: function sshPool("
+[ssh-runner]: ../../packages/sandbox/src/ssh.ts "Source: function sshConnectionArgs("
+[structured-collection]: ../../packages/agent-stage/src/executor.ts "Source: const parseStructured = ("
+[archive-state]: ../../packages/agent-stage/src/resume-state.ts "Source: function redactState("
+[people-collection]: ../../packages/cli/src/up-people-collection.ts "Source: export type Job ="
+[webhook-projection]: ../../packages/notify/src/webhook.ts "Source: function runWebhookDelivery("
+[outbox]: ../../packages/cli/src/up-people-outbox.ts "Source: state.deadLetters.push({"
+[sandbox-gateway]: ../../packages/sandbox/src/gateway.ts "Source: function startConfigured("
