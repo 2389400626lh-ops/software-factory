@@ -7,11 +7,30 @@ import type {
   WebhookSender,
 } from "@agentrail/notify";
 import type { PolicyBook, ReadModelSource } from "@agentrail/server";
-import type { DirectoryView } from "@agentrail/workflow";
+import {
+  type MessageRef,
+  PERMANENT_AUTH_ERRORS,
+  type SlackApiResult,
+  type SlackApprovalVote,
+} from "@agentrail/slack";
+import type { DirectoryView, EffectAmbiguityMs, Result } from "@agentrail/workflow";
 import { type Destinations, type Job, notificationCollection } from "./up-people-collection.ts";
 import { privateState } from "./up-people-state.ts";
 
-type Pending = { job: Job; attempt: number; due: number; key?: string; firstAttemptAt?: number };
+type InboxJob = Extract<Job, { kind: "inbox" }>;
+type OutboxJob = Job | { kind: "slack_vote"; vote: SlackApprovalVote };
+type SlackPost = { channel: string; oldest: number };
+type Pending = {
+  job: OutboxJob;
+  attempt: number;
+  due: number;
+  key?: string;
+  firstAttemptAt?: number;
+  slackPost?: "unsent" | SlackPost;
+  lookupFailures?: number;
+  voteRecorded?: true;
+  unsettled?: { code: "outcome_unknown"; error: string; at: number };
+};
 type Reserved = Pending & { key: string };
 type DeadLetter = {
   destination: string;
@@ -29,19 +48,62 @@ type State = {
   pending: Pending[];
   deadLetters?: DeadLetter[];
 };
-type Outcome = { result: WebhookAttemptResult; startedAt: number; at: number };
+type Attempt = { result: WebhookAttemptResult; lookupFailed?: true };
+type Outcome = Attempt & { startedAt: number; at: number };
 const deadLetterLimit = 256;
 const day = 24 * 60 * 60 * 1000;
+const ambiguityMs: EffectAmbiguityMs = 120_000;
+// History timestamps come from Slack. Allow for the clock skew ADR-0018 permits.
+const historySkewMs = 5 * 60_000;
 
-function destination(job: Job) {
-  return job.kind === "webhook"
-    ? `webhook:${job.destination}`
-    : `${job.channel}:${job.notification.userId}`;
+function destination(job: OutboxJob) {
+  if (job.kind === "webhook") return `webhook:${job.destination}`;
+  if (job.kind === "slack_vote") return `slack_vote:${job.vote.card.channel}:${job.vote.card.ts}`;
+  return `${job.channel}:${job.notification.userId}`;
+}
+
+function slackDelivery(result: SlackApiResult<unknown>): WebhookAttemptResult {
+  if (result.ok) return { ok: true };
+  return {
+    ok: false,
+    error: { code: result.error },
+    retryable:
+      [
+        "network",
+        "ratelimited",
+        "internal_error",
+        "fatal_error",
+        "service_unavailable",
+        "request_timeout",
+        "http_408",
+        "invalid_response",
+        "unknown",
+        "no_ts",
+      ].includes(result.error) || /^http_5/.test(result.error),
+    ...(result.retryAfterMs === undefined ? {} : { retryAfterMs: result.retryAfterMs }),
+  };
+}
+
+function refusedLookup(error: string) {
+  return (
+    PERMANENT_AUTH_ERRORS.has(error) ||
+    [
+      "missing_scope",
+      "channel_not_found",
+      "not_in_channel",
+      "access_denied",
+      "http_401",
+      "http_403",
+    ].includes(error)
+  );
+}
+
+function retryVote(code: string) {
+  return code === "unavailable" || code === "act_failed";
 }
 
 export async function peopleOutbox(options: {
   path: string;
-  slackEnabled: boolean;
   backfill?: boolean;
   source: Pick<ReadModelSource, "events" | "head"> & { sync?: () => Promise<number> };
   owner: Principal;
@@ -49,12 +111,26 @@ export async function peopleOutbox(options: {
   directory: () => DirectoryView | Promise<DirectoryView>;
   routes: readonly NotificationRoute[];
   webhooks: Map<string, WebhookSender>;
-  notify: (job: Extract<Job, { kind: "inbox" }>) => Promise<DeliveryResult>;
+  notify: (job: InboxJob) => Promise<DeliveryResult>;
+  slack?: {
+    resolve(job: InboxJob): Promise<SlackApiResult<string | undefined>>;
+    lookup(
+      channel: string,
+      key: string,
+      oldest: number,
+    ): Promise<SlackApiResult<MessageRef | undefined>>;
+    post(job: InboxJob, channel: string, key: string): Promise<SlackApiResult<MessageRef>>;
+    recordVote(vote: SlackApprovalVote): Promise<Result<void>>;
+    updateVote(vote: SlackApprovalVote): Promise<SlackApiResult<void>>;
+  };
   now: () => number;
+  monotonic?: () => number;
   warn: (message: string) => void;
 }) {
+  const monotonic = options.monotonic ?? (() => performance.now());
+  const started = monotonic();
   const file = privateState<State>(options.path, () => ({ destinations: {}, pending: [] }));
-  const collection = notificationCollection(options);
+  const collection = notificationCollection({ ...options, slackEnabled: !!options.slack });
   let cached: State | undefined;
   function read() {
     cached ??= file.read();
@@ -68,6 +144,7 @@ export async function peopleOutbox(options: {
     const cursor = state.cursor ?? null;
     for (const row of state.pending) {
       const job = row.job;
+      if (job.kind === "slack_vote") continue;
       destinations[job.kind === "webhook" ? `webhook:${job.destination}` : job.channel] = {
         cursor,
       };
@@ -100,54 +177,166 @@ export async function peopleOutbox(options: {
   const initial = read();
   const legacy = !initial.destinations;
   const registered = await collection.register(initial.destinations ?? migrate(initial));
-  if (prune(initial) || registered || legacy) file.write(initial);
+  const startupWarnings: string[] = [];
+  // An older reservation could already have posted without metadata. Hold it for review.
+  for (const row of initial.pending) {
+    if (
+      row.job.kind === "inbox" &&
+      row.job.channel === "slack" &&
+      row.attempt > 0 &&
+      row.slackPost === undefined &&
+      !row.unsettled
+    ) {
+      markUnsettled(row, "legacy_slack_post", options.now(), startupWarnings);
+    }
+  }
+  if (prune(initial) || registered || legacy || startupWarnings.length) file.write(initial);
+  for (const warning of startupWarnings) options.warn(warning);
 
   const busy = new Set<string>();
   const workers = new Set<Promise<void>>();
   const completed = new Map<string, Outcome>();
+  const holds = new Map<string, number>();
+  const voting = new Map<string, Promise<Result<void>>>();
   let stopping = false;
 
-  async function attempt({ job, attempt }: Reserved): Promise<WebhookAttemptResult> {
-    if (job.kind === "inbox") return options.notify(job);
-    const sender = options.webhooks.get(job.destination);
-    if (!sender) return { ok: false, error: { code: "destination_removed" }, retryable: false };
-    return sender.attempt(job.delivery, attempt);
+  function markUnsettled(row: Pending, error: string, at: number, warnings: string[]) {
+    row.key ??= crypto.randomUUID();
+    row.unsettled = { code: "outcome_unknown", error, at };
+    warnings.push(
+      `Slack delivery ${row.key} needs review (${error}); see the unsettled row in ${options.path}`,
+    );
   }
+
+  async function postSlack(
+    row: Reserved,
+    job: InboxJob,
+    slack: NonNullable<typeof options.slack>,
+  ): Promise<Attempt> {
+    const previous = row.slackPost === "unsent" ? undefined : row.slackPost;
+    if (previous) {
+      const found = await slack
+        .lookup(previous.channel, row.key, previous.oldest)
+        .catch(() => ({ ok: false as const, error: "network" }));
+      if (!found.ok) {
+        const result = {
+          ok: false as const,
+          error: { code: found.error },
+          retryable: !refusedLookup(found.error),
+          ...("retryAfterMs" in found && { retryAfterMs: found.retryAfterMs }),
+        };
+        return { result, lookupFailed: true };
+      }
+      if (found.value) return { result: { ok: true } };
+    }
+    const target = await slack.resolve(job);
+    if (!target.ok) return { result: slackDelivery(target) };
+    const channel = target.value;
+    // A changed binding can cancel this delivery, but can never redirect a possible resend.
+    if (!channel || (previous && channel !== previous.channel)) return { result: { ok: true } };
+    await write((state) => {
+      const current = state.pending.find((r) => r.key === row.key);
+      if (!current) throw Error("Missing Slack reservation");
+      current.slackPost = previous ?? {
+        channel,
+        oldest: Math.max(0, options.now() - historySkewMs),
+      };
+      delete current.lookupFailures;
+      return true;
+    });
+    try {
+      return { result: slackDelivery(await slack.post(job, channel, row.key)) };
+    } finally {
+      // A failed response can leave the provider committing the post. Reconcile after the hold.
+      holds.set(row.key, monotonic() + ambiguityMs);
+    }
+  }
+
+  async function attempt(row: Reserved): Promise<Attempt> {
+    const { job } = row;
+    if (job.kind === "slack_vote") {
+      if (!options.slack) return { result: channelUnavailable };
+      if (!row.voteRecorded) {
+        const vote = await recordVote(job.vote);
+        if (!vote.ok) {
+          return {
+            result: {
+              ok: false,
+              error: { code: vote.error.code },
+              retryable: retryVote(vote.error.code),
+            },
+          };
+        }
+      }
+      return { result: slackDelivery(await options.slack.updateVote(job.vote)) };
+    }
+    if (job.kind === "inbox") {
+      if (job.channel !== "slack") return { result: await options.notify(job) };
+      if (options.slack) return postSlack(row, job, options.slack);
+      return {
+        result: { ...channelUnavailable, retryable: false },
+        ...(row.slackPost && row.slackPost !== "unsent" && { lookupFailed: true as const }),
+      };
+    }
+    const sender = options.webhooks.get(job.destination);
+    if (!sender)
+      return { result: { ok: false, error: { code: "destination_removed" }, retryable: false } };
+    return { result: await sender.attempt(job.delivery, row.attempt) };
+  }
+  const channelUnavailable = {
+    ok: false,
+    error: { code: "channel_unconfigured" },
+    retryable: true,
+  } as const;
 
   // One in-flight request per destination. Network waits never hold the checkpoint writer.
   async function send(batch: Reserved[]) {
     for (const row of batch) {
       if (stopping) break;
       const startedAt = options.now();
-      let result: WebhookAttemptResult;
+      let outcome: Attempt;
       try {
-        result = await attempt(row);
+        outcome = await attempt(row);
       } catch {
-        result = { ok: false, error: { code: "notification_transport" }, retryable: true };
+        outcome = {
+          result: { ok: false, error: { code: "notification_transport" }, retryable: true },
+        };
       }
-      completed.set(row.key, { startedAt, at: options.now(), result });
+      completed.set(row.key, { startedAt, at: options.now(), ...outcome });
     }
   }
 
   function keep(
     state: State,
     row: Pending,
-    { startedAt, at, result }: Outcome,
+    { startedAt, at, result, lookupFailed }: Outcome,
     warnings: string[],
   ) {
-    if (result.ok) return false;
+    if (result.ok) {
+      if (row.key) holds.delete(row.key);
+      return false;
+    }
     const { job } = row;
     // A row can wait behind other requests after its batch is reserved. Its retry
     // window starts when the first send actually begins.
     row.firstAttemptAt ??= startedAt;
     // Even a receiver's configuration error can be repaired within the retry window.
+    if (lookupFailed) {
+      row.lookupFailures = (row.lookupFailures ?? 0) + 1;
+      if (!result.retryable || row.lookupFailures >= 3) {
+        markUnsettled(row, result.error.code, at, warnings);
+        if (row.key) holds.delete(row.key);
+        return true;
+      }
+    }
     const retry =
       result.retryable || (job.kind === "webhook" && result.error.code === "webhook_http");
-    if (retry && (job.kind === "inbox" || at - row.firstAttemptAt < day)) {
-      row.due =
-        at + Math.min(60_000, result.retryAfterMs ?? 1000 * 2 ** Math.min(row.attempt - 1, 6));
+    if (retry && (job.kind !== "webhook" || at - row.firstAttemptAt < day)) {
+      const delay = result.retryAfterMs ?? 1000 * 2 ** Math.min(row.attempt - 1, 6);
+      row.due = at + (lookupFailed ? delay : Math.min(60_000, delay));
       return true;
     }
+    if (row.key) holds.delete(row.key);
     if (job.kind === "webhook") {
       state.deadLetters ??= [];
       state.deadLetters.push({
@@ -184,12 +373,26 @@ export async function peopleOutbox(options: {
     });
     const groups = new Map<string, Reserved[]>();
     const now = options.now();
+    const monoNow = monotonic();
+    const voteLanes = new Set<string>();
     if (!stopping) {
       for (const row of state.pending) {
         const lane = destination(row.job);
-        if (row.due > now || busy.has(lane)) continue;
+        if (row.job.kind === "slack_vote") {
+          if (voteLanes.has(lane)) continue;
+          voteLanes.add(lane);
+        }
+        if (row.unsettled || row.due > now || busy.has(lane)) continue;
+        if (row.key && voting.has(row.key)) continue;
+        if (
+          row.slackPost &&
+          row.slackPost !== "unsent" &&
+          monoNow < (holds.get(row.key ?? "") ?? started + ambiguityMs)
+        )
+          continue;
         const batch = groups.get(lane) ?? [];
         row.key ??= crypto.randomUUID();
+        if (row.job.kind === "inbox" && row.job.channel === "slack") row.slackPost ??= "unsent";
         row.attempt++;
         batch.push({ ...row, key: row.key });
         groups.set(lane, batch);
@@ -223,23 +426,72 @@ export async function peopleOutbox(options: {
   // results even while a different destination is still awaiting a response.
   let writer = Promise.resolve();
   let queued: Promise<void> | undefined;
+  function serialize<T>(work: () => T | Promise<T>): Promise<T> {
+    const next = writer.then(work);
+    writer = next.then(
+      () => {},
+      () => {
+        // Recover from partial collection or a failed checkpoint at the durable cut.
+        cached = undefined;
+      },
+    );
+    return next;
+  }
+  function write(change: (state: State) => boolean) {
+    return serialize(() => {
+      const state = read();
+      if (change(state)) file.write(state);
+    });
+  }
   function schedule(): Promise<void> {
     if (queued) return queued;
-    queued = writer.then(() => {
+    queued = serialize(() => {
       queued = undefined;
       return pass();
     });
-    writer = queued.catch(() => {
-      // Recover from partial collection or a failed checkpoint at the durable cut.
-      cached = undefined;
-    });
     return queued;
+  }
+
+  // The people checkpoint and the event store are separate. Write the intent first, then
+  // use the coordinator's action receipt to settle a crash on either side of the vote.
+  function recordVote(vote: SlackApprovalVote): Promise<Result<void>> {
+    const inFlight = voting.get(vote.key);
+    if (inFlight) return inFlight;
+    const slack = options.slack;
+    if (!slack) throw Error("Slack votes require a configured Slack app");
+    let recorded = false;
+    const result = write((state) => {
+      const row = state.pending.find((r) => r.key === vote.key);
+      if (row) {
+        recorded = !!row.voteRecorded;
+        return false;
+      }
+      state.pending.push({ job: { kind: "slack_vote", vote }, key: vote.key, attempt: 0, due: 0 });
+      return true;
+    })
+      .then(async (): Promise<Result<void>> => {
+        if (recorded) return { ok: true, value: undefined };
+        const answer = await slack.recordVote(vote);
+        if (!answer.ok && retryVote(answer.error.code)) return answer;
+        await write((state) => {
+          const row = state.pending.find((r) => r.key === vote.key);
+          if (!row) throw Error("Missing Slack vote reservation");
+          if (answer.ok) row.voteRecorded = true;
+          else state.pending = state.pending.filter((r) => r !== row);
+          return true;
+        });
+        return answer;
+      })
+      .finally(() => voting.delete(vote.key));
+    voting.set(vote.key, result);
+    return result;
   }
 
   async function idle() {
     while (workers.size) await Promise.all([...workers]);
   }
   return {
+    recordVote,
     wake: schedule,
     async poll() {
       await schedule();
