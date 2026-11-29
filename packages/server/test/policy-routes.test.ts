@@ -388,6 +388,30 @@ it("sends only the terminal frame when the run has no live lease", async () => {
   }
 });
 
+it("a live lease survives shutdown without a terminal frame on either the open stream or a reconnect", async () => {
+  const session = sessionFromRing(
+    { subscribe: () => ({ tail: [sample], close() {} }) },
+    { leases: () => [sample.leaseId] },
+  );
+  const h = await teamApp({ wave4: { session } });
+  const path = routes.runSession.replace(":id", runId);
+  try {
+    const open = await h.peer(path);
+    const reader = open.body?.getReader();
+    if (!reader) throw Error("missing session stream");
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(
+      `data: ${JSON.stringify(sample)}\n\n`,
+    );
+    h.close();
+    await expect(reader.read()).rejects.toThrow();
+    const reconnect = await h.peer(path);
+    expect(reconnect.status).toBe(503);
+    expect(await reconnect.text()).not.toContain("event: end");
+  } finally {
+    h.close();
+  }
+});
+
 it("sends an SSE comment every 15 seconds and clears the timer on disconnect", async () => {
   let tick: (() => void) | undefined;
   let stopped = false;
