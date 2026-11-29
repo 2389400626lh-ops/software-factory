@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { forgeEffects } from "./exit-recovery/forge.ts";
 import { type Recovery, recovery, WORKFLOW } from "./exit-recovery/scenario.ts";
@@ -148,6 +150,17 @@ function rejectedIssue(trial: Recovery) {
   });
 }
 
+function replyPath(trial: Recovery) {
+  return join(trial.h.stateDir, "intake-replies-github.example.json");
+}
+
+function replyState(trial: Recovery) {
+  return JSON.parse(readFileSync(replyPath(trial), "utf8")) as {
+    pending: { deliveryId: string; failures: number }[];
+    expired: { deliveryId: string; expiredAt: number }[];
+  };
+}
+
 function lookups(trial: Recovery, number: number) {
   return trial.h.forge.requests.filter(
     (r) => r.method === "GET" && r.path.startsWith(`/repos/${SLUG}/issues/${number}/comments?`),
@@ -226,6 +239,15 @@ it("posts a never-sent rejection at restart while an in-flight rejection waits f
     30_000,
   );
   expect(provider.count("intake_rejection")).toBe(2);
+  await waitForPoll(trial);
+  expect(replyState(trial).pending).toEqual([]);
+  const settledReads = lookups(trial, old.number) + lookups(trial, fresh.number);
+  await trial.crash();
+  await trial.restart();
+  await trial.advanceAmbiguity(120_000);
+  await waitForPoll(trial);
+  expect(lookups(trial, old.number) + lookups(trial, fresh.number)).toBe(settledReads);
+  expect(provider.count("intake_rejection")).toBe(2);
 }, 90_000);
 
 it("recovers a committed rejection comment when the intake reply is lost", async () => {
@@ -250,4 +272,100 @@ it("recovers a committed rejection comment when the intake reply is lost", async
   expect(await trial.h.runs()).toHaveLength(0);
   expect(provider.count("intake_rejection")).toBe(1);
   expect(trial.h.forge.comments.get(issue.number)).toHaveLength(1);
+  expect(replyState(trial).pending).toEqual([]);
+}, 90_000);
+
+it("backs off refused rejection replies and retires the delivery once after 24 hours", async () => {
+  const provider = forgeEffects();
+  let refusals = 0;
+  const trial = await rejectionTrial({
+    ...provider,
+    intercept(next, forge) {
+      return provider.intercept(async (url, init) => {
+        if (init.method === "POST" && url.pathname.endsWith("/comments")) {
+          refusals++;
+          return Response.json({ message: "Synthetic locked issue" }, { status: 403 });
+        }
+        return next(url, init);
+      }, forge);
+    },
+  });
+  rejectedIssue(trial);
+  await trial.h.until(
+    async () => refusals,
+    (n) => n === 1,
+    "the first refusal",
+    30_000,
+  );
+  await waitForPoll(trial);
+
+  let elapsed = 0;
+  for (const minutes of [2, 4, 8, 16, 32, 60, 60]) {
+    const previous = refusals;
+    const delay = minutes * 60_000;
+    elapsed += delay;
+    await trial.advanceWall(delay);
+    await trial.advanceAmbiguity(elapsed - 1000);
+    await waitForPoll(trial);
+    expect(refusals).toBe(previous);
+    elapsed += 1000;
+    await trial.advanceWall(1000);
+    await trial.advanceAmbiguity(elapsed);
+    await trial.h.until(
+      async () => replyState(trial).pending[0]?.failures,
+      (n) => n === previous + 1,
+      "the refusal and its next retry deadline to be saved",
+      30_000,
+    );
+    expect(refusals).toBe(previous + 1);
+  }
+
+  const deliveryId = replyState(trial).pending[0]?.deliveryId;
+  expect(deliveryId).toEqual(expect.any(String));
+  const attempts = refusals;
+  // Carry the original start time and the hour-long backoff across a restart.
+  await trial.crash();
+  await trial.restart();
+  await trial.advanceAmbiguity(120_000);
+  await waitForPoll(trial);
+  expect(refusals).toBe(attempts);
+  await trial.advanceWall(24 * 3_600_000 - elapsed);
+  await waitForPoll(trial);
+  expect(replyState(trial)).toMatchObject({ pending: [], expired: [{ deliveryId }] });
+  await trial.crash();
+  await trial.restart();
+  await trial.advanceWall(24 * 3_600_000);
+  await trial.advanceAmbiguity(24 * 3_600_000);
+  await waitForPoll(trial);
+  expect(refusals).toBe(attempts);
+  expect(replyState(trial).expired).toHaveLength(1);
+  const warnings = trial.h.procs
+    .flatMap((proc) => proc.output().split("\n"))
+    .filter((line) => line.includes("Could not notify the requester"));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain(deliveryId);
+}, 90_000);
+
+it("preserves a legacy rejection reply's expiry across a second restart", async () => {
+  const trial = await rejectionTrial(forgeEffects());
+  await trial.crash();
+  // The F99 checkpoint contained the notice alone, without a first-attempt timestamp.
+  const deliveryId = "issue.legacy";
+  const notice = {
+    deliveryId,
+    repo: SLUG,
+    number: 1,
+    url: `https://github.example/${SLUG}/issues/1`,
+    reason: "requester_unknown",
+  };
+  writeFileSync(replyPath(trial), JSON.stringify([notice]), { mode: 0o600 });
+  await trial.restart();
+  await trial.advanceWall(23 * 3_600_000);
+  await waitForPoll(trial);
+  expect(replyState(trial).pending).toMatchObject([{ deliveryId }]);
+  await trial.crash();
+  await trial.restart();
+  await trial.advanceWall(3_600_000);
+  await waitForPoll(trial);
+  expect(replyState(trial)).toMatchObject({ pending: [], expired: [{ deliveryId }] });
 }, 90_000);
