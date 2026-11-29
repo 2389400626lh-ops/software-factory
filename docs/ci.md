@@ -12,8 +12,8 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). `bun run 
 | `lint` | Biome over the whole repo | always | `bun run lint` |
 | `typecheck` | TypeScript for the workspaces and for `scripts/ci`, plus test file coverage | always | `bun run typecheck`, `bun run typecheck:ci`, `node scripts/ci/test-shards-check.ts` |
 | `ui-check` | Every affectUI Pro file carries the license notice | always | `bun run ui:check` |
-| `test-node` | Vitest on Node 24, three shards | always | `bun run test --shard=N/3` |
-| `test-bun` | Bun's own runner, three shards | always | `bun run test:bun --shard=N/3` |
+| `test-node` | Vitest on Node 24, four shards | always | `node scripts/ci/test-shard.ts node N/4` |
+| `test-bun` | Bun's own runner, three shards | always | `node scripts/ci/test-shard.ts bun N/3` |
 | `web-build` | `apps/web` builds with Vite | always | `bun run web:build` (`cd apps/web && bunx vite build`) |
 | `release-build` | The packaging tests, then build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | always | `bun test scripts/release/packaging.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
 | `license-check` | Every installed dependency has an allowed license | always | `bun run license:check` |
@@ -38,7 +38,11 @@ The workflow runs on pushes to `main` and on every pull request. Its `permission
 Add a regular `*.test.ts` file under an existing workspace test directory. Vitest
 discovers files through [`vitest.config.ts`](../vitest.config.ts). Bun scans
 `packages`, `apps`, `spikes/harness-isolation` and `spikes/harness-driver`.
-The runners assign files to shards using their native `--shard` options.
+[`scripts/ci/test-shard.ts`](../scripts/ci/test-shard.ts) applies the sandbox
+manifest as exclusions and uses each runner's native `--shard` option.
+Four Vitest shards leave room for the recovery suites and the longer worker
+and agent-stage tests. The coverage check compares both runners' full file
+sets and verifies that every file belongs to its intended job.
 [`scripts/ci/test-shards.json`](../scripts/ci/test-shards.json) supplies the
 indices to both the workflow and the coverage check. To resize a matrix, update
 its shard count and list every index from 1 through that count.
@@ -53,14 +57,14 @@ jobs. The hooks must exercise building their own binary in a temporary directory
 For tests that need the Docker daemon or SSH fixture, also add the repo-relative
 path to [`scripts/ci/sandbox-test-files.txt`](../scripts/ci/sandbox-test-files.txt).
 The sandbox job starts the SSH fixture, exports `SANDBOX_REFERENCE_TESTS=1` and
-the `SANDBOX_SSH_*` settings, and runs that file list under both runners. If a
-test reaches the fixture indirectly, use the fixture gate in the test so the
-coverage check can detect it. The Linux cross-UID preview runs separately after
-the sandbox runner image has been built.
+the `SANDBOX_SSH_*` settings, and runs that file list serially under both
+runners. The Docker and SSH files run together in this job to avoid duplicate
+daemon work and CPU contention on the two-CPU runners. The shard jobs retain
+access to Docker. The coverage check verifies both sandbox invocations and
+scans each test and its direct relative imports for fixture use. The Linux
+cross-UID preview runs separately after the sandbox runner image has been built.
 
-The regular shards keep their existing environment, including Docker on hosted
-runners. Tests that detect the daemon can run in both the shards and the sandbox
-job. Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
+Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
 dedicated jobs.
 
 ## Hooks
@@ -135,9 +139,10 @@ To run one piece:
 
 Before running the TypeScript suites locally, build the helper used in the
 binary tests with `(cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)`.
-To reproduce a single shard, run `bun run test --shard=1/3` or
-`bun run test:bun --shard=1/3`. To skip daemon-detected Docker tests locally,
-set `DOCKER_HOST=unix:///tmp/sf-no-docker.sock` with `CI` unset.
+To reproduce a CI shard, run `node scripts/ci/test-shard.ts node 1/4` or
+`node scripts/ci/test-shard.ts bun 1/3`. The unsharded commands use the full
+test selection. To skip daemon-detected Docker tests during an unsharded
+local run, set `DOCKER_HOST=unix:///tmp/sf-no-docker.sock` with `CI` unset.
 
 ### Tools that aren't in the repo
 

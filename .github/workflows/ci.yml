@@ -190,7 +190,7 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
-        run: bun run test --shard="$SHARD"
+        run: node scripts/ci/test-shard.ts node "$SHARD"
 
   test-bun:
     name: Tests (Bun runner) ${{ matrix.shard }}
@@ -226,7 +226,7 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
-        run: bun run test:bun --shard="$SHARD"
+        run: node scripts/ci/test-shard.ts bun "$SHARD"
 
   web-build:
     name: Web app build
