@@ -109,6 +109,7 @@
         "@agentrail/broker": "workspace:*",
         "@agentrail/budgets": "workspace:*",
         "@agentrail/cel": "workspace:*",
+        "@agentrail/config": "workspace:*",
         "@agentrail/context": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
@@ -137,6 +138,15 @@
         "@agentrail/telemetry": "workspace:*",
         "@agentrail/verify": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+        "yaml": "2.8.1",
+      },
+    },
+    "packages/config": {
+      "name": "@agentrail/config",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "tar-stream": "^2.1.4",
         "yaml": "2.8.1",
       },
     },
@@ -373,6 +383,16 @@
       "name": "@agentrail/sandbox",
       "version": "0.0.0",
     },
+    "packages/sdk": {
+      "name": "@agentrail/sdk",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/server": "workspace:*",
+      },
+    },
     "packages/server": {
       "name": "@agentrail/server",
       "version": "0.0.0",
@@ -548,6 +568,8 @@
 
     "@agentrail/cli": ["@agentrail/cli@workspace:packages/cli"],
 
+    "@agentrail/config": ["@agentrail/config@workspace:packages/config"],
+
     "@agentrail/context": ["@agentrail/context@workspace:packages/context"],
 
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
@@ -593,6 +615,8 @@
     "@agentrail/resources": ["@agentrail/resources@workspace:packages/resources"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
+
+    "@agentrail/sdk": ["@agentrail/sdk@workspace:packages/sdk"],
 
     "@agentrail/server": ["@agentrail/server@workspace:packages/server"],
 
@@ -1207,6 +1231,8 @@
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
 
     "@agentrail/cli/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
+
+    "@agentrail/config/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
 
     "@agentrail/store/kysely": ["kysely@0.28.20", "", {}, "sha512-D7rXCs0Psxq2hqjg15PGzk/k2bsWY1ohT9o/Xzl8SzgWExT6GiHCz4Z0NP1z5uOE3WBG7gJ46kYdgLYCOlaLoA=="],
 
