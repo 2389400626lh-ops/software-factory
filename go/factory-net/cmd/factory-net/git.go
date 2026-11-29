@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -51,7 +52,9 @@ func runGit(args []string) int {
 	if *exitOnEOF {
 		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
 	}
-	server := &http.Server{Handler: api.GitHandler(proxy), ReadHeaderTimeout: 10 * time.Second}
+	control := api.New(api.Config{GitProxy: proxy, GitDataPort: proxy.Port(), StateDir: filepath.Dir(*socket)})
+	defer control.Close(ctx)
+	server := &http.Server{Handler: control.StandaloneHandler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); server.Close() }()
 	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, err)

@@ -34,7 +34,7 @@ const (
 // match implements DATA_PLANE. Validate the escaped path before either
 // proxy gets a chance to normalize it.
 func match(r *http.Request) route {
-	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
+	if len(r.Trailer) > 0 || r.URL.IsAbs() || r.Method == http.MethodConnect || len(r.Header.Values("Upgrade")) > 0 || strings.Contains(strings.ToLower(strings.Join(r.Header.Values("Connection"), ",")), "upgrade") {
 		return ""
 	}
 	path := r.URL.EscapedPath()
@@ -53,7 +53,7 @@ func match(r *http.Request) route {
 	}
 	for i, part := range parts[1:] {
 		decoded, err := url.PathUnescape(part)
-		if err != nil || decoded == "." || decoded == ".." ||
+		if err != nil || strings.Contains(decoded, "%") || decoded == "." || decoded == ".." ||
 			strings.ContainsAny(decoded, "/\\\x00") || (part == "" && i != len(parts)-2) {
 			return ""
 		}
@@ -83,9 +83,11 @@ func match(r *http.Request) route {
 
 // Worker preserves the URL for the coordinator to validate independently.
 func Worker(coordinator Upstream) http.Handler {
-	proxy := forwarding(coordinator, "")
+	return workerProxy(forwarding(coordinator, ""))
+}
+func workerProxy(proxy *httputil.ReverseProxy) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if match(r) == "" {
+		if match(r) == "" || len(r.Header.Values("Authorization")) > 1 || len(r.Header.Values("Content-Type")) > 1 || len(r.Header.Values("X-Api-Key")) > 1 {
 			http.NotFound(w, r)
 			return
 		}
@@ -142,7 +144,7 @@ func forwarding(target Upstream, strip route) *httputil.ReverseProxy {
 	dial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 	transport := &http.Transport{
 		DialContext: dial, DisableCompression: true, IdleConnTimeout: time.Minute,
-		TLSClientConfig: target.TLS,
+		TLSClientConfig: target.TLS, ResponseHeaderTimeout: 30 * time.Second,
 	}
 	if target.Socket != "" {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -158,11 +160,20 @@ func forwarding(target Upstream, strip route) *httputil.ReverseProxy {
 			pr.Out.URL.RawPath = strings.TrimPrefix(pr.Out.URL.RawPath, string(strip))
 			pr.SetURL(target.Origin)
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			gitRequest := match(pr.In) == git
 			for name := range pr.Out.Header {
-				if strings.HasPrefix(strings.ToLower(name), "factory-net-") {
+				k := strings.ToLower(name)
+				if k == "cookie" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "x-device-") || strings.HasPrefix(k, "x-factory-") || strings.HasPrefix(k, "factory-net-") || (gitRequest && (k == "authorization" || k == "x-api-key")) {
 					pr.Out.Header.Del(name)
 				}
 			}
+		},
+		ModifyResponse: func(r *http.Response) error {
+			r.Header.Del("Set-Cookie")
+			if r.StatusCode >= 300 && r.StatusCode < 400 {
+				return http.ErrNotSupported
+			}
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "data-plane upstream unavailable", http.StatusBadGateway)
