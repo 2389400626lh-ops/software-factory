@@ -197,6 +197,7 @@ import type { Identity, NodeId, Sha256, StageInstance } from "@agentrail/contrac
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
 import type { HarnessEvent } from "@agentrail/harness";
 import type { StoreTransaction } from "@agentrail/store";
+import { createSecretGuard, sessionUrlSecrets } from "../../agent-stage/src/secrets.ts";
 import { canonical, gitChangeHash, hashBytes, sha256Hex } from "./canonical.ts";
 import type {
   AgentStageOutcome,
@@ -370,6 +371,8 @@ export const LOCAL_GRANT: WorkerGrant = {
  * is checked.
  */
 export type LeaseAccess = {
+  /** Current credentials registered by the coordinator, for scrubbing client-authored text. */
+  credentials?: () => Iterable<string>;
   git?: {
     proxy: GitProxy;
     /** The upstream credential the proxy fetches when it needs one. Never sent to a worker. */
@@ -720,7 +723,8 @@ export function createDispatcher(options: DispatcherOptions) {
       target: string | undefined;
     }
   >();
-  /** What each answered assignment's grants were confirmed at, for a replay (R1e). */
+  /** Confirmed grants for claim replay and note redaction. Keep until close, including after
+   * the first heartbeat drops the assignment reply. No raw capability goes to durable storage. */
   const handedOut = new Map<string, Confirmed>();
   /**
    * Runs with a grant in progress, so two claims never grant one attempt: each a pool's slot
@@ -789,9 +793,8 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /** A lease that ended or was renewed needs its assignment reply no more. */
-  const forget = (record: AccessRecord) => {
+  const forgetReply = (record: AccessRecord) => {
     replies.delete(JSON.stringify([record.worker, record.claimId]));
-    handedOut.delete(record.leaseId);
   };
 
   // ── Leases ─────────────────────────────────────────────────────────────────────────────────
@@ -1975,7 +1978,8 @@ export function createDispatcher(options: DispatcherOptions) {
         }),
       );
       if (!marked.ok) return "not-authority";
-      forget(record);
+      forgetReply(record);
+      handedOut.delete(leaseId);
       // The lease is over, however it ended: so is its live stream (ADR-0020 §5).
       options.sessions?.end(leaseId);
       how.freed?.();
@@ -3683,7 +3687,7 @@ export function createDispatcher(options: DispatcherOptions) {
         await close(rec, "expired");
         return stale(rec, "The lease has ended.");
       }
-      if (!rec.renewed) forget(rec);
+      if (!rec.renewed) forgetReply(rec);
       // The attempt isn't the run's any more (a cancel, a timeout): stop it, and its access goes.
       const v = await engine.view(rec.runId);
       if (!current(v, rec)) {
@@ -4118,6 +4122,7 @@ export function createDispatcher(options: DispatcherOptions) {
       worker: NodeId,
       fence: Fence,
       note: { text: string; previousDigest?: string },
+      callerBearer?: string,
     ): Promise<Result<{ noteId: string; digest: string }, WorkerRefusal>> {
       const owned = await own(worker, fence);
       if (!owned.ok) return owned;
@@ -4148,11 +4153,24 @@ export function createDispatcher(options: DispatcherOptions) {
       // Not a stale lease: the decider says `not_applicable` for it, and this one is final.
       if ((await engine.view(runId))?.fanout?.share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
+      const guard = createSecretGuard();
+      for (const value of access.credentials?.() ?? []) guard.addCredential(value);
+      if (callerBearer) guard.addCredential(callerBearer);
+      // A surviving factory-net issues http://127.0.0.1:<port>/<gs:id>/<32 base64url bytes>.
+      // Its port is allocated dynamically. The worker relay adds /git to the same path.
+      for (const [url] of text.matchAll(
+        /http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/(?:git\/)?gs:[A-Za-z0-9._:-]{1,125}\/[A-Za-z0-9_-]{43}/g,
+      ))
+        guard.addRedaction(url);
+      for (const { git, model } of handedOut.values()) {
+        if (git) for (const value of sessionUrlSecrets(git.remoteUrl)) guard.addRedaction(value);
+        if (model) guard.addRedaction(model.token);
+      }
       const body = {
         type: "blackboard_append",
         stage,
         leaseId,
-        text,
+        text: guard.redact(text),
         ...(previous === undefined ? {} : { previousDigest: previous }),
       } as const;
       const lapsedOrStale = (code: string) => code === "not_applicable" || code === LEASE_LAPSED;

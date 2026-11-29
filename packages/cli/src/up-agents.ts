@@ -140,7 +140,7 @@ import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { wireAdmission } from "./up-admission.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
-import { wireContextPrompt } from "./up-context-prompt.ts";
+import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
 import { type FindingsSchedule, wireFindings } from "./up-findings.ts";
@@ -458,6 +458,7 @@ export async function prepareAgents(input: {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
+  const textCredentials = wireCoordinatorCredentials(env, now);
   /** Closed until recovery is done, and again from the start of shutdown (P2-R3a M7). */
   const gate = inputGate();
 
@@ -524,7 +525,7 @@ export async function prepareAgents(input: {
     sources: intakeSources,
     factory,
     name: factoryDoc?.metadata?.name ?? "factory",
-    secrets: () => rt.secrets ?? platformSecretStore(),
+    secrets: () => textCredentials.secretStore(rt.secrets ?? platformSecretStore()),
     hooks: args.hooksPort !== undefined,
   });
   for (const w of integrations.warnings) warn(w);
@@ -849,6 +850,7 @@ export async function prepareAgents(input: {
   // paths are its partition's (P2-F74, P2-49); no contract names a work item's seeds, so none.
   const contextPrompt = wireContextPrompt({
     service: contextService,
+    credentials: textCredentials.credentials,
     clock: now,
     pathsFor: partitionPaths(engine),
     onWarning: warn,
@@ -1014,7 +1016,7 @@ export async function prepareAgents(input: {
     if (!workflow) throw new Error("missing pinned workflow");
     return { limits: view.limits ?? limitsOf(workflow), workflow };
   }
-  const gitCredential: AgentStageDeps["gitCredential"] =
+  const resolveGitCredential: AgentStageDeps["gitCredential"] =
     rt.gitCredential ??
     (async (_repo, signal) => {
       const provider = connection.tokenProvider;
@@ -1032,6 +1034,7 @@ export async function prepareAgents(input: {
         error: { code: "credential_unavailable", message: "no installation token" },
       };
     });
+  const gitCredential = textCredentials.gitCredential(resolveGitCredential);
   const executor = laneExecutor({
     sandboxes,
     tokens: modelProxy.tokens,
@@ -1114,6 +1117,7 @@ export async function prepareAgents(input: {
           localWorker: false,
           node: plan.identity.coordinator,
           access: {
+            credentials: textCredentials.credentials,
             ...serveWorkersAccess({
               plan,
               gitProxy: gitProxy as GitProxy,
@@ -1128,6 +1132,7 @@ export async function prepareAgents(input: {
           // Solo: the in-process executor opens its own git session; a Factory MCP session, the
           // one untrusted worker here, gets a loopback one from the dispatcher (P2-F49, R3b H3).
           access: {
+            credentials: textCredentials.credentials,
             git: factoryMcpGitAccess(gitProxy as GitProxy, gitCredential),
             ...(mcp ? { broker: mcp.leaseAccess } : {}),
           },

@@ -59,7 +59,13 @@ export function sessionMismatch(d: Dispatcher, view: RunView) {
   return d.ineligibleFor(view, SESSION_GRANT, SESSION_HELLO);
 }
 
-export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engine: WorkflowEngine) {
+export function sessionWork(
+  d: Dispatcher,
+  claimRun: ClaimRun,
+  s: Session,
+  engine: WorkflowEngine,
+  bearer: string,
+) {
   async function owned(id: string) {
     const rec = await d.lease(id);
     return rec?.worker === s.worker && rec.runId === s.runId && !rec.trusted ? rec : undefined;
@@ -121,10 +127,15 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
     async note(id: string, text: string, previousDigest?: string) {
       const rec = await owned(id);
       if (!rec) return lost;
-      const r = await d.blackboard.append(s.worker, rec.fence, {
-        text,
-        ...(previousDigest === undefined ? {} : { previousDigest }),
-      });
+      const r = await d.blackboard.append(
+        s.worker,
+        rec.fence,
+        {
+          text,
+          ...(previousDigest === undefined ? {} : { previousDigest }),
+        },
+        bearer,
+      );
       return r.ok ? { ok: true, ...r.value } : refused(r.error);
     },
     async heartbeat(id: string) {

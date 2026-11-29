@@ -3012,6 +3012,80 @@ describe("attempt timeouts", () => {
 });
 
 describe("live guidance", () => {
+  test("scrubs credentials from a remote worker's issue, context, briefing and live turn", async () => {
+    const values = `sk-ant-test-token-${"a".repeat(24)} ghp_${"b".repeat(36)}`;
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        { prompt: HEADINGS.workItem, stdout: "claude/simple.jsonl" },
+        {
+          prompt: "# Live guidance",
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(triage, "triage.json"),
+        },
+      ],
+    });
+    const request = triageRequest();
+    request.workItem = { ...request.workItem, body: `issue ${values}` };
+    request.context = {
+      pack: {
+        items: [{ source: "record", id: "record", title: "Note", text: `context ${values}` }],
+      },
+      briefing: { repository: request.repo.slug, entries: [], text: `briefing ${values}` },
+    };
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        // The coordinator opens the proxy session. The worker gets only the session URL.
+        gitProxy: {
+          ...proxy,
+          open: (req) =>
+            proxy.open({
+              ...req,
+              credential: async () => ({
+                ok: true,
+                value: { token: FAKE_TOKEN, expiresAt: Date.now() + 60_000 },
+              }),
+            }),
+        },
+        gitCredential: async () => {
+          throw Error("worker requested an upstream credential");
+        },
+      }),
+    );
+    const result = await executor.run(
+      request,
+      hooks({
+        session: {
+          onGuidance(send) {
+            send({
+              id: "g1",
+              mode: "next_turn",
+              from: { kind: "user", id: "alice" },
+              at: "2026-11-27T10:00:00Z",
+              message: `guidance ${values}`,
+            });
+            return () => {};
+          },
+          delivered() {},
+        },
+      }),
+    );
+    expect(result.kind).toBe("submitted");
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    for (const [index, label] of [
+      [0, "issue"],
+      [0, "context"],
+      [0, "briefing"],
+      [1, "guidance"],
+    ] as const)
+      expect(turns[index]?.prompt.includes(`${label} [redacted] [redacted]`)).toBe(true);
+    for (const value of values.split(" "))
+      expect(turns.some((turn) => turn.prompt.includes(value))).toBe(false);
+  });
+
   const cases = [
     {
       harness: "claude-code",

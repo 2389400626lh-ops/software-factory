@@ -839,6 +839,21 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!started.ok) return this.failed(started.error);
 
+    // Scrub the source strings before fencing, marking agent-written lines, or cutting a
+    // briefing title to length. A registered credential still refuses the turn.
+    let knownCredential = false;
+    const untrusted = redactDeep(
+      {
+        workItem: request.workItem,
+        ...(request.context && { context: request.context }),
+        ...(request.feedback && { feedback: request.feedback }),
+        ...(request.answer && { answer: request.answer }),
+      },
+      (text) => {
+        if (this.guard.leaks(text)) knownCredential = true;
+        return this.guard.redact(text);
+      },
+    );
     const context: PromptContext = {
       request,
       outputs: this.outputs,
@@ -847,9 +862,27 @@ class Attempt {
       start: this.checkedOut?.start ?? request.repo.baseSha,
       ...(this.checkedOut?.continued ? { continued: this.checkedOut.continued } : {}),
     };
+    const render = started.value.resumed ? resumePrompt : initialPrompt;
+    // A resumed turn omits the original issue and pack. Refuse only a credential this turn
+    // would actually send, including one in trusted instructions (checked again in runTurn).
+    if (knownCredential && this.guard.leaks(render(context)))
+      return this.failed({
+        code: "secret_in_prompt",
+        message: "the prompt would carry a credential into the sandbox",
+        retryable: false,
+      });
     if (this.session && this.hooks.session)
-      this.guiding = liveGuidance(this.hooks.session, this.session, driver.value.capabilities());
-    const basePrompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+      this.guiding = liveGuidance(
+        this.hooks.session,
+        this.session,
+        driver.value.capabilities(),
+        // runTurn refuses a message carrying a registered credential.
+        (message) => (this.guard.leaks(message) ? message : this.guard.redact(message)),
+      );
+    const basePrompt = render({
+      ...context,
+      request: { ...request, ...untrusted },
+    });
     const prompt =
       preview && this.closePreview
         ? `${basePrompt}
