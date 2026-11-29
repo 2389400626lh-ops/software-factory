@@ -424,7 +424,7 @@ suite("P2-50 live guidance and live events, through factory up", () => {
   );
 
   it(
-    "the live stream opened by someone who may not read the run (a deactivated user, a stranger): refused",
+    "only authorized team members can watch a restricted live session",
     async () => {
       const { runId, attempt } = await running("live stream readers");
       const stranger = w.tailnet.person("stranger@example.test", "9299");
@@ -434,7 +434,6 @@ suite("P2-50 live guidance and live events, through factory up", () => {
         expect(r.status, who.node).toBeGreaterThanOrEqual(401);
         expect(r.status).toBeLessThan(500);
       }
-      // Control: a viewer may watch, and gets the attempt's events.
       await w.service.sessionEvents?.(w.attacker.node, leaseOf(attempt).fence, [
         {
           type: "message.completed",
@@ -445,14 +444,21 @@ suite("P2-50 live guidance and live events, through factory up", () => {
           turn: 1,
         } as never,
       ]);
-      const watching = await w.stream(vik, path);
-      expect(watching.status).toBe(200);
-      await w.until(
-        async () => watching.raw,
-        (raw) => raw.includes("watch me"),
-        "the viewer's event",
-      );
-      watching.close();
+      const viewer = await w.web(vik, "GET", path);
+      expect(viewer.status).toBe(200);
+      expect(viewer.text).toBe("event: end\ndata: {}\n\n");
+
+      const watching = await w.stream(max, path);
+      try {
+        expect(watching.status).toBe(200);
+        await w.until(
+          async () => watching.raw,
+          (raw) => raw.includes("watch me"),
+          "the maintainer's session event",
+        );
+      } finally {
+        watching.close();
+      }
       await w.finish(attempt);
     },
     T,
