@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { Admission, IntakeEventReceivedPayload, Principal } from "@agentrail/contracts";
+import { redact } from "@agentrail/github";
 import {
   type Coordinator,
   type DirectoryView,
@@ -19,21 +20,34 @@ import type {
 } from "../contract.ts";
 import { renderDedupeKey } from "../dedupe.ts";
 import { repository } from "../github.ts";
-import type { WorkSourceConfig } from "../sources.ts";
+import { roleRank, type WorkSourceConfig } from "../sources.ts";
 import type { CelEvaluator } from "../work.ts";
 import type { PushAdmission, PushAdmissionStore } from "./admission.ts";
+import {
+  GITHUB_ISSUE_COMMENT,
+  type GitHubCommentAction,
+  type GitHubCommentIdentity,
+  type GitHubCommentObservation,
+  type GitHubCommentTarget,
+  gitHubCommentFreshness,
+  githubCommentAdapter,
+  isGitHubComment,
+} from "./github-comment.ts";
 import { linearAdapter } from "./linear.ts";
 import { pagerDutyAdapter } from "./pagerduty.ts";
 import { sentryAdapter } from "./sentry.ts";
 import { type AuthenticationResult, type PushAdapter, refuse, string } from "./signature.ts";
 import { slackAdapter } from "./slack.ts";
 
-type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles">;
-type PushCoordinator = Pick<Coordinator, "recordIntake" | "submitWorkItem">;
+type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles"> &
+  Partial<Pick<DirectoryView, "mode" | "user">>;
+type PushCoordinator = Pick<Coordinator, "recordIntake" | "submitWorkItem"> &
+  Partial<GitHubCommentCoordinator>;
 const identifier = /^[a-z][a-z0-9_]{0,62}$/;
 const workflowRef = /^([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?:@[1-9][0-9]*)?$/;
 
 const providers = [
+  { adapter: githubCommentAdapter, fields: ["labels"] },
   { adapter: sentryAdapter, fields: ["project"] },
   { adapter: pagerDutyAdapter, fields: ["service"] },
   { adapter: linearAdapter, fields: ["assignee", "team", "labels"] },
@@ -62,13 +76,45 @@ type Source = {
   dedupeKey: string | undefined;
   ignoreBots: boolean;
   onRejected: NonNullable<Admission["on_rejected"]>;
+  githubMinRank?: number;
 };
+
+export type GitHubCommentRun = { runId: string; workItemId: string; workflow: string };
+
+export type GitHubCommentRunCommand = {
+  deliveryId: string;
+  target: GitHubCommentTarget;
+  runId: string;
+  actor: Principal;
+  authenticatedBy: GitHubCommentIdentity;
+  action: GitHubCommentAction;
+};
+
+export type GitHubCommentCoordinator = {
+  /** Find the open run linked to this exact repository and issue or PR. */
+  resolveGitHubCommentRun(
+    target: GitHubCommentTarget,
+  ): Promise<Result<GitHubCommentRun | undefined>>;
+  /**
+   * Dispatch with deliveryId as the idempotency key. Re-check authenticatedBy, actor and the
+   * run's permissions in the action transaction. A durably recorded terminal refusal is handled
+   * and returns ok. Retryable failures leave the intent pending.
+   */
+  actOnGitHubComment(command: GitHubCommentRunCommand): Promise<Result<void>>;
+};
+
+export type GitHubCommentPermission = (
+  repo: string,
+  identity: GitHubCommentIdentity,
+) => Promise<number>;
 
 export type PushIntakeOptions = {
   sources: readonly WorkSourceConfig[];
   sourceSecrets?: readonly SourceSecrets[];
   admission?: Admission;
   cel?: CelEvaluator;
+  /** Repository role rank (0 for no access), from GitHub using this authenticated identity. */
+  githubCommentPermission?: GitHubCommentPermission;
   /**
    * Adapters by source id, in place of the built-in adapter for that source's type. Without
    * one, a source uses the built-in adapter, as before. Sources whose adapter is injected may
@@ -82,8 +128,32 @@ export type PushIntakeOptions = {
 };
 
 export type PushMatch =
-  | { record: IntakeEventReceivedPayload; request?: never; onRejected?: Admission["on_rejected"] }
-  | { record: IntakeEventReceivedPayload; request: WorkItemRequest; onRejected?: never };
+  | {
+      record: IntakeEventReceivedPayload;
+      request?: never;
+      action?: never;
+      onRejected?: Admission["on_rejected"];
+    }
+  | {
+      record: IntakeEventReceivedPayload;
+      request: WorkItemRequest;
+      action?: never;
+      onRejected?: never;
+    }
+  | {
+      record: IntakeEventReceivedPayload;
+      request?: never;
+      action: GitHubCommentRunCommand;
+      onRejected?: never;
+    };
+
+type GitHubCandidate = {
+  comment: GitHubCommentObservation;
+  identity: GitHubCommentIdentity;
+  requester: Principal;
+  source: Source;
+  request: Extract<PushMatch, { request: WorkItemRequest }>;
+};
 
 type DeliveryResult =
   | Result<{ matches: PushMatch[]; reply?: AdapterReply }>
@@ -123,7 +193,15 @@ function compile(source: WorkSourceConfig, provider: Provider, options: PushInta
   }
 
   const admission = { ...options.admission, ...source.admission };
-  const dedupeKey = admission.dedupe_key;
+  const github = source.type === GITHUB_ISSUE_COMMENT;
+  // Each comment is an independent command, including when several concern the same issue.
+  const dedupeKey = github ? undefined : admission.dedupe_key;
+  const githubMinRank = github
+    ? Math.min(
+        ...(admission.requester_roles ?? ["write"]).map((role) => roleRank(role) || Infinity),
+      )
+    : undefined;
+  if (github && !Number.isFinite(githubMinRank)) throw Error("needs a GitHub requester role");
   if (!options.cel && (source.when !== undefined || dedupeKey?.includes("{{")))
     throw Error("when and dedupe_key templates need a CEL evaluator");
   return {
@@ -140,6 +218,7 @@ function compile(source: WorkSourceConfig, provider: Provider, options: PushInta
     dedupeKey,
     ignoreBots: admission.ignore_bots ?? true,
     onRejected: admission.on_rejected ?? "record_only",
+    ...(githubMinRank === undefined ? {} : { githubMinRank }),
   };
 }
 
@@ -155,9 +234,26 @@ function requesterFor(
   return principal.kind === "user" ? principal : undefined;
 }
 
+function githubRequesterFor(identity: GitHubCommentIdentity, directory: RequesterDirectory) {
+  if (directory.mode === "solo") return directory.resolve(identity);
+  if (directory.mode !== "team" || identity.id === undefined) return undefined;
+  const requester = directory.resolve(identity);
+  // A legacy GitHub login can equal an unrelated directory user's id. Check the binding itself.
+  const user = directory.user?.(requester.id);
+  if (
+    user?.status === "active" &&
+    user.identities.some((bound) => bound.kind === "github" && bound.id === identity.id)
+  )
+    return requester;
+}
+
 function acceptsProof(source: Source, auth: IntakeObservation["source"]["auth"]): boolean {
   if (source.socket) return auth === "connection";
-  return auth === "signature" || (auth === "poll" && source.adapter.provider === "linear");
+  return (
+    auth === "signature" ||
+    (auth === "poll" &&
+      (source.adapter.provider === "linear" || source.type === GITHUB_ISSUE_COMMENT))
+  );
 }
 
 function compileSecrets(
@@ -227,7 +323,10 @@ export function createPushIntake(options: PushIntakeOptions) {
     if (!provider) {
       if (
         injected ||
-        providers.some(({ adapter }) => config.type.startsWith(`${adapter.provider}.`))
+        providers.some(
+          ({ adapter }) =>
+            adapter.provider !== "github" && config.type.startsWith(`${adapter.provider}.`),
+        )
       )
         errors.push(
           `source ${config.id ?? config.type}: unsupported push source type ${config.type}`,
@@ -278,7 +377,10 @@ export function createPushIntake(options: PushIntakeOptions) {
     return source.adapter.parse(delivery);
   }
 
-  function match(observation: IntakeObservation, directory: RequesterDirectory): PushMatch {
+  function select(
+    observation: IntakeObservation,
+    directory: RequesterDirectory,
+  ): PushMatch | GitHubCandidate {
     const { id, provider, auth } = observation.source;
     const { deliveryId, type, externalId, title, body, url, labels } = observation;
     const base = { deliveryId, sourceId: id, sourceType: type, externalId };
@@ -298,14 +400,24 @@ export function createPushIntake(options: PushIntakeOptions) {
     if (!source) return ignore("type_mismatch");
 
     const fields = observation.fields;
+    const github = type === GITHUB_ISSUE_COMMENT;
+    const comment = isGitHubComment(observation) ? observation : undefined;
+    if (github && !comment) return reject("invalid_comment");
+    if (comment?.command.kind === "ignored") return ignore(comment.command.reason);
+    if (comment?.command.kind === "rejected") return reject(comment.command.reason);
     if (
+      (comment && source.repo !== undefined && source.repo !== comment.target.repo) ||
       source.predicates.some(([key, expected]) => fields[key] !== expected) ||
       (source.labels.length &&
         !labels?.some((label) => source.labels.includes(label.toLowerCase())))
     )
       return ignore("filter_mismatch");
 
-    const requester = requesterFor(observation, directory);
+    const identity = comment?.actor?.identity;
+    if (comment?.actor?.bot && source.ignoreBots) return ignore("requester_is_bot");
+    const githubRequester =
+      identity?.kind === "github" ? githubRequesterFor(identity, directory) : undefined;
+    const requester = github ? githubRequester : requesterFor(observation, directory);
     const repo = source.repo ?? observation.repo;
     const bindings = {
       event: { ...fields, type, source: id, externalId },
@@ -331,7 +443,10 @@ export function createPushIntake(options: PushIntakeOptions) {
     if (observation.actor?.bot && source.ignoreBots) return ignore("requester_is_bot");
     if (
       !requester ||
-      (requester.kind === "user" && !directory.roles(requester).includes("requester"))
+      (github && requester.kind !== "user") ||
+      (requester.kind === "user" &&
+        !(github && directory.mode === "solo") &&
+        !directory.roles(requester).includes("requester"))
     )
       return reject("requester_not_admitted");
 
@@ -342,7 +457,7 @@ export function createPushIntake(options: PushIntakeOptions) {
     } catch {
       return reject("dedupe_key_error");
     }
-    return {
+    const request: GitHubCandidate["request"] = {
       record: {
         ...base,
         outcome: "matched",
@@ -361,6 +476,92 @@ export function createPushIntake(options: PushIntakeOptions) {
         dedupeKey,
       },
     };
+    return comment && identity?.kind === "github"
+      ? { comment, identity, requester, source, request }
+      : request;
+  }
+
+  function match(observation: IntakeObservation, directory: RequesterDirectory): PushMatch {
+    const selected = select(observation, directory);
+    if (!("comment" in selected)) return selected;
+    return rejectGitHubComment(selected, "comment_requires_processing");
+  }
+
+  function rejectGitHubComment({ comment, source }: GitHubCandidate, reason: string): PushMatch {
+    const { deliveryId, type: sourceType, externalId } = comment;
+    return {
+      record: {
+        deliveryId,
+        sourceId: comment.source.id,
+        sourceType,
+        externalId,
+        outcome: "rejected",
+        reason,
+      },
+      onRejected: source.onRejected,
+    };
+  }
+
+  function unavailable(message: string): Result<never> {
+    return { ok: false, error: { code: "unavailable", message } };
+  }
+
+  async function prepareGitHubComment(
+    candidate: GitHubCandidate,
+    coordinator: PushCoordinator,
+  ): Promise<Result<PushMatch>> {
+    const { comment, identity, requester, source, request } = candidate;
+    const permission = options.githubCommentPermission;
+    if (!permission) return unavailable("GitHub comment permission lookup is unavailable");
+    let rank: number;
+    try {
+      rank = await permission(comment.target.repo, identity);
+    } catch {
+      return unavailable("Could not verify the GitHub repository permission");
+    }
+    if (!Number.isSafeInteger(rank) || rank < (source.githubMinRank ?? Infinity))
+      return { ok: true, value: rejectGitHubComment(candidate, "requester_not_admitted") };
+
+    const secrets = sourceSecrets.get(comment.source.id)?.secrets ?? [];
+    const command = comment.command;
+    if (command.kind === "run") {
+      const work = request.request;
+      work.title = redact(work.title, secrets).slice(0, 200);
+      if (work.body !== undefined) work.body = redact(work.body, secrets).slice(0, 20_000);
+      if (work.labels) work.labels = work.labels.map((label) => redact(label, secrets));
+      return { ok: true, value: request };
+    }
+    if (command.kind === "ignored" || command.kind === "rejected")
+      throw Error("GitHub comment refusal passed selection");
+    if (!coordinator.resolveGitHubCommentRun || !coordinator.actOnGitHubComment)
+      return unavailable("GitHub comment run actions are unavailable");
+    const resolved = await coordinator.resolveGitHubCommentRun(comment.target);
+    if (!resolved.ok) return resolved;
+    const run = resolved.value;
+    if (!run) return { ok: true, value: rejectGitHubComment(candidate, "no_open_run") };
+    const action =
+      command.kind === "guide"
+        ? { ...command, message: redact(command.message, secrets).slice(0, 4000) }
+        : command;
+    return {
+      ok: true,
+      value: {
+        record: {
+          ...request.record,
+          reason: "run_action_matched",
+          workflow: run.workflow,
+          workItemId: run.workItemId,
+        },
+        action: {
+          deliveryId: comment.deliveryId,
+          target: comment.target,
+          runId: run.runId,
+          actor: requester,
+          authenticatedBy: identity,
+          action,
+        },
+      },
+    };
   }
 
   async function apply(
@@ -370,11 +571,17 @@ export function createPushIntake(options: PushIntakeOptions) {
   ): Promise<Result<PushMatch>> {
     const { match, completed } = admission;
     if (completed) return { ok: true, value: match };
+    if (match.action && !coordinator.actOnGitHubComment)
+      return unavailable("GitHub comment run actions are unavailable");
     const recorded = await coordinator.recordIntake(match.record);
     if (!recorded.ok) return recorded;
     if (match.request) {
       const submitted = await coordinator.submitWorkItem(match.request);
       if (!submitted.ok) return submitted;
+    }
+    if (match.action && coordinator.actOnGitHubComment) {
+      const dispatched = await coordinator.actOnGitHubComment(match.action);
+      if (!dispatched.ok) return dispatched;
     }
     store.complete(match.record.deliveryId);
     return { ok: true, value: match };
@@ -409,7 +616,40 @@ export function createPushIntake(options: PushIntakeOptions) {
       }
       return apply(existing, coordinator, store);
     }
-    return apply(store.commit(match(observation, directory), eventTime), coordinator, store);
+    const selected = select(observation, directory);
+    const decision =
+      "comment" in selected
+        ? await prepareGitHubComment(selected, coordinator)
+        : { ok: true as const, value: selected };
+    if (!decision.ok) return decision;
+    // Preserve run action bindings across redelivery, even if the maximum age changes later.
+    return apply(
+      store.commit(decision.value, decision.value.action ? undefined : eventTime),
+      coordinator,
+      store,
+    );
+  }
+
+  async function processPolledGitHubComment(
+    observation: GitHubCommentObservation,
+    now: number,
+    directory: RequesterDirectory,
+    coordinator: PushCoordinator,
+    store: PushAdmissionStore,
+  ): Promise<Result<PushMatch | undefined>> {
+    const route = byId.get(observation.source.id);
+    if (observation.source.auth !== "poll" || !route || route.type !== GITHUB_ISSUE_COMMENT)
+      return {
+        ok: false,
+        error: { code: "source_mismatch", message: "No GitHub comment poll source" },
+      };
+    store.prune(now, (id) => byId.get(id)?.maxAgeMs);
+    if (
+      !store.get(observation.deliveryId) &&
+      gitHubCommentFreshness(Date.parse(observation.occurredAt ?? ""), now, route.maxAgeMs)
+    )
+      return { ok: true, value: undefined };
+    return recordAndSubmit(observation, directory, coordinator, store);
   }
 
   /** Replays durable decisions without a provider retry, directory lookup or clock check. */
@@ -465,6 +705,14 @@ export function createPushIntake(options: PushIntakeOptions) {
 
   return {
     ok: true as const,
-    value: { verify, parse, match, recordAndSubmit, processDelivery, resumePending },
+    value: {
+      verify,
+      parse,
+      match,
+      recordAndSubmit,
+      processDelivery,
+      processPolledGitHubComment,
+      resumePending,
+    },
   };
 }

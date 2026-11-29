@@ -19,12 +19,38 @@ import {
   workSources,
 } from "./work.ts";
 
+export {
+  createGitHubCommentPoller,
+  type GitHubCommentPollOptions,
+  githubCommentPermission,
+} from "./comments.ts";
 export type * from "./contract.ts";
 export { type Cron, nextDue, parseCron, previousDue } from "./cron.ts";
 export { type Connection, reader, repository, type Throttle } from "./github.ts";
 export { openPushAdmissionStore, type PushAdmissionStore } from "./push/admission.ts";
+export {
+  createGitHubCommentAdapter,
+  GITHUB_ISSUE_COMMENT,
+  type GitHubCommentAction,
+  type GitHubCommentCommand,
+  type GitHubCommentIdentity,
+  type GitHubCommentObservation,
+  type GitHubCommentOptions,
+  type GitHubCommentTarget,
+  githubCommentAdapter,
+  type ParsedGitHubComment,
+  parseGitHubCommentCommand,
+} from "./push/github-comment.ts";
 export { linearAdapter } from "./push/linear.ts";
-export { createPushIntake, type PushIntakeOptions, type PushMatch } from "./push/matcher.ts";
+export {
+  createPushIntake,
+  type GitHubCommentCoordinator,
+  type GitHubCommentPermission,
+  type GitHubCommentRun,
+  type GitHubCommentRunCommand,
+  type PushIntakeOptions,
+  type PushMatch,
+} from "./push/matcher.ts";
 export { pagerDutyAdapter } from "./push/pagerduty.ts";
 export { sentryAdapter } from "./push/sentry.ts";
 export type { PushAdapter } from "./push/signature.ts";

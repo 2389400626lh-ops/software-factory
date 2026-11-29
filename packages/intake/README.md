@@ -60,3 +60,15 @@ For Slack Socket Mode, call `parse` with a connection-verified delivery containi
 `match` exposes the decision without writing it. It uses only the source named in the verified observation. The CEL binding `event` provides normalized provider fields, `type`, `source` and `externalId`. Dedupe templates are scoped to that source.
 
 Sentry and PagerDuty requests act as their provider system principal. Slack and Linear resolve the triggering identity through the directory and require an active user with the requester role. The match result exposes `onRejected` so the transport can deliver connection guidance after recording the rejection.
+
+## GitHub issue and PR comment commands
+
+`github.issue_comment` accepts newly created issue comments and PR conversation comments. Configure a source ID and workflow. The optional `filter.repo` restricts which repository can submit, `filter.labels` matches any listed label, and `filter.maxAge` defaults to 24 hours from the signed comment creation time. A comment more than five minutes ahead of the coordinator clock is also refused.
+
+Commands start with `/factory` on the leading line. Use `createGitHubCommentAdapter({ prefix, botLogin })` as a per-source adapter in `createPushIntake` to replace the prefix or accept a bot mention as well. `run` and `start` submit work linked to the issue or PR. They use the command instructions, or the subject description when instructions are omitted. `guide` and `interrupt` accept up to 4,000 characters of guidance. They target the open run, as do `retry` and `cancel`. Ordinary comments are recorded as `not_a_command` and unknown commands as `unknown_command`.
+
+Pass the directory's `mode`, `resolve`, `user` and `roles` to intake. Team mode requires an active requester with a binding to the numeric GitHub user ID. Repository admission uses `admission.requester_roles` and `ignore_bots`. Set `githubCommentPermission` on `createPushIntake`. The exported helper of the same name uses the GitHub repository role endpoint and checks the returned account ID.
+
+Use `processDelivery` for webhooks and `processPolledGitHubComment` as the receiver for `createGitHubCommentPoller`. Give the poller the same prefix and mention configuration, the source ID and maximum age, and a private cursor path per repository and source. It walks GitHub's repository conversation comments in creation order and saves page ETags and the next page after successful processing. The REST API exposes the current comment revision. Polling records comments already edited when first fetched as `comment_edited`.
+
+For run actions, supply the two `GitHubCommentCoordinator` callbacks alongside `recordIntake` and `submitWorkItem`. Intake persists the selected run ID, actor, identity proof, action and delivery ID before dispatch or acknowledgement. Pass that delivery ID as the coordinator's idempotency key and re-check the identity and run permissions in the action transaction. Startup replay uses the same persisted target. Poll and webhook deliveries for the same source share admission by GitHub comment ID.
