@@ -1,6 +1,6 @@
 import type { FactoryEvent, GateRow, Principal } from "@agentrail/contracts";
+import { summaryOfRows } from "@agentrail/verify";
 import { describe, expect, it } from "vitest";
-import { summaryOfRows } from "../../../verify/src/card.ts";
 import { DEMO_AGENT_RUN, demoAgent } from "../../src/demo-agent.ts";
 import { createProjection, summarizeGates, toEvents } from "../../src/index.ts";
 import { isRefusal } from "../../src/requests.ts";

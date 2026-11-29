@@ -9,6 +9,7 @@ import {
 } from "@agentrail/contracts";
 import { createLinearClient, LINEAR_POLL_CLOCK_ALLOWANCE_MS } from "@agentrail/linear";
 import { createRelayApp, memoryRelayStore, registerEndpoint } from "@agentrail/relay";
+import type { Serve, ServeOptions } from "@agentrail/server";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import {
@@ -34,7 +35,6 @@ import {
   prompted,
   sourceId,
 } from "../../linear/test/fixtures/linear.ts";
-import type { Serve, ServeOptions } from "../../server/src/serve.ts";
 import { compileWith } from "../../workflow/test/fixture.ts";
 import { wireIntake } from "../src/up-intake.ts";
 

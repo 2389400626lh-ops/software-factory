@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
+import { DATA_PLANE } from "@agentrail/sync";
 import { describe, expect, it } from "vitest";
-import { DATA_PLANE } from "../../sync/src/contract.ts";
 import {
   createDataPlaneClient,
   type DataPlaneGrant,

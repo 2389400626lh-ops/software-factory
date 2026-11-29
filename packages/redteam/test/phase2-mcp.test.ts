@@ -13,12 +13,12 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   CLIENT_ASSERTION_TYPE,
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
-} from "../../broker/src/index.ts";
+} from "@agentrail/broker";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   type McpWorld,
   type RpcAnswer,

@@ -3,9 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connectionHandler } from "@agentrail/broker/connections";
+import { oauthFixture, subject } from "@agentrail/broker/testing/oauth-fixture";
 import { describe, expect, it } from "vitest";
-import { connectionHandler } from "../../broker/src/oauth-handler.ts";
-import { oauthFixture, subject } from "../../broker/test/oauth-fixture.ts";
 import { parseArgs } from "../src/args.ts";
 import { connectCommand } from "../src/connect.ts";
 

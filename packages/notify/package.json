@@ -11,6 +11,7 @@
     "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {
-    "@agentrail/directory": "workspace:*"
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/server": "workspace:*"
   }
 }

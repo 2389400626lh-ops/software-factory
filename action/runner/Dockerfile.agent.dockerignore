@@ -10,6 +10,7 @@
 !packages/budgets/package.json
 !packages/cel/package.json
 !packages/cli/package.json
+!packages/config/package.json
 !packages/context/package.json
 !packages/contracts/package.json
 !packages/core/package.json
@@ -32,6 +33,7 @@
 !packages/relay/package.json
 !packages/resources/package.json
 !packages/sandbox/package.json
+!packages/sdk/package.json
 !packages/server/package.json
 !packages/slack/package.json
 !packages/store/package.json

@@ -18,6 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { NodeId, StageInstance } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
+import { gatewayRoutes } from "@agentrail/sandbox/gateway";
+import type { LeaseMcpAccess } from "@agentrail/sync";
 import { type PeerTransport, type WorkerAttemptAssignment, workerRoutes } from "@agentrail/sync";
 import type {
   AgentStageHooks,
@@ -25,12 +27,10 @@ import type {
   AgentStageRequest,
   AttemptReport,
   LeaseGrant,
+  LeaseId,
 } from "@agentrail/workflow";
 import { afterEach, expect, it } from "vitest";
 import { baseRequest } from "../../agent-stage/test/support.ts";
-import { gatewayRoutes } from "../../sandbox/src/gateway.ts";
-import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
-import type { LeaseId } from "../../workflow/src/contract.ts";
 import { openMcpTlsFront } from "../src/up-mcp-http.ts";
 import type { AgentSandboxes } from "../src/up-sandboxes.ts";
 import { startWorker, type WorkerExecutorContext } from "../src/worker.ts";

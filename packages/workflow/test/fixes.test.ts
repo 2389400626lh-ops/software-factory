@@ -1,9 +1,9 @@
 // P1-F5: engine behaviour behind the Milestone 1b review findings that the review tests in
 // test/review don't pin down on their own (docs/reviews/p1-r2a-claude-code.md, p1-r2b, p1-r2c).
 import { approvalPolicies } from "@agentrail/approvals";
+import { budgetPolicy } from "@agentrail/budgets";
 import type { FactoryEvent, Principal } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import { budgetPolicy } from "../../budgets/src/index.ts";
 import { type FactoryDocument, gitChangeOf, questionOptions } from "../src/index.ts";
 import { agent, requester, reviewer, setup } from "./fixture.ts";
 

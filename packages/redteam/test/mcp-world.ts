@@ -34,25 +34,25 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { Sandbox } from "@agentrail/sandbox";
-import { createDockerProvider } from "@agentrail/sandbox/docker";
 import {
   createMemoryVault,
   generateSigningKey,
   keyResolver,
   publicJwks,
   secret,
-} from "../../broker/src/index.ts";
-import { createSimulatedAuthorizationServer } from "../../broker/src/testing/index.ts";
-import { type McpAttemptLease, wireMcp } from "../../cli/src/up-mcp.ts";
-import { openMcpDockerRuntime } from "../../cli/src/up-mcp-docker.ts";
+} from "@agentrail/broker";
+import { createSimulatedAuthorizationServer } from "@agentrail/broker/testing";
 import {
   type DockerGatewayLaunch,
   type GatewayDockerRunner,
   PINNED_GATEWAY_IMAGE,
-} from "../../mcp-gateway/src/index.ts";
-import { emptyProxyEnvironment } from "../../sandbox/src/gateway.ts";
-import type { AgentStageRequest } from "../../workflow/src/contract.ts";
+} from "@agentrail/mcp-gateway";
+import type { Sandbox } from "@agentrail/sandbox";
+import { createDockerProvider } from "@agentrail/sandbox/docker";
+import { emptyProxyEnvironment } from "@agentrail/sandbox/gateway";
+import type { AgentStageRequest } from "@agentrail/workflow";
+import { type McpAttemptLease, wireMcp } from "../../cli/src/up-mcp.ts";
+import { openMcpDockerRuntime } from "../../cli/src/up-mcp-docker.ts";
 import { type BoxRecord, observeSandboxes, removeResources, scanTree } from "./world.ts";
 
 const exec = promisify(execFile);

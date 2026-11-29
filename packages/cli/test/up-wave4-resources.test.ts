@@ -12,8 +12,8 @@ import { execFile } from "node:child_process";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { HarnessFactory } from "@agentrail/agent-stage";
+import { formatLock, LOCK_FILE, lockCatalogDirectory } from "@agentrail/resources";
 import { afterEach, describe, expect, it } from "vitest";
-import { formatLock, LOCK_FILE, lockCatalogDirectory } from "../../resources/src/index.ts";
 import { mcpScoped, profilesWithResources } from "../src/up-wave4-resources.ts";
 import { type Checkout, checkout, OWNER, SLUG, workflowYaml } from "./wave4/support.ts";
 

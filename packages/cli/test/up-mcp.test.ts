@@ -4,8 +4,6 @@ import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { egressAllowlist } from "@agentrail/agent-stage";
-import { isolatedLayout } from "@agentrail/harness";
-import { expect, it } from "vitest";
 import {
   CLIENT_ASSERTION_TYPE,
   createMemoryVault,
@@ -16,11 +14,13 @@ import {
   serve,
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
-} from "../../broker/src/index.ts";
-import { createSimulatedAuthorizationServer } from "../../broker/src/testing/index.ts";
-import type { DockerGatewayLaunch } from "../../mcp-gateway/src/index.ts";
-import { gatewayRoutes } from "../../sandbox/src/gateway.ts";
-import type { AgentStageRequest } from "../../workflow/src/contract.ts";
+} from "@agentrail/broker";
+import { createSimulatedAuthorizationServer } from "@agentrail/broker/testing";
+import { isolatedLayout } from "@agentrail/harness";
+import type { DockerGatewayLaunch } from "@agentrail/mcp-gateway";
+import { gatewayRoutes } from "@agentrail/sandbox/gateway";
+import type { AgentStageRequest } from "@agentrail/workflow";
+import { expect, it } from "vitest";
 import { wireMcp } from "../src/up-mcp.ts";
 
 const resource = "https://tracker.example/mcp";

@@ -7,12 +7,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createMemoryVault, generateSigningKey, secret } from "@agentrail/broker";
 import type { StageInstance } from "@agentrail/contracts";
-import type { WorkerRoutesService } from "@agentrail/sync";
+import type { WorkerAttemptAccess, WorkerRoutesService } from "@agentrail/sync";
 import type { AgentStageRequest, AttemptAssignment, LeaseAccess } from "@agentrail/workflow";
 import { afterEach, expect, it } from "vitest";
-import { createMemoryVault, generateSigningKey, secret } from "../../broker/src/index.ts";
-import type { WorkerAttemptAccess } from "../../sync/src/contract.ts";
 import { remoteMcpAccess, wireMcp } from "../src/up-mcp.ts";
 import { type ServeWorkersMcp, serveWorkersMcp } from "../src/up-serve-workers.ts";
 import { enforcingMcpGateway, mcpCall, trackerUpstream } from "./serve-workers/mcp-fakes.ts";

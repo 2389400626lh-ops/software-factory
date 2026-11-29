@@ -2,8 +2,8 @@
 // request that goes to review, the 14-day revert watch, and a merge through a merge queue.
 import type { FactoryEvent, LedgerEntry } from "@agentrail/contracts";
 import { projectLedger } from "@agentrail/ledger";
+import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
-import { createProjection } from "../../server/src/projection.ts";
 import type { FactoryDocument, RevertSearch } from "../src/index.ts";
 import { compileWith, owner, requester, reviewer, type SetupOptions, setup } from "./fixture.ts";
 

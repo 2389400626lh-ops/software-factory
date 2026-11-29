@@ -20,5 +20,11 @@
     "@agentrail/store": "workspace:*",
     "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "@agentrail/approvals": "workspace:*",
+    "@agentrail/broker": "workspace:*",
+    "@agentrail/budgets": "workspace:*",
+    "@agentrail/mcp-gateway": "workspace:*"
   }
 }

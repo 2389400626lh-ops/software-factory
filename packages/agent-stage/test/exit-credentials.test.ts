@@ -5,6 +5,7 @@ import { join, relative } from "node:path";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
 import { createLocalProvider } from "@agentrail/sandbox/local";
+import { sessionFromRing } from "@agentrail/server";
 import {
   type AgentStageOutcome,
   createSessionEventRing,
@@ -17,7 +18,6 @@ import {
   matches,
   spellings,
 } from "../../redteam/test/exit-credentials-canary.ts";
-import { sessionFromRing } from "../../server/src/session-ring.ts";
 import { teamApp } from "../../server/test/team-app.ts";
 import {
   createAgentStageExecutor,

@@ -14,6 +14,7 @@
     "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {
+    "@agentrail/broker": "workspace:*",
     "fast-check": "4.11.0"
   }
 }

@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { memorySource, type RunningServer, startServer } from "@agentrail/server";
+import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { deviceFingerprint } from "@agentrail/sync";
 import type { GitProxy } from "@agentrail/workflow";
@@ -24,7 +25,6 @@ import {
 import { lapsingProxy } from "../../cli/test/serve-workers/git-rpc.ts";
 import { harness as contextHarness } from "../../context/test/helpers.ts";
 import { sqliteOpen } from "../../core/test/stores.ts";
-import { serveNode } from "../../server/src/serve-node.ts";
 import {
   fakeDataPlane,
   fakeGitProxy,

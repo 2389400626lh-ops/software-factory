@@ -18,8 +18,8 @@ import {
   contextService,
 } from "@agentrail/context";
 import type { ContextReservationHolder, FactoryEvent } from "@agentrail/contracts";
+import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
-import { createProjection } from "../../server/src/projection.ts";
 import {
   CONFLICT_RETRY_MAX_MS,
   compileFactory,

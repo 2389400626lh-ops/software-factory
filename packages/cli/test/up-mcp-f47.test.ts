@@ -4,9 +4,6 @@ import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Principal } from "@agentrail/contracts";
-import type { Fence } from "@agentrail/core";
-import { afterEach, expect, it } from "vitest";
 import {
   CLIENT_ASSERTION_TYPE,
   createMemoryVault,
@@ -15,10 +12,12 @@ import {
   serve,
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
-} from "../../broker/src/index.ts";
-import type { DockerGatewayLaunch } from "../../mcp-gateway/src/index.ts";
-import type { AgentStageRequest, LeaseId } from "../../workflow/src/contract.ts";
-import type { AccessRecord } from "../../workflow/src/dispatch-records.ts";
+} from "@agentrail/broker";
+import type { Principal } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
+import type { DockerGatewayLaunch } from "@agentrail/mcp-gateway";
+import type { AccessRecord, AgentStageRequest, LeaseId } from "@agentrail/workflow";
+import { afterEach, expect, it } from "vitest";
 import { setup as workflowSetup } from "../../workflow/test/fixture.ts";
 import * as deployment from "../src/up-mcp.ts";
 

@@ -11,6 +11,7 @@
  * fake of P2-47's domain (policy-fixture.ts).
  */
 import { approvalPolicies } from "@agentrail/approvals";
+import { admit } from "@agentrail/budgets";
 import type {
   BudgetReservedPayload,
   DirectoryAuthentication,
@@ -29,7 +30,6 @@ import {
 } from "@agentrail/directory";
 import type { EventStore } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
-import { admit } from "../../budgets/src/admission.ts";
 import { backends, withStores } from "../../core/test/stores.ts";
 import {
   type ApprovalPolicies,

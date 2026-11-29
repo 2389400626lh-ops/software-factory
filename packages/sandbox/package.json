@@ -13,5 +13,8 @@
     "./gateway": "./src/gateway.ts",
     "./preview": "./src/preview.ts"
   },
-  "version": "0.0.0"
+  "version": "0.0.0",
+  "devDependencies": {
+    "@agentrail/harness": "workspace:*"
+  }
 }

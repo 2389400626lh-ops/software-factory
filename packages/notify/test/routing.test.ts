@@ -1,9 +1,9 @@
 // Synthetic directory and Inbox fixtures following ADR-0015 and the v1beta1 Inbox schema.
 import type { InboxItemKind, User } from "@agentrail/contracts";
 import { directoryView, soloDirectory } from "@agentrail/directory";
+import { createProjection, toEvents } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
 import { demoAgent } from "../../server/src/demo-agent.ts";
-import { createProjection, toEvents } from "../../server/src/index.ts";
 import { type NotificationChannel, routeNotification } from "../src/index.ts";
 
 const user = (id: string, roles: User["roles"], status: User["status"] = "active"): User => ({

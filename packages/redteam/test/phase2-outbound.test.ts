@@ -17,8 +17,8 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions } from "node:https";
 import { createServer, type Server } from "node:net";
 import { Readable } from "node:stream";
+import { createOutboundTransport } from "@agentrail/net/outbound-transport";
 import { afterEach, describe, expect, it } from "vitest";
-import { createOutboundTransport } from "../../net/src/outbound-transport.ts";
 
 const servers: Server[] = [];
 afterEach(async () => {

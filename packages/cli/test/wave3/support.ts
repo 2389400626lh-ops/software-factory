@@ -16,10 +16,10 @@
  *   https://docs.sentry.io/integrations/integration-platform/webhooks/issue-alerts/).
  */
 import { createHmac } from "node:crypto";
+import { keyResolver, publicJwks, type SigningKey, serve } from "@agentrail/broker";
+import { createSimulatedAuthorizationServer } from "@agentrail/broker/testing";
+import type { DockerGatewayLaunch } from "@agentrail/mcp-gateway";
 import { REMOTE_ADDR_HEADER, send } from "@agentrail/net";
-import { keyResolver, publicJwks, type SigningKey, serve } from "../../../broker/src/index.ts";
-import { createSimulatedAuthorizationServer } from "../../../broker/src/testing/index.ts";
-import type { DockerGatewayLaunch } from "../../../mcp-gateway/src/index.ts";
 import type { McpGatewayRuntime } from "../../src/up-mcp-docker.ts";
 import type { DataPlane, ServeWorkersRuntime } from "../../src/up-serve-workers.ts";
 

@@ -84,3 +84,37 @@ it("rejects ../../ imports between sibling packages", () => {
   expect(result.stderr).toContain("packages/library/src/index.ts:1");
   expect(result.stderr).toContain("../../other/src/index.ts");
 });
+
+it("checks nested workspace test files for boundary and dependency violations", () => {
+  write(
+    "apps/consumer/test/nested/support.tsx",
+    `import "../../../../packages/library/test/fixture.ts";
+    import "@agentrail/missing";
+    import "@agentrail/library";
+    import "../../../../spikes/prototype/src/index.ts";`,
+  );
+  write("spikes/prototype/package.json", '{"name":"@agentrail/prototype"}');
+  write("packages/library/test/example.test.ts", 'import "../../other/src/index.ts";');
+  write("packages/other/package.json", '{"name":"@agentrail/other"}');
+  const result = check();
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("apps/consumer/test/nested/support.tsx:1");
+  expect(result.stderr).toContain("apps/consumer/test/nested/support.tsx:2");
+  expect(result.stderr).not.toContain("apps/consumer/test/nested/support.tsx:3");
+  expect(result.stderr).toContain("apps/consumer/test/nested/support.tsx:4");
+  expect(result.stderr).toContain("packages/library/test/example.test.ts:1");
+});
+
+it("allows an existing fixture import only from its listed test file", () => {
+  write("packages/agent-stage/package.json", '{"name":"@agentrail/agent-stage"}');
+  write("packages/workflow/package.json", '{"name":"@agentrail/workflow"}');
+  const fixtureImport = 'import "../../workflow/test/fixture.ts";';
+  write("packages/agent-stage/test/executor.test.ts", fixtureImport);
+  write("packages/agent-stage/test/other.test.ts", fixtureImport);
+  write("packages/agent-stage/src/executor.test.ts", fixtureImport);
+  const result = check();
+  expect(result.status).toBe(1);
+  expect(result.stderr).not.toContain("packages/agent-stage/test/executor.test.ts");
+  expect(result.stderr).toContain("packages/agent-stage/test/other.test.ts:1");
+  expect(result.stderr).toContain("packages/agent-stage/src/executor.test.ts:1");
+});

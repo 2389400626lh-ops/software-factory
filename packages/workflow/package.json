@@ -20,6 +20,13 @@
     "templates:check": "bun scripts/templates.ts --check"
   },
   "devDependencies": {
+    "@agentrail/agent-stage": "workspace:*",
+    "@agentrail/approvals": "workspace:*",
+    "@agentrail/budgets": "workspace:*",
+    "@agentrail/context": "workspace:*",
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/ledger": "workspace:*",
+    "@agentrail/server": "workspace:*",
     "fast-check": "^4.11.0"
   }
 }

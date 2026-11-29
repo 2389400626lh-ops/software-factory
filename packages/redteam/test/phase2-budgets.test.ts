@@ -11,6 +11,9 @@
  * Stand-ins: the agents, gates and effectors are the engine's scripted ones (fixture.ts), and the
  * estimate is the fixture's $2 a run.
  */
+
+import { approvalPolicies } from "@agentrail/approvals";
+import { budgetPolicy } from "@agentrail/budgets";
 import type {
   DirectoryAuthentication,
   FactoryEvent,
@@ -35,8 +38,6 @@ import {
   type WorkflowEngineOptions,
 } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
-import { approvalPolicies } from "../../approvals/src/index.ts";
-import { budgetPolicy } from "../../budgets/src/index.ts";
 import { wirePolicy } from "../../cli/src/up-policy.ts";
 import { teamPolicyView } from "../../cli/src/up-wave4-budgets.ts";
 import { factoryYaml, loadAgent, runnerYaml, setup } from "../../workflow/test/fixture.ts";

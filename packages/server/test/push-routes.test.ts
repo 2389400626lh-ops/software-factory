@@ -6,8 +6,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type PushRegistrationResponse, TEAM_API_ROUTES } from "@agentrail/contracts";
+import { createFilePushSubscriptions } from "@agentrail/notify";
 import { afterEach, describe, expect, it } from "vitest";
-import { createFilePushSubscriptions } from "../../notify/src/index.ts";
 import { ALICE, OWNER_ID, soloApp, type TeamApp, teamApp } from "./team-app.ts";
 
 const PUBLIC_KEY = "BTestVapidPublicKey-not-a-real-key";

@@ -29,6 +29,8 @@
     "hono": "4.13.21"
   },
   "devDependencies": {
+    "@agentrail/intake": "workspace:*",
+    "@agentrail/verify": "workspace:*",
     "fast-check": "^4.11.0"
   }
 }

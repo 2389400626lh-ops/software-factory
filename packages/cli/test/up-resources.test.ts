@@ -2,14 +2,15 @@ import { join } from "node:path";
 import type { TaskProfileSpec } from "@agentrail/contracts";
 import {
   type AgentStageRequest,
+  buildRequest,
   canonical,
   hashBytes,
   type ProfileArchive,
+  requestBlobs,
 } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadAttemptResources } from "../../agent-stage/src/resources.ts";
 import { type Catalog, makeCatalog } from "../../resources/test/fixture.ts";
-import { buildRequest, requestBlobs } from "../../workflow/src/dispatch-request.ts";
 import { setup } from "../../workflow/test/fixture.ts";
 import { wireResources } from "../src/up-resources.ts";
 

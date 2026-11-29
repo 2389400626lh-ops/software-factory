@@ -2,12 +2,12 @@
  * The budgets route's windows are `@agentrail/budgets`' (P2-49): the server adapts `factory up`'s
  * snapshot and keeps no arithmetic of its own, so what the route shows is what admission checks.
  */
+
+import { budgetWindows as admissionWindows, admit, utcMonthWindow } from "@agentrail/budgets";
 import type { Budgets, Group } from "@agentrail/contracts";
+import type { BudgetReservation, SpendDelta } from "@agentrail/workflow";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { budgetWindows as admissionWindows, admit } from "../../budgets/src/index.ts";
-import { utcMonthWindow } from "../../budgets/src/spend.ts";
-import type { BudgetReservation, SpendDelta } from "../../workflow/src/contract.ts";
 import { type BudgetSnapshot, budgetWindows } from "../src/budget-windows.ts";
 
 const NOW = Date.parse("2026-11-27T12:00:00.000Z");

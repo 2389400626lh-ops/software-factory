@@ -8,8 +8,8 @@
  * would. Identities are synthetic.
  */
 import type { FactoryEvent, Identity } from "@agentrail/contracts";
+import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
-import { createProjection } from "../../server/src/projection.ts";
 import {
   compileFactory,
   type FactoryDocument,

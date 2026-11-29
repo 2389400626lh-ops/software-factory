@@ -14,8 +14,8 @@
  * `reported` and `probe`. argv[2]: a JSON file with the coordinator's address and this worker's.
  */
 import { readFileSync } from "node:fs";
+import { gatewayRoutes } from "@agentrail/sandbox/gateway";
 import type { AgentStageExecutor, AgentStageRequest } from "@agentrail/workflow";
-import { gatewayRoutes } from "../../../sandbox/src/gateway.ts";
 import { type WorkerExecutorContext, worker } from "../../src/worker.ts";
 import { type McpAnswer, mcpCall } from "./mcp-fakes.ts";
 
