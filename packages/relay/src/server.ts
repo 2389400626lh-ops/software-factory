@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { readBytes } from "@agentrail/server/body";
 import { Hono } from "hono";
+import { providerHeaders } from "./headers.ts";
 import { authenticate, publicEd25519 } from "./signing.ts";
 import type { RelayStore } from "./storage.ts";
 
@@ -12,28 +13,6 @@ function json(bytes: Uint8Array) {
   } catch {
     return null;
   }
-}
-function providerHeaders(h: Headers) {
-  const skip = new Set([
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    ...(h.get("connection") ?? "")
-      .toLowerCase()
-      .split(",")
-      .map((x) => x.trim()),
-  ]);
-  return Object.fromEntries(
-    Array.from(h)
-      .filter(([key]) => !skip.has(key.toLowerCase()))
-      .map(([key, value]) => [key.toLowerCase(), value]),
-  );
 }
 function uint(s: string) {
   return /^(0|[1-9]\d*)$/.test(s) && Number.isSafeInteger(Number(s));

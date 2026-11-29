@@ -45,6 +45,8 @@ export type ArrExport = {
 export type ArrSkillHit = { id: string; version: string; description: string; arrDigest: string };
 
 export interface ArrClient {
+  /** Private catalogs require fresh authorization on each resolution. */
+  readonly privateCatalog?: true;
   /** The server's lock for a published release, or undefined when there is none. */
   lock(agent: string, version: string, signal: AbortSignal): Promise<Result<ArrLock | undefined>>;
   /** A strict export of the release (`--strict`), passing no secrets. */
@@ -91,6 +93,7 @@ export function createArrBackend(client: ArrClient, options: ArrBackendOptions):
   });
   return {
     kind: "arr",
+    ...(client.privateCatalog ? { privateCatalog: true as const } : {}),
     async bundle(pin, signal) {
       const server = await client.lock(pin.agent, pin.version, signal);
       if (!server.ok) return server;
@@ -115,6 +118,26 @@ export function createArrBackend(client: ArrClient, options: ArrBackendOptions):
           "lock_mismatch",
           `ARR's export of ${pin.agent}@${pin.version} carries other skills than its bundle.yaml names`,
         );
+      }
+      if (client.privateCatalog) {
+        for (const skill of exported.value.skills) {
+          const pins = server.value.components.filter(
+            (pin) => pin.kind === "skill" && pin.name === skill.id && pin.version === skill.version,
+          );
+          try {
+            if (
+              pins.length !== 1 ||
+              !isDigest(pins[0]?.digest) ||
+              options.arrDigest(skill) !== pins[0].digest
+            )
+              return err(
+                "lock_mismatch",
+                "Private ARR pack skill disagrees with its component pin",
+              );
+          } catch {
+            return err("lock_mismatch", "Private ARR pack component digest could not be verified");
+          }
+        }
       }
       const prov = provenance(server.value.digest);
       const skills: FetchedSkill[] = exported.value.skills.map((s) => ({
