@@ -634,6 +634,18 @@ describe("secrets", () => {
     });
   }
 
+  it("detects a Standard Webhooks signing secret by its base64 shape", () => {
+    const guard = createSecretGuard();
+    // Synthetic 25-byte key, including standard base64 punctuation and padding.
+    const token = `whsec_${"/+AB".repeat(8)}Zg==`;
+    expect(
+      guard.checkEnv({ CUSTOM_VALUE: token, PREFIX: "whsec_", SHORT: "whsec_example" }),
+    ).toEqual(["CUSTOM_VALUE"]);
+    expect(guard.redact(`value=${token}; whsec_ whsec_example`)).toBe(
+      "value=[redacted]; whsec_ whsec_example",
+    );
+  });
+
   it("redacts the session URL and its secret parts, everywhere in a value", () => {
     const guard = createSecretGuard();
     const url = "http://127.0.0.1:7400/s/0123456789abcdef0123456789abcdef/repo.git";

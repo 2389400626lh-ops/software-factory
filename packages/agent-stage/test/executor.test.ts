@@ -490,6 +490,121 @@ describe("triage", () => {
   });
 });
 
+describe("structured output redaction (P2-F84)", () => {
+  // Synthetic credential and two legal JSON spellings of its slash.
+  const token = "test-token-structured/output";
+  const escapedSlash = String.raw`test-token-structured\/output`;
+  const escapedUnicode = String.raw`test-token-structured\u002Foutput`;
+
+  async function run(file: string, contents: string[], request = triageRequest()) {
+    const turns: FakeTurn[] = [];
+    for (const [index, content] of contents.entries()) {
+      const source = await hostFile(`structured-${index}.json`, content);
+      turns.push({
+        prompt: index === 0 ? HEADINGS.workItem : HEADINGS.followUp,
+        stdout: "claude/simple.jsonl",
+        run: writeOutput(source, file),
+      });
+    }
+    const fake = await fakeHarness({ dir, sessionId: CLAUDE_SIMPLE, turns });
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        gitCredential: async () => ({
+          ok: true,
+          value: { token, expiresAt: Date.now() + 3_600_000 },
+        }),
+      }),
+    );
+    return { outcome: await executor.run(request, hooks()), recorded: await fake.recorded() };
+  }
+
+  function storedArtifact(outcome: AgentStageOutcome): string {
+    const submitted = kind(outcome, "submitted");
+    expect(submitted.artifacts).toHaveLength(1);
+    const bytes = text(blobs, submitted.artifacts[0]?.hash ?? "");
+    for (const spelling of [token, escapedSlash, escapedUnicode]) {
+      expect(bytes).not.toContain(spelling);
+    }
+    return bytes;
+  }
+
+  test("redacts decoded triage values before storing the artifact", async () => {
+    const { outcome } = await run("triage.json", [
+      `{"class":"bugfix","risk":"low","summary":"${escapedSlash}","duplicateOf":"${escapedUnicode}"}`,
+    ]);
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      class: "bugfix",
+      risk: "low",
+      summary: "[redacted]",
+      duplicateOf: "[redacted]",
+    });
+  });
+
+  for (const { file, field, initial, corrected, expected } of [
+    {
+      file: "triage.json",
+      field: "triage",
+      initial: { ...TRIAGE, [token]: "extra field" },
+      corrected: TRIAGE,
+      expected: "submitted",
+    },
+    {
+      file: "question.json",
+      field: "question",
+      initial: { question: "Which version?", [token]: "extra field" },
+      corrected: { question: "Which version?" },
+      expected: "question",
+    },
+  ] as const) {
+    test(`redacts decoded ${field} keys in correction feedback`, async () => {
+      const { outcome, recorded } = await run(file, [
+        JSON.stringify(initial).replace(token, escapedUnicode),
+        JSON.stringify(corrected),
+      ]);
+      expect(outcome.kind).toBe(expected);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[1]?.prompt).toContain(`"[redacted]" is not a ${field} field`);
+      expect(recorded[1]?.prompt).not.toContain(token);
+    });
+  }
+
+  const tasksRequest = () => triageRequest({ outputs: [{ name: "tasks", type: "factory/tasks" }] });
+
+  test("redacts decoded task keys and values before storing the artifact", async () => {
+    const { outcome } = await run(
+      "tasks.json",
+      [
+        `{"tasks":[{"id":"example","title":"${escapedSlash}","params":{"nested":{"${escapedUnicode}":["${escapedUnicode}"]}}}]}`,
+      ],
+      tasksRequest(),
+    );
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      tasks: [
+        {
+          id: "example",
+          title: "[redacted]",
+          params: { nested: { "[redacted]": ["[redacted]"] } },
+        },
+      ],
+    });
+  });
+
+  test("asks for a correction when redaction makes a task list invalid", async () => {
+    const corrected = { tasks: [{ id: "example", title: "Example" }] };
+    const { outcome, recorded } = await run(
+      "tasks.json",
+      [
+        `{"tasks":[{"id":"example","title":"Example","labels":["${escapedSlash}","[redacted]"]}]}`,
+        JSON.stringify(corrected),
+      ],
+      tasksRequest(),
+    );
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]?.prompt).toContain("/tasks/0/labels");
+    expect(JSON.parse(storedArtifact(outcome))).toEqual(corrected);
+  });
+});
+
 describe("a factory/tasks output (P2-49)", () => {
   const TASKS = {
     tasks: [

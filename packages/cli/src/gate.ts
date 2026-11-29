@@ -38,6 +38,7 @@ import {
   type VerifyResult,
   verifyRunIdFor,
 } from "@agentrail/verify";
+import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import { GATE_EXIT, type GateRunArgs } from "./gate-args.ts";
 import { loadFactoryConfig } from "./gate-config.ts";
 import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
@@ -153,6 +154,8 @@ export function judgeFrom(env: GateRuntime["env"]): JudgeAccess | string | undef
   if (!url && !token && !catalog) return undefined;
   if (!url || !token || !catalog)
     return "the judge needs FACTORY_JUDGE_PROXY_URL, FACTORY_JUDGE_PROXY_TOKEN and FACTORY_JUDGE_CATALOG together";
+  if (URL.parse(url)?.protocol !== "https:" && !loopbackHttpOrigin(url))
+    return "FACTORY_JUDGE_PROXY_URL needs an HTTPS URL or a loopback HTTP origin with a port";
   let entries: CatalogEntry[];
   try {
     const parsed: unknown = JSON.parse(catalog);
