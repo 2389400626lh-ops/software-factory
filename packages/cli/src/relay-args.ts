@@ -115,6 +115,11 @@ export function parseRelayArgs(argv: readonly string[]): RelayParsed {
         );
     }
   }
+  if (
+    !publicOrigin &&
+    (host === "0.0.0.0" || (isIP(host) === 6 && new URL(`http://[${host}]`).hostname === "[::]"))
+  )
+    return invalid("--public-origin is required with a wildcard --host");
   if (memory && dbPath) return invalid("choose either --db <path> or --memory");
   if (!memory && !dbPath)
     return invalid("pass --db <path> to persist deliveries or --memory for testing");
@@ -138,7 +143,7 @@ export const RELAY_USAGE = `relay serve   Receive provider webhooks and queue th
   --memory                Discard deliveries and registrations on exit. For tests and development.
   --token-env <VAR>       Read the registration token from this variable (default ${DEFAULT_TOKEN_ENV}).
   --public-origin <url>   HTTPS origin of the reverse proxy, advertised in registered webhook URLs.
-                          Defaults to the HTTP listener URL for local use.
+                          Required for a wildcard bind address. Otherwise defaults to the local HTTP listener URL.
   --ready-json            Print {"ready":true,"url":…, "host":…, "port":…} once the relay is listening.
   -h, --help              Show this help.
 `;

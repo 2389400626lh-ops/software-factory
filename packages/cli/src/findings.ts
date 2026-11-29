@@ -188,7 +188,7 @@ async function fromStore(dir: string, rt: FindingsRuntime): Promise<LedgerEntry[
     return undefined;
   }
   try {
-    const source = await coreSource(opened.store);
+    const source = await coreSource(opened.store, { readOnly: true });
     try {
       return projectLedger(await allEvents(source));
     } finally {

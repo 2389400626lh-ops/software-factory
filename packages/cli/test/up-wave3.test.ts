@@ -652,6 +652,7 @@ describe("a team's coordinator with the factory MCP", () => {
         "work.get",
         "work.claim",
         "ask",
+        "context.record",
         "propose_action",
         "resources.request",
         "context.get",

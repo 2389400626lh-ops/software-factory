@@ -57,6 +57,7 @@ export async function openLog(
   const store = await rt.openStore(dir === undefined ? ":memory:" : join(dir, "factory.sqlite"));
   try {
     const source = await coreSource(store, {
+      readOnly: true,
       ...(options.node === undefined ? {} : { node: options.node }),
       ...(options.owner === undefined ? {} : { owner: options.owner }),
     });

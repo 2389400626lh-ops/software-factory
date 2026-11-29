@@ -36,7 +36,14 @@ import type {
 } from "@agentrail/contracts";
 
 import { readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
-import { appliesToLedger, createIncrementalLedger, inWindow } from "@agentrail/ledger";
+import {
+  appliesToLedger,
+  entriesOf,
+  initialLedgerState,
+  inWindow,
+  type LedgerState,
+  reduceLedger,
+} from "@agentrail/ledger";
 import {
   type ApprovalState,
   approvalView,
@@ -130,8 +137,6 @@ interface RunState {
   queuedMergeDetail?: string;
   statusSince: string;
   activeMs: number;
-  /** Log positions of the run's events. */
-  events: number[];
 }
 
 /**
@@ -292,13 +297,41 @@ function restoreRun(run: ReturnType<typeof snapshotRun>): RunState {
   };
 }
 
+// An in-memory index for event feed and run detail queries. Its source of truth is the store.
+function eventIndex() {
+  const log: FactoryEvent[] = [];
+  const positions = new Map<string, number>();
+  const byRun = new Map<string, number[]>();
+  const early = new Map<string, number[]>();
+  function add(event: FactoryEvent) {
+    const position = log.length;
+    log.push(event);
+    positions.set(event.id, position);
+    if (event.type === "run.created" && !byRun.has(event.payload.runId)) {
+      byRun.set(event.payload.runId, early.get(event.stream) ?? []);
+      early.delete(event.stream);
+    }
+    const id = runIdOf(event);
+    if (id === undefined) return;
+    const list = byRun.get(id);
+    if (list) list.push(position);
+    else if (event.stream === `run:${id}`) {
+      const pending = early.get(event.stream) ?? [];
+      pending.push(position);
+      early.set(event.stream, pending);
+    }
+  }
+  return { log, byRun, positions, add };
+}
+
 interface ProjectionSnapshot {
-  log: FactoryEvent[];
+  size: number;
+  head?: EventId;
+  ledger: LedgerState;
   reports: (FindingsReportedPayload & { at: string })[];
   runs: [string, ReturnType<typeof snapshotRun>][];
   workItems: [string, WorkItem][];
   artifacts: [string, ArtifactManifest][];
-  early: [string, number[]][];
   restricted: string[];
   blobReferences: string[];
   tombstones: string[];
@@ -308,18 +341,15 @@ interface ProjectionSnapshot {
 export function createProjection(options: ProjectionOptions, saved?: ProjectionSnapshot) {
   let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
-  const log = saved?.log ?? [];
-  const ledger = createIncrementalLedger();
-  // The checkpoint already contains the ordered catalog log backing the event feed.
-  for (const event of log) ledger.apply(event);
+  let history = eventIndex();
+  let size = saved?.size ?? 0;
+  let head = saved?.head;
+  let ledger = saved?.ledger ?? initialLedgerState();
   let ledgerEntries: LedgerEntry[] | undefined;
   const reports = saved?.reports ?? [];
-  const positions = new Map<string, number>(log.map((e, i) => [e.id, i]));
   const runs = new Map(saved?.runs.map(([id, run]) => [id, restoreRun(run)]));
   const workItems = new Map<string, WorkItem>(saved?.workItems);
   const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
-  /** Log positions of events on a run's stream that came before its run.created. */
-  const early = new Map<string, number[]>(saved?.early);
   const restricted = new Set<string>(saved?.restricted);
   const blobReferences = new Set<string>(saved?.blobReferences);
   const tombstones = new Set<string>(saved?.tombstones);
@@ -828,14 +858,14 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   }
 
   function apply(event: FactoryEvent): boolean {
-    if (positions.has(event.id)) return false;
-    const position = log.length;
+    if (history.positions.has(event.id)) return false;
+    const position = size++;
+    head = event.id;
     if (appliesToLedger(event)) {
-      ledger.apply(event);
+      ledger = reduceLedger(ledger, event);
       ledgerEntries = undefined;
     }
-    log.push(event);
-    positions.set(event.id, position);
+    history.add(event);
     if (event.type === "artifact.recorded" && event.payload.manifest.sensitivity === "restricted")
       restricted.add(event.payload.manifest.hash);
 
@@ -937,22 +967,13 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
           gateSpecs: new Map(),
           statusSince: event.occurredAt,
           activeMs: 0,
-          // The run's stream may begin before run.created: the engine writes the work item
-          // first, in the same transaction (its payload names no run).
-          events: early.get(event.stream) ?? [],
         });
-        early.delete(event.stream);
       }
     }
 
     const runId = runIdOf(event);
     const run = runId === undefined ? undefined : runs.get(runId);
-    if (run) {
-      run.events.push(position);
-      applyToRun(run, event);
-    } else if (event.stream.startsWith("run:") && runId === event.stream.slice(4)) {
-      early.set(event.stream, [...(early.get(event.stream) ?? []), position]);
-    }
+    if (run) applyToRun(run, event);
     return true;
   }
 
@@ -1277,8 +1298,15 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
 
   return {
     apply,
+    async restoreHistory(prefix: AsyncIterable<FactoryEvent>) {
+      const full = eventIndex();
+      for await (const event of prefix) full.add(event);
+      // Appends can continue while the prefix loads.
+      for (const event of history.log) full.add(event);
+      history = full;
+    },
     ledgerEntries(query: { from?: string; to?: string } = {}) {
-      ledgerEntries ??= ledger.entries();
+      ledgerEntries ??= entriesOf(ledger);
       const entries =
         query.from === undefined && query.to === undefined
           ? ledgerEntries
@@ -1286,22 +1314,23 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       return clone(entries);
     },
     snapshot: (): ProjectionSnapshot => ({
-      log,
+      ledger,
+      size,
+      ...(head === undefined ? {} : { head }),
       reports,
       runs: [...runs].map(([id, run]) => [id, snapshotRun(run)]),
       workItems: [...workItems],
       artifacts: [...artifacts],
-      early: [...early],
       restricted: [...restricted],
       blobReferences: [...blobReferences],
       tombstones: [...tombstones],
     }),
     /** Number of events folded so far. */
-    size: () => log.length,
+    size: () => size,
     /** Log position of an event id (0-based), or undefined when unknown. */
-    position: (id: string) => positions.get(id),
+    position: (id: string) => history.positions.get(id),
     /** The id of the last event, if any. */
-    head: (): EventId | undefined => log.at(-1)?.id,
+    head: (): EventId | undefined => head,
     hasRun: (id: string) => runs.has(id),
     approvalConfigDigest(id: string) {
       const run = runs.get(id);
@@ -1322,8 +1351,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     },
     /** Events strictly after `after` (a log position, -1 for the start), optionally one run's. */
     eventsAfter(after: number, limit: number, runId?: string): FactoryEvent[] {
-      if (runId === undefined) return log.slice(after + 1, after + 1 + limit).map(clone);
-      const list = runs.get(runId)?.events ?? [];
+      if (runId === undefined) return history.log.slice(after + 1, after + 1 + limit).map(clone);
+      const list = history.byRun.get(runId) ?? [];
       let lo = 0;
       let hi = list.length;
       while (lo < hi) {
@@ -1331,7 +1360,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         if ((list[mid] as number) <= after) lo = mid + 1;
         else hi = mid;
       }
-      return list.slice(lo, lo + limit).map((p) => clone(log[p] as FactoryEvent));
+      return list.slice(lo, lo + limit).map((p) => clone(history.log[p] as FactoryEvent));
     },
     listRuns: (): RunSummary[] => [...runs.values()].sort(newestFirst).map(summaryOf),
     getRun(id: string, viewer = options.owner): RunDetailResponse | undefined {
@@ -1349,7 +1378,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       const detail: RunDetailResponse = {
         run: summaryOf(run),
         evidence: cards,
-        events: run.events.map((p) => clone(log[p] as FactoryEvent)),
+        events: (history.byRun.get(id) ?? []).map((p) => clone(history.log[p] as FactoryEvent)),
       };
       if (!run.verifyOnly) {
         const item = workItems.get(run.workItemId);

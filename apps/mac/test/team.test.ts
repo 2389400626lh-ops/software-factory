@@ -221,3 +221,25 @@ describe("Mac team connections", () => {
     }
   });
 });
+
+it("allows remote HTTP only on loopback and Tailscale hosts", () => {
+  const remote = (origin: string) => connectionConfig(["--coordinator-url", origin], ".").origin;
+  for (const host of [
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "100.64.0.0",
+    "100.127.255.255",
+    "host.tail.ts.net",
+  ])
+    expect(remote(`http://${host}`)).toBe(`http://${host}`);
+  for (const host of [
+    "100.63.255.255",
+    "100.128.0.0",
+    "example.test",
+    "host.ts.net.example.test",
+    "100.64.0.1.example.test",
+  ])
+    expect(() => remote(`http://${host}`)).toThrow();
+  expect(remote("https://example.test")).toBe("https://example.test");
+});

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -151,6 +151,8 @@ describe("factory relay serve", () => {
     [["--memory", "--port=-1"], "--port"],
     [["--memory", "--port=65536"], "--port"],
     [["--memory", "--port=1e3"], "--port"],
+    [["--memory", "--host=0.0.0.0"], "--public-origin"],
+    [["--memory", "--host=::"], "--public-origin"],
     [["--memory", "--host=http://localhost"], "--host"],
     [["--memory", "--host=localhost:80"], "--host"],
     [["--memory", "--host=127.1"], "--host"],
@@ -185,7 +187,7 @@ describe("factory relay serve", () => {
     const errors: string[] = [];
     const running = relay(args, {
       cwd: process.cwd(),
-      env: { RELAY_TEST_TOKEN: token },
+      env: { RELAY_TEST_TOKEN: `  ${token}\n` },
       serve: process.versions.bun ? serveBun : serveNode,
       sqlite: () => {
         throw Error("memory mode must not load SQLite");
@@ -215,12 +217,14 @@ describe("factory relay serve", () => {
 
   it("persists registrations, sequence and acknowledgements in a SQLite file", async () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-relay-"));
-    const args = ["--port", "0", "--db", "relay.sqlite", "--ready-json"];
+    const args = ["--port", "0", "--db", "private/relay.sqlite", "--ready-json"];
     try {
       const first = launch(args, testEnv, dir);
       let endpoint: Awaited<ReturnType<typeof roundTrip>>;
       try {
         endpoint = await roundTrip((await first.ready()).url);
+        expect(statSync(join(dir, "private", "relay.sqlite")).mode & 0o777).toBe(0o600);
+        expect(statSync(join(dir, "private")).mode & 0o777).toBe(0o700);
       } finally {
         expect(await first.stop("SIGTERM")).toMatchObject({ code: 0, signal: null });
       }
@@ -243,21 +247,27 @@ describe("factory relay serve", () => {
     }
   }, 45_000);
 
-  it("refuses startup when the registration token is unset", async () => {
-    const proc = launch(["--port", "0", "--memory", "--ready-json"], {
-      ...testEnv,
-      FACTORY_RELAY_TOKEN: undefined,
-    });
-    const timeout = setTimeout(() => proc.child.kill("SIGKILL"), 15_000);
-    try {
-      expect(await proc.done).toMatchObject({
-        code: 1,
-        signal: null,
-        stdout: "",
-        stderr: expect.stringContaining("FACTORY_RELAY_TOKEN"),
+  it.each([undefined, "   ", " short-secret "])(
+    "refuses an absent or short registration token",
+    async (value) => {
+      const proc = launch(["--port", "0", "--memory", "--ready-json"], {
+        ...testEnv,
+        FACTORY_RELAY_TOKEN: value,
       });
-    } finally {
-      clearTimeout(timeout);
-    }
-  }, 20_000);
+      const timeout = setTimeout(() => proc.child.kill("SIGKILL"), 15_000);
+      try {
+        const result = await proc.done;
+        expect(result.stderr).not.toContain("short-secret");
+        expect(result).toMatchObject({
+          code: 1,
+          signal: null,
+          stdout: "",
+          stderr: expect.stringContaining("FACTORY_RELAY_TOKEN"),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    20_000,
+  );
 });

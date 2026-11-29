@@ -66,6 +66,8 @@ export function extensionTools(
     callback: Recorder<Input, Receipt> | undefined,
     unavailable: string,
   ) {
+    if (!session.scopes.includes("context.record"))
+      return { ok: false, error: "scope_required", scope: "context.record" };
     if (!callback) return { ok: false, error: unavailable };
     const result = await opts.engine.core.leases.under(async (tx) => {
       const rec = await accessIn(tx, input.leaseId);
@@ -87,12 +89,15 @@ export function extensionTools(
   }
   const visible = (opts.extraTools ?? []).filter((entry) => session.scopes.includes(entry.scope));
   return [
-    tool("ask", "Record a question about the leased attempt.", question, (input) =>
-      record(input, opts.onAsk, "ask_unavailable"),
+    tool(
+      "ask",
+      "Record a question as a repository note attributed to this run for human review.",
+      question,
+      (input) => record(input, opts.onAsk, "ask_unavailable"),
     ),
     tool(
       "propose_action",
-      "Submit a proposed effector action for human review.",
+      "Record a proposed effector action as a repository note attributed to this run for human review.",
       proposal,
       (input) => record(input, opts.onProposeAction, "propose_action_unavailable"),
     ),
