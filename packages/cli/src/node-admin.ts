@@ -92,6 +92,7 @@ export async function wireDeviceCoordinator(options: {
     const peer = await httpsListener({ ...options.tls, directory }).listen(server, signal);
     return {
       address: peer.address,
+      nodeAdmin: { mint: directory.mint, forget: directory.forget },
       closed: Promise.all([peer.closed, admin.closed]).then(() => undefined),
     };
   } catch (e) {

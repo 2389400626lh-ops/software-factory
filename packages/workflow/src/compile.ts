@@ -186,6 +186,12 @@ export type CompileOptions = {
    * so `factory validate --team-policy` reports every raise beside the refusals.
    */
   onFloor?: (raise: FloorRaise) => void;
+  /** Observes each resolved workflow, including refusals located in shared configuration files. */
+  onWorkflow?: (result: {
+    workflow: string;
+    raises: readonly FloorRaise[];
+    errors: readonly CompileError[];
+  }) => void;
   /** How messages name the policy (`factory validate` names the file). Default `team policy v<n>`. */
   policyLabel?: string;
   /**
@@ -392,6 +398,11 @@ export async function compileFactory(
     // and so does anything that isn't the policy's. The intake mapping stays, so what names the
     // built-in is refused with why.
     const added = errors.slice(before);
+    options.onWorkflow?.({
+      workflow: `${definition.metadata.name}@${definition.metadata.version}`,
+      raises: result?.floors ?? [],
+      errors: dedupe(added),
+    });
     const own = mayLeaveOut
       ? added.filter((e) => e.file === entry.file && e.code.startsWith("team_policy_"))
       : [];

@@ -417,6 +417,11 @@ describe("team transports", () => {
     expect(await (await get(API_ROUTES.workItems, "POST")).json()).toMatchObject({
       code: "read_only_replica",
     });
+    for (const path of [API_ROUTES.nodeTokens, API_ROUTES.nodeForget.replace(":id", "node-1")]) {
+      const denied = await get(path, "POST");
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "read_only_replica" });
+    }
     const { url } = (await (await get(TEAM_API_ROUTES.loginCode, "POST")).json()) as {
       url: string;
     };
@@ -779,4 +784,29 @@ it("accepts a valid owner session among duplicate cookies", () => {
   expect(cookie).toBeDefined();
   expect(sessions.valid(`factory_owner=test-token-invalid; ${cookie}`)).toBe(true);
   expect(sessions.valid(`${cookie}; factory_owner=test-token-invalid`)).toBe(true);
+});
+
+it("allows node administration only for admins and keeps the token response uncached", async () => {
+  const h = await setup();
+  const mint = vi.fn(async () => "test-token-example");
+  const forget = vi.fn(async () => {});
+  h.team.nodeAdmin = { mint, forget };
+  const tokens = "/api/v0/nodes/tokens";
+  const forgotten = "/api/v0/nodes/laptop/forget";
+  const grant = { role: "replica", pools: ["general"], tags: ["linux"] };
+  for (const role of ["viewer", "requester", "approver", "maintainer"] as const) {
+    h.role(role);
+    expect((await h.peer(tokens, "POST", grant)).status).toBe(403);
+    expect((await h.peer(forgotten, "POST")).status).toBe(403);
+  }
+  h.role("admin");
+  expect((await h.peer(tokens, "POST", { ...grant, role: "worker" })).status).toBe(400);
+  const token = await h.peer(tokens, "POST", grant);
+  expect(token.status).toBe(200);
+  expect(token.headers.get("cache-control")).toBe("no-store");
+  expect(await token.json()).toEqual({ token: "test-token-example" });
+  expect((await h.peer(forgotten, "POST")).status).toBe(200);
+  const admin = { actor: { kind: "user", id: alice }, authenticatedBy: identity };
+  expect(mint.mock.calls).toEqual([[admin, grant]]);
+  expect(forget.mock.calls).toEqual([[admin, "laptop"]]);
 });

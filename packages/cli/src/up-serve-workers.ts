@@ -786,6 +786,7 @@ export type ServingWorkers = {
   addresses: PeerAddress[];
   /** The nodes it has heard from. */
   nodes(): Promise<NodeSummary[]>;
+  nodeAdmin?: Awaited<ReturnType<typeof wireDeviceCoordinator>>["nodeAdmin"];
   close(): Promise<void>;
 };
 
@@ -898,6 +899,7 @@ export async function startServeWorkers(input: {
     // serves replicas and device enrollment only: it has no data plane for a worker's sandboxes,
     // so a worker's call is refused before the dispatcher sees it (P2-R2a M2).
     const https = plan.https;
+    let nodeAdmin: ServingWorkers["nodeAdmin"];
     if (https) {
       const up = await wireDeviceCoordinator({
         stateDir: input.stateDir,
@@ -908,6 +910,7 @@ export async function startServeWorkers(input: {
       });
       closing.push(up.closed);
       addresses.push(up.address);
+      nodeAdmin = up.nodeAdmin;
     }
     // Publish the local address before reconciling the plane, the last fallible step.
     publishCoordinatorInfo(input.stateDir, { node, modelProxy: input.modelProxyUrl });
@@ -945,6 +948,7 @@ export async function startServeWorkers(input: {
     return {
       identity: plan.identity,
       addresses,
+      ...(nodeAdmin && { nodeAdmin }),
       async nodes() {
         const open = await records.open();
         const running = await input.store.transaction(async (tx) => {

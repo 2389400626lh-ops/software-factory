@@ -29,6 +29,7 @@
  * ```
  */
 import { defaultHarnessModel } from "@agentrail/agent-stage";
+import type { TeamPolicyImpact } from "@agentrail/contracts";
 import { LINEAR_EFFECTOR_SHAPES } from "@agentrail/linear";
 import {
   type CompiledFactory,
@@ -82,7 +83,7 @@ export function effectorNames(documents: readonly FactoryDocument[]): string[] {
 export function compileUnderPolicy(
   input: AdmissionInput,
   policy: TeamPolicyView,
-  report: Pick<CompileOptions, "onFloor" | "onLeftOut" | "policyLabel"> = {},
+  report: Pick<CompileOptions, "onFloor" | "onLeftOut" | "onWorkflow" | "policyLabel"> = {},
 ): Promise<Result<CompiledFactory, CompileError[]>> {
   const onLeftOut =
     input.warn === undefined && report.onLeftOut === undefined
@@ -98,9 +99,36 @@ export function compileUnderPolicy(
     teamPolicy: policy,
     harnessModel: defaultHarnessModel,
     ...(report.onFloor === undefined ? {} : { onFloor: report.onFloor }),
+    ...(report.onWorkflow === undefined ? {} : { onWorkflow: report.onWorkflow }),
     ...(onLeftOut === undefined ? {} : { onLeftOut }),
     ...(report.policyLabel === undefined ? {} : { policyLabel: report.policyLabel }),
   });
+}
+
+/** The configured repositories share this coordinator's workflow and overlay catalog. */
+export async function previewPolicy(
+  input: AdmissionInput,
+  repos: readonly string[],
+  policy: TeamPolicyView,
+): Promise<TeamPolicyImpact[]> {
+  const impacts: TeamPolicyImpact[] = [];
+  const location = (file: string, path: string) => `${file}${path ? `#${path}` : ""}`;
+  await compileUnderPolicy(input, policy, {
+    onWorkflow({ workflow, errors, raises }) {
+      const reasons = errors.map((e) => `${location(e.file, e.path)} (${e.code}) ${e.message}`);
+      const raised = raises.map(
+        (r) =>
+          `${location(r.file, r.path)} (${r.floor}) ${r.subject}: ` +
+          `${JSON.stringify(r.from) ?? "unset"} → ${JSON.stringify(r.to) ?? "unset"}`,
+      );
+      for (const repo of repos) {
+        if (reasons.length) impacts.push({ repo, workflow, status: "refused", reasons });
+        else if (raised.length) impacts.push({ repo, workflow, status: "raised", raised });
+        else impacts.push({ repo, workflow, status: "ok" });
+      }
+    },
+  });
+  return impacts;
 }
 
 export function wireAdmission(input: AdmissionInput): AdmissionWiring {

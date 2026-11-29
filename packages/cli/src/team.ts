@@ -44,6 +44,8 @@ function intent(command: TeamCommandBody): string {
       return "create the team directory";
     case "add_user":
       return `add ${command.user.id}`;
+    case "update_user":
+      return `change ${command.id}'s display name`;
     case "set_roles":
       return `change ${command.id}'s roles`;
     case "bind_identity":
@@ -52,6 +54,10 @@ function intent(command: TeamCommandBody): string {
       return `unbind an identity from ${command.id}`;
     case "deactivate_user":
       return `deactivate ${command.id}`;
+    case "reactivate_user":
+      return `reactivate ${command.id}`;
+    case "set_default_role":
+      return "change the default role";
     case "put_group":
       return `change group ${command.group.id}`;
     case "remove_group":
@@ -68,6 +74,8 @@ function accepted(command: TeamCommandBody): string {
       return `Team mode is on: the directory has ${command.id} as its first admin, bound to GitHub ${command.github.login} (${command.github.id}).\nFrom now on loopback is not the owner: open the web UI with \`factory login\`, and add people with \`factory team add\`.`;
     case "add_user":
       return `Added ${command.user.id} (${roleList(command.user.roles)})${command.user.identities?.length ? ` with ${command.user.identities.length} identit${command.user.identities.length === 1 ? "y" : "ies"}` : ""}.`;
+    case "update_user":
+      return `Updated the display name for ${command.id}.`;
     case "set_roles":
       return `${command.id}'s roles are now: ${roleList(command.roles)}.`;
     case "bind_identity":
@@ -76,6 +84,10 @@ function accepted(command: TeamCommandBody): string {
       return `Unbound ${describeIdentity(command)} from ${command.id}.`;
     case "deactivate_user":
       return `Deactivated ${command.id}.`;
+    case "reactivate_user":
+      return `Reactivated ${command.id}.`;
+    case "set_default_role":
+      return command.role === "viewer" ? "Default role set to viewer." : "Default role cleared.";
     case "put_group": {
       const { group } = command;
       const n = group.members.length;
@@ -109,7 +121,15 @@ export async function teamCommand(args: TeamArgs, rt: TeamRuntime): Promise<numb
       args.command.kind === "initialize"
         ? "This factory up doesn't serve the team directory (no POST /api/v0/users route): update it to a version with team mode."
         : "This factory is in solo mode: it has no team directory yet. On the coordinator host, as its owner, run `factory team init --id <your.id> --github <login>:<numeric id>` first.";
-  else if (status === 409) message = describeDirectoryRefusal(body);
+  else if (status === 409)
+    message =
+      args.command.kind === "reactivate_user" &&
+      body &&
+      typeof body === "object" &&
+      "code" in body &&
+      body.code === "duplicate"
+        ? `${args.command.id} is already active.`
+        : describeDirectoryRefusal(body);
   else if (status === 401 || status === 403 || status === 503)
     message = describeAccessError(body, what);
   rt.err(`factory team ${args.sub}: ${message ?? describeOtherStatus(status, body, what)}\n`);

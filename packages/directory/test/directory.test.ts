@@ -323,3 +323,40 @@ it("accepts a tailnet binding for a privileged user only with WhoIs's stable use
     principal(admin),
   );
 });
+
+it("audits directory profile changes and restores a deactivated user's grants", () => {
+  let snapshot = initialized();
+  const id = "other.user";
+  const identity = { kind: "github", login: "other", id: 22 } as const;
+  snapshot = apply(snapshot, {
+    kind: "add_user",
+    user: { id, roles: ["approver"], identities: [identity] },
+  });
+  const bindings = snapshot.bindings;
+  snapshot = apply(snapshot, { kind: "update_user", id, displayName: "Other User" });
+  expect(decideDirectory(snapshot, { kind: "reactivate_user", id })).toEqual({
+    ok: false,
+    error: "duplicate",
+  });
+  snapshot = apply(snapshot, { kind: "deactivate_user", id, reason: "on leave" });
+  snapshot = apply(snapshot, { kind: "reactivate_user", id });
+  expect(snapshot.users[1]).toEqual({
+    id,
+    displayName: "Other User",
+    status: "active",
+    roles: ["approver"],
+    identities: [identity],
+  });
+  expect(snapshot.bindings).toEqual(bindings);
+});
+
+it("only permits viewer as the default role, even for untyped commands", () => {
+  const snapshot = initialized();
+  for (const role of ["requester", "approver", "maintainer", "admin"]) {
+    expect(decideDirectory(snapshot, { kind: "set_default_role", role } as TeamCommand).ok).toBe(
+      false,
+    );
+  }
+  const open = apply(snapshot, { kind: "set_default_role", role: "viewer" });
+  expect(apply(open, { kind: "set_default_role", role: null }).defaultRole).toBeUndefined();
+});

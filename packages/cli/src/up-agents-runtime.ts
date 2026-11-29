@@ -81,6 +81,7 @@ export async function startAgentsRuntime(
     mcpTools: CoordinatorTools;
     contextService: ReturnType<ReturnType<typeof wireContext>["attach"]>;
     policyService: ReturnType<ReturnType<typeof wirePolicy>["attach"]>;
+    policyImpact: NonNullable<NonNullable<AgentsStarted["server"]["wave4"]>["policyImpact"]>;
     contextPrompt: ReturnType<typeof wireContextPrompt>;
     sessions: LiveSessions;
     effectors: ReturnType<typeof wireAgentEffectors>;
@@ -121,6 +122,7 @@ export async function startAgentsRuntime(
     workerMcp,
     contextService,
     policyService,
+    policyImpact,
     contextPrompt,
     sessions,
     effectors: { effectors, checks, setBaseUrl },
@@ -456,6 +458,7 @@ export async function startAgentsRuntime(
                 nodes: () => (serving as ServingWorkers).nodes(),
               }),
             ),
+            ...(serving.nodeAdmin ? { nodeAdmin: gated(gate, serving.nodeAdmin) } : {}),
             ...(webTailnet ? { tailnet: webTailnet } : {}),
           }
         : undefined,
@@ -465,6 +468,7 @@ export async function startAgentsRuntime(
       context: { service: gated(gate, contextService) },
       wave4: {
         policy: gated(gate, policyService),
+        policyImpact: gated(gate, { policyImpact }).policyImpact,
         // The budget book and the configured limits now (ADR-0019 §6), for `TEAM_API_ROUTES.budgets`.
         budgets: () =>
           gate.run(

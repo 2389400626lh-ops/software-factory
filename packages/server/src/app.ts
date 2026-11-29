@@ -17,6 +17,8 @@ import {
   type InboxResponse,
   type LedgerResponse,
   type MeResponse,
+  type NodeForgetResponse,
+  type NodeTokenResponse,
   type Principal,
   type RunActionRequest,
   type RunActionResponse,
@@ -26,13 +28,13 @@ import {
   type WorkflowsResponse,
   type WorkItemCreated,
 } from "@agentrail/contracts";
-import type { TeamCommand } from "@agentrail/directory";
-import { BlobUnavailable } from "@agentrail/sync";
+import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
+import { BlobUnavailable, isNodeId } from "@agentrail/sync";
 import type { BlobStore, Coordinator, WorkItemRequest } from "@agentrail/workflow";
 import { type Context, Hono } from "hono";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
-import { directoryCommand } from "./directory-request.ts";
+import { directoryCommand, nodeGrant } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
 import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
 import { type PushOptions, pushRoutes } from "./push-routes.ts";
@@ -327,7 +329,17 @@ export function createApp(options: AppOptions) {
       if (!result.ok)
         return result.error === "role_required"
           ? denied(c, "role_required", "directory.manage")
-          : c.json({ ok: false, error: result.error, code: result.error }, 409);
+          : c.json(
+              {
+                ok: false,
+                error:
+                  command.kind === "reactivate_user" && result.error === "duplicate"
+                    ? "user is already active"
+                    : result.error,
+                code: result.error,
+              },
+              409,
+            );
       return c.json({ ok: true }, 202);
     }
     app.use("*", async (c, next) => {
@@ -443,6 +455,50 @@ export function createApp(options: AppOptions) {
       const head = await source.head();
       if (head) c.header(HEAD_HEADER, head);
       return c.json({ nodes: (await team.nodes?.()) ?? [] });
+    });
+    app.post(TEAM_API_ROUTES.nodeTokens, async (c) => {
+      const caller = c.get("caller");
+      if (team.replica) return denied(c, "read_only_replica");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (caller.actor.kind !== "user" || !caller.view.can(caller.actor, "nodes.manage"))
+        return denied(c, "role_required", "nodes.manage");
+      if (!team.nodeAdmin) return error(c, 503, "node enrollment unavailable");
+      const parsed = await jsonBody(c);
+      if (!parsed.ok) return parsed.response;
+      const grant = nodeGrant(parsed.value);
+      if (!grant) return error(c, 400, "expected a replica grant with pools and optional tags");
+      try {
+        const token = await team.nodeAdmin.mint(
+          { actor: { kind: "user", id: caller.actor.id }, authenticatedBy: caller.proof },
+          grant,
+        );
+        return c.json({ token } satisfies NodeTokenResponse);
+      } catch (e) {
+        if (e instanceof DeviceRefusal) return denied(c, "role_required", "nodes.manage");
+        throw e;
+      }
+    });
+    app.post(TEAM_API_ROUTES.nodeForget, async (c) => {
+      const caller = c.get("caller");
+      if (team.replica) return denied(c, "read_only_replica");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (caller.actor.kind !== "user" || !caller.view.can(caller.actor, "nodes.manage"))
+        return denied(c, "role_required", "nodes.manage");
+      if (!team.nodeAdmin) return error(c, 503, "node administration unavailable");
+      const node = c.req.param("id");
+      if (!isNodeId(node)) return error(c, 400, "invalid node id");
+      try {
+        await team.nodeAdmin.forget(
+          { actor: { kind: "user", id: caller.actor.id }, authenticatedBy: caller.proof },
+          node,
+        );
+        return c.json({ ok: true } satisfies NodeForgetResponse);
+      } catch (e) {
+        if (!(e instanceof DeviceRefusal)) throw e;
+        return e.message === "nodes.manage required"
+          ? denied(c, "role_required", "nodes.manage")
+          : error(c, 409, e.message);
+      }
     });
   }
 
@@ -766,6 +822,8 @@ export function createApp(options: AppOptions) {
     allowed.push(
       [TEAM_API_ROUTES.users, "GET, HEAD, POST"],
       [TEAM_API_ROUTES.nodes, "GET, HEAD"],
+      [TEAM_API_ROUTES.nodeTokens, "POST"],
+      [TEAM_API_ROUTES.nodeForget, "POST"],
       [TEAM_API_ROUTES.loginCode, "POST"],
       [TEAM_API_ROUTES.login, "GET"],
       [TEAM_API_ROUTES.context, "GET, HEAD, POST"],

@@ -237,6 +237,12 @@ export function fakeFetch(
         return state.team
           ? json(200, { nodes: state.team.nodes })
           : json(404, { ok: false, error: "no nodes: solo mode" });
+      case "nodeTokens":
+        return can("nodes.manage")
+          ? json(200, { token: "test-token-minted" })
+          : roleRequired(["admin"]);
+      case "nodeForget":
+        return can("nodes.manage") ? json(200, { ok: true }) : roleRequired(["admin"]);
       case "connections": {
         if (state.team?.connections) return json(200, state.team.connections.list(state.me.id));
         if (!state.soloConnections)
