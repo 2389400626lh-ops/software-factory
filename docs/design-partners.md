@@ -1,0 +1,45 @@
+# Phase 2 design partners
+
+We’re looking for 3–5 teams of 3–15 engineers to run the factory on peer machines for four weeks. Use a real repository where you can start with small, low-risk issues and review every change. This guide is a draft for the owner-approved pilot.
+
+## Set up
+
+Follow the [team quickstart](team-quickstart.md) to set up an always-on coordinator, laptop workers and maintainer or admin replicas. It covers the tailnet and Slack setup. Keep the [operator runbooks](runbooks/) handy for coordinator restart, worker loss, upgrades and backup limits. Choose a coordinator operator and decide who will request work and who will approve it.
+
+## Four weeks on peers
+
+| Week | What to try |
+| --- | --- |
+| 1 | Start with a small documentation or test change. Run it on a laptop worker, follow the gates and review the exact change before approving. Record where a person had to step in and whether the Inbox explained the next action. |
+| 2 | Use your configured intake, such as Slack, for another low-risk issue. Have a second person handle the approval. On a disposable run, follow the worker-offline runbook and record how the run resumed. Have a maintainer or admin browse their replica offline and look for the stale copy banner. |
+| 3 | Fan out a small task and compare the branches. Try a partitioned change with distinct paths, and check the gates on the integrated result. Try spawn with a dependency and check that the dependent task waits. For a workflow with a preview, open it from a second machine using the run’s Sandbox tab, join the live session and send guidance. Record whether the preview opened, whether the guidance reached the attempt and what happened when the lease ended. |
+| 4 | Set a small group budget on the pilot workflows. Start two runs close together when the budget can admit only one, then check the budget window and the blocked run. Compare the week's findings with your notes and decide which observations to share. |
+
+## What to watch
+
+- **Inbox.** Look here for work that needs a decision or attention. Open the run and review its evidence before acting. Note when a card leaves you unsure who should act or what to do.
+- **Insights.** Review acceptance and cost trends. Use the group filter to compare the runs attributed to your group. Keep the cost estimates and the number of runs in view when interpreting a change.
+- **Budgets.** Check the spend and reservations for the current budget windows. A run blocked as `budget_exceeded` failed admission. Its details tell you which limit to address. An authorized budget-window owner can approve an over-budget start with a reason.
+- **Blocked runs.** The run is waiting on a condition or decision. Open its details for the reason. `needs_connection` calls for a connection before work can continue. `policy_denied` calls for resolving the policy or pool issue shown. `outcome_unknown` means an external write may already have happened. Look up the named effect in the provider before deciding whether to retry. A `stalled` run is waiting for a worker to run its attempt again.
+
+## Weekly findings report
+
+The coordinator reads the run ledger for the last complete week, Monday to Monday in UTC, and records one report per window. It checks at startup and then hourly while running. Maintainers and admins see **Weekly findings** in the team Inbox and can select **Read the report**. The report lists the runs behind recurring problems such as flaky tests or repeated gate failures. It is for discussion and asks for no approval.
+
+## Share feedback
+
+The factory is local-first and sends nothing home to the project team. Your configured providers still handle the work and notifications you route to them. Each week, share whatever you choose through **[design-partner contact channel]**. That could be the weekly findings report, an exported run you’ve reviewed, or notes. Include what you tried, the run state or reason you saw, and what you expected to happen. Review what you share for private repository, team or credential details.
+
+## What Phase 2 doesn't promise
+
+- One coordinator runs the team. If its machine goes away, the team waits for it to return with its store. Replicas serve stale copies. There is no standby or promotion, and restoring a coordinator from backup is unsupported.
+- A provider can still create a duplicate pull request or comment if it commits the original request more than two minutes after the factory lost track of it. An unresolved outcome waits for a person. Notifications may be repeated.
+- Full offline replicas are for maintainers and admins on their own machines. Other roles browse the coordinator while online. Slack and Linear requesters need directory accounts, and privileged GitHub and tailnet bindings need stable provider IDs. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
+- The relay can read what it carries. Self-host it or use a hosted relay under its terms. Deliveries evicted before the coordinator pulls them are lost.
+- Workers use factory-net or a Unix socket. HTTPS workers are unsupported. Preview access requires tailnet policy that permits the worker's preview ports, and lasts only while the attempt's lease lives. Joining lets you watch and guide an attempt. Taking control of the sandbox and previews during review are Phase 3 work.
+
+## Stop the pilot
+
+Stop submitting work. Let active runs finish or cancel them from the coordinator. Stop the foreground worker and replica processes with Ctrl+C, then stop the coordinator the same way and let it finish shutting down. Stop the factory-net processes you started for the pilot after the factory processes have exited.
+
+Stopping preserves the coordinator's run store and evidence, the workers' local state, and the replicas' read-only copies in their configured state directories. By default the coordinator uses `.factory-local/` beside the factory configuration, with `worker/` and `replica/` under the corresponding state root on each peer. The coordinator installation ID and saved credentials live separately and are retained. Keep state and installation identity if you plan to restart on the same coordinator. Existing pull requests and provider activity are still visible in those services. A replica is a browsing copy and cannot take over as coordinator.
