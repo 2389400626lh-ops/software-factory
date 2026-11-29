@@ -166,7 +166,7 @@ await step("plan review: comment on a line, request changes, lands back on the r
   await until("back on the run", "location.pathname === '/runs/r_a02'");
   await until(
     "run is running again",
-    "document.querySelector('.sf-run__meta')?.innerText.includes('running')",
+    "document.querySelector('.sf-run .sf-run__meta')?.innerText.includes('running')",
   );
   await js(HELPERS);
   await js(
@@ -328,9 +328,11 @@ await step("a gate failure offers guide, waive and cancel, never Try again", asy
   for (const a of ["guide", "waive", "cancel"])
     if (!(await js(`!!document.querySelector('[data-action=${a}]')`))) throw new Error(`no ${a}`);
   await js("document.querySelector('[data-action=waive]').click(); true");
-  await until("on gates", "new URLSearchParams(location.search).get('tab') === 'gates'");
-  await js(HELPERS);
-  await js("__click('Waive')");
+  await until(
+    "gates waiver loaded",
+    "[...document.querySelectorAll('#tab-gates button')].some((b) => b.innerText.startsWith('Waive'))",
+  );
+  await js("__click('Waive', document.querySelector('#tab-gates'))");
   await until("waive dialog", "!!document.querySelector('dialog[open] [data-reason-ok=false]')");
   if (!(await js("__btn('Waive gate', document.querySelector('dialog[open]')).disabled")))
     throw new Error("waive enabled with no reason");
