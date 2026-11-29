@@ -1,0 +1,1 @@
+packages/cli/test/exit-credentials-gateway.test.ts # Uses a private Docker stub and imports only scanTree from the shared red-team helper.
