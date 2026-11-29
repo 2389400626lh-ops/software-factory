@@ -306,6 +306,11 @@ export type AttemptBriefing = {
   /** This attempt's declared paths, when it has any (a fanout partition's). */
   ownPaths?: readonly string[];
   entries: readonly AttemptBriefingEntry[];
+  /**
+   * Wave 5 (P2-R2 L7's follow-up): how many other holders the builder left out past its cap, so
+   * the prompt can say so. Absent or 0 means `entries` names every holder this reader may see.
+   */
+  omitted?: number;
   /** A pre-formatted briefing, when the builder made one. Untrusted like the pack. */
   text?: string;
 };

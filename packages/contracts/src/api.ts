@@ -471,6 +471,11 @@ export const TEAM_API_ROUTES = {
    * the last events the coordinator holds in memory (at most 1,000 per lease), then live ones; it
    * has no `Last-Event-ID` resume, and it ends when the run has no running attempt. Guidance goes to
    * `runActions` (`guide` with `live`).
+   *
+   * Wave 5: the stream always ends with one `event: end` message (`SESSION_STREAM_END`, data
+   * `{}`) before it closes: at once when the run has no running attempt (200, not 204), and when
+   * its last running attempt ends. A client that gets `end` stops and doesn't reconnect; any other
+   * close or error is a dropped connection, and the client may reconnect.
    */
   runSession: `${API_PREFIX}/runs/:id/session`,
   /**
@@ -549,6 +554,12 @@ export type SessionEvent = {
   /** A normalized harness event (`HarnessEvent` in @agentrail/harness), already redacted. */
   event: { type: string } & Record<string, unknown>;
 };
+
+/**
+ * Wave 5: the SSE event name of `TEAM_API_ROUTES.runSession`'s last message. Its data is `{}`. It
+ * tells a client the session is over, which a dropped connection doesn't.
+ */
+export const SESSION_STREAM_END = "end";
 
 /** GET `TEAM_API_ROUTES.findingsReports`. */
 export type FindingsReportsResponse = FindingsReportInboxItem[];

@@ -696,6 +696,29 @@ P2-00c changed these contracts while P2-01a, P2-03, P2-04, P2-05, P2-06 and P2-0
 - **The team quickstart:** a Mac mini coordinator, laptops as workers and replicas, a tailnet, Slack. It includes the restart runbook, and says plainly that a lost coordinator machine stops the team until it is back (Phase 3 adds promotion).
 - **Design partners on peers for four weeks** (the owner).
 
+**Who does what (the owner's rule for Wave 5).** OpenAI models (GPT-6.2 Sol and Astra) build every task and every fix round. Claude and Gemini 4 Neon guide and monitor: the lead (Opus 5.5) writes the briefs and contracts, reads each task's plan and steers it, and integrates; Neon reviews the two exit suites' plans before they're far along; Claude Fable 5.2 and Gemini 4 Neon review the finished code.
+
+**Wave 5-0 (lead, on `phase-2/wave-5`).** Two additive contract changes:
+- `AttemptBriefing.omitted` (`packages/workflow/src/contract.ts`): how many other holders the briefing left out past its cap (P2-R2 L7's follow-up);
+- `TEAM_API_ROUTES.runSession` ends with an `event: end` message, `SESSION_STREAM_END` (`packages/contracts/src/api.ts`), instead of a 204, so a client can tell an ended session from a dropped connection.
+
+| ID | Task | Lane | Model | Deliverable |
+| --- | --- | --- | --- | --- |
+| P2-51 | CI headroom | `.github/workflows/ci.yml`, `scripts/ci/*`, `packages/sandbox/fixtures/check.sh`, `vitest.config.ts`, the root `package.json`'s test scripts, `docs/ci.md` | GPT-6.2 Sol | Wave 4's CI took 23m45s of the Node job's 25 minutes and 34m35s of the sandbox job's 40. Every job under 60% of its limit, with no test run less often than today on either runner; a check that every test file is in exactly one shard |
+| P2-52 | Exit: no credentials in sandboxes or on worker hosts | new `packages/redteam/test/exit-credentials*`, new `*exit-credentials*.test.ts` files beside the code they test, `packages/redteam/README.md` (its own section), new `docs/phase-2/exit-credentials.md` | GPT-6.2 Astra | Every credential Phase 2 holds, against every place it could reach a sandbox, a worker host or a person who shouldn't see it, each cell pointing at the test that proves it doesn't. Tests for every gap; a gap that is a real leak is a failing `finding()` for the lead |
+| P2-53 | Exit: recovery without lost or duplicated effects | new `packages/cli/test/exit-recovery*`, new `docs/phase-2/exit-recovery.md` | GPT-6.2 Sol | Each ADR-0018 effect kind, against a coordinator restart and a worker going offline at each point of its call, through real `factory up --serve-workers` and `factory worker` processes over a Unix socket, with counting fakes. A wrong count is a failing `finding()` for the lead |
+| P2-54 | The team quickstart and the runbooks | new `docs/team-quickstart.md`, new `docs/runbooks/`, new `packages/cli/test/team-quickstart-doc.test.ts`, one pointer at the end of `docs/quickstart.md` | GPT-6.2 Sol | A Mac mini coordinator, laptops as workers and replicas, a tailnet, Slack; the coordinator restart, a worker offline, an upgrade (drain first), a backup's limits; plainly, that a lost coordinator stops the team. Every command and flag in them checked against the real parsers |
+| P2-55 | Fixes: the model proxy and previews | `packages/cli/src/up-model-proxy*.ts`, the model proxy's account ledger, `packages/workflow/src/worker-preview*.ts`, and `worker.ts`'s renewal path only | GPT-6.2 Astra | The deferred `workflowModels` restriction by the run's pinned policy; a run account already in the ledger re-scoped to its run's policy; a cached preview viewer refreshed on each renewal |
+| P2-56 | Fixes: core and the engine | `packages/server/src/core-source.ts` (append errors), `packages/cli/src/up-findings.ts` (its key-conflict check), `packages/workflow/src/engine.ts` (`prepare`), the agent-stage `inputs` lookup and its compile check | GPT-6.2 Sol | A structured key-conflict error, matched by code; `engine.prepare` describing every change an open approval binds; agent-stage `inputs` honouring a `<stage>.` qualifier |
+| P2-57 | Fixes: sessions, the briefing and the web client | `packages/workflow/src/worker-session.ts`, `packages/agent-stage/src/session.ts`, the briefing in `packages/agent-stage/src/{context,prompt}.ts` and `packages/cli/src/up-context-prompt.ts`, `packages/server/src/policy-routes.ts` (`runSession` only), `apps/web/src/data/http-client.ts` and `apps/web/src/model/session.ts` | GPT-6.2 Astra | An unread subscriber's queue capped like the ring; an interrupt delivered without waiting a turn per queued item; `omitted` in the briefing and the prompt; `event: end` on the server and in the web client |
+| P2-58 | Release notes and the design-partner guide | `CHANGELOG.md` (an Unreleased section), new `docs/design-partners.md`, `README.md` (status and links only) | GPT-6.2 Sol | Phase 2 in the CHANGELOG, from the plan's integration notes; a guide for a design partner's four weeks: setup, what to watch, the weekly findings report, how feedback reaches us, what Phase 2 doesn't promise, how to stop |
+| P2-G1 | Plan review of P2-52 and P2-53 | — | Gemini 4 Neon | Guidance on their plans, which the lead passes on |
+| P2-R5a | Review of P2-51, P2-53, P2-56 | — | Claude Fable 5.2 | As Phase 1's reviews |
+| P2-R5b | Review of P2-52, P2-55, P2-57 | — | Gemini 4 Neon | As Phase 1's reviews |
+| P2-R5c | The docs against the code: P2-54, P2-58 | — | Claude Sonnet 5.5 | Every command, flag, default and promise in them true of the code |
+
+**Order (lead).** All eight build tasks start together; their lanes don't overlap. Each writes its plan first and goes on without waiting; the lead and P2-G1 steer. The reviews start as tasks finish. Fix rounds go back to GPT-6.2 Sol or Astra. Then the serial Docker suites, and one pull request.
+
 ## Needs the owner
 
 | What | Why | Blocks |
