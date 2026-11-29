@@ -237,13 +237,30 @@
         }
       }
     },
+    "StaticApproversPatch": {
+      "type": "object",
+      "required": ["static"],
+      "additionalProperties": false,
+      "properties": {
+        "static": {
+          "$ref": "common.schema.json#/$defs/ListPatch"
+        }
+      }
+    },
     "ApprovalPolicyPatch": {
       "description": "Overrides fields of an inherited approval policy, or defines a new one. Completeness is checked after the merge, against ApprovalPolicySpec.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "approvers": {
-          "$ref": "#/$defs/Approvers"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Approvers"
+            },
+            {
+              "$ref": "#/$defs/StaticApproversPatch"
+            }
+          ]
         },
         "count": {
           "type": "integer",

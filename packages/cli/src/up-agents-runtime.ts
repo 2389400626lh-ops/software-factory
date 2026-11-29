@@ -26,6 +26,7 @@ import type { AgentsInput, AgentsRuntime, AgentsStarted } from "./up-agents-type
 import type { wireContext } from "./up-context.ts";
 import type { wireContextPrompt } from "./up-context-prompt.ts";
 import { wireFactoryMcp } from "./up-factory-mcp.ts";
+import type { CoordinatorTools } from "./up-factory-mcp-tools.ts";
 import { wireFindings } from "./up-findings.ts";
 import { githubCommentCoordinator } from "./up-intake-github.ts";
 import { intakeWithReplies } from "./up-intake-replies.ts";
@@ -77,6 +78,7 @@ export async function startAgentsRuntime(
     stopProxies: () => Promise<void>;
     mcp: Awaited<ReturnType<typeof wireMcp>> | undefined;
     workerMcp: ReturnType<typeof serveWorkersMcp> | undefined;
+    mcpTools: CoordinatorTools;
     contextService: ReturnType<ReturnType<typeof wireContext>["attach"]>;
     policyService: ReturnType<ReturnType<typeof wirePolicy>["attach"]>;
     contextPrompt: ReturnType<typeof wireContextPrompt>;
@@ -538,6 +540,7 @@ export async function startAgentsRuntime(
         origin: url,
         engine,
         context: contextService,
+        coordinator: runtime.mcpTools,
         dispatcher: scheduler.workers,
       });
       schedulerRun = scheduler.run(stop.signal);

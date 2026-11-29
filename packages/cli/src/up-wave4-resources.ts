@@ -17,12 +17,7 @@ import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import type { ResolverOptions } from "@agentrail/resources";
-import type {
-  AgentStageRequest,
-  AttemptProfileResolution,
-  BlobStore,
-  CompiledFactory,
-} from "@agentrail/workflow";
+import type { AgentStageRequest, BlobStore, CompiledFactory } from "@agentrail/workflow";
 import { wireResources } from "./up-resources.ts";
 
 /** The task profiles, across the factory's workflows, that name `resources`. */
@@ -101,7 +96,7 @@ export async function wireProfileResources(input: {
   blobs: Pick<BlobStore, "put">;
   mcpGateway?: ResolverOptions["mcpGateway"];
   warn(message: string): void;
-}): Promise<AttemptProfileResolution | undefined> {
+}): Promise<ReturnType<typeof wireResources> | undefined> {
   const named = profilesWithResources(input.factory);
   if (named.length === 0) return undefined;
   const catalog = await reviewedCatalog(input.root);

@@ -34,6 +34,7 @@ import type {
   WorkItemCreated,
   WorkItemsResponse,
 } from "@agentrail/contracts";
+import { API_ROUTES as ROUTES } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
 import { asSessionEvent } from "../model/session.ts";
@@ -80,52 +81,7 @@ import { createTeamHttp } from "./team-http.ts";
 /** The snapshot's last event id on every GET (api.ts, EVENT_HEAD_HEADER). */
 export const EVENT_HEAD = "x-factory-event-head";
 
-/**
- * The route templates of API v0, as `API_ROUTES` in the contract has them. Restated here because
- * importing the contract's runtime values would bundle its JSON Schemas and Ajv into the app; a
- * test checks the two stay equal.
- */
-export const ROUTES = {
-  health: "/api/v0/health",
-  me: "/api/v0/me",
-  runs: "/api/v0/runs",
-  run: "/api/v0/runs/:id",
-  inbox: "/api/v0/inbox",
-  ledger: "/api/v0/ledger",
-  events: "/api/v0/events",
-  runEvents: "/api/v0/runs/:id/events",
-  runActions: "/api/v0/runs/:id/actions",
-  workItems: "/api/v0/work-items",
-  estimate: "/api/v0/estimate",
-  workflows: "/api/v0/workflows",
-  blob: "/api/v0/blobs/:hash",
-} as const;
-
-/**
- * Phase 2's routes, as `TEAM_API_ROUTES` in the contract has them (kept apart from `ROUTES`
- * until the server serves them; a test checks the two stay equal). The web app reads `users` and
- * `nodes`; `loginCode` is the owner socket's and `login` the browser's page.
- */
-export const TEAM_ROUTES = {
-  users: "/api/v0/users",
-  nodes: "/api/v0/nodes",
-  loginCode: "/api/v0/login/code",
-  login: "/login",
-  connect: "/api/v0/connections/:server/:scope/:flow",
-  connections: "/api/v0/connections",
-  factoryMcpSessions: "/api/v0/factory-mcp/sessions",
-  factoryMcpSessionRevoke: "/api/v0/factory-mcp/sessions/revoke",
-  pushKey: "/api/v0/push/key",
-  pushSubscriptions: "/api/v0/push/subscriptions",
-  pushSubscription: "/api/v0/push/subscriptions/:id",
-  context: "/api/v0/context",
-  contextRecord: "/api/v0/context/:id",
-  teamPolicy: "/api/v0/team-policy",
-  budgets: "/api/v0/budgets",
-  runPreviews: "/api/v0/runs/:id/previews",
-  runSession: "/api/v0/runs/:id/session",
-  findingsReports: "/api/v0/findings/reports",
-} as const;
+export { ROUTES };
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
 
@@ -648,7 +604,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   const teamHttp = createTeamHttp({
     fetch: fetchFn,
     url,
-    routes: TEAM_ROUTES,
+    routes: ROUTES,
     viewer,
     newKey,
   });
@@ -705,7 +661,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       // Its own stream, outside the app's live state: it ends with the attempt, not the app
       if (lost) return () => {};
       const stream = openEventStream({
-        url: url(withId(TEAM_ROUTES.runSession, runId)),
+        url: url(withId(ROUTES.runSession, runId)),
         terminal: { event: "end", onEnd: () => handlers.onState?.("ended") },
         EventSource: opts.EventSource,
         ...(opts.timers ? { timers: opts.timers } : {}),
@@ -846,7 +802,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       try {
         return {
           ok: true,
-          value: await getJson(fetchFn, url(TEAM_ROUTES.users), isDirectoryResponse),
+          value: await getJson(fetchFn, url(ROUTES.users), isDirectoryResponse),
         };
       } catch (e) {
         if (e instanceof ApiFailure && e.status === 404) return { ok: false, error: NO_TEAM };
@@ -856,7 +812,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     async listNodes(): Promise<Result<NodeSummary[]>> {
       if (viewer.mode !== "team") return { ok: false, error: NO_TEAM };
       try {
-        const body = await getJson(fetchFn, url(TEAM_ROUTES.nodes), isNodesResponse);
+        const body = await getJson(fetchFn, url(ROUTES.nodes), isNodesResponse);
         return { ok: true, value: body.nodes };
       } catch (e) {
         return failure(e);

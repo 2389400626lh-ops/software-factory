@@ -10,6 +10,7 @@ import {
   type ResolvedSkill,
   type ResolverOptions,
   type ResourceFile,
+  type ResourceResolver,
 } from "@agentrail/resources";
 import {
   type AttemptProfileResolution,
@@ -42,7 +43,9 @@ const archiveSkill = ({ id, name, version, digest, files }: ResolvedSkill, extra
   files: archiveFiles(files),
 });
 
-export function wireResources(options: WireResourcesOptions): AttemptProfileResolution {
+export function wireResources(
+  options: WireResourcesOptions,
+): AttemptProfileResolution & Pick<ResourceResolver, "searchSkills"> {
   const resolver = createResourceResolver({
     backend: createGitCatalog(options.catalog),
     mirror: createFsMirror(options.mirrorDir),
@@ -50,6 +53,7 @@ export function wireResources(options: WireResourcesOptions): AttemptProfileReso
   });
 
   return {
+    searchSkills: resolver.searchSkills,
     async resolve({ profile, query, agentSkillRefs }, signal) {
       signal.throwIfAborted();
       const resolved = await resolver.resolve(profile, signal);

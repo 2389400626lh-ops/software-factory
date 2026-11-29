@@ -609,7 +609,7 @@ export async function wireMcp(options: McpWireOptions) {
       connections,
       /** The server's `connections` option: `{ host, broker, teamSubject }`. */
       connectionHost,
-      broker: { preflight: broker.preflight },
+      broker: { preflight: broker.preflight, connectedAt: broker.connectedAt },
       teamSubject: `bot:${options.team}` as const,
       preflight,
       gateway,

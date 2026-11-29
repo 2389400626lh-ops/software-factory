@@ -247,9 +247,9 @@ describe("one price table wired to both model proxy and cost estimator", () => {
     });
     try {
       const models = ["anthropic/claude-sonnet-5-5"];
-      await proxy.tokens.tokenFor("r_restarted", { max_cost_usd: 5 }, models);
+      await proxy.tokens.tokenFor("r_restarted", { max_cost_usd: 5, max_tokens: 750 }, models);
       expect(proxy.registry.maxUsd("r_restarted")).toBeCloseTo(0.5, 9);
-      expect(proxy.registry.maxTokens("r_restarted")).toBe(600);
+      expect(proxy.registry.maxTokens("r_restarted")).toBe(350);
       // A run with no recorded spend gets its full caps.
       await proxy.tokens.tokenFor("r_fresh", { max_cost_usd: 5 }, models);
       expect(proxy.registry.maxUsd("r_fresh")).toBe(5);

@@ -407,12 +407,12 @@ export function warnUnpricedModels(
   let message: string;
   if (report.missingModels.length > 0) {
     const extra = report.hasUnspecifiedModels ? " (and stages without an explicit model)" : "";
-    message = `max_cost_usd is set on ${wfList}, but no price is configured for model(s): ${report.missingModels.join(", ")}${extra}. Dollar budgets cannot be enforced for unpriced models; runs keep the token cap (${cap} tokens). Pass --prices <file> with prices for these models.`;
+    message = `max_cost_usd is set on ${wfList}, but no price is configured for model(s): ${report.missingModels.join(", ")}${extra}. Dollar budgets cannot be enforced for unpriced models; runs keep their token cap (default ${cap} tokens). Pass --prices <file> with prices for these models.`;
   } else {
     const empty = !prices || Object.keys(prices).length === 0;
     message = empty
-      ? `max_cost_usd is set on ${wfList}, but no --prices file was supplied. Dollar budgets cannot be enforced; runs keep the token cap (${cap} tokens). Pass --prices <file> to enforce dollar caps.`
-      : `max_cost_usd is set on ${wfList}, which has agent stage(s) without an explicit model and no "*" fallback price. Dollar budgets cannot be enforced for unpriced models; runs keep the token cap (${cap} tokens).`;
+      ? `max_cost_usd is set on ${wfList}, but no --prices file was supplied. Dollar budgets cannot be enforced; runs keep their token cap (default ${cap} tokens). Pass --prices <file> to enforce dollar caps.`
+      : `max_cost_usd is set on ${wfList}, which has agent stage(s) without an explicit model and no "*" fallback price. Dollar budgets cannot be enforced for unpriced models; runs keep their token cap (default ${cap} tokens).`;
   }
   warn(message);
   return message;
@@ -595,7 +595,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
           onUnpricedModel: (model, provider) => {
             const name = provider && !model.includes("/") ? `${provider}/${model}` : model;
             options.onWarn?.(
-              `model "${name}" has no price in the price table; dollar budget not enforced for this model (token cap of ${maxTokens.toLocaleString("en-US")} tokens still applies)`,
+              `model "${name}" has no price in the price table; dollar budget not enforced for this model (the run token cap still applies)`,
             );
           },
         }
@@ -689,7 +689,9 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
 
   /** The run's caps less what it has already spent (after a restart, say). */
   function budget(limits: Limits, spent: RunSpend | undefined): Budget {
-    const out: Budget = { maxTokens: Math.max(0, maxTokens - (spent?.tokens ?? 0)) };
+    const out: Budget = {
+      maxTokens: Math.max(0, (limits.max_tokens ?? maxTokens) - (spent?.tokens ?? 0)),
+    };
     if (hasPrices && limits.max_cost_usd !== undefined)
       out.maxUsd = Math.max(0, limits.max_cost_usd - (spent?.usd ?? 0));
     return out;

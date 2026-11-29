@@ -229,16 +229,32 @@ describe("wireContextPrompt (P2-42)", () => {
     const registry = wireCoordinatorCredentials({}, () => now);
     const get = registry.gitCredential(async (token) => ({
       ok: true,
-      value: { token, expiresAt: now + 5 },
+      value: { token, expiresAt: now + (token === "test-token-500" ? 2500 : 5000) },
     }));
     const signal = new AbortController().signal;
     for (let i = 0; i < 1024; i++) expect((await get(`test-token-${i}`, signal)).ok).toBe(true);
-    expect((await get("test-token-new", signal)).ok).toBe(false);
+    expect(await get("test-token-new", signal)).toMatchObject({
+      ok: false,
+      error: { retryAfterMs: 2500 },
+    });
+    now += 2400;
+    expect(await get("test-token-new", signal)).toMatchObject({
+      ok: false,
+      error: { retryAfterMs: 1000 },
+    });
     expect((await get("test-token-0", signal)).ok).toBe(true);
     expect([...registry.credentials()]).toHaveLength(1024);
-    now += 5;
-    expect((await get("test-token-new", signal)).ok).toBe(true);
-    expect([...registry.credentials()]).toEqual(["test-token-new"]);
+    const solo = registry.gitCredential(
+      async (token) => ({ ok: true, value: { token, expiresAt: now + 5000 } }),
+      true,
+      async (ms) => {
+        expect(ms).toBe(1000);
+        now += ms;
+      },
+    );
+    expect((await solo("test-token-new", signal)).ok).toBe(true);
+    expect([...registry.credentials()]).toHaveLength(1024);
+    expect([...registry.credentials()]).not.toContain("test-token-500");
   });
 
   it("scrubs registered credentials and shapes before dispatching the pack and briefing", async () => {
