@@ -33,6 +33,7 @@ import {
 } from "@agentrail/contracts";
 import { holderKey, isContextEvent, maySupersede, type PathConflict } from "./domain.ts";
 import { pathsOverlap } from "./paths.ts";
+import { type ContextBlobs, hydrateRestricted, type RestrictedRevision } from "./restricted.ts";
 
 /** How many context events came before a point of the log, counting the one at it. */
 export type Position = number;
@@ -43,6 +44,7 @@ export type AsOf = Position | EventId;
 export type Written = { position: Position; event: EventId; at: string; by: Actor };
 
 export type ContextRecord = {
+  sensitivity?: "restricted";
   id: string;
   kind: ContextRecordKind;
   revision: number;
@@ -79,10 +81,11 @@ export type Reservation = {
 };
 
 type Version = Written & {
+  privateRef?: { event: EventId; handle: RestrictedRevision };
   revision: number;
   digest: Sha256;
   status: "active" | "retired";
-  content: ContextRecordContent;
+  content?: ContextRecordContent;
   reason?: string;
 };
 type Entry = { id: string; kind: ContextRecordKind; versions: Version[] };
@@ -173,8 +176,19 @@ export function contextModel() {
     switch (e.type) {
       case "context.record_created":
       case "context.record_revised": {
-        const { recordId: id, kind, revision, digest, content } = e.payload;
+        const { recordId: id, kind, revision, digest } = e.payload;
         let entry = records.get(id);
+        const prior = entry?.versions.at(-1);
+        if (prior && !!prior.privateRef !== (e.typeVersion === 2))
+          throw new Error("record classification conflict");
+        if (
+          e.typeVersion === 2 &&
+          ((prior?.revision ?? 0) + 1 !== revision ||
+            prior?.status === "retired" ||
+            (e.type === "context.record_revised" &&
+              (prior?.digest !== e.payload.previousDigest || entry?.kind !== kind)))
+        )
+          throw new Error("invalid restricted revision");
         if (!entry) {
           entry = { id, kind, versions: [] };
           records.set(id, entry);
@@ -185,21 +199,46 @@ export function contextModel() {
           revision,
           digest,
           status: "active",
-          content: frozen(content),
+          ...(e.typeVersion === 2
+            ? {
+                privateRef: frozen({
+                  event: e.id,
+                  handle: {
+                    recordId: id,
+                    kind,
+                    revision,
+                    digest,
+                    sensitivity: e.payload.sensitivity,
+                    scope: e.payload.scope,
+                    blob: e.payload.blob,
+                  },
+                }),
+              }
+            : { content: frozen(e.payload.content) }),
         });
         return;
       }
       case "context.record_retired": {
-        const { recordId: id, revision, reason } = e.payload;
+        const { recordId: id, revision } = e.payload;
+        const reason = e.typeVersion === 1 ? e.payload.reason : undefined;
         const entry = records.get(id);
         const last = entry?.versions.at(-1);
         if (!entry || !last) return;
+        if (
+          !!last.privateRef !== (e.typeVersion === 2) ||
+          (e.typeVersion === 2 &&
+            (last.status === "retired" ||
+              last.revision + 1 !== revision ||
+              e.payload.digest !== last.digest ||
+              entry.kind !== e.payload.kind))
+        )
+          throw new Error("invalid retirement");
         entry.versions.push({
           ...written(e),
           revision,
           digest: last.digest,
           status: "retired",
-          content: last.content,
+          ...(last.privateRef ? { privateRef: last.privateRef } : { content: last.content! }),
           ...(reason === undefined ? {} : { reason }),
         });
         return;
@@ -283,14 +322,17 @@ export function contextModel() {
     return found;
   }
 
-  function viewAt(p: Position): ContextView {
+  function viewAt(p: Position, hydrated?: Map<EventId, ContextRecordContent>): ContextView {
+    const contentOf = (v: Version) =>
+      v.privateRef ? hydrated?.get(v.privateRef.event) : v.content;
     const record = (entry: Entry, version: Version): ContextRecord => ({
       id: entry.id,
       kind: entry.kind,
       revision: version.revision,
       digest: version.digest,
       status: version.status,
-      content: version.content,
+      content: contentOf(version)!,
+      ...(version.privateRef && { sensitivity: "restricted" as const }),
       created: pick(entry.versions[0] as Version),
       written: pick(version),
       ...(version.reason === undefined ? {} : { retiredReason: version.reason }),
@@ -299,7 +341,7 @@ export function contextModel() {
     const current = (id: string) => {
       const entry = records.get(id);
       const version = entry && at(entry.versions, p);
-      return entry && version ? { entry, version } : undefined;
+      return entry && version && contentOf(version) ? { entry, version } : undefined;
     };
     function* visible() {
       for (const { id, position: created } of order) {
@@ -320,7 +362,7 @@ export function contextModel() {
         // A retired record's relations no longer hold: retiring a replacement restores what
         // it replaced.
         if (version.status !== "active") continue;
-        for (const { type, target } of version.content.relations ?? []) {
+        for (const { type, target } of contentOf(version)?.relations ?? []) {
           const list = incoming.get(target) ?? [];
           list.push(Object.freeze({ type, from: entry.id, to: target }));
           incoming.set(target, list);
@@ -356,16 +398,14 @@ export function contextModel() {
         return found && record(found.entry, found.version);
       },
       revision(id, revision) {
-        const found = current(id);
-        const version = found?.entry.versions.find(
-          (v) => v.revision === revision && v.position <= p,
-        );
-        return found && version && record(found.entry, version);
+        const entry = records.get(id);
+        const version = entry?.versions.find((v) => v.revision === revision && v.position <= p);
+        return entry && version && contentOf(version) ? record(entry, version) : undefined;
       },
       history(id) {
         const versions = records.get(id)?.versions ?? [];
         return versions
-          .filter((v) => v.position <= p)
+          .filter((v) => v.position <= p && contentOf(v))
           .map(({ revision, digest, status, ...where }) => ({
             ...pick(where),
             revision,
@@ -381,7 +421,7 @@ export function contextModel() {
       },
       outgoing(id) {
         const found = current(id);
-        return (found?.version.content.relations ?? []).map(({ type, target }) => ({
+        return ((found && contentOf(found.version)?.relations) ?? []).map(({ type, target }) => ({
           type,
           from: id,
           to: target,
@@ -421,6 +461,62 @@ export function contextModel() {
 
   return {
     apply,
+    /** Safe metadata for an authorized detail/history response when bytes expired. */
+    restrictedVersions(id: string) {
+      const entry = records.get(id);
+      if (!entry) return [];
+      return entry.versions.flatMap((v) =>
+        v.privateRef
+          ? [
+              {
+                ref: v.privateRef,
+                record: {
+                  id: entry.id,
+                  kind: entry.kind,
+                  revision: v.revision,
+                  digest: v.digest,
+                  status: v.status,
+                  created: pick(entry.versions[0]!),
+                  written: pick(v),
+                },
+              },
+            ]
+          : [],
+      );
+    },
+    restrictedHead(id: string) {
+      return records.get(id)?.versions.at(-1)?.privateRef;
+    },
+    /** No hydrated content is cached. Access resolves current grants and expiry
+     * even for a historical revision. A denied project contributes no edges. */
+    async authorizedView(
+      blobs: Pick<ContextBlobs, "get">,
+      allow: (h: RestrictedRevision, event: EventId) => Promise<boolean>,
+      asOf: AsOf = position,
+    ): Promise<ViewResult> {
+      const p = positionOf(asOf);
+      if (p === undefined) return { ok: false, error: "unknown_position" };
+      const data = new Map<EventId, ContextRecordContent>();
+      for (const entry of records.values())
+        for (const v of entry.versions) {
+          const ref = v.privateRef;
+          if (
+            !ref ||
+            v.position > p ||
+            data.has(ref.event) ||
+            !(await allow(ref.handle, ref.event))
+          )
+            continue;
+          data.set(ref.event, frozen(await hydrateRestricted(ref.handle, blobs)));
+        }
+      for (const entry of records.values())
+        for (const v of entry.versions) {
+          const ref = v.privateRef;
+          if (ref && data.has(ref.event) && !(await allow(ref.handle, ref.event)))
+            data.delete(ref.event);
+        }
+      return { ok: true, view: viewAt(p, data) };
+    },
     /** The position of the last context event read, and that event. */
     head: (): { position: Position; event?: EventId } => ({
       position,

@@ -40,6 +40,7 @@ import {
   validRepository,
   validRunId,
 } from "./records.ts";
+import { prepareRestricted, type RestrictedEvent, restrictedEvent } from "./restricted.ts";
 
 export const CONTEXT_PREFIX = "context:";
 const RECORD_STREAM = "context:record:";
@@ -47,7 +48,7 @@ const PATHS_STREAM = "context:paths:";
 export const recordStream = (recordId: string) => `${RECORD_STREAM}${recordId}`;
 export const pathsStream = (repository: string) => `${PATHS_STREAM}${repository}`;
 
-export type ContextEvent = Extract<FactoryEvent, { type: `context.${string}` }>;
+export type ContextEvent = Extract<FactoryEvent, { type: `context.${string}` }> | RestrictedEvent;
 type ToFact<E> = E extends ContextEvent ? Pick<E, "type" | "typeVersion" | "payload"> : never;
 export type ContextFact = ToFact<ContextEvent>;
 
@@ -65,6 +66,7 @@ const PATHS_EVENTS = [
 
 /** Whether an event is one of this domain's, by its type and stream. It may still be invalid. */
 export function isContextEvent(e: EventEnvelope): e is ContextEvent {
+  if (e.typeVersion !== 1) return restrictedEvent(e);
   return e.stream.startsWith(RECORD_STREAM)
     ? RECORD_EVENTS.includes(e.type)
     : e.stream.startsWith(PATHS_STREAM) && PATHS_EVENTS.includes(e.type);
@@ -75,6 +77,7 @@ export type RecordCommand =
       kind: "create";
       recordId: string;
       recordKind: ContextRecordKind;
+      sensitivity?: "normal" | "restricted";
       content: ContextRecordContent;
     }
   /** `expect`: the digest of the revision the writer read. */
@@ -170,6 +173,7 @@ const text = (value: unknown, max: number) =>
 
 /** What the decider keeps of a record: enough to guard the next write. */
 export type RecordHead = {
+  sensitivity?: "restricted";
   recordId: string;
   kind: ContextRecordKind;
   revision: number;
@@ -181,12 +185,23 @@ export type RecordHead = {
 
 export function decideRecord(head: RecordHead | null, cmd: RecordCommand): Decided {
   const { recordId } = cmd;
+  if (
+    "sensitivity" in cmd &&
+    (cmd.kind !== "create" || (cmd.sensitivity !== "normal" && cmd.sensitivity !== "restricted"))
+  )
+    return refused("invalid_record");
   if (cmd.kind === "create") {
     const problem = contentProblem(recordId, cmd.recordKind, cmd.content);
     if (problem) return refused("invalid_record", problem);
     if (head) return refused("duplicate");
     const content = normalizeContent(cmd.content);
     const digest = revisionDigest(recordId, cmd.recordKind, content);
+    if (cmd.sensitivity === "restricted")
+      return emit({
+        type: "context.record_created",
+        typeVersion: 2,
+        payload: prepareRestricted(recordId, cmd.recordKind, 1, content).handle,
+      });
     return emit({
       type: "context.record_created",
       typeVersion: 1,
@@ -196,10 +211,24 @@ export function decideRecord(head: RecordHead | null, cmd: RecordCommand): Decid
   if (!head) return refused("unknown_record");
   const { kind } = head;
   if (cmd.kind === "retire") {
+    if (head.sensitivity === "restricted" && cmd.reason !== undefined)
+      return refused("invalid_record");
     if (!text(cmd.reason, 500)) return refused("invalid_record", "the reason is too long");
     // Retiring twice asks for nothing new, whichever revision the second writer read.
     if (head.status === "retired") return nothing;
     if (cmd.expect !== head.digest) return { ...refused("stale_revision"), current: head.digest };
+    if (head.sensitivity === "restricted")
+      return emit({
+        type: "context.record_retired",
+        typeVersion: 2,
+        payload: {
+          recordId,
+          kind,
+          revision: head.revision + 1,
+          digest: head.digest,
+          sensitivity: "restricted",
+        },
+      });
     return emit({
       type: "context.record_retired",
       typeVersion: 1,
@@ -219,6 +248,15 @@ export function decideRecord(head: RecordHead | null, cmd: RecordCommand): Decid
   const content = normalizeContent(cmd.content);
   const digest = revisionDigest(recordId, kind, content);
   if (digest === head.digest) return nothing;
+  if (head.sensitivity === "restricted")
+    return emit({
+      type: "context.record_revised",
+      typeVersion: 2,
+      payload: {
+        ...prepareRestricted(recordId, kind, head.revision + 1, content).handle,
+        previousDigest: head.digest,
+      },
+    });
   return emit({
     type: "context.record_revised",
     typeVersion: 1,
@@ -234,9 +272,34 @@ export function decideRecord(head: RecordHead | null, cmd: RecordCommand): Decid
 }
 
 export function foldHead(head: RecordHead | null, event: ContextEvent): RecordHead | null {
+  if (
+    event.type.startsWith("context.record_") &&
+    event.typeVersion === 1 &&
+    head?.sensitivity === "restricted"
+  )
+    throw new Error("record classification conflict");
+  if (event.typeVersion === 2) {
+    if (
+      event.type === "context.record_created"
+        ? head !== null
+        : !head ||
+          head.sensitivity !== "restricted" ||
+          head.status === "retired" ||
+          head.kind !== event.payload.kind ||
+          event.payload.revision !== head.revision + 1 ||
+          (event.type === "context.record_revised"
+            ? event.payload.previousDigest !== head.digest
+            : event.payload.digest !== head.digest)
+    )
+      throw new Error("invalid restricted transition");
+  }
   switch (event.type) {
     case "context.record_created":
     case "context.record_revised": {
+      if (event.typeVersion === 2) {
+        const { recordId, kind, revision, digest, sensitivity } = event.payload;
+        return { recordId, kind, revision, digest, sensitivity, status: "active" };
+      }
       const { recordId, kind, revision, digest, content } = event.payload;
       return {
         recordId,
@@ -524,6 +587,14 @@ export function accessFor(command: ContextCommand, head: RecordHead | null): Acc
 }
 
 export type ContextDomainOptions = {
+  /** Under the writer transaction check the staged blob registration, the caller's
+   * current grant, and absence of cross-class references (including forward edges). */
+  authorizeRestricted?(
+    command: ContextCommand,
+    actor: Actor,
+    state: Readonly<ContextViews & Views>,
+  ): boolean;
+  safeRelations?(command: RecordCommand, state: Readonly<ContextViews & Views>): boolean;
   /** Whether the actor may write the command. `state` holds every projection in the engine. */
   mayWrite?(command: ContextCommand, actor: Actor, state: Readonly<ContextViews & Views>): boolean;
   reservations?: Partial<ReservationLimits>;
@@ -546,7 +617,9 @@ function expiry(repository: string, reservationId: string, expiresAt: string) {
 }
 
 function valid(e: EventEnvelope): boolean {
+  if (e.typeVersion === 2) return restrictedEvent(e) && validate("EventEnvelope", e).ok;
   if (!isContextEvent(e) || !validate("Event", e).ok) return false;
+  if (e.typeVersion !== 1) return false;
   switch (e.type) {
     case "context.record_created":
     case "context.record_revised": {
@@ -574,11 +647,35 @@ function valid(e: EventEnvelope): boolean {
  */
 export function contextDomain(
   options: ContextDomainOptions = {},
-): Domain<ContextCommand, ContextViews> {
+): Domain<
+  ContextCommand,
+  ContextViews & { contextDisclosure: Record<string, "restricted" | "public_target"> }
+> {
   const mayWrite = options.mayWrite ?? defaultMayWrite;
   const limits: ReservationLimits = { ...RESERVATION_LIMITS, ...options.reservations };
   return {
     projections: {
+      contextDisclosure: {
+        version: 1,
+        initial: {},
+        appliesTo: (e) =>
+          isContextEvent(e) &&
+          (e.type === "context.record_created" || e.type === "context.record_revised"),
+        reduce(index, event) {
+          if (
+            !isContextEvent(event) ||
+            (event.type !== "context.record_created" && event.type !== "context.record_revised")
+          )
+            return index;
+          if (event.typeVersion === 2) return { ...index, [event.payload.recordId]: "restricted" };
+          const targets = event.payload.content.relations ?? [];
+          if (!targets.length) return index;
+          return {
+            ...index,
+            ...Object.fromEntries(targets.map((r) => [r.target, "public_target" as const])),
+          };
+        },
+      },
       contextRecord: {
         perStream: true,
         appliesTo: (e) => e.stream.startsWith(RECORD_STREAM) && isContextEvent(e),
@@ -601,6 +698,24 @@ export function contextDomain(
       if (stream !== streamOf(body)) throw new ContextCommandError(refused("wrong_stream"));
       if (!mayWrite(body, actor, state as Readonly<ContextViews & Views>))
         throw new ContextCommandError(refused("not_allowed"));
+      if (isRecordCommand(body)) {
+        const restricted =
+          (body.kind === "create" && body.sensitivity === "restricted") ||
+          state.contextRecord?.sensitivity === "restricted";
+        const index = state.contextDisclosure;
+        if (
+          (restricted && body.kind === "create" && index[body.recordId] === "public_target") ||
+          (!restricted &&
+            body.kind !== "retire" &&
+            Array.isArray(body.content?.relations) &&
+            body.content.relations.some((r) => index[r?.target] === "restricted"))
+        )
+          throw new ContextCommandError(refused("conflict"));
+        if (restricted && !options.authorizeRestricted?.(body, actor, state))
+          throw new ContextCommandError(refused("not_allowed"));
+        if (options.safeRelations && !options.safeRelations(body, state))
+          throw new ContextCommandError(refused("conflict"));
+      }
       const result = isRecordCommand(body)
         ? decideRecord(state.contextRecord, body)
         : decidePaths(state.contextPaths, body, now, limits);

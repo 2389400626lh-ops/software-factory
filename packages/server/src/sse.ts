@@ -53,6 +53,8 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
     signal?: AbortSignal,
     access?: {
       mayRead(): Promise<boolean>;
+      /** Current classification, downstream bindings and restricted grant. */
+      visible?(event: FactoryEvent): Promise<boolean>;
       /** null closes the stream, undefined skips the event. */
       disclose(event: FactoryEvent): Promise<FactoryEvent | null | undefined>;
     },
@@ -163,7 +165,14 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
                     finish();
                     return;
                   }
-                  if (shown) {
+                  if (!shown) continue;
+                  // Legacy team disclosure knows only the v1 catalog. A future handle
+                  // requires an explicit visibility decision before it can be emitted.
+                  const visible =
+                    !access ||
+                    (access.visible ? await access.visible(event) : event.typeVersion === 1);
+                  if (visible) {
+                    if (done) return;
                     emitted = true;
                     controller.enqueue(encoder.encode(frame(event.id, JSON.stringify(shown))));
                   }
