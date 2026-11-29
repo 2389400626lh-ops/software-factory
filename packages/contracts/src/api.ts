@@ -39,6 +39,7 @@
  */
 import type {
   ApprovalChannel,
+  ApprovalDecidedPayload,
   Binding,
   ContextRecordContent,
   ContextRecordKind,
@@ -69,35 +70,6 @@ import type {
 } from "./generated/index.ts";
 
 export const API_PREFIX = "/api/v0";
-
-/** Route templates. `:id` is a RunId. */
-export const API_ROUTES = {
-  health: `${API_PREFIX}/health`,
-  me: `${API_PREFIX}/me`,
-  runs: `${API_PREFIX}/runs`,
-  run: `${API_PREFIX}/runs/:id`,
-  inbox: `${API_PREFIX}/inbox`,
-  /** The run ledger, for Insights. */
-  ledger: `${API_PREFIX}/ledger`,
-  /** SSE: every event, in log order. */
-  events: `${API_PREFIX}/events`,
-  /** SSE: one run's events. */
-  runEvents: `${API_PREFIX}/runs/:id/events`,
-  runActions: `${API_PREFIX}/runs/:id/actions`,
-  /** GET: work items, newest first. POST: the New work item form (202, `WorkItemCreated`). */
-  workItems: `${API_PREFIX}/work-items`,
-  /** POST: the cost estimate for a work item that hasn't started (`EstimateRequest`). */
-  estimate: `${API_PREFIX}/estimate`,
-  /** GET: the effective workflows, read-only. */
-  workflows: `${API_PREFIX}/workflows`,
-  /**
-   * GET: one stored blob by `sha256:<hex>` (a plan, a triage result, a transcript, a log), with
-   * its media type. Only blobs a run's events reference are served; anything else is a 404.
-   * Wave 4-0: also the two blobs a `findings.reported` event references (the report as Markdown
-   * and as JSON), to anyone who may `read`.
-   */
-  blob: `${API_PREFIX}/blobs/:hash`,
-} as const;
 
 /** Why an action was refused (409). */
 export type ActionRefusal =
@@ -222,7 +194,7 @@ export type ApprovalView = {
 };
 
 /** A comment on a plan, anchored to a line of the plan's Markdown when it has one. */
-export type PlanComment = { text: string; line?: number; quote?: string };
+export type PlanComment = NonNullable<ApprovalDecidedPayload["comments"]>[number];
 
 export type QuestionView = {
   questionId: string;
@@ -364,13 +336,7 @@ export type WorkflowsResponse = {
   intake: { source: string; filter?: string }[];
 }[];
 
-// ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b and P2-00c) ──────────────────────
-
-/**
- * Phase 2 routes, kept apart from `API_ROUTES` until the server and the web app both serve and use
- * them (the web app's tests hold it to every route in `API_ROUTES`). The integration that lands
- * the last of them moves these entries into `API_ROUTES`.
- */
+/** Backwards-compatible subset of the team routes. */
 export const TEAM_API_ROUTES = {
   /**
    * GET: the directory (`DirectoryResponse`): `view: "full"`, with identities, for callers who
@@ -485,6 +451,38 @@ export const TEAM_API_ROUTES = {
    */
   findingsReports: `${API_PREFIX}/findings/reports`,
 } as const;
+
+/** Route templates. `:id` is a RunId. */
+export const API_ROUTES = {
+  ...TEAM_API_ROUTES,
+  health: `${API_PREFIX}/health`,
+  me: `${API_PREFIX}/me`,
+  runs: `${API_PREFIX}/runs`,
+  run: `${API_PREFIX}/runs/:id`,
+  inbox: `${API_PREFIX}/inbox`,
+  /** The run ledger, for Insights. */
+  ledger: `${API_PREFIX}/ledger`,
+  /** SSE: every event, in log order. */
+  events: `${API_PREFIX}/events`,
+  /** SSE: one run's events. */
+  runEvents: `${API_PREFIX}/runs/:id/events`,
+  runActions: `${API_PREFIX}/runs/:id/actions`,
+  /** GET: work items, newest first. POST: the New work item form (202, `WorkItemCreated`). */
+  workItems: `${API_PREFIX}/work-items`,
+  /** POST: the cost estimate for a work item that hasn't started (`EstimateRequest`). */
+  estimate: `${API_PREFIX}/estimate`,
+  /** GET: the effective workflows, read-only. */
+  workflows: `${API_PREFIX}/workflows`,
+  /**
+   * GET: one stored blob by `sha256:<hex>` (a plan, a triage result, a transcript, a log), with
+   * its media type. Only blobs a run's events reference are served; anything else is a 404.
+   * Wave 4-0: also the two blobs a `findings.reported` event references (the report as Markdown
+   * and as JSON), to anyone who may `read`.
+   */
+  blob: `${API_PREFIX}/blobs/:hash`,
+} as const;
+
+// ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b and P2-00c) ──────────────────────
 
 // ─── Wave 4-0: team policy, budgets, previews, live sessions, findings (P2-00d) ─────────────────
 

@@ -42,7 +42,7 @@ import type {
   RunDetailResponse,
   RunsResponse,
 } from "@agentrail/contracts";
-import { API_ROUTES, TEAM_API_ROUTES } from "@agentrail/contracts";
+import { API_ROUTES } from "@agentrail/contracts";
 import type { DemoBackend } from "../src/data/demo/backend.ts";
 import type { DemoConnections } from "../src/data/demo/connections.ts";
 import type { DemoContext } from "../src/data/demo/context.ts";
@@ -94,7 +94,7 @@ export type FakeState = {
 export type Hit = {
   method: string;
   path: string;
-  route: keyof typeof API_ROUTES | keyof typeof TEAM_API_ROUTES | "unknown";
+  route: keyof typeof API_ROUTES | "unknown";
   body?: unknown;
   /** Request headers, lower-cased */
   headers: Record<string, string>;
@@ -105,12 +105,8 @@ const json = (status: number, body: unknown) =>
 
 const routeOf = (path: string): Hit["route"] => {
   for (const [name, template] of Object.entries(API_ROUTES)) {
-    const re = new RegExp(`^${template.replace(":id", "[^/]+").replace(":hash", "[^/]+")}$`);
-    if (re.test(path)) return name as keyof typeof API_ROUTES;
-  }
-  for (const [name, template] of Object.entries(TEAM_API_ROUTES)) {
     const re = new RegExp(`^${template.replace(/:[a-z]+/g, "[^/]+")}$`);
-    if (re.test(path)) return name as keyof typeof TEAM_API_ROUTES;
+    if (re.test(path)) return name as keyof typeof API_ROUTES;
   }
   return "unknown";
 };

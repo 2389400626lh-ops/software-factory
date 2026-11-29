@@ -15,6 +15,7 @@
  * to before.
  */
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { createSecretGuard, redactPromptStrings } from "@agentrail/agent-stage";
 import {
   BRIEFING_LIMITS,
@@ -76,7 +77,16 @@ export function wireCoordinatorCredentials(
     else stored.set(name, [value]);
   };
   type GitCredential = NonNullable<LeaseAccess["git"]>["credential"];
+  type Registered = Awaited<ReturnType<GitCredential>>;
+  type Registration =
+    | Extract<Registered, { ok: true }>
+    | { ok: false; error: Extract<Registered, { ok: false }>["error"] & { retryAfterMs?: number } };
+
   return {
+    gitAtCapacity() {
+      pruneExpired(now());
+      return expiring.size >= MAX_LIVE_GIT_TOKENS;
+    },
     *credentials() {
       pruneExpired(now());
       for (const value of [
@@ -89,27 +99,40 @@ export function wireCoordinatorCredentials(
       for (const values of stored.values()) yield* values;
       yield* expiring.keys();
     },
-    gitCredential(resolve: GitCredential): GitCredential {
-      return async (repo, signal) => {
-        const result = await resolve(repo, signal);
-        if (!result.ok) return result;
-        const time = now();
-        pruneExpired(time);
-        const { token, expiresAt } = result.value;
-        if (expiresAt <= time) return result;
-        const previous = expiring.get(token);
-        if (previous === undefined && expiring.size >= MAX_LIVE_GIT_TOKENS) {
-          // A team claim releases its lease and retries. Solo opens Git inside the attempt:
-          // sustained saturation can exhaust its infrastructure retry (credential_unavailable).
-          const message = `Git credential registry at its cap of ${MAX_LIVE_GIT_TOKENS} live tokens. Retry after a token expires.`;
-          if (!warnedFull) {
-            warnedFull = true;
-            warn?.(message);
+    gitCredential(
+      resolve: GitCredential,
+      waitForCapacity = false,
+      wait = (ms: number, signal: AbortSignal) => sleep(ms, undefined, { signal }),
+    ) {
+      return async (repo: string, signal: AbortSignal): Promise<Registration> => {
+        for (;;) {
+          const result = await resolve(repo, signal);
+          if (!result.ok) return result;
+          const time = now();
+          pruneExpired(time);
+          const { token, expiresAt } = result.value;
+          if (expiresAt <= time) return result;
+          const previous = expiring.get(token);
+          if (previous === undefined && expiring.size >= MAX_LIVE_GIT_TOKENS) {
+            const message = `Git credential registry at its cap of ${MAX_LIVE_GIT_TOKENS} live tokens. Retry after a token expires.`;
+            if (!warnedFull) {
+              warnedFull = true;
+              warn?.(message);
+            }
+            const retryAfterMs = Math.max(1000, Math.min(...expiring.values()) - time);
+            const error = { code: "credential_unavailable", message, retryAfterMs };
+            if (!waitForCapacity || signal.aborted) return { ok: false, error };
+            try {
+              await wait(Math.min(2_147_483_647, retryAfterMs), signal);
+            } catch {
+              return { ok: false, error };
+            }
+            if (signal.aborted) return { ok: false, error };
+            continue;
           }
-          return { ok: false, error: { code: "credential_unavailable", message } };
+          expiring.set(token, Math.max(previous ?? 0, expiresAt));
+          return result;
         }
-        expiring.set(token, Math.max(previous ?? 0, expiresAt));
-        return result;
       };
     },
     secretStore(store: SecretStore): SecretStore {

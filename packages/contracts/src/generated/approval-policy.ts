@@ -105,12 +105,16 @@ export type ApprovalPolicySpec = {
   require?: ApprovalRequirements;
 };
 
+export type StaticApproversPatch = {
+  static: ListPatch;
+};
+
 /**
  * Overrides fields of an inherited approval policy, or defines a new one. Completeness is checked
  * after the merge, against ApprovalPolicySpec.
  */
 export type ApprovalPolicyPatch = {
-  approvers?: Approvers;
+  approvers?: Approvers | StaticApproversPatch;
   count?: number;
   quorum?: QuorumGroup[];
   order?: "any" | "sequential";

@@ -793,6 +793,7 @@ export type ApprovalDecidedPayload = {
   comments?: Array<{
     text: string;
     line?: number;
+    path?: string;
     quote?: string;
   }>;
   /** For 'edit': the version the approver produced. */

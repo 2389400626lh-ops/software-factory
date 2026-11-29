@@ -68,6 +68,7 @@ export type Harness = string;
  * spent waiting for a person (an approval, a question) doesn't count.
  */
 export type Limits = {
+  max_tokens?: number;
   max_cost_usd?: number;
   max_minutes?: number;
   max_hours?: number;

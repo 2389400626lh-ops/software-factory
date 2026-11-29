@@ -536,7 +536,9 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
       };
     });
   const gitCredential = textCredentials.gitCredential(resolveGitCredential);
+  const soloCredential = textCredentials.gitCredential(resolveGitCredential, true);
   const executor = laneExecutor({
+    gitAtCapacity: textCredentials.gitAtCapacity,
     sandboxes,
     tokens: modelProxy.tokens,
     modelProxyUrl: modelProxy.url,
@@ -545,7 +547,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     runConfig,
     deps: {
       gitProxy: gitProxy as GitProxy,
-      gitCredential,
+      gitCredential: soloCredential,
       blobs,
       skills: rt.skills ?? createGitSkillFetcher(),
       botIdentity: bot.git,
@@ -654,7 +656,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     integrator: createGitBranchIntegrator({
       proxy: gitProxy as GitProxy,
       cloneUrl,
-      gitCredential,
+      gitCredential: plan ? gitCredential : soloCredential,
       cacheDir: integrateDir,
     }),
     onError: (error) =>
@@ -695,6 +697,10 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     stopProxies,
     mcp,
     workerMcp,
+    mcpTools: {
+      credentials: textCredentials.credentials,
+      ...(profiles && { searchSkills: profiles.searchSkills }),
+    },
     contextService,
     policyService,
     contextPrompt,

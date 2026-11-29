@@ -95,7 +95,7 @@ describe("routes", () => {
   });
 
   it("every API v0 route is used by some client call", async () => {
-    const s = agentState();
+    const s = agentState({ ...AVERY, mode: "team" });
     const server = fakeFetch(s);
     const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
     if (!r.ok) throw new Error(r.error);
@@ -109,16 +109,36 @@ describe("routes", () => {
     await c.estimate({ title: "Add SSO login" });
     await c.listWorkflows();
     await c.getBlob(BLOB_HASH.planWebhookV2);
+    await c.getDirectory();
+    await c.listNodes();
+    await c.listConnections();
+    await c.connect({ server: "issues", scope: "own", flow: "device" }, () => {});
+    await c.pushKey();
+    await c.registerPush({
+      endpoint: "https://push.example/test",
+      keys: { p256dh: "test", auth: "test" },
+    });
+    await c.unregisterPush("test");
+    await c.searchContext({});
+    await c.getContextRecord("test");
+    await c.getTeamPolicy();
+    await c.listBudgets();
+    await c.listPreviews(VERIFY_ID);
+    await c.listFindingsReports();
+    const stopSession = c.watchSession(VERIFY_ID, { onEvent: () => {} });
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});
     const used = new Set(server.hits.map((h) => h.route));
     for (const es of FakeEventSource.instances) {
       const path = new URL(es.url, "http://x").pathname;
+      if (path === API_ROUTES.runSession.replace(":id", VERIFY_ID)) used.add("runSession");
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    // Every route of the contract, Milestone 1b's included
-    expect([...used].sort()).toEqual(Object.keys(API_ROUTES).sort());
+    // The owner CLI issues sessions and opens the browser's login page.
+    const cliRoutes = ["login", "loginCode", "factoryMcpSessions", "factoryMcpSessionRevoke"];
+    expect([...used, ...cliRoutes].sort()).toEqual(Object.keys(API_ROUTES).sort());
+    stopSession();
     off1();
     off2();
   });

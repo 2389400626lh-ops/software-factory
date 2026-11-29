@@ -73,7 +73,7 @@ All tasks in Wave 1 are pure engineering work on the existing single-coordinator
 
 | ID | Task | Lane | Deliverable |
 | --- | --- | --- | --- |
-| P3-01 | **`factory relay serve` CLI command** | `packages/cli`, `packages/relay` | Wire `serveRelay` (`packages/relay/src/index.ts`) into `packages/cli/src/main.ts` and `args.ts` (`factory relay serve --port --db --token ...`), plus help text, doc test, and cross-process CLI test. |
+| P3-01 | **`factory relay serve` CLI command** | `packages/cli`, `packages/relay` | Wire `serveRelay` (`packages/relay/src/index.ts`) into `packages/cli/src/main.ts` and `args.ts` (`factory relay serve --port --db --token-env ...`), plus help text, doc test, and cross-process CLI test. |
 | P3-02 | **Mac app team mode & Milestone 1c completion** | `apps/mac` | Update `apps/mac/src/{supervisor,inbox}.ts` to detect team mode, authenticate via owner socket / `factory login` session (and support pointing at a remote coordinator or local replica), plus signing/notarization/auto-update pipeline once Developer ID is supplied. |
 | P3-03 | **GitHub issue/PR comment commands** (§8) | `packages/intake`, `packages/cli/src/up-intake*.ts` | Implement admitted-requester comment commands on issues and PRs (become live/blocked guidance for an open run, or submit a new work item), with deterministic delivery IDs and redaction. |
 | P3-04 | **Factory MCP completion** (§5.8) | `packages/factory-mcp`, `packages/cli/src/up-factory-mcp.ts` | Replace hardcoded `version: "0.0.0"` with CLI version; add missing §5.8 tools (`ask`, `propose_action`, `resources.request` for mid-run text-skill loading, and `describe`/`call` pair); add authenticated off-host route over tailnet/HTTPS (ADR-0014). |

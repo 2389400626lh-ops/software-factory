@@ -170,8 +170,7 @@ To try it: `?data=fixtures&team=1`, then switch "Acting as" between Avery (admin
 (maintainer), Priya (approver and requester), Marco (requester) and Sam (viewer); "Show the build
 number in the footer" is the `outcome_unknown` run, "Find why checkout p99 latency doubled" the
 `needs_connection` one, and "Summarize last week's checkout errors" is checking connections. Add `&node=replica` or `&node=copying` for
-the banner. The new routes are read from `TEAM_API_ROUTES` (`TEAM_ROUTES` in
-`data/http-client.ts`, held equal by a test), not `API_ROUTES`, until the server serves them.
+the banner. The web client reads its routes from the shared `API_ROUTES` contract.
 
 ### Connections, notifications and context (Phase 2 Wave 3, P2-33)
 

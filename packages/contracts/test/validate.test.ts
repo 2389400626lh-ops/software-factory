@@ -138,3 +138,21 @@ describe("documentKind", () => {
     expect(documentKind("Gate")).toBeUndefined();
   });
 });
+
+it("validates optional whole-run token limits", () => {
+  const ref = "common.schema.json#/$defs/Limits";
+  for (const limit of [{}, { max_tokens: 0 }, { max_tokens: 42 }])
+    expect(validateRef(ref, limit).ok).toBe(true);
+  for (const value of [-1, 1.5, "1"])
+    expect(validateRef(ref, { max_tokens: value }).ok).toBe(false);
+});
+
+it("allows static list patches only in approval overrides", () => {
+  const patch = { approvers: { static: { add: ["user:alice"], remove: ["user:bob"] } } };
+  const ref = "approval-policy.schema.json#/$defs/";
+  expect(validateRef(`${ref}ApprovalPolicyPatch`, patch).ok).toBe(true);
+  expect(validateRef(`${ref}Approvers`, patch.approvers).ok).toBe(false);
+  expect(validateRef(`${ref}ApprovalPolicyPatch`, { approvers: { static: { add: [] } } }).ok).toBe(
+    false,
+  );
+});

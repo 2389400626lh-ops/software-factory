@@ -5,6 +5,7 @@
  * and web push on the tailnet, and MCP's preflight and connection routes. No agent runs: in team
  * mode an attempt waits for a worker, and none comes.
  */
+import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,6 +20,7 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
+import { formatLock, LOCK_FILE, lockCatalogDirectory } from "@agentrail/resources";
 import { noCapabilities, SandboxError, type SandboxSpec } from "@agentrail/sandbox";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
@@ -37,6 +39,7 @@ import { createRelayApp, memoryRelayStore, registerEndpoint } from "../../relay/
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { fakeSocketModeServer, until } from "../../slack/test/fake-slack.ts";
 import { PRIYA, slashCommand, TEAM } from "../../slack/test/fixtures.ts";
+import cli from "../package.json" with { type: "json" };
 import { connectCommand } from "../src/connect.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
@@ -138,6 +141,7 @@ async function setup(options: {
   integrations?: string;
   sources?: string;
   profile?: boolean;
+  skillCatalog?: boolean;
   team?: boolean;
   pool?: string;
   /** The workflow ends with a Linear comment (its effector exists only with Linear). */
@@ -159,11 +163,45 @@ async function setup(options: {
   for (const [path, text] of Object.entries({
     "factory.yaml": factoryYaml(options.integrations ?? "", options.sources ?? "", options.pool),
     "runners/default.yaml": RUNNER_YAML,
-    "workflows/acme.yaml": workflowYaml(options.profile === true, options.linear === true),
+    "workflows/acme.yaml": workflowYaml(
+      Boolean(options.profile || options.skillCatalog),
+      options.linear === true,
+    ),
     ...(options.profile ? { "profiles/tracker.yaml": PROFILE_YAML } : {}),
+    ...(options.skillCatalog
+      ? {
+          "profiles/tracker.yaml": PROFILE_YAML.replace(
+            "  mcp: [{ server: tracker, tools: [list_issues] }]",
+            "  resources: { extra_skills: { search: true, namespaces: [vetted], max: 1 } }",
+          ),
+          "resources/skills/vetted/review/1.0.0/SKILL.md":
+            "---\nname: review\ndescription: Review code.\n---\nInspect the patch.\n",
+        }
+      : {}),
   })) {
     await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
     await writeFile(join(checkout, ".factory", path), text);
+  }
+  if (options.skillCatalog) {
+    const dir = join(checkout, ".factory", "resources");
+    await writeFile(join(dir, LOCK_FILE), formatLock(await lockCatalogDirectory(dir)));
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.test",
+          "-c",
+          "commit.gpgSign=false",
+          ...args,
+        ],
+        { cwd: checkout },
+      );
+    git("init", "-q", "--template=");
+    git("add", ".factory");
+    git("commit", "-qm", "reviewed catalog");
   }
   const stateDir = join(checkout, ".factory-local");
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -546,6 +584,7 @@ describe("a team's coordinator with Wave 3 configured", () => {
         resource: "https://tracker.example/mcp",
         scope: "team",
         scopes: ["read"],
+        connectedAt: expect.any(String),
       },
     ]);
     // The engine was told: the run leaves its block, and its attempt waits for a worker.
@@ -584,6 +623,7 @@ describe("a team's coordinator with the factory MCP", () => {
   it("lets a session claim its own run's attempt, and serves workers the blackboard", async () => {
     const s = await setup({
       team: true,
+      skillCatalog: true,
       // A factory MCP session takes attempts on Docker and SSH pools (its hello says so).
       pool: "{ providers: [{ type: docker, isolation: container }] }",
       sources: SENTRY_SOURCE,
@@ -608,8 +648,38 @@ describe("a team's coordinator with the factory MCP", () => {
     if (!mcp) throw new Error("no factory MCP");
     const token = await mcp.sessions.issue({
       runId,
-      scopes: ["work.get", "work.claim"],
+      scopes: [
+        "work.get",
+        "work.claim",
+        "ask",
+        "propose_action",
+        "resources.request",
+        "context.get",
+      ],
       expiresAt: Date.now() + 600_000,
+    });
+    const initialized = await mcp.handle(
+      new Request(`${s.started.url}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "test", version: "1" },
+          },
+        }),
+      }),
+    );
+    expect(await initialized.json()).toMatchObject({
+      result: { serverInfo: { version: cli.version } },
     });
     expect(await mcpCall(s, token, "work.get", {})).toMatchObject({ title: "Checkout failed" });
     // The session claims the run's attempt through the dispatcher (`claimRun`).
@@ -618,6 +688,31 @@ describe("a team's coordinator with the factory MCP", () => {
       claim: { leaseId: string; stage: { id: string } } | null;
     };
     expect(claimed).toMatchObject({ ok: true, claim: { stage: { id: "implement" } } });
+    const leaseId = claimed.claim?.leaseId;
+    const ask = { leaseId, key: "same", question: "Which branch?", context: SENTRY_SECRET };
+    const question = (await mcpCall(s, token, "ask", ask)) as { questionId: string };
+    expect(typeof question.questionId).toBe("string");
+    expect(await mcpCall(s, token, "ask", ask)).toEqual(question);
+    expect(await mcpCall(s, token, "context.get", { id: question.questionId })).toMatchObject({
+      content: { body: JSON.stringify({ context: "[redacted]", question: ask.question }) },
+    });
+    expect(
+      await mcpCall(s, token, "propose_action", {
+        leaseId,
+        key: "same",
+        action: "github.comment",
+        summary: "Post result",
+      }),
+    ).toMatchObject({ ok: true, proposalId: expect.any(String) });
+    const resources = { kind: "skill", query: "review" };
+    expect(await mcpCall(s, token, "resources.request", resources)).toMatchObject({
+      ok: true,
+      skills: [{ name: "review", text: expect.stringContaining("Inspect the patch.") }],
+    });
+    expect(await mcpCall(s, token, "resources.request", resources)).toEqual({
+      ok: false,
+      error: "policy_denied",
+    });
     const detail = await owner<RunDetailResponse>(s, "GET", API_ROUTES.run.replace(":id", runId));
     expect(detail.json().events.some((e) => e.type === "lease.granted")).toBe(true);
     // The worker routes carry the dispatcher's blackboard (P2-32b): a lease that isn't this

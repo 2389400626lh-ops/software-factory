@@ -41,7 +41,7 @@ import {
   AGENT_CAPABILITIES,
   connectHttpClient,
   createHttpClient,
-  TEAM_ROUTES,
+  ROUTES,
 } from "../src/data/http-client.ts";
 import { fixtureMode, selectClient } from "../src/data/select.ts";
 import {
@@ -352,8 +352,8 @@ function teamState(over: Partial<FakeState> = {}): FakeState {
 describe("the team routes over HTTP", () => {
   beforeEach(() => FakeEventSource.reset());
 
-  it("restates TEAM_API_ROUTES exactly, and keeps them out of API v0's routes", () => {
-    expect(TEAM_ROUTES).toEqual(TEAM_API_ROUTES);
+  it("preserves the team route subset in the unified contract", () => {
+    expect(ROUTES).toMatchObject(TEAM_API_ROUTES);
   });
 
   it("knows the viewer from GET me, and the node from GET health", async () => {
