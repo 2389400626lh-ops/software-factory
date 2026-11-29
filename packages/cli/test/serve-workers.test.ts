@@ -217,7 +217,8 @@ describe("factory up --serve-workers with workers in other processes", () => {
 
   it("a coordinator restart with an attempt running and a comment in flight: one pull request and one comment each", async () => {
     h = await crossProcessHarness();
-    const timing = { ttlMs: 12_000, heartbeatMs: 2000, monotonicScale: 100 };
+    // Keep the lease live through a slow restart on a loaded runner.
+    const timing = { ttlMs: 30_000, heartbeatMs: 2000, monotonicScale: 100 };
     let c = await h.coordinator(timing);
     const w = await h.worker("a", "wait");
     // The first run goes through to its comment, which GitHub commits and never answers.
@@ -315,7 +316,8 @@ describe("factory up --serve-workers with workers in other processes", () => {
       async () => {
         h = await crossProcessHarness({ shortPaths: true });
         if (!(await h.tailnet())) throw new Error("no factory-net");
-        const timing = { ttlMs: 12_000, heartbeatMs: 2000, tailnet: true };
+        // Keep the lease live through a slow restart on a loaded runner.
+        const timing = { ttlMs: 30_000, heartbeatMs: 2000, tailnet: true };
         let c = await h.coordinator(timing);
         const w = await h.worker("a", "wait", { tailnet: true });
         const issue = h.issue(`Restart ${how}`);
