@@ -129,7 +129,7 @@ it("reads current spend and holds, streams the ring without resume, and limits r
   const r = await h.peer(routes.runSession.replace(":id", runId), {
     headers: { "last-event-id": "obsolete" },
   });
-  expect(await r.text()).toBe(`data: ${JSON.stringify(sample)}\n\n`);
+  expect(await r.text()).toBe(`data: ${JSON.stringify(sample)}\n\nevent: end\ndata: {}\n\n`);
   const reports = (await (
     await h.peer(routes.findingsReports)
   ).json()) as FindingsReportInboxItem[];
@@ -251,6 +251,30 @@ it("closes an open live session before sending a frame after the viewer loses re
   }
 });
 
+it("withholds the terminal frame when read access expires before the last lease ends", async () => {
+  let finish = () => {};
+  const h = await teamApp({
+    wave4: {
+      session: () =>
+        new ReadableStream({
+          start(c) {
+            finish = () => c.close();
+          },
+        }),
+    },
+  });
+  try {
+    const response = await h.peer(routes.runSession.replace(":id", runId));
+    const directory = teamDirectory();
+    for (const member of directory.users) member.status = "deactivated";
+    h.directory(directory);
+    finish();
+    expect(await response.text()).toBe("");
+  } finally {
+    h.close();
+  }
+});
+
 it("subscribes to the current lease, sends its retained tail before live events and detaches on lease end", async () => {
   let push: ((event: SessionEvent) => void) | undefined;
   let end: (() => void) | undefined;
@@ -286,23 +310,36 @@ it("subscribes to the current lease, sends its retained tail before live events 
   expect(closed).toBe(2);
 });
 
-it("buffers a full retained tail and the next thousand live events in order", async () => {
-  let publish = (_event: SessionEvent) => {};
-  const session = sessionFromRing(
-    {
-      subscribe(_id, event) {
-        publish = event;
-        return { tail: Array.from({ length: 1000 }, (_, seq) => ({ ...sample, seq })), close() {} };
+for (const scenario of [
+  { name: "event count", total: 1100, retained: 1000, text: "short" },
+  { name: "UTF-8 bytes", total: 20, retained: 15, text: "é".repeat(512 * 1024) },
+]) {
+  it(`drops the oldest unread session events over the ${scenario.name} limit`, async () => {
+    let publish = (_event: SessionEvent) => {};
+    let finish = () => {};
+    const session = sessionFromRing(
+      {
+        subscribe(_id, event, end) {
+          publish = event;
+          finish = end;
+          return { tail: [sample], close() {} };
+        },
       },
-    },
-    { leases: () => [sample.leaseId] },
-  );
-  const reader = session(runId, new AbortController().signal)?.getReader();
-  if (!reader) throw Error("missing session");
-  for (let seq = 1000; seq < 2000; seq++) publish({ ...sample, seq });
-  for (let seq = 0; seq < 2000; seq++) expect((await reader.read()).value?.seq).toBe(seq);
-  await reader.cancel();
-});
+      { leases: () => [sample.leaseId] },
+    );
+    const reader = session(runId, new AbortController().signal)?.getReader();
+    if (!reader) throw Error("missing session");
+    expect((await reader.read()).value?.seq).toBe(1);
+    for (let seq = 2; seq <= scenario.total + 1; seq++) {
+      publish({ ...sample, seq, event: { type: "message", text: scenario.text } });
+    }
+    finish();
+    for (let seq = scenario.total + 2 - scenario.retained; seq <= scenario.total + 1; seq++) {
+      expect((await reader.read()).value?.seq).toBe(seq);
+    }
+    expect((await reader.read()).done).toBe(true);
+  });
+}
 
 it("streams every live lease of a fanout, and stays open until the last one ends", async () => {
   const subscribers = new Map<string, { event: (e: SessionEvent) => void; end: () => void }>();
@@ -339,10 +376,13 @@ it("streams every live lease of a fanout, and stays open until the last one ends
   expect(closed.sort()).toEqual(["l_a", "l_b"]);
 });
 
-it("returns 204 when the run has no live lease", async () => {
+it("sends only the terminal frame when the run has no live lease", async () => {
   const h = await teamApp({ wave4: { session: () => undefined } });
   try {
-    expect((await h.peer(routes.runSession.replace(":id", runId))).status).toBe(204);
+    const res = await h.peer(routes.runSession.replace(":id", runId));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(await res.text()).toBe("event: end\ndata: {}\n\n");
   } finally {
     h.close();
   }

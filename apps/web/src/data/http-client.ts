@@ -706,6 +706,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       if (lost) return () => {};
       const stream = openEventStream({
         url: url(withId(TEAM_ROUTES.runSession, runId)),
+        terminal: { event: "end", onEnd: () => handlers.onState?.("ended") },
         EventSource: opts.EventSource,
         ...(opts.timers ? { timers: opts.timers } : {}),
         ...(opts.backoff ? { backoff: opts.backoff } : {}),

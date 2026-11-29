@@ -301,6 +301,29 @@ describe("the live session over SSE (runSession)", () => {
     expect(es.closed).toBe(true);
   });
 
+  it("stops retrying when the current connection receives end", () => {
+    const w = world(VIEWER);
+    const states: string[] = [];
+    const close = w.client.watchSession(SESSION_RUN, {
+      onEvent: () => {},
+      onState: (state) => states.push(state),
+    });
+    const first = FakeEventSource.latest();
+    first.dropForGood();
+    w.timers.advance(500);
+    const current = FakeEventSource.latest();
+    current.open();
+    first.events.dispatchEvent(new Event("end"));
+    expect(current.closed).toBe(false);
+    current.events.dispatchEvent(new Event("end"));
+    expect(current.closed).toBe(true);
+    current.dropForGood();
+    w.timers.advance(60_000);
+    expect(states.at(-1)).toBe("ended");
+    expect(FakeEventSource.instances).toHaveLength(2);
+    close();
+  });
+
   it("reconnects with the event streams' backoff after the browser gives up", () => {
     const w = world(VIEWER);
     const states: string[] = [];

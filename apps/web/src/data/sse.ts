@@ -19,6 +19,7 @@ export interface EventSourceLike {
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: string; lastEventId: string }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
+  addEventListener(type: string, listener: () => void): void;
   close(): void;
 }
 
@@ -64,6 +65,8 @@ export type StreamOptions = {
   backoff?: Backoff;
   /** Resume after this event id from the first connection on */
   lastEventId?: string;
+  /** A named terminal event closes this subscription, including native reconnects. */
+  terminal?: { event: string; onEnd(): void };
   onMessage: (m: StreamMessage) => void;
   onState?: (s: StreamState) => void;
   /** After a reconnect: events may be missing if the server could not resume, so refetch */
@@ -174,12 +177,28 @@ export function openEventStream(opts: StreamOptions): EventStream {
     connect();
   };
 
+  function close() {
+    closed = true;
+    if (timer !== null) timers.clearTimeout(timer);
+    timer = null;
+    es?.close();
+    es = null;
+  }
+
   const connect = () => {
     timer = null;
     if (closed) return;
     nativeErrors = 0;
     const source = new opts.EventSource(withLastEventId(opts.url, last));
     es = source;
+    const terminal = opts.terminal;
+    if (terminal) {
+      source.addEventListener(terminal.event, () => {
+        if (es !== source) return;
+        close();
+        terminal.onEnd();
+      });
+    }
     source.onopen = () => {
       if (es !== source) return;
       const resumed = everOpened || cursorReplaced;
@@ -220,13 +239,7 @@ export function openEventStream(opts: StreamOptions): EventStream {
   connect();
 
   return {
-    close() {
-      closed = true;
-      if (timer !== null) timers.clearTimeout(timer);
-      timer = null;
-      es?.close();
-      es = null;
-    },
+    close,
     state: () => state,
     lastEventId: () => last,
   };

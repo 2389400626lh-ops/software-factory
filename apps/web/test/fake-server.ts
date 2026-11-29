@@ -416,6 +416,8 @@ export class FakeEventSource implements EventSourceLike {
   static reset() {
     FakeEventSource.instances = [];
   }
+  readonly events = new EventTarget();
+  addEventListener = this.events.addEventListener.bind(this.events);
   readonly url: string;
   readyState = CONNECTING;
   onopen: ((ev: unknown) => void) | null = null;

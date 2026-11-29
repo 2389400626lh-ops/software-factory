@@ -40,8 +40,8 @@ import type {
 import type { Viewer } from "../model/access.ts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
+import type { SessionState } from "../model/session.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
-import type { StreamState } from "./sse.ts";
 
 export type Result<T = undefined> =
   | { ok: true; value: T }
@@ -309,7 +309,7 @@ export type LedgerQuery = { group?: string[] };
 
 export type SessionHandlers = {
   onEvent: (event: SessionEvent) => void;
-  onState?: (state: StreamState) => void;
+  onState?: (state: SessionState) => void;
 };
 
 /**
