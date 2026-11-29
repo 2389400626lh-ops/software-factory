@@ -23,15 +23,15 @@ it("points the custody matrix at existing test names and source lines", () => {
   }
 });
 
-it("records the merged P2-F84 boundaries with their regression evidence", () => {
+it("records the credential guard boundaries with their regression evidence", () => {
   const readme = read("packages/redteam/README.md").split("## Phase 2 exit: credentials")[1];
   expect(readme).toBeDefined();
   expect(matrix + readme).not.toMatch(/fix in progress[^\n]*(?:P2-F84|structured outputs|whsec_)/i);
   expect(matrix).toContain(
-    "executor.test.ts:redacts decoded task keys and values before storing the artifact",
+    "executor.test.ts:stores the corrected task list after asking the agent to remove decoded credentials",
   );
   expect(matrix).toContain(
-    "executor.test.ts:redacts decoded triage values before storing the artifact",
+    `exit-credentials.test.ts:asks for correction for each credential spelling in \${format}`,
   );
   expect(matrix).toContain(
     "units.test.ts:detects a Standard Webhooks signing secret by its base64 shape",
