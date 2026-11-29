@@ -1,5 +1,6 @@
 // The peer sync protocol (ADR-0013, ADR-0014): its contract, and P2-01b's replication and
 // transport, and P2-02's worker routes and client.
+
 export {
   type BlobCache,
   BlobUnavailable,
@@ -37,6 +38,11 @@ export {
 } from "./codec.ts";
 export * from "./contract.ts";
 export * from "./device.ts";
+export * from "./filtered-contract.ts";
+export * from "./filtered-projection.ts";
+export * from "./filtered-replicator.ts";
+export * from "./filtered-routes.ts";
+export * from "./filtered-store.ts";
 export { requestOverUnix, serveHttp } from "./http.ts";
 export * from "./https.ts";
 export { fileNodeKeys, memoryNodeKeys, type NodeKeys } from "./keys.ts";

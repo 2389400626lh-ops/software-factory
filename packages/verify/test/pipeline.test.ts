@@ -317,10 +317,14 @@ spec:
       const pushed = verified(await verify({ repo: SLUG, number: 15 }, { signal: signal() }));
       expect(pushed.artifactHash).not.toBe(first.artifactHash);
       expect(pushed.outcome).toBe("failed");
-      const artifacts = log.events.filter((e) => e.type === "artifact.recorded");
+      const artifacts = log.events.filter(
+        (e) => e.type === "artifact.recorded" && e.typeVersion === 1,
+      );
       expect(
         artifacts.map((e) =>
-          e.type === "artifact.recorded" ? e.payload.manifest.supersedes : null,
+          e.type === "artifact.recorded" && e.typeVersion === 1
+            ? e.payload.manifest.supersedes
+            : null,
         ),
       ).toEqual([undefined, first.artifactHash]);
       const statuses = log.events.filter((e) => e.type === "run.status_changed");

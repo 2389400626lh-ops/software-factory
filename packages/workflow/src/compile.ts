@@ -63,6 +63,7 @@ import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
 import { applyFloors, type FloorRaise } from "./floors.ts";
+import { type Retention, validRetention, withinRetentionCeiling } from "./retention.ts";
 
 // The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
 export * from "./floors.ts";
@@ -105,6 +106,7 @@ export type RunConfig = {
    * run starts (its `workflow` and `factory` windows). Absent when factory.yaml sets none.
    */
   budgets?: Budgets;
+  retention?: Retention;
   /**
    * Wave 4 (ADR-0019 §3): the team policy this config was compiled under. Absent in solo mode
    * and before a team sets one (version 0). The transaction that starts a run refuses it
@@ -327,6 +329,19 @@ export async function compileFactory(
   const factoryDefaults: Defaults = factory?.doc.spec.defaults ?? {};
   const routing: RoutingEntry[] = factory?.doc.spec.routing ?? [];
   const budgets: Budgets | undefined = factory?.doc.spec.budgets;
+  const declaredRetention = factory?.doc.spec.retention;
+  const retention = validRetention(declaredRetention) ? declaredRetention : undefined;
+  if (
+    factory &&
+    retention &&
+    !withinRetentionCeiling(retention, options.teamPolicy?.policy?.spec.retention)
+  )
+    err(
+      factory.file,
+      ["spec", "retention"],
+      "retention_ceiling",
+      "Repository retention exceeds the team policy.",
+    );
   const compiled: CompiledWorkflow[] = [];
   const intake: IntakeMapping[] = (factory?.doc.spec.intake?.sources ?? []).map((s) => ({
     type: s.type,
@@ -387,6 +402,7 @@ export async function compileFactory(
       routing,
       factoryDefaults,
       ...(budgets === undefined ? {} : { budgets }),
+      ...(retention && { retention }),
       ...(factory === undefined ? {} : { factoryFile: factory.file }),
       options: entryOptions,
       err: (path, code, message) => err(entry.file, path, code, message),
@@ -540,6 +556,7 @@ type Context = {
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
   budgets?: Budgets;
+  retention?: Retention;
   factoryFile?: string;
   options: CompileOptions;
   err: (path: ReadonlyArray<string | number>, code: string, message: string) => void;
@@ -1083,6 +1100,7 @@ async function compileOne(
     routing: ctx.routing,
     factoryDefaults: ctx.factoryDefaults,
     ...(ctx.budgets === undefined ? {} : { budgets: ctx.budgets }),
+    ...(ctx.retention && { retention: ctx.retention }),
     ...floored,
     ...(Object.keys(spawns).length === 0 ? {} : { spawns }),
   };

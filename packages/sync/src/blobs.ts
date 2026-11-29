@@ -140,23 +140,51 @@ export function standbyReferences(
   live: BlobReferences,
   executionHeld: ReadonlyMap<Sha256, readonly string[]> = new Map(),
 ) {
-  const refs = new Map<Sha256, Set<string>>();
+  const links = new Map<Sha256, Map<string, string>>();
   const dead = new Set<Sha256>();
+  const held = new Map<string, Set<Sha256>>();
+  for (const event of events) {
+    const run = event.stream.startsWith("run:") ? event.stream.slice(4) : "*";
+    if (event.type === "artifact.tombstoned") {
+      if (event.typeVersion === 1) {
+        const { hash } = event.payload as { hash: Sha256 };
+        links.delete(hash);
+        dead.add(hash);
+      } else if (event.typeVersion === 2) {
+        const { sha256, refEvent } = event.payload as { sha256: Sha256; refEvent: string };
+        links.get(sha256)?.delete(refEvent);
+      }
+      continue;
+    }
+    if (event.type === "stage.submitted") {
+      const hashes = held.get(run) ?? new Set();
+      for (const artifact of (event.payload as { artifacts: { hash: Sha256 }[] }).artifacts)
+        hashes.add(artifact.hash);
+      held.set(run, hashes);
+    }
+    if (
+      event.type === "run.status_changed" &&
+      ["succeeded", "no_op", "rejected", "failed", "expired", "canceled", "rolled_back"].includes(
+        (event.payload as { to: string }).to,
+      )
+    )
+      held.delete(run);
+    for (const hash of live(event)) {
+      if (dead.has(hash)) continue;
+      const refs = links.get(hash) ?? new Map();
+      refs.set(event.id, run);
+      links.set(hash, refs);
+    }
+  }
+  const refs = new Map<Sha256, Set<string>>();
   function add(hash: Sha256, run: string) {
-    const runs = refs.get(hash) ?? new Set<string>();
+    const runs = refs.get(hash) ?? new Set();
     runs.add(run);
     refs.set(hash, runs);
   }
-  for (const e of events) {
-    if (e.type === "artifact.tombstoned") {
-      const hash = (e.payload as { hash: Sha256 }).hash;
-      dead.add(hash);
-      refs.delete(hash);
-      continue;
-    }
-    const run = e.stream.startsWith("run:") ? e.stream.slice(4) : "*";
-    for (const hash of live(e)) if (!dead.has(hash)) add(hash, run);
-  }
+  for (const [hash, entries] of links) for (const run of entries.values()) add(hash, run);
+  // Legacy git hashes identify a commit pair without a blob. Hold only a materialized reference.
+  for (const [run, hashes] of held) for (const hash of hashes) if (links.has(hash)) add(hash, run);
   for (const [hash, runs] of executionHeld)
     for (const run of runs.length ? runs : ["*"]) add(hash, run);
   return refs;

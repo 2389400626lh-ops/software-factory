@@ -7,6 +7,7 @@
  * The fold needs no workflow configuration. What it can't know (stage order, `when`, gate specs)
  * the decider reads from the run's pinned `RunConfig`.
  */
+
 import type {
   ApprovalAutoApprovedPayload,
   ApprovalDecidedPayload,
@@ -29,6 +30,12 @@ import type {
   Usage,
   WorkItem,
 } from "@agentrail/contracts";
+import type { CompiledWorkflow } from "./compile.ts";
+import {
+  type RestrictedArtifact,
+  restrictedArtifactReplay,
+  validRestrictedArtifact,
+} from "./decide/artifacts.ts";
 import { type ControlHold, foldControl } from "./decide/control.ts";
 import { foldReview, type ReviewRecord } from "./decide/review-previews.ts";
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
@@ -472,6 +479,10 @@ export type RunView = {
   produced?: Record<string, Record<string, string>>;
   /** Every version, oldest first. */
   versions: ArtifactRecord[];
+  /** Opaque numeric slots. Execution hydrates their manifests only under a current read or hold. */
+  restrictedLinks?: { handle: RestrictedArtifact; event: EventEnvelope["id"] }[];
+  /** Handles waiting for the pinned output declaration on a cold replica. */
+  restrictedOutputs?: { handle: RestrictedArtifact; at: string }[];
   /** The latest resume bundle per stage id, by blob hash. */
   sessions: Record<string, string>;
   /** Inputs waiting for a stage's next attempt. */
@@ -649,7 +660,11 @@ function actorPrincipal(e: EventEnvelope): Principal {
 const without = <T>(list: T[], item: T) => list.filter((x) => x !== item);
 
 /** Folds one run event. Events on other streams, and unknown ones, leave the row as it is. */
-export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunView | null {
+export function reduceRun(
+  view: RunView | null,
+  envelope: EventEnvelope,
+  config?: CompiledWorkflow,
+): RunView | null {
   if (!envelope.stream.startsWith("run:")) return view;
   const e = envelope as FactoryEvent;
   if (e.type === "run.created") {
@@ -1055,6 +1070,22 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     }
     case "artifact.recorded": {
+      if (e.typeVersion === 2) {
+        const h = e.payload;
+        if (!validRestrictedArtifact(h) || h.runId !== s.runId)
+          throw Error("invalid restricted artifact");
+        if (typeof h.slot !== "number") break;
+        s.restrictedLinks ??= [];
+        s.restrictedLinks.push({ handle: h, event: e.id });
+        if (config) {
+          const record = restrictedArtifactReplay(h, config, e.occurredAt);
+          bindRestrictedOutput(s, record);
+        } else {
+          s.restrictedOutputs ??= [];
+          s.restrictedOutputs.push({ handle: h, at: e.occurredAt });
+        }
+        break;
+      }
       const m: ArtifactManifest = e.payload.manifest;
       const record: ArtifactRecord = {
         name: m.name,
@@ -1597,10 +1628,37 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
 }
 
 /** The full fold: what the `run` projection's reducer does. */
-export function foldRun(view: RunView | null, envelope: EventEnvelope): RunView | null {
+function bindRestrictedOutput(s: RunView, record: ArtifactRecord) {
+  if (record.stage.branch !== undefined) {
+    const branch = branchOf(s, record.stage);
+    if (branch) branch.artifacts[record.name] = record;
+    return;
+  }
+  s.artifacts[record.name] = record;
+  s.versions.push(record);
+  bindProduced(s, record.stage.id, record.name, record.hash);
+}
+
+export function resolveRestrictedOutputs(view: RunView, config: CompiledWorkflow) {
+  if (!view.restrictedOutputs?.length) return view;
+  const resolved = structuredClone(view);
+  for (const { handle, at } of view.restrictedOutputs)
+    bindRestrictedOutput(resolved, restrictedArtifactReplay(handle, config, at));
+  delete resolved.restrictedOutputs;
+  return resolved;
+}
+export function foldRun(view: RunView | null, envelope: EventEnvelope) {
+  return foldConfiguredRun(view, envelope);
+}
+export function foldConfiguredRun(
+  view: RunView | null,
+  envelope: EventEnvelope,
+  config?: CompiledWorkflow,
+): RunView | null {
+  if (view && config) view = resolveRestrictedOutputs(view, config);
   return envelope.type === "run.created"
     ? reduceRunCreated(view, envelope)
-    : reduceRun(view, envelope);
+    : reduceRun(view, envelope, config);
 }
 
 export function isTerminal(view: RunView | null): boolean {

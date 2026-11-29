@@ -22,10 +22,21 @@ export const runBlobReferences: BlobReferences = (event: EventEnvelope): readonl
       break;
     // Outputs, triage content, transcripts and resume bundles recorded as artifacts.
     case "artifact.recorded": {
+      if (event.typeVersion === 2) {
+        found.push(
+          (p.blob as { sha256?: unknown })?.sha256,
+          (p.manifestBlob as { sha256?: unknown })?.sha256,
+        );
+        break;
+      }
       const m = (p.manifest ?? {}) as { hash?: unknown; type?: unknown };
       if (m.type !== "git/change") found.push(m.hash);
       break;
     }
+    case "context.record_created":
+    case "context.record_revised":
+      if (event.typeVersion === 2) found.push((p.blob as { sha256?: unknown })?.sha256);
+      break;
     case "stage.completed":
     case "run.input_requested":
       found.push(p.resume);

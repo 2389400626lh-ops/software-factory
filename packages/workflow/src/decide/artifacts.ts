@@ -37,8 +37,7 @@ export interface RestrictedArtifactRecorder {
   ): RestrictedArtifact | undefined;
 }
 function emitArtifact(m: DecisionContext, { manifest }: { manifest: ArtifactManifest }) {
-  const recorder = (m.deps as typeof m.deps & { restrictedRecorder?: RestrictedArtifactRecorder })
-    .restrictedRecorder;
+  const recorder = m.deps.restrictedRecorder;
   if (!recorder || manifest.sensitivity !== "restricted") {
     if (recorder && !recorder.registerNormal(manifest)) return refuse("conflict", "conflict");
     emit(m, "artifact.recorded", { manifest });

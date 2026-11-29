@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { RunActionRequest } from "@agentrail/contracts";
 import { appTokenProvider, createGitHubClient } from "@agentrail/github";
@@ -115,7 +115,9 @@ function pipelineVerifier(
     loadConfig: baseConfigLoader((dir) => loadFactoryConfig(dir), { gitAuth }),
     log: sourceVerifyLog(source),
     verifier: { isolation: "docker", gitAuth },
-    evidence: directoryEvidenceSink(join(stateDir, "evidence")),
+    evidence: directoryEvidenceSink(
+      join(stateDir, existsSync(join(stateDir, "replica.sqlite")) ? "blobs" : "evidence"),
+    ),
     ...(judge && typeof judge !== "string" ? { judge } : {}),
     onWarning: warn,
   });

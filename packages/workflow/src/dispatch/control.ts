@@ -160,6 +160,29 @@ export function controlService(ctx: DispatchContext) {
       return;
     return h;
   }
+  async function sandbox(runId: string, c: ControlCaller) {
+    if (!runtime) return;
+    const { run, directory } = await engine.runAndDirectory(runId);
+    if (!run || directory?.mode !== "team" || !directory.canActAs?.(c.proof, c.actor, "read"))
+      return;
+    const cur = run.current;
+    if (cur.kind !== "agent" || !cur.lease) return;
+    const id = cur.lease.leaseId;
+    const rec = await ctx.records.get(id);
+    if (
+      !rec ||
+      rec.runId !== runId ||
+      rec.closed ||
+      rec.handingBack ||
+      !runtime.supports(id) ||
+      !ctx.welcomed.get(rec.worker)?.hello.commandControl ||
+      rec.request.pool.spec.providers.every((p) => p.isolation === "direct") ||
+      !(await live(ctx, rec.fence)).live
+    )
+      return;
+    const control = run.control?.leaseId === id && view(run.control);
+    return { leaseId: id, commandControl: true as const, ...(control && { control }) };
+  }
   async function take(runId: string, c: ControlCaller, b: Take) {
     const rec = await ctx.records.get(b.leaseId);
     if (
@@ -518,6 +541,7 @@ export function controlService(ctx: DispatchContext) {
     }
   }
   return {
+    sandbox,
     enterCredentialLane,
     sweep,
     take,

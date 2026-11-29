@@ -149,6 +149,7 @@ export function replicaReads(options: ReplicaReadsOptions) {
       return {
         id: options.node,
         role: "replica",
+        ...(now.readiness && { ready: now.readiness.ready, readiness: now.readiness }),
         ...(named === undefined ? {} : { coordinator: named }),
         ...(options.coordinatorUrl ? { coordinatorUrl: options.coordinatorUrl } : {}),
         ...(following ? { epoch: following.epoch } : {}),

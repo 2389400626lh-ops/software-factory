@@ -182,7 +182,17 @@ export async function startUp(
     } catch (error) {
       return { ok: false, message: `cannot create the state directory ${dir}: ${String(error)}` };
     }
+    // A promoted replica retains the same database and cache across restarts.
+    const replicaPath = join(dir, "replica.sqlite");
     storePath = join(dir, "factory.sqlite");
+    if (existsSync(replicaPath)) {
+      if (existsSync(storePath))
+        return {
+          ok: false,
+          message: "state directory contains both a factory and a replica store",
+        };
+      storePath = replicaPath;
+    }
   }
   let store: EventStore;
   try {
@@ -394,7 +404,7 @@ export async function startUp(
       throw error;
     }
     verification?.start();
-    agents?.start(server.url);
+    await agents?.start(server.url);
     const s = server;
     let closing: Promise<void> | undefined;
     return {

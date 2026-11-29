@@ -29,6 +29,7 @@ import { type CatalogEntry, createProxyJudgeModel } from "@agentrail/judge";
 import { exportJsonl, projectLedger } from "@agentrail/ledger";
 import { loopbackHttpOrigin } from "@agentrail/net";
 import {
+  actionLedgerEntry,
   baseConfigLoader,
   createPullRequestVerifier,
   directoryEvidenceSink,
@@ -329,7 +330,24 @@ export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<numbe
       const out = resolve(rt.cwd, args.ledgerOut);
       try {
         mkdirSync(dirname(out), { recursive: true });
-        writeFileSync(out, exportJsonl(entries));
+        const verified =
+          result.ok &&
+          (result.value.status === "verified"
+            ? result.value
+            : result.value.reason === "already_verified"
+              ? shown
+              : undefined);
+        writeFileSync(
+          out,
+          exportJsonl(
+            entries.map((entry) =>
+              actionLedgerEntry(
+                entry,
+                verified && verified.runId === entry.runId ? verified.headSha : undefined,
+              ),
+            ),
+          ),
+        );
         if (!args.json)
           rt.out(
             `factory gate run: wrote ${entries.length} ledger entr${entries.length === 1 ? "y" : "ies"} to ${args.ledgerOut}\n`,

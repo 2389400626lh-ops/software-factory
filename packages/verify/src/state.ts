@@ -120,6 +120,7 @@ export function runStateOf(events: readonly FactoryEvent[]): RunState {
         break;
       }
       case "artifact.recorded":
+        if (e.typeVersion !== 1) break;
         if (!state.artifacts.includes(e.payload.manifest.hash))
           state.artifacts.push(e.payload.manifest.hash);
         state.current = e.payload.manifest.hash;

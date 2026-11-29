@@ -76,6 +76,7 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
+import { executionArtifacts, restrictedRecorder } from "./restricted-recorder.ts";
 import {
   createChildren,
   isMergedJob,
@@ -92,6 +93,7 @@ import {
   currentChange,
   type RunView,
   recordedStats,
+  resolveRestrictedOutputs,
   TERMINAL,
 } from "./state.ts";
 
@@ -128,6 +130,7 @@ export type WorkflowEngineOptions = {
    * wait is measured on (default `performance.now`), and the team-mode identity and role.
    */
   core?: EngineOptions;
+  restrictedArtifacts?: boolean;
   /**
    * Phase 2 (P2-24): the connection check an attempt waits for before it starts, and the table
    * of upstream servers its MCP grants name. Absent: no attempt waits for a check.
@@ -288,7 +291,19 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           ...extra,
         ]) as unknown as Domain<Json, RunViews>)
       : runs;
-  const raw = engine(options.store, options.node, domain, clock, options.core);
+  const raw = engine(options.store, options.node, domain, clock, {
+    ...options.core,
+    ...(options.restrictedArtifacts && {
+      prepareFact: restrictedRecorder(options.blobs, configs),
+      async prepareRunView(tx, raw, now) {
+        const run = raw as unknown as RunView;
+        const config = configs.get(run.configDigest);
+        return run.restrictedLinks?.length && config
+          ? ((await executionArtifacts(tx, run, config, options.blobs, now)) as unknown as Json)
+          : raw;
+      },
+    }),
+  });
   /**
    * The core engine, with one difference: a connection check's outbox row is delivered here, by
    * the engine, and never reaches the caller's `deliver`.
@@ -308,7 +323,20 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   };
 
   async function view(runId: string): Promise<RunView | null> {
-    return (await core.projections(runStream(runId))).run as unknown as RunView | null;
+    const run = (await core.projections(runStream(runId))).run as unknown as RunView | null;
+    if (
+      (run?.restrictedLinks?.length || run?.restrictedOutputs?.length) &&
+      (await loadConfig(run.configDigest))
+    ) {
+      const config = configs.get(run.configDigest);
+      if (config)
+        return options.restrictedArtifacts
+          ? options.store.transaction((tx) =>
+              executionArtifacts(tx, run, config, options.blobs, clock()),
+            )
+          : resolveRestrictedOutputs(run, config);
+    }
+    return run;
   }
 
   /** Stores a compiled workflow's configuration under its digest and caches it. */

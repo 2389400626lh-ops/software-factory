@@ -14,6 +14,7 @@ const SERVER_NAME = "gateway.factory.internal";
 export async function openMcpTlsFront(
   directory: string,
   upstreamPort: number,
+  admit?: (token: string, drain: () => Promise<void>) => Promise<(() => void) | undefined>,
 ): Promise<McpGateway & { close(): Promise<void> }> {
   const keyFile = join(directory, "tls-key.pem");
   const certFile = join(directory, "tls-cert.pem");
@@ -59,28 +60,59 @@ export async function openMcpTlsFront(
       outgoing.writeHead(404).end();
       return;
     }
-    const upstream = request(
-      {
-        hostname: HOST,
-        port: upstreamPort,
-        path: "/mcp",
-        method: incoming.method,
-        agent: false,
-        headers: forwardHeaders(incoming.headers),
-      },
-      (response) => {
-        outgoing.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
-        response.on("error", () => outgoing.destroy());
-        response.pipe(outgoing);
-      },
-    );
-    upstream.on("error", () => {
+    async function forward() {
+      let cancel: (() => void) | undefined;
+      let upstreamClosed: Promise<void> | undefined;
+      let revoked = false;
+      const done = Promise.withResolvers<void>();
+      const closed = () => {
+        done.resolve();
+      };
+      outgoing.once("close", closed);
+      const token = /^Bearer (\S+)$/i.exec(incoming.headers.authorization ?? "")?.[1] ?? "";
+      const leave =
+        admit &&
+        (await admit(token, async () => {
+          revoked = true;
+          cancel?.();
+          outgoing.destroy();
+          await Promise.all([done.promise, upstreamClosed]);
+        }));
+      if (revoked || outgoing.destroyed || (admit && !leave)) {
+        leave?.();
+        if (!outgoing.destroyed) outgoing.writeHead(403).end();
+        return;
+      }
+      const upstream = request(
+        {
+          hostname: HOST,
+          port: upstreamPort,
+          path: "/mcp",
+          method: incoming.method,
+          agent: false,
+          headers: forwardHeaders(incoming.headers),
+        },
+        (response) => {
+          outgoing.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
+          response.on("error", () => outgoing.destroy());
+          response.pipe(outgoing);
+        },
+      );
+      upstreamClosed = new Promise<void>((resolve) => upstream.once("close", resolve));
+      cancel = () => upstream.destroy();
+      upstream.once("close", () => leave?.());
+      upstream.on("error", () => {
+        if (outgoing.headersSent) outgoing.destroy();
+        else outgoing.writeHead(502).end();
+      });
+      outgoing.on("close", () => upstream.destroy());
+      incoming.on("error", () => upstream.destroy());
+      incoming.pipe(upstream);
+    }
+    void forward().catch(() => {
       if (outgoing.headersSent) outgoing.destroy();
-      else outgoing.writeHead(502).end();
+      else outgoing.writeHead(503).end();
     });
-    outgoing.on("close", () => upstream.destroy());
-    incoming.on("error", () => upstream.destroy());
-    incoming.pipe(upstream);
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

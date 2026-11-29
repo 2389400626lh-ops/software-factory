@@ -290,7 +290,7 @@ function expectPullHead({ forge }: Fixture, branch: string, head: string | undef
 
 function artifactCommit(events: FactoryEvent[], hash: string | undefined) {
   return events
-    .filter((event) => event.type === "artifact.recorded")
+    .filter((event) => event.type === "artifact.recorded" && event.typeVersion === 1)
     .map((event) => event.payload.manifest)
     .find((manifest) => manifest.hash === hash)?.git?.commit;
 }

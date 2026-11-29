@@ -114,6 +114,7 @@ describe("transcripts", () => {
     const runId = await t.submit();
     await t.drain();
     const recorded = ofType(await t.events(runId), "artifact.recorded")
+      .filter((e) => e.typeVersion === 1)
       .map((e) => e.payload.manifest)
       .filter((m) => m.type === "harness/transcript");
     expect(recorded.map((m) => `${m.producedBy.stage.id}#${m.producedBy.stage.attempt}`)).toEqual([
@@ -224,8 +225,10 @@ describe("an old log", () => {
     await t.drain();
     const now = await t.events(runId);
     const old = asBeforeWave8(now);
-    expect(old.filter((e) => e.type === "artifact.recorded").length).toBeGreaterThan(
-      now.filter((e) => e.type === "artifact.recorded").length,
+    expect(
+      old.filter((e) => e.type === "artifact.recorded" && e.typeVersion === 1).length,
+    ).toBeGreaterThan(
+      now.filter((e) => e.type === "artifact.recorded" && e.typeVersion === 1).length,
     );
     for (const e of old) expect(validate("Event", e).ok, e.type).toBe(true);
     const fromOld = foldLog(old).get(runId);

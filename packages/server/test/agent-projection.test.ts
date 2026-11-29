@@ -162,8 +162,8 @@ describe("agent runs", () => {
   it("keeps the bound artifact versions and clears questions when answered", async () => {
     const { seed } = demoAgent(NOW, OWNER);
     const original = recording().find(
-      (e): e is Extract<FactoryEvent, { type: "artifact.recorded" }> =>
-        e.type === "artifact.recorded" && e.payload.manifest.name === "spec",
+      (e): e is Extract<FactoryEvent, { type: "artifact.recorded"; typeVersion: 1 }> =>
+        e.type === "artifact.recorded" && e.typeVersion === 1 && e.payload.manifest.name === "spec",
     )?.payload.manifest;
     if (!original) throw new Error("missing plan fixture");
     const hash = `sha256:${"f".repeat(64)}`;

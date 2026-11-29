@@ -27,6 +27,7 @@ import type { SandboxProvider } from "@agentrail/sandbox";
 import type { McpGateway, ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { Result } from "@agentrail/workflow";
+import { e2bSandboxes } from "./up-e2b.ts";
 import { sshPool, sshSandboxes } from "./up-ssh.ts";
 
 export type AttemptContext = {
@@ -85,7 +86,12 @@ export function poolRefusal(
 ): string | undefined {
   const ssh = sshPool(pool);
   if (!ssh.ok) return `pool ${name} ${ssh.error.message}`;
-  if (pool.providers.some((p) => sandboxes.types.includes(p.type))) return undefined;
+  if (
+    pool.providers.some(
+      (p) => sandboxes.types.includes(p.type) && (p.type !== "e2b" || p.isolation === "microvm"),
+    )
+  )
+    return undefined;
   const types = pool.providers.map((p) => p.type);
   if (types.includes("docker")) return `pool ${name} ${DOCKER_REFUSAL}`;
   if (types.includes("local") && !options.devLocal) return `pool ${name} ${LOCAL_REFUSAL}`;
@@ -172,6 +178,7 @@ export function localSandboxEnv(env: Record<string, string | undefined>): Record
 export type AgentSandboxOptions = {
   /** `--dev-unsafe-local-sandbox`: serve `local` pools, unisolated. */
   devLocal: boolean;
+  sandbox?: "e2b";
   /** An egress gateway's sandboxes (P1-30): Docker with a per-run internal network. */
   gateway?: AgentSandboxes;
   env?: Record<string, string | undefined>;
@@ -184,11 +191,35 @@ export function agentSandboxes(options: AgentSandboxOptions): AgentSandboxes {
   const gateway = options.gateway;
   const local = options.devLocal ? (options.localProvider ?? createLocalProvider()) : undefined;
   const ssh = sshSandboxes(keySwapForwarder);
-  const types = [...(gateway?.types ?? []), ...ssh.types, ...(local ? ["local"] : [])];
+  const key = (options.env ?? process.env).E2B_API_KEY;
+  const e2b = key ? e2bSandboxes(key, keySwapForwarder) : undefined;
+  if (options.sandbox === "e2b" && !e2b) throw Error("--sandbox e2b needs E2B_API_KEY");
+  const types =
+    options.sandbox === "e2b"
+      ? ["e2b"]
+      : [
+          ...(e2b?.types ?? []),
+          ...(gateway?.types ?? []),
+          ...ssh.types,
+          ...(local ? ["local"] : []),
+        ];
   const env = localSandboxEnv(options.env ?? process.env);
   const sandboxes: AgentSandboxes = {
     types,
     async open(context, signal) {
+      if (
+        e2b &&
+        context.pool.spec.providers.some((p) => p.type === "e2b" && p.isolation === "microvm")
+      )
+        return e2b.open(context, signal);
+      if (options.sandbox === "e2b")
+        return {
+          ok: false,
+          error: {
+            code: "no_sandbox_provider",
+            message: "the pool must declare an e2b microvm provider",
+          },
+        };
       const selectedSsh = sshPool(context.pool.spec);
       if (!selectedSsh.ok) return selectedSsh;
       const wantsGateway =

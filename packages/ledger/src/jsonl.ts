@@ -4,7 +4,12 @@
  * ledger records to a laptop.
  */
 
-import { type LedgerEntry, type ValidationIssue, validate } from "@agentrail/contracts";
+import {
+  type LedgerEntry,
+  type ValidationIssue,
+  validate,
+  validateRef,
+} from "@agentrail/contracts";
 import { entryIdFor } from "./entries.ts";
 import { canonicalJson, compareEntries, conflicts, mergeEntries, sortById } from "./merge.ts";
 
@@ -49,6 +54,19 @@ export function parseJsonl(text: string): ParseResult {
     } catch (error) {
       problems.push({ line, message: `not JSON: ${(error as Error).message}` });
       return;
+    }
+    // The Action export carries its verified commit across jobs. Keep the store's
+    // LedgerEntry representation independent of this optional transport field.
+    if (value && typeof value === "object" && "verifiedHeadSha" in value) {
+      const { verifiedHeadSha, ...row } = value;
+      if (
+        !("verifyOnly" in row && row.verifyOnly === true) ||
+        !validateRef("common.schema.json#/$defs/GitSha", verifiedHeadSha).ok
+      ) {
+        problems.push({ line, message: "Invalid verifiedHeadSha on Action ledger entry" });
+        return;
+      }
+      value = row;
     }
     const result = validate("LedgerEntry", value);
     if (!result.ok) {

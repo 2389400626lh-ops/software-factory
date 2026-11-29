@@ -20,6 +20,7 @@ import type {
   Timestamp,
   WorkItemId,
 } from "./common.ts";
+import type { ReviewLink } from "./events.ts";
 import type { StageKind } from "./stage.ts";
 import type { BudgetBlock } from "./user.ts";
 
@@ -224,7 +225,7 @@ export type FanoutBranchRow = {
   iteration?: number;
   /** What the branch is trying, in one line. */
   summary?: string;
-  state: 
+  state:
     | "queued"
     | "running"
     | "candidate"
@@ -291,4 +292,5 @@ export type PreviewView = {
   port: number;
   url: string;
   openedAt: Timestamp;
+  review?: ReviewLink;
 };

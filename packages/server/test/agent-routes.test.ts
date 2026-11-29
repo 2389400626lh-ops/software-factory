@@ -1,8 +1,8 @@
 import { type ActionRefusal, API_ROUTES, type RunActionRequest } from "@agentrail/contracts";
+import { type Coordinator, hashBytes } from "@agentrail/workflow";
 import { describe, expect, it, vi } from "vitest";
-import type { Coordinator } from "../../workflow/src/contract.ts";
 import { toEvents } from "../src/index.ts";
-import { demoApp, NOW, ORIGIN, OWNER } from "./helpers.ts";
+import { demoApp, demoEvents, NOW, ORIGIN, OWNER } from "./helpers.ts";
 
 const hash = `sha256:${"a".repeat(64)}`;
 const reason = "A written explanation";
@@ -190,8 +190,16 @@ it("serves only referenced blobs and neutralizes active media", async () => {
   const bytes = new TextEncoder().encode("<script>example</script>");
   const get = vi.fn(async () => ({ mediaType: "text/html; charset=utf-8", content: bytes }));
   const { request, source } = demoApp({ blobs: { get } });
-  const detail = await source.getRun("r_demo913");
-  const referenced = detail?.evidence[0]?.approving[0]?.hash ?? "";
+  const recorded = demoEvents().find((e) => e.type === "artifact.recorded" && e.typeVersion === 1);
+  if (!recorded || recorded.type !== "artifact.recorded" || recorded.typeVersion !== 1)
+    throw Error("missing demo artifact");
+  const referenced = hashBytes(bytes);
+  source.append(
+    toEvents(
+      [{ ...recorded, payload: { manifest: { ...recorded.payload.manifest, hash: referenced } } }],
+      "html",
+    ),
+  );
   const path = (value: string) => API_ROUTES.blob.replace(":hash", value);
   expect((await request(path(hash))).status).toBe(404);
   // The app reads pinned configurations for approval rules, never an unreferenced blob.
@@ -218,6 +226,6 @@ it("serves only referenced blobs and neutralizes active media", async () => {
       "retention",
     ),
   );
-  expect((await request(path(referenced))).status).toBe(404);
+  expect((await request(path(referenced))).status).toBe(410);
   expect(get).toHaveBeenCalledTimes(1);
 });

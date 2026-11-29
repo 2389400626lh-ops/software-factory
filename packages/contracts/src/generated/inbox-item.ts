@@ -53,7 +53,7 @@ export type InboxItemKind =
 
 /** A button on the row. The server re-checks identity and policy when it is used. */
 export type InboxAction = {
-  id: 
+  id:
     | "approve"
     | "request_changes"
     | "reject"

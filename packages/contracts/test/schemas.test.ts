@@ -251,24 +251,29 @@ describe("tagged unions", () => {
     }
   });
 
-  it("have one event schema per event type, each the envelope plus a typed payload", () => {
+  it("have one event schema per event type and version, each the envelope plus a typed payload", () => {
     const catalog = schemas.find((entry) => entry.name === "events")?.schema as Json;
     const types = schemaEnum("events", "EventType") as string[];
     expect(new Set(types).size).toBe(types.length);
     const found = branches(catalog, "type");
-    expect(found.map(([type]) => type)).toEqual(types);
+    expect([...new Set(found.map(([type]) => type))]).toEqual(types);
+    const pairs = new Set<string>();
     for (const [type, ref] of found) {
       expect(type).toMatch(/^[a-z][a-z_]*\.[a-z][a-z_]*$/);
       const event = resolvePointer(catalog, ref.slice(1)) as Json;
       const properties = event.properties as Json;
       expect((event.allOf as Json[])[0]).toEqual({ $ref: "event-envelope.schema.json" });
       expect(properties.type).toEqual({ const: type });
-      expect(properties.typeVersion).toEqual({ const: 1 });
+      const version = (properties.typeVersion as Json).const;
+      expect([1, 2]).toContain(version);
+      expect(pairs.has(type + "@" + version)).toBe(false);
+      pairs.add(type + "@" + version);
       const payload = resolvePointer(
         catalog,
         ((properties.payload as Json).$ref as string).slice(1),
       );
-      expect((payload as Json).additionalProperties, `${type} payload`).toBe(false);
+      for (const variant of ((payload as Json).oneOf as Json[] | undefined) ?? [payload as Json])
+        expect(variant.additionalProperties, `${type} payload`).toBe(false);
     }
   });
 });

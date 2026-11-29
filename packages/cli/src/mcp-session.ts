@@ -1,33 +1,95 @@
 import { createReadStream } from "node:fs";
-import { type FileHandle, open, unlink } from "node:fs/promises";
+import { type FileHandle, open, readFile, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   type FactoryMcpSessionRequest,
   type FactoryMcpSessionRevoke,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
-import { sessionRequest, sessionResponse } from "@agentrail/factory-mcp";
+import { canonicalMcpOrigin, sessionRequest, sessionResponseFor } from "@agentrail/factory-mcp";
+import { createNetClient } from "@agentrail/net";
 import type { Outcome } from "./main.ts";
+import { readDeviceProfile } from "./node.ts";
 import type { OwnerResult } from "./team-client.ts";
 import { DEFAULT_PORT } from "./up-args.ts";
+import { findFactoryNet } from "./up-git-proxy.ts";
 
 const channelUsage = "[--state-dir <team-dir> | --port <solo-port>]";
 export const MCP_SESSION_USAGE = [
-  `factory mcp session --run <id> (--write <new-config-file> | --token-only) [--scopes <scope,...>] [--ttl <seconds>] ${channelUsage}`,
+  `factory mcp session --run <id> (--write <new-config-file> | --token-only) [--scopes <scope,...>] [--ttl <seconds>] [--public-origin <https-origin> --peer-transport <https|tailnet> --peer-key <id>] ${channelUsage}`,
+  "factory mcp connect --session-file <handoff> --public-origin <https-origin> --write <local-config> (--state-dir <device> --data-origin <https-origin> | --tailnet-socket <socket> --relay <loopback-origin>)",
   `factory mcp session --revoke [--token-file <file>] ${channelUsage} (default input: stdin)`,
 ].join("\n  ");
 
-type Channel = { stateDir?: string; port?: number };
+type Channel = { stateDir?: string; port?: number; publicOrigin?: string };
 export type McpSessionArgs = Channel &
   (
     | { kind: "write"; request: FactoryMcpSessionRequest; path: string }
     | { kind: "token-only"; request: FactoryMcpSessionRequest }
+    | {
+        kind: "connect";
+        sessionFile: string;
+        origin: string;
+        path: string;
+        link:
+          | { kind: "https"; dir: string; data: string }
+          | { kind: "tailnet"; socket: string; relay: string };
+      }
     | { kind: "revoke"; tokenFile?: string }
   );
 
 export function parseMcpSession(argv: readonly string[]) {
   if (argv.includes("--help") || argv.includes("-h")) return { command: "help" } as const;
   const invalid = { command: "error", message: MCP_SESSION_USAGE } as const;
+  if (argv[0] === "connect") {
+    const flags = new Map<string, string>();
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i],
+        v = argv[i + 1];
+      if (
+        !name ||
+        ![
+          "--session-file",
+          "--public-origin",
+          "--write",
+          "--state-dir",
+          "--data-origin",
+          "--tailnet-socket",
+          "--relay",
+        ].includes(name) ||
+        flags.has(name) ||
+        !v ||
+        v.startsWith("-")
+      )
+        return invalid;
+      flags.set(name, v);
+    }
+    const sessionFile = flags.get("--session-file"),
+      origin = flags.get("--public-origin"),
+      path = flags.get("--write"),
+      dir = flags.get("--state-dir"),
+      data = flags.get("--data-origin"),
+      socket = flags.get("--tailnet-socket"),
+      relay = flags.get("--relay");
+    if (!sessionFile || !origin || !path) return invalid;
+    const link =
+      dir && data && !socket && !relay
+        ? { kind: "https" as const, dir, data }
+        : socket && relay && !dir && !data
+          ? { kind: "tailnet" as const, socket, relay }
+          : undefined;
+    if (!link) return invalid;
+    try {
+      canonicalMcpOrigin(origin);
+      if (link.kind === "https") canonicalMcpOrigin(link.data);
+    } catch {
+      return invalid;
+    }
+    return {
+      command: "mcp-session" as const,
+      args: { kind: "connect" as const, sessionFile, origin, path, link },
+    };
+  }
   if (argv[0] !== "session") return invalid;
   const flags = new Map<string, string>();
   for (let i = 1; i < argv.length; i++) {
@@ -39,9 +101,18 @@ export function parseMcpSession(argv: readonly string[]) {
     }
     const value = argv[++i];
     if (
-      !["--run", "--scopes", "--ttl", "--write", "--token-file", "--state-dir", "--port"].includes(
-        flag,
-      ) ||
+      ![
+        "--run",
+        "--scopes",
+        "--ttl",
+        "--write",
+        "--token-file",
+        "--state-dir",
+        "--port",
+        "--peer-transport",
+        "--peer-key",
+        "--public-origin",
+      ].includes(flag) ||
       !value ||
       value.startsWith("-")
     )
@@ -52,7 +123,30 @@ export function parseMcpSession(argv: readonly string[]) {
   const stateDir = flags.get("--state-dir");
   if (port !== undefined && (stateDir || !Number.isInteger(port) || port < 1 || port > 65535))
     return invalid;
-  const channel = { ...(stateDir && { stateDir }), ...(port && { port }) };
+  const transport = flags.get("--peer-transport"),
+    key = flags.get("--peer-key"),
+    publicOrigin = flags.get("--public-origin");
+  if (transport || key || publicOrigin) {
+    if (
+      (transport !== "https" && transport !== "tailnet") ||
+      !key ||
+      !publicOrigin ||
+      !stateDir ||
+      !flags.has("--write") ||
+      flags.has("--revoke")
+    )
+      return invalid;
+    try {
+      if (canonicalMcpOrigin(publicOrigin) !== publicOrigin) return invalid;
+    } catch {
+      return invalid;
+    }
+  }
+  const channel = {
+    ...(publicOrigin && { publicOrigin }),
+    ...(stateDir && { stateDir }),
+    ...(port && { port }),
+  };
   const write = flags.get("--write");
   const tokenFile = flags.get("--token-file");
   if (flags.has("--revoke")) {
@@ -69,6 +163,7 @@ export function parseMcpSession(argv: readonly string[]) {
   const ttl = flags.get("--ttl");
   const request: FactoryMcpSessionRequest = {
     runId,
+    ...(key && (transport === "https" || transport === "tailnet") && { peer: { transport, key } }),
     ...(scopes !== undefined && { scopes: scopes.split(",").map((scope) => scope.trim()) }),
     ...(ttl !== undefined && { ttlSeconds: Number(ttl) }),
   };
@@ -157,6 +252,7 @@ async function readToken(path?: string): Promise<string | undefined> {
 }
 
 export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Promise<Outcome> {
+  if (args.kind === "connect") return connectSession(args, cwd);
   const revoke = (token: string) =>
     post(args, cwd, TEAM_API_ROUTES.factoryMcpSessionRevoke, { token });
   if (args.kind === "revoke") {
@@ -191,8 +287,11 @@ export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Prom
     const response = await post(args, cwd, TEAM_API_ROUTES.factoryMcpSessions, args.request);
     if (!response.ok) return failure(response.error.message);
     if (response.value.status !== 201) return refused(response.value.status, response.value.body);
-    const parsed = sessionResponse.safeParse(response.value.body);
-    if (!parsed.success) return failure("Factory MCP returned an invalid session.");
+    const parsed = sessionResponseFor(args.publicOrigin ? [args.publicOrigin] : []).safeParse(
+      response.value.body,
+    );
+    if (!parsed.success || (args.publicOrigin && parsed.data.url !== args.publicOrigin + "/mcp"))
+      return failure("Factory MCP returned an invalid session.");
     const session = parsed.data;
     if (!file) return success(`${session.token}\n`);
     const factory = {
@@ -202,7 +301,9 @@ export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Prom
     };
     try {
       await file.chmod(0o600);
-      await file.writeFile(`${JSON.stringify({ mcpServers: { factory } }, null, 2)}\n`);
+      await file.writeFile(
+        `${JSON.stringify(args.publicOrigin ? session : { mcpServers: { factory } }, null, 2)}\n`,
+      );
       await file.sync();
       await file.close();
       delivered = true;
@@ -224,5 +325,90 @@ export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Prom
       await file.close().catch(() => undefined);
       await unlink(path).catch(() => undefined);
     }
+  }
+}
+
+async function connectSession(
+  args: Extract<McpSessionArgs, { kind: "connect" }>,
+  cwd: string,
+): Promise<Outcome> {
+  const stopped = Promise.withResolvers<void>();
+  const stop = () => stopped.resolve();
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  let adapter:
+    | { url: string; token: string; expiresAt: string; close(): Promise<void> }
+    | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { openFactoryHttpsAdapter, openFactoryTailnetAdapter } = await import(
+      "./up-factory-mcp.ts"
+    );
+    const { origin, link } = args;
+    const session = sessionResponseFor([origin]).parse(
+      JSON.parse(await readFile(resolve(cwd, args.sessionFile), "utf8")),
+    );
+    if (new URL(session.url).origin !== origin)
+      return failure("The handoff does not match the configured origin.");
+    if (link.kind === "tailnet")
+      adapter = await openFactoryTailnetAdapter({
+        session,
+        origin,
+        net: createNetClient({ socketPath: resolve(cwd, link.socket) }),
+        relayOrigin: link.relay,
+      });
+    else {
+      const stateDir = resolve(cwd, link.dir);
+      const profile = await readDeviceProfile(stateDir);
+      const binary = findFactoryNet(process.env);
+      if (!binary) return failure("factory-net is required on the device.");
+      const caFile = process.env.FACTORY_CA_FILE;
+      adapter = await openFactoryHttpsAdapter({
+        session,
+        origin,
+        stateDir,
+        node: profile.node,
+        dataOrigin: link.data,
+        binary,
+        ...(caFile && { caFile, ca: await readFile(caFile) }),
+      });
+    }
+    const path = resolve(cwd, args.path);
+    const file = await open(path, "wx", 0o600);
+    try {
+      await file.writeFile(
+        JSON.stringify(
+          {
+            mcpServers: {
+              factory: {
+                type: "http",
+                url: adapter.url,
+                headers: { Authorization: "Bearer " + adapter.token },
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+      await file.sync();
+    } catch (e) {
+      await unlink(path);
+      throw e;
+    } finally {
+      await file.close();
+    }
+    timer = setTimeout(stop, Math.max(0, Date.parse(adapter.expiresAt) - Date.now()));
+    await stopped.promise;
+    return success("Factory MCP adapter closed.\n");
+  } catch {
+    return failure(
+      "Unable to start the Factory MCP adapter. Check the session file, transport and output path.",
+    );
+  } finally {
+    clearTimeout(timer);
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+    await adapter?.close();
   }
 }

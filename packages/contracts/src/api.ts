@@ -40,6 +40,7 @@
 import type {
   ApprovalChannel,
   ApprovalDecidedPayload,
+  ArtifactTombstonedV2Payload,
   Binding,
   ContextRecordContent,
   ContextRecordKind,
@@ -57,6 +58,7 @@ import type {
   PreviewView,
   Principal,
   PublicDirectory,
+  ReviewLink,
   Role,
   RunId,
   RunSummary,
@@ -119,6 +121,7 @@ export type RunsResponse = RunSummary[];
 
 /** GET runs/:id (404 with ApiError when unknown). */
 export type RunDetailResponse = {
+  sandbox?: { leaseId: string; commandControl: true; control?: ControlView };
   run: RunSummary;
   /** One card per artifact version, newest first. The first is the current one. */
   evidence: EvidenceCard[];
@@ -142,6 +145,7 @@ export type RunDetailResponse = {
 
 /** One artifact a stage produced. Content artifacts are fetched from `blob` by `hash`. */
 export type ArtifactView = {
+  availability?: ContentAvailability;
   name: string;
   /** `factory/triage`, `text/spec` or `git/change`. */
   type: string;
@@ -556,7 +560,42 @@ export type BudgetWindowView = {
 export type BudgetsResponse = { at: Timestamp; windows: BudgetWindowView[] };
 
 /** GET `TEAM_API_ROUTES.runPreviews`. */
-export type RunPreviewsResponse = { previews: PreviewView[] };
+export type ReviewTarget = Pick<ReviewLink, "artifactHash" | "headSha">;
+export type StartReview = ReviewTarget & { key: string };
+export type ReviewView = ReviewLink & {
+  stage: StageInstance;
+  requestedBy: Principal;
+  state: "queued" | "starting" | "open" | "closed" | "failed";
+  expiresAt: number;
+  previewId?: string;
+  url?: string;
+  reason?: string;
+};
+export type Take = { leaseId: string; key: string };
+export type ControlRef = { leaseId: string; controlId: string };
+export type ControlView = ControlRef & {
+  holder: Principal;
+  state: "pausing" | "held" | "closing";
+  expiresAt: number;
+  maxExpiresAt: number;
+};
+export type RunCommand = ControlRef & { key: string; command: string };
+export type EndControl = ControlRef & { key: string; disposition: "resume" | "submit" };
+export type RunPreviewsResponse = { previews: PreviewView[]; reviews?: ReviewView[] };
+export type TombstoneInfo =
+  | ArtifactTombstonedV2Payload
+  | {
+      sha256: Sha256;
+      reason: "retention" | "manual" | "secret_detected";
+      tombstonedAt: Timestamp;
+    };
+export type ContentAvailability =
+  | { state: "live" }
+  | { state: "tombstoned"; tombstone: TombstoneInfo };
+export type ArtifactTombstonedResponse = {
+  ok: false;
+  error: { code: "artifact_tombstoned"; tombstone: TombstoneInfo };
+};
 
 /**
  * One SSE message of `TEAM_API_ROUTES.runSession`: a harness event of the running attempt, in the
@@ -619,6 +658,7 @@ export type ConnectionsResponse = {
 
 /** POST `TEAM_API_ROUTES.factoryMcpSessions`. */
 export type FactoryMcpSessionRequest = {
+  peer?: { transport: "https" | "tailnet"; key: string };
   runId: RunId;
   /** The session's scopes, the Factory MCP's names (`work.claim`, `submit`, …). Default: all. */
   scopes?: string[];
@@ -663,6 +703,7 @@ export type ContextWriteInfo = {
 
 /** A context record as the API serves it (P2-28's `ContextRecord`). */
 export type ContextRecordView = {
+  availability?: ContentAvailability;
   id: string;
   kind: ContextRecordKind;
   revision: number;
@@ -813,6 +854,11 @@ export type MeView = {
 
 /** The node that answered, for the header bar and the replica banner (ADR-0013, ADR-0018). */
 export type NodeView = {
+  authority?: "active" | "handing_off" | "retired" | "recovering";
+  successor?: { node: string };
+  ready?: boolean;
+  readiness?: { ready: boolean; caughtUp: boolean; missingBlobs: number; missing?: Sha256[] };
+  missingBlobHolds?: { runId: string; missing: Sha256[] }[];
   /** This node's id. */
   id: string;
   /**
@@ -842,7 +888,7 @@ export type NodeSummary = {
   id: string;
   /** The stable transport key the node id is bound to (ADR-0013). */
   key: string;
-  roles: ("worker" | "replica")[];
+  roles: ("worker" | "replica" | "filtered_replica" | "standby" | "mcp_client")[];
   transport: "unix" | "tailnet" | "https";
   /** A person's own machine. Tagged nodes (shared workers) have none. */
   owner?: Principal;
@@ -862,7 +908,12 @@ export type NodeSummary = {
 export type NodesResponse = { nodes: NodeSummary[] };
 
 /** Node roles supported by the current HTTPS enrollment transport. */
-export type NodeTokenRequest = { role: "replica"; pools: string[]; tags?: string[] };
+export type NodeTokenRequest = {
+  role: "replica" | "worker" | "filtered_replica" | "mcp_client";
+  userId?: string;
+  pools: string[];
+  tags?: string[];
+};
 export type NodeTokenResponse = { token: string };
 export type NodeForgetResponse = { ok: true };
 
@@ -974,12 +1025,14 @@ export type AccessRefusal =
    * 503: this replica is still copying the coordinator's baseline of history, so anything it
    * answered could be partial; `coordinator` is where to read meanwhile.
    */
-  | "replica_syncing";
+  | "replica_syncing"
+  | "not_coordinator";
 
 export type AccessError = {
   ok: false;
   error: string;
   code: AccessRefusal;
+  reason?: "retired" | "handing_off" | "recovering";
   /** For `role_required`: any one of these roles would do. */
   needs?: Role[];
   /** For `read_only_replica` and `replica_syncing`. */

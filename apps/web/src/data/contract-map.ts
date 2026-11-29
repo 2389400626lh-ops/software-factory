@@ -664,6 +664,25 @@ export const NARRATED_EVENT_TYPES = [
   "budget.released",
   "preview.opened",
   "preview.closed",
+  "review.queued",
+  "review.joined",
+  "review.claimed",
+  "review.ended",
+  "review.cleaned",
+  "review.stop_acknowledged",
+  "session.control_requested",
+  "session.control_taken",
+  "session.control_renewed",
+  "session.control_closing",
+  "session.control_lost",
+  "session.control_released",
+  "session.control_restored",
+  "session.control_resumed",
+  "session.command_admitted",
+  "session.command_dispatched",
+  "session.command_incomplete",
+  "session.command_acknowledged",
+  "approval.independence_lost",
   "session.guidance_sent",
   "session.guidance_delivered",
   "spawn.planned",
@@ -825,6 +844,7 @@ export function narrate(e: FactoryEvent): Narrative {
     case "approval.expired":
       return { kind: "system", text: `Approval ${e.payload.outcome}` };
     case "artifact.recorded":
+      if (e.typeVersion === 2) return { kind: "agent", text: "Restricted artifact recorded" };
       return {
         kind: "agent",
         text: `Artifact recorded: ${e.payload.manifest.name ?? e.payload.manifest.type}`,
@@ -943,12 +963,16 @@ export function narrate(e: FactoryEvent): Narrative {
         text: `${e.payload.role ? "Set the default role to viewer" : "Cleared the default role"}`,
       };
     case "context.record_created":
+      if (e.typeVersion === 2)
+        return { kind: contextKind(e), text: "Restricted context record created" };
       return {
         kind: contextKind(e),
         text: `Wrote the ${recordKind(e.payload.kind)} "${e.payload.content.title}"`,
         detail: `${e.payload.recordId}, for ${contextScope(e.payload.content.scope)}`,
       };
     case "context.record_revised":
+      if (e.typeVersion === 2)
+        return { kind: contextKind(e), text: "Restricted context record revised" };
       return {
         kind: contextKind(e),
         text: `Revised the ${recordKind(e.payload.kind)} "${e.payload.content.title}" (revision ${e.payload.revision})`,
@@ -958,7 +982,7 @@ export function narrate(e: FactoryEvent): Narrative {
       return {
         kind: contextKind(e),
         text: `Retired the ${recordKind(e.payload.kind)} ${e.payload.recordId}`,
-        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+        ...(e.typeVersion === 1 && e.payload.reason ? { detail: e.payload.reason } : {}),
       };
     case "context.paths_reserved":
       return {
@@ -1016,6 +1040,44 @@ export function narrate(e: FactoryEvent): Narrative {
         text: `Preview of ${stage(e.payload.stage)} closed: ${PREVIEW_CLOSED[e.payload.reason] ?? e.payload.reason}`,
         ...(e.payload.detail ? { detail: e.payload.detail } : {}),
       };
+    case "review.queued":
+      return { kind: "system", text: "Review queued" };
+    case "review.joined":
+      return { kind: "system", text: "Review joined" };
+    case "review.claimed":
+      return { kind: "system", text: "Review claimed" };
+    case "review.ended":
+      return { kind: "system", text: "Review ended" };
+    case "review.cleaned":
+      return { kind: "system", text: "Review cleaned" };
+    case "review.stop_acknowledged":
+      return { kind: "system", text: "Review stop acknowledged" };
+    case "session.control_requested":
+      return { kind: "system", text: "Session control requested" };
+    case "session.control_taken":
+      return { kind: "system", text: "Session control taken" };
+    case "session.control_renewed":
+      return { kind: "system", text: "Session control renewed" };
+    case "session.control_closing":
+      return { kind: "system", text: "Session control closing" };
+    case "session.control_lost":
+      return { kind: "system", text: "Session control lost" };
+    case "session.control_released":
+      return { kind: "system", text: "Session control released" };
+    case "session.control_restored":
+      return { kind: "system", text: "Session control restored" };
+    case "session.control_resumed":
+      return { kind: "system", text: "Session control resumed" };
+    case "session.command_admitted":
+      return { kind: "system", text: "Session command admitted" };
+    case "session.command_dispatched":
+      return { kind: "system", text: "Session command dispatched" };
+    case "session.command_incomplete":
+      return { kind: "system", text: "Session command incomplete" };
+    case "session.command_acknowledged":
+      return { kind: "system", text: "Session command acknowledged" };
+    case "approval.independence_lost":
+      return { kind: "system", text: "Approval independence lost" };
     case "session.guidance_sent":
       return {
         kind: "human",
@@ -1454,6 +1516,12 @@ export function toRunDetail(
         runner: last.runner ?? "",
         pool: last.pool ?? res.run.pool ?? "",
         lease: last.leaseId ?? "",
+        ...(res.sandbox?.leaseId === last.leaseId && res.sandbox
+          ? {
+              commandControl: true as const,
+              ...(res.sandbox.control && { control: res.sandbox.control }),
+            }
+          : {}),
         heldBy: last.state === "running" ? "agent" : "none",
         ...((last.isolation ?? res.run.isolation)
           ? { isolation: last.isolation ?? res.run.isolation }

@@ -395,6 +395,11 @@
         "properties": {
           "type": {
             "const": "artifact.recorded"
+          },
+          "typeVersion": {
+            "not": {
+              "const": 2
+            }
           }
         },
         "required": ["type"]
@@ -409,6 +414,11 @@
         "properties": {
           "type": {
             "const": "artifact.tombstoned"
+          },
+          "typeVersion": {
+            "not": {
+              "const": 2
+            }
           }
         },
         "required": ["type"]
@@ -927,6 +937,11 @@
         "properties": {
           "type": {
             "const": "context.record_created"
+          },
+          "typeVersion": {
+            "not": {
+              "const": 2
+            }
           }
         },
         "required": ["type"]
@@ -941,6 +956,11 @@
         "properties": {
           "type": {
             "const": "context.record_revised"
+          },
+          "typeVersion": {
+            "not": {
+              "const": 2
+            }
           }
         },
         "required": ["type"]
@@ -955,6 +975,11 @@
         "properties": {
           "type": {
             "const": "context.record_retired"
+          },
+          "typeVersion": {
+            "not": {
+              "const": 2
+            }
           }
         },
         "required": ["type"]
@@ -1144,6 +1169,357 @@
       "then": {
         "$ref": "#/$defs/FindingsReportedEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.queued"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewQueuedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.joined"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewJoinedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.claimed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewClaimedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.ended"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewEndedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.cleaned"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewCleanedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "review.stop_acknowledged"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReviewStopAcknowledgedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_requested"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlRequestedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_taken"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlTakenEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_renewed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlRenewedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_closing"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlClosingEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_lost"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlLostEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_released"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlReleasedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_restored"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlRestoredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.control_resumed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionControlResumedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.command_admitted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionCommandAdmittedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.command_dispatched"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionCommandDispatchedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.command_incomplete"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionCommandIncompleteEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "session.command_acknowledged"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/SessionCommandAcknowledgedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.independence_lost"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalIndependenceLostEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_created"
+          },
+          "typeVersion": {
+            "const": 2
+          }
+        },
+        "required": ["type", "typeVersion"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordCreatedV2Event"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_revised"
+          },
+          "typeVersion": {
+            "const": 2
+          }
+        },
+        "required": ["type", "typeVersion"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordRevisedV2Event"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_retired"
+          },
+          "typeVersion": {
+            "const": 2
+          }
+        },
+        "required": ["type", "typeVersion"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordRetiredV2Event"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "artifact.recorded"
+          },
+          "typeVersion": {
+            "const": 2
+          }
+        },
+        "required": ["type", "typeVersion"]
+      },
+      "then": {
+        "$ref": "#/$defs/ArtifactRecordedV2Event"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "artifact.tombstoned"
+          },
+          "typeVersion": {
+            "const": 2
+          }
+        },
+        "required": ["type", "typeVersion"]
+      },
+      "then": {
+        "$ref": "#/$defs/ArtifactTombstonedV2Event"
+      }
     }
   ],
   "$defs": {
@@ -1230,7 +1606,26 @@
         "session.guidance_sent",
         "session.guidance_delivered",
         "spawn.planned",
-        "findings.reported"
+        "findings.reported",
+        "review.queued",
+        "review.joined",
+        "review.claimed",
+        "review.ended",
+        "review.cleaned",
+        "review.stop_acknowledged",
+        "session.control_requested",
+        "session.control_taken",
+        "session.control_renewed",
+        "session.control_closing",
+        "session.control_lost",
+        "session.control_released",
+        "session.control_restored",
+        "session.control_resumed",
+        "session.command_admitted",
+        "session.command_dispatched",
+        "session.command_incomplete",
+        "session.command_acknowledged",
+        "approval.independence_lost"
       ]
     },
     "TemplatePin": {
@@ -1668,6 +2063,9 @@
         "retryOf": {
           "description": "The earlier run this one retries.",
           "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "retention": {
+          "$ref": "common.schema.json#/$defs/RetentionPolicy"
         }
       }
     },
@@ -5315,7 +5713,11 @@
           "pattern": "^sha256:[0-9a-f]{64}$"
         },
         "role": {
-          "enum": ["worker", "replica"]
+          "enum": ["worker", "replica", "filtered_replica", "mcp_client"]
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1
         },
         "pools": {
           "type": "array",
@@ -5413,7 +5815,7 @@
       }
     },
     "ContextRecordKind": {
-      "description": "What a context record is (architecture plan \u00a75.8). decision: a choice the team made and why. spec: what something must do. convention: how the team writes code here. runbook: how to carry out a task. note: anything else worth keeping. run_summary: what one run did and learned.",
+      "description": "What a context record is (architecture plan §5.8). decision: a choice the team made and why. spec: what something must do. convention: how the team writes code here. runbook: how to carry out a task. note: anything else worth keeping. run_summary: what one run did and learned.",
       "type": "string",
       "enum": ["decision", "spec", "convention", "runbook", "note", "run_summary"]
     },
@@ -5845,7 +6247,7 @@
       }
     },
     "ContextPathsReservedEvent": {
-      "description": "A holder took a lease on some paths of a repository, so parallel work can keep clear of them (architecture plan \u00a75.8). The lease ends at 'expiresAt' unless a heartbeat renews it. Its stream is 'context:paths:<repository>'.",
+      "description": "A holder took a lease on some paths of a repository, so parallel work can keep clear of them (architecture plan §5.8). The lease ends at 'expiresAt' unless a heartbeat renews it. Its stream is 'context:paths:<repository>'.",
       "type": "object",
       "allOf": [
         {
@@ -6260,6 +6662,9 @@
         },
         "node": {
           "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        },
+        "review": {
+          "$ref": "#/$defs/ReviewLink"
         }
       }
     },
@@ -6317,6 +6722,13 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 500
+        },
+        "review": {
+          "$ref": "#/$defs/ReviewLink"
+        },
+        "reviewReason": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -6585,7 +6997,7 @@
       }
     },
     "FindingsReportedEvent": {
-      "description": "The scheduled findings report was mined from the ledger and stored (architecture plan \u00a75.12). Its stream is 'findings'.",
+      "description": "The scheduled findings report was mined from the ledger and stored (architecture plan §5.12). Its stream is 'findings'.",
       "type": "object",
       "allOf": [
         {
@@ -6614,6 +7026,1369 @@
         },
         "stream": {
           "const": "findings"
+        }
+      }
+    },
+    "ReviewLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewId", "artifactHash", "headSha"],
+      "properties": {
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "headSha": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        }
+      }
+    },
+    "ReviewQueuedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.queued"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewQueuedPayload"
+        }
+      }
+    },
+    "ReviewQueuedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "reviewId",
+        "key",
+        "stage",
+        "artifactHash",
+        "headSha",
+        "requestedBy",
+        "expiresAt"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "headSha": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "requestedBy": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ReviewJoinedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.joined"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewJoinedPayload"
+        }
+      }
+    },
+    "ReviewJoinedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "reviewId", "key"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ReviewClaimedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.claimed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewClaimedPayload"
+        }
+      }
+    },
+    "ReviewClaimedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "reviewId",
+        "fence",
+        "leaseId",
+        "claimId",
+        "pool",
+        "exclusive",
+        "expiresAt"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stream", "holder", "epoch", "generation"],
+          "properties": {
+            "stream": {
+              "type": "string",
+              "minLength": 1
+            },
+            "holder": {
+              "type": "string",
+              "minLength": 1
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "claimId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exclusive": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hook": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ReviewEndedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.ended"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewEndedPayload"
+        }
+      }
+    },
+    "ReviewEndedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "reviewId", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ReviewCleanedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.cleaned"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewCleanedPayload"
+        }
+      }
+    },
+    "ReviewCleanedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "reviewId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ReviewStopAcknowledgedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "review.stop_acknowledged"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ReviewStopAcknowledgedPayload"
+        }
+      }
+    },
+    "ReviewStopAcknowledgedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "reviewId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "reviewId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionControlRequestedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_requested"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlRequestedPayload"
+        }
+      }
+    },
+    "SessionControlRequestedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "leaseId",
+        "controlId",
+        "holder",
+        "proof",
+        "maxExpiresAt",
+        "expiresAt"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "proof": {
+          "oneOf": [
+            {
+              "$ref": "user.schema.json#/$defs/Identity"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "enum": ["owner_session", "owner_socket"]
+                }
+              }
+            }
+          ]
+        },
+        "maxExpiresAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionControlTakenEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_taken"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlTakenPayload"
+        }
+      }
+    },
+    "SessionControlTakenPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "holder", "maxExpiresAt"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "maxExpiresAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionControlRenewedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_renewed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlRenewedPayload"
+        }
+      }
+    },
+    "SessionControlRenewedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "expiresAt"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionControlClosingEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_closing"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlClosingPayload"
+        }
+      }
+    },
+    "SessionControlClosingPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionControlLostEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_lost"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlLostPayload"
+        }
+      }
+    },
+    "SessionControlLostPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "reason", "holder"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "const": "lease_lost"
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        }
+      }
+    },
+    "SessionControlReleasedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_released"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlReleasedPayload"
+        }
+      }
+    },
+    "SessionControlReleasedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "reason", "holder"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        }
+      }
+    },
+    "SessionControlRestoredEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_restored"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlRestoredPayload"
+        }
+      }
+    },
+    "SessionControlRestoredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionControlResumedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.control_resumed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionControlResumedPayload"
+        }
+      }
+    },
+    "SessionControlResumedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionCommandAdmittedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.command_admitted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionCommandAdmittedPayload"
+        }
+      }
+    },
+    "SessionCommandAdmittedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "seq", "holder", "digest"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "SessionCommandDispatchedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.command_dispatched"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionCommandDispatchedPayload"
+        }
+      }
+    },
+    "SessionCommandDispatchedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "seq"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionCommandIncompleteEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.command_incomplete"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionCommandIncompletePayload"
+        }
+      }
+    },
+    "SessionCommandIncompletePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseId", "controlId", "seq", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controlId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionCommandAcknowledgedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "session.command_acknowledged"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionCommandAcknowledgedPayload"
+        }
+      }
+    },
+    "SessionCommandAcknowledgedPayload": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "runId",
+            "stage",
+            "leaseId",
+            "controlId",
+            "seq",
+            "digest",
+            "op",
+            "chunk",
+            "size"
+          ],
+          "properties": {
+            "runId": {
+              "$ref": "common.schema.json#/$defs/RunId"
+            },
+            "stage": {
+              "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "controlId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "digest": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "op": {
+              "const": "output"
+            },
+            "chunk": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runId", "stage", "leaseId", "controlId", "seq", "digest", "op", "exitCode"],
+          "properties": {
+            "runId": {
+              "$ref": "common.schema.json#/$defs/RunId"
+            },
+            "stage": {
+              "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "controlId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "digest": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "op": {
+              "const": "done"
+            },
+            "exitCode": {
+              "type": "integer"
+            }
+          }
+        }
+      ]
+    },
+    "ApprovalIndependenceLostEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.independence_lost"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalIndependenceLostPayload"
+        }
+      }
+    },
+    "ApprovalIndependenceLostPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "effectStage"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effectStage": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ContextRecordCreatedV2Event": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "context.record_created"
+        },
+        "typeVersion": {
+          "const": 2
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordCreatedV2Payload"
+        }
+      }
+    },
+    "ContextRecordCreatedV2Payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recordId", "kind", "revision", "digest", "sensitivity", "scope", "blob"],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "const": 1
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "sensitivity": {
+          "const": "restricted"
+        },
+        "scope": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ContextTeamScope"
+            },
+            {
+              "$ref": "#/$defs/ContextRepositoryScope"
+            }
+          ]
+        },
+        "blob": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256", "sizeBytes", "mediaType"],
+          "properties": {
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435456
+            },
+            "mediaType": {
+              "const": "application/json"
+            }
+          }
+        }
+      }
+    },
+    "ContextRecordRevisedV2Event": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "context.record_revised"
+        },
+        "typeVersion": {
+          "const": 2
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordRevisedV2Payload"
+        }
+      }
+    },
+    "ContextRecordRevisedV2Payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recordId",
+        "kind",
+        "revision",
+        "digest",
+        "sensitivity",
+        "scope",
+        "blob",
+        "previousDigest"
+      ],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "sensitivity": {
+          "const": "restricted"
+        },
+        "scope": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ContextTeamScope"
+            },
+            {
+              "$ref": "#/$defs/ContextRepositoryScope"
+            }
+          ]
+        },
+        "blob": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256", "sizeBytes", "mediaType"],
+          "properties": {
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435456
+            },
+            "mediaType": {
+              "const": "application/json"
+            }
+          }
+        },
+        "previousDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "ContextRecordRetiredV2Event": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "context.record_retired"
+        },
+        "typeVersion": {
+          "const": 2
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordRetiredV2Payload"
+        }
+      }
+    },
+    "ContextRecordRetiredV2Payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recordId", "kind", "revision", "digest", "sensitivity"],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "sensitivity": {
+          "const": "restricted"
+        }
+      }
+    },
+    "ArtifactRecordedV2Event": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "artifact.recorded"
+        },
+        "typeVersion": {
+          "const": 2
+        },
+        "payload": {
+          "$ref": "#/$defs/ArtifactRecordedV2Payload"
+        }
+      }
+    },
+    "ArtifactRecordedV2Payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactId",
+        "runId",
+        "stage",
+        "kind",
+        "slot",
+        "sensitivity",
+        "blob",
+        "manifestBlob"
+      ],
+      "properties": {
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "slot": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "enum": ["transcript", "control_transcript"]
+            }
+          ]
+        },
+        "sensitivity": {
+          "const": "restricted"
+        },
+        "blob": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256", "sizeBytes", "mediaType"],
+          "properties": {
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435456
+            },
+            "mediaType": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "manifestBlob": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256", "sizeBytes", "mediaType"],
+          "properties": {
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435456
+            },
+            "mediaType": {
+              "const": "application/json"
+            }
+          }
+        }
+      }
+    },
+    "ArtifactTombstonedV2Event": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "artifact.tombstoned"
+        },
+        "typeVersion": {
+          "const": 2
+        },
+        "payload": {
+          "$ref": "#/$defs/ArtifactTombstonedV2Payload"
+        }
+      }
+    },
+    "ArtifactTombstonedV2Payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["refEvent", "sha256", "reason", "policy", "tombstonedAt"],
+      "properties": {
+        "refEvent": {
+          "$ref": "event-envelope.schema.json#/$defs/EventId"
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "reason": {
+          "const": "retention"
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxAgeDays", "class"],
+          "properties": {
+            "maxAgeDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            },
+            "class": {
+              "enum": [
+                "transcripts",
+                "traces",
+                "previews",
+                "restricted_artifacts",
+                "restricted_context"
+              ]
+            },
+            "teamPolicyDigest": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "repoConfigDigest": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            }
+          }
+        },
+        "tombstonedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
         }
       }
     }

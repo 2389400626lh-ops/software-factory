@@ -30,6 +30,7 @@ import type { ReplicaBlobs } from "@agentrail/sync";
 import { discloseEvent, type ReplicaReads } from "@agentrail/sync";
 import type { DirectoryView } from "@agentrail/workflow";
 import type { Context } from "hono";
+import { restrictedEventVisible } from "./restricted-access.ts";
 
 export const eventDisclosure = [
   { type: "team_policy.set", withoutRestricted: "as_stored" },
@@ -50,8 +51,11 @@ export interface TeamOptions {
     key: string,
   ): Promise<{ ok: true } | { ok: false; error: DirectoryRefusal | "role_required" }>;
   node: string;
+  authorityView?(): Promise<NodeView>;
   nodes?(): MaybeAsync<NodeSummary[]>;
-  nodeAdmin?: Pick<ReturnType<typeof deviceDirectory>, "mint" | "forget">;
+  nodeAdmin?: Pick<ReturnType<typeof deviceDirectory>, "mint" | "forget"> & {
+    workerReady?(): Promise<boolean>;
+  };
   replica?: { owner: Principal; reads: ReplicaReads; blobs: Pick<ReplicaBlobs, "get"> };
   tailnet?: {
     net: Pick<NetClient, "whois" | "expose" | "unexpose">;
@@ -206,7 +210,9 @@ export function meResponse(caller: Caller, replica: boolean): MeResponse {
 }
 
 export function nodeView(team: TeamOptions): MaybeAsync<NodeView> {
-  return team.replica?.reads.node() ?? { id: team.node, role: "coordinator" };
+  return (
+    team.replica?.reads.node() ?? team.authorityView?.() ?? { id: team.node, role: "coordinator" }
+  );
 }
 
 /** Whether a listener serves TLS, so the browser's origin is https and a cookie may be Secure. */
@@ -270,6 +276,7 @@ export function eventAccess(
   team: TeamOptions,
   caller: Caller | undefined,
   sessionValid: () => boolean,
+  restricted?: (event: FactoryEvent) => boolean,
 ) {
   async function rights() {
     if (caller?.via === "owner_session" && !sessionValid()) return null;
@@ -277,9 +284,24 @@ export function eventAccess(
   }
   return {
     mayRead: async () => Boolean(await rights()),
+    async visible(event: FactoryEvent) {
+      const grant = await rights();
+      return (
+        !!grant &&
+        restrictedEventVisible(event, { read: true, restricted: grant.restricted }, () =>
+          restricted?.(event) ? "restricted" : "normal",
+        )
+      );
+    },
     async disclose(event: FactoryEvent) {
       const now = await rights();
       if (!now) return null;
+      if (
+        !restrictedEventVisible(event, { read: true, restricted: now.restricted }, () =>
+          restricted?.(event) ? "restricted" : "normal",
+        )
+      )
+        return undefined;
       return discloseEvent(event, eventDisclosure, now.restricted) as FactoryEvent | undefined;
     },
   };

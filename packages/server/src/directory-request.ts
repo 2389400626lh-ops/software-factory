@@ -71,12 +71,27 @@ export function directoryCommand(body: unknown): TeamCommand | undefined {
 export function nodeGrant(input: unknown): DeviceGrant | undefined {
   if (
     !isRecord(input) ||
-    input.role !== "replica" ||
-    !Object.keys(input).every((key) => ["role", "pools", "tags"].includes(key))
+    (input.role !== "replica" &&
+      input.role !== "worker" &&
+      input.role !== "mcp_client" &&
+      input.role !== "filtered_replica") ||
+    !Object.keys(input).every((key) => ["role", "pools", "tags", "userId"].includes(key))
   )
     return;
   const strings = (value: unknown): value is string[] =>
     Array.isArray(value) && value.every((s) => typeof s === "string" && s.length > 0);
   const { pools, tags = [] } = input;
-  if (strings(pools) && strings(tags)) return { role: "replica", pools, tags };
+  if (
+    input.role === "filtered_replica"
+      ? typeof input.userId !== "string" || !input.userId
+      : input.userId !== undefined
+  )
+    return;
+  if (strings(pools) && strings(tags))
+    return {
+      role: input.role,
+      pools,
+      tags,
+      ...(typeof input.userId === "string" && { userId: input.userId }),
+    };
 }

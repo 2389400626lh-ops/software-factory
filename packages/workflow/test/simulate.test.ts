@@ -114,7 +114,11 @@ describe("simulate", () => {
               if (["blocked", "awaiting_input", "awaiting_approval"].includes(e.payload.to))
                 expect(e.payload.waiting).toBeDefined();
             }
-            if (e.type === "artifact.recorded" && e.payload.manifest.type === "git/change")
+            if (
+              e.type === "artifact.recorded" &&
+              e.typeVersion === 1 &&
+              e.payload.manifest.type === "git/change"
+            )
               change = e.payload.manifest.hash;
             if (e.type === "approval.satisfied")
               satisfied.set(

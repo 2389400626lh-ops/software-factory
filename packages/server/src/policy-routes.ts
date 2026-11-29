@@ -12,11 +12,13 @@ import {
 import type { Handled } from "@agentrail/core";
 import { PolicyError, validatePolicyPut } from "@agentrail/directory";
 import { findingsReportItem } from "@agentrail/ledger";
-import type { TeamPolicyView } from "@agentrail/workflow";
+import type { Dispatcher, TeamPolicyView } from "@agentrail/workflow";
 import type { Context, Hono } from "hono";
 import type { error, jsonBody } from "./app.ts";
 import { type BudgetSnapshot, budgetWindows } from "./budget-windows.ts";
 import { isRecord } from "./requests.ts";
+import { restrictedSession } from "./restricted-access.ts";
+import { withReviewPreviews } from "./review-preview-routes.ts";
 import type { ReadModelSource } from "./source.ts";
 import { denied, type ServerEnv } from "./team.ts";
 
@@ -29,6 +31,10 @@ export interface PolicyService {
   ): Promise<TeamPolicyResponse | Extract<Handled, { ok: false }>>;
 }
 export interface PolicyRoutesOptions {
+  reviews?: Pick<Dispatcher["reviews"], "start" | "stop" | "listing">;
+  control?: Pick<Dispatcher["control"], "take" | "heartbeat" | "command" | "release" | "output">;
+  sandbox?: Dispatcher["control"]["sandbox"];
+  sessionRestricted?: (runId: string) => Promise<boolean>;
   policy?: PolicyService;
   /** Compile the coordinator's known repository workflows against the candidate. */
   policyImpact?: (candidate: TeamPolicyView) => Promise<TeamPolicyDryRunResponse["impacts"]>;
@@ -61,6 +67,7 @@ export function policyRoutes(
     error: typeof error;
     jsonBody: typeof jsonBody;
     mayRead: (c: Context<ServerEnv>) => Promise<boolean>;
+    mayReadRestricted?: (c: Context<ServerEnv>) => Promise<boolean>;
     replica: boolean;
   },
 ) {
@@ -146,7 +153,11 @@ export function policyRoutes(
   );
   app.get(routes.runPreviews, async (c) => {
     const run = await source.getRun(c.req.param("id"), c.get("caller")?.actor);
-    return run ? c.json({ previews: run.run.previews ?? [] }) : error(c, 404, "unknown run");
+    if (!run) return error(c, 404, "unknown run");
+    const existing = { previews: run.run.previews ?? [] };
+    return c.json(
+      opts.reviews ? await withReviewPreviews(existing, c.req.param("id"), opts.reviews) : existing,
+    );
   });
   app.get(routes.findingsReports, async (c) => {
     const who = c.get("caller");
@@ -161,7 +172,12 @@ export function policyRoutes(
     if (helpers.replica || !opts.session) return error(c, 404, "live sessions unavailable");
     const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
     if (signal.aborted) return error(c, 503, "session stream unavailable");
-    const session = opts.session(id, signal);
+    const session = await restrictedSession(
+      async () =>
+        (await helpers.mayRead(c)) &&
+        (!(await opts.sessionRestricted?.(id)) || !!(await helpers.mayReadRestricted?.(c))),
+      () => opts.session?.(id, signal),
+    );
     const end = `event: ${SESSION_STREAM_END}\ndata: {}\n\n`;
     const headers = {
       "content-type": "text/event-stream; charset=utf-8",

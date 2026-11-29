@@ -49,7 +49,8 @@
  * follows ADR-0018: the store is migrated and bound first, the lease table is swept, the listeners
  * open, and only then do the loops start. Without it nothing here changes.
  */
-import { mkdirSync } from "node:fs";
+
+import { existsSync, mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,6 +66,7 @@ import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { reader } from "@agentrail/intake";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import type { EventStore } from "@agentrail/store";
+import { FILTERED_BOOTSTRAP_STREAM, filteredBootstrapDomain } from "@agentrail/sync";
 import {
   buildEvaluators,
   createGatePassRunner,
@@ -195,7 +197,9 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   let mcp: Awaited<ReturnType<typeof wireMcp>> | undefined;
 
   // 4. Storage and the change source.
-  const blobs = directoryBlobStore(join(input.stateDir, "evidence"));
+  const blobs = directoryBlobStore(
+    join(input.stateDir, existsSync(join(input.stateDir, "replica.sqlite")) ? "blobs" : "evidence"),
+  );
   const gitAuth = rt.gitAuth ?? gitAuthFor(connection.tokenProvider, web);
   const cloneUrl = rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`);
   const changes = gitChangeSource({
@@ -270,7 +274,11 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   const { effectors, checks } = wiredEffectors;
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
-  const context = wireContext({ store: input.store, clock: now });
+  const context = wireContext({
+    store: input.store,
+    clock: now,
+    ...(plan && { restricted: { blobs, directory, credentials: textCredentials.credentials } }),
+  });
   // The team policy (P2-47, ADR-0019 §2): its domain on the `team_policy` stream, solo mode too
   // (the server answers 404 there).
   const policy = wirePolicy();
@@ -309,6 +317,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   };
   const engine = workflowEngine({
     store,
+    restrictedArtifacts: !!plan,
     node: WORKFLOW_NODE,
     blobs,
     approvals: approvalPolicies(),
@@ -317,7 +326,13 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
-    domains: [...context.domains, ...policy.domains],
+    domains: [
+      ...context.domains,
+      ...policy.domains,
+      ...(plan
+        ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: filteredBootstrapDomain(() => false) }]
+        : []),
+    ],
     // A team's policy (ADR-0019 §3), read from the policy domain's projection: a run's pin is
     // checked against it when it starts. Solo mode has none.
     ...(plan ? { teamPolicy: { view: teamPolicyView } } : {}),

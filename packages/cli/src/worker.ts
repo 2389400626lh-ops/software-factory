@@ -35,6 +35,8 @@ import {
   type AgentStageDeps,
   createGitSkillFetcher,
   type HarnessFactory,
+  runControlPolls,
+  runReviewLease,
   type SkillFetcher,
 } from "@agentrail/agent-stage";
 import type { NodeId } from "@agentrail/contracts";
@@ -42,6 +44,9 @@ import type { Fence } from "@agentrail/core";
 import { createNetClient, type NetClient, relayGitRemote } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import {
+  deviceKey,
+  type HttpsRelayAccess,
+  httpsTransport,
   leaseBlobs,
   type PeerAddress,
   type PeerTransport,
@@ -55,6 +60,7 @@ import {
   type AgentStageExecutor,
   type AgentStageHooks,
   type AgentStageRequest,
+  type AttemptAssignment,
   type BlobStore,
   createWorkerRunner,
   fileOutbox,
@@ -69,8 +75,11 @@ import {
 } from "@agentrail/workflow";
 import { coordinatorInfoBeside, nodeIdFromHost } from "./coordinator-identity.ts";
 import { VERSION } from "./main.ts";
+import { readDeviceProfile } from "./node.ts";
 import { defaultStateDir } from "./up.ts";
 import { laneExecutor } from "./up-executor.ts";
+import { findFactoryNet } from "./up-git-proxy.ts";
+import { startHttpsLeaseRelay } from "./up-https-relay.ts";
 import { wirePreviews } from "./up-previews.ts";
 import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
 import { showAddress } from "./up-serve-workers.ts";
@@ -132,6 +141,17 @@ export type WorkerRuntime = {
   localProvider?: SandboxProvider;
   harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
   skills?: SkillFetcher;
+  /** Capabilities are advertised only for providers that own these isolated lifecycles. */
+  reviewSandbox?(
+    assignment: Parameters<typeof runReviewLease>[0],
+    signal: AbortSignal,
+  ): Promise<Parameters<typeof runReviewLease>[1]>;
+  controlDriver?(
+    assignment: AttemptAssignment,
+    signal: AbortSignal,
+  ): Promise<
+    Pick<Parameters<typeof runControlPolls>[0], "driver" | "guard" | "remaining"> | undefined
+  >;
   /** Replaces the transport to the coordinator. */
   transport?: PeerTransport;
   /**
@@ -165,7 +185,7 @@ export type WorkerStarted = {
 };
 
 const WORKER_FILE = "worker.json";
-const HARNESSES = ["claude-code", "codex", "opencode", "pi"];
+const HARNESSES = ["claude-code", "codex", "opencode", "pi", "acp", "gemini"];
 
 /** The state directory, private and ignored by git. */
 function prepareDir(dir: string) {
@@ -202,6 +222,7 @@ type LeaseHeld = {
   /** The runner's deadline for it, from its claim's send and its renewals'. */
   deadline: LeaseDeadline;
   model?: string;
+  httpsRelay?: HttpsRelayAccess;
 };
 
 const sameFence = (a: Fence, b: Fence) =>
@@ -252,11 +273,23 @@ export async function startWorker(
     transport =
       rt.transport ??
       tailnetTransport({ net, node, ...(coordinator.port ? { port: coordinator.port } : {}) });
-  } else
-    return {
-      ok: false,
-      message: "a worker reaches its coordinator over a Unix socket or the tailnet",
-    };
+  } else {
+    try {
+      const profile = await readDeviceProfile(stateDir);
+      if (profile.origin !== coordinator.origin)
+        throw Error("device enrollment belongs to another coordinator");
+      node = profile.node;
+      transport =
+        rt.transport ??
+        httpsTransport({
+          node,
+          key: await deviceKey(stateDir),
+          ...(args.caFile && { ca: readFileSync(resolve(rt.cwd, args.caFile)) }),
+        });
+    } catch (e) {
+      return { ok: false, message: `HTTPS worker enrollment: ${String(e)}` };
+    }
+  }
 
   // The worker protocol, with each lease's access kept for its attempt, by the exact lease.
   const client = workerClient({ transport, coordinator });
@@ -320,7 +353,22 @@ export async function startWorker(
         // has and its TTL, less the margin, on both clocks. A replayed claim (its first reply came
         // late) replaces it, as the runner's does.
         const deadline = leaseDeadline(lease, sent, sent);
+        const relay = (access as WorkerAttemptAccess & { httpsRelay?: HttpsRelayAccess })
+          .httpsRelay;
+        if (
+          coordinator.transport === "https" &&
+          (!relay ||
+            relay.origin !== args.httpsDataOrigin ||
+            relay.grantId !== "dp:" + lease.leaseId)
+        ) {
+          await client.release(worker, lease.fence, "shutdown");
+          return {
+            ok: false,
+            error: { code: "unavailable", message: "invalid HTTPS relay assignment" },
+          };
+        }
         const held: LeaseHeld = {
+          ...(relay && { httpsRelay: relay }),
           leaseId: lease.leaseId,
           fence: { ...lease.fence },
           deadline,
@@ -391,6 +439,7 @@ export async function startWorker(
   };
   const sandboxes = agentSandboxes({
     devLocal: args.devUnsafeLocalSandbox === true,
+    ...(args.sandbox && { sandbox: args.sandbox }),
     ...(rt.gateway ? { gateway: rt.gateway } : {}),
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
@@ -413,10 +462,12 @@ export async function startWorker(
     },
   };
   /** The production executor for one attempt, its access bound to the lease the runner assigned. */
+  const relays = new Map<string, string>();
   const leaseExecutor = (lease: WorkerLease): AgentStageExecutor =>
     laneExecutor({
       sandboxes,
-      modelProxyUrl,
+      modelProxyUrl: () =>
+        lease && relays.has(lease.leaseId) ? relays.get(lease.leaseId) + "/model" : modelProxyUrl(),
       async token() {
         const token = context.token(lease);
         if (!token) throw new Error("the coordinator granted this lease no model token");
@@ -448,8 +499,33 @@ export async function startWorker(
         }
       },
     });
-  const executor: AgentStageExecutor = rt.executor?.(context) ?? {
-    run: (request, hooks) => leaseExecutor(hooks.lease).run(request, hooks),
+  const execute = rt.executor?.(context);
+  const executor: AgentStageExecutor = {
+    async run(request, hooks) {
+      const lease = hooks.lease;
+      const invoke = () => (execute ?? leaseExecutor(lease)).run(request, hooks);
+      if (coordinator.transport !== "https") return invoke();
+      const access = liveLease(lease)?.httpsRelay;
+      const binary = findFactoryNet(env);
+      if (!lease || !access || !binary || !args.httpsDataOrigin)
+        throw Error("HTTPS lease relay unavailable");
+      const relay = await startHttpsLeaseRelay({
+        binary,
+        deviceKeyFile: join(stateDir, "device-key.pem"),
+        node,
+        access,
+        expectedOrigin: args.httpsDataOrigin,
+        signal: hooks.signal,
+        ...(args.caFile && { caFile: resolve(rt.cwd, args.caFile) }),
+      });
+      relays.set(lease.leaseId, relay.loopback);
+      try {
+        return await invoke();
+      } finally {
+        relays.delete(lease.leaseId);
+        await relay.close();
+      }
+    },
   };
   const providers = [...(rt.executor ? (rt.providers ?? sandboxes.types) : sandboxes.types)];
   if (providers.length === 0) {
@@ -521,14 +597,60 @@ export async function startWorker(
       pools: args.pools,
       providers,
       harnesses: HARNESSES,
+      ...(coordinator.transport === "https" && { httpsRelay: 1 as const }),
       capacity: { agents: args.capacity },
+      ...(rt.reviewSandbox && previews && { reviewPreview: true }),
+      ...(rt.controlDriver && { commandControl: true }),
       ...(mcp ? { mcp: true } : {}),
     },
+    ...(rt.reviewSandbox &&
+      previews && {
+        runReview: async (assignment, firstSend, answerSend, signal) => {
+          const box = await rt.reviewSandbox!(assignment, signal);
+          await runReviewLease(assignment, box, {
+            firstSend,
+            answerSend,
+            clocks,
+            signal,
+            service,
+            publish: previews!.publish,
+            onError: (e) => rt.err(String(e) + "\n"),
+          });
+        },
+      }),
+    ...(rt.controlDriver && {
+      controlAttempt: async (assignment, signal) => {
+        const lane = await rt.controlDriver!(assignment, signal);
+        if (!lane) return;
+        const fence = assignment.lease.fence;
+        await runControlPolls({
+          ...lane,
+          signal,
+          async poll(after, waitMs, signal) {
+            const r = await client.controlPoll!(node, fence, after, waitMs, signal);
+            if (!r.ok) throw Error(r.error.code);
+            return r.value;
+          },
+          async reply(message) {
+            const r = await client.controlReply!(node, fence, message);
+            if (!r.ok) throw Error(r.error.code);
+          },
+        });
+      },
+    }),
     outbox: fileOutbox(join(stateDir, "outbox")),
     leaseBlobs: { local, remote },
-    ...(args.relay
-      ? { gitRemote: (url: string) => relayGitRemote(url, args.relay as string) }
-      : {}),
+    ...(coordinator.transport === "https"
+      ? {
+          gitRemote: (url: string, leaseId: string) => {
+            const relay = relays.get(leaseId);
+            if (!relay) throw Error("HTTPS lease relay unavailable");
+            return relayGitRemote(url, relay);
+          },
+        }
+      : args.relay
+        ? { gitRemote: (url: string) => relayGitRemote(url, args.relay as string) }
+        : {}),
     clocks,
     ...(previews ? { previews: previews.publish } : {}),
     ...(rt.claimWaitMs === undefined ? {} : { claimWaitMs: rt.claimWaitMs }),

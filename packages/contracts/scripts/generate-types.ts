@@ -377,12 +377,11 @@ function print(node: Node, indent: string): string {
         return node.index ? `{ [key: string]: ${print(node.index, indent)} }` : "{}";
       }
       const inner = `${indent}  `;
-      const lines = node.props.map(
-        (prop) =>
-          `${prop.doc ? docComment(prop.doc, inner) : ""}${inner}${propertyKey(prop.key)}${
-            prop.optional ? "?" : ""
-          }: ${print(prop.type, inner)};\n`,
-      );
+      const lines = node.props.map((prop) => {
+        const value = print(prop.type, inner);
+        const label = propertyKey(prop.key) + (prop.optional ? "?" : "");
+        return `${prop.doc ? docComment(prop.doc, inner) : ""}${inner}${label}:${value.startsWith("\n") ? "" : " "}${value};\n`;
+      });
       if (node.index) {
         lines.push(`${inner}[key: string]: ${print(node.index, inner)};\n`);
       }

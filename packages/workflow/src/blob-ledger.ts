@@ -37,6 +37,7 @@ export function blobLedger() {
   const ordered: ContentReference[] = [];
   let checkedThrough: EventId | undefined;
   let team: PolicySource | undefined;
+  const repositories = new Map<string, PolicySource>();
   let order = 0;
   const key = (r: Pick<ContentReference, "refEvent" | "sha256">) => r.refEvent + "|" + r.sha256;
   function tombstone(ref: ContentReference) {
@@ -154,6 +155,7 @@ export function blobLedger() {
       team = policy;
     },
     team: () => team,
+    repositories,
     register,
     expire,
     hold,
@@ -195,6 +197,14 @@ export function foldBlobEvent(
   inventory = false,
 ) {
   const p = (e.payload ?? {}) as Record<string, unknown>;
+  if (
+    e.type === "run.created" &&
+    e.typeVersion === 1 &&
+    validRetention(p.retention) &&
+    typeof p.configDigest === "string"
+  )
+    ledger.repositories.set(e.stream, { retention: p.retention, digest: p.configDigest });
+  repo ??= ledger.repositories.get(e.stream);
   if (e.type === "team_policy.set" && e.stream === "team_policy" && e.typeVersion === 1) {
     const payload = e.payload as { digest: Sha256; policy: { spec: { retention?: unknown } } };
     const retention = payload.policy.spec.retention;
@@ -262,6 +272,8 @@ export function foldBlobEvent(
       sensitivity = "restricted";
       kind = p.kind;
       hashes = [p.blob.sha256, p.manifestBlob.sha256];
+      if (typeof (e.payload as { slot?: unknown }).slot === "number")
+        ledger.operational(e.stream, hashes);
     } else return;
     if (kind === "harness/transcript") classes.push("transcripts");
     if (kind === "harness/trace") classes.push("traces");
