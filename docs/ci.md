@@ -1,6 +1,6 @@
 # CI
 
-CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job runs one script, and `bun run ci` runs the same scripts in the same order on your machine. If CI fails and `bun run ci` passes (or the other way round), that's a bug in this setup, so report it.
+CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). `bun run ci` runs the regular test suites unsharded and runs the local hooks whose tools and inputs are available.
 
 ## Jobs
 
@@ -10,10 +10,10 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `workflows-lint` | Syntax and expressions in the workflow files (actionlint) | always | `scripts/ci/workflows-lint.sh` |
 | `secret-scan` | Secrets in the full git history (gitleaks, pinned) | always | `scripts/ci/secret-scan.sh` |
 | `lint` | Biome over the whole repo | always | `bun run lint` |
-| `typecheck` | TypeScript for the workspaces and for `scripts/ci` | always | `bun run typecheck`, `bun run typecheck:ci` |
+| `typecheck` | TypeScript for the workspaces and for `scripts/ci`, plus test file coverage | always | `bun run typecheck`, `bun run typecheck:ci`, `node scripts/ci/test-shards-check.ts` |
 | `ui-check` | Every affectUI Pro file carries the license notice | always | `bun run ui:check` |
-| `test-node` | Vitest on Node 24 | always | `bun run test` |
-| `test-bun` | The same tests under Bun's own runner | always | `bun run test:bun` |
+| `test-node` | Vitest on Node 24, three shards | always | `bun run test --shard=N/3` |
+| `test-bun` | Bun's own runner, three shards | always | `bun run test:bun --shard=N/3` |
 | `web-build` | `apps/web` builds with Vite | always | `bun run web:build` (`cd apps/web && bunx vite build`) |
 | `release-build` | The packaging tests, then build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | always | `bun test scripts/release/packaging.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
 | `license-check` | Every installed dependency has an allowed license | always | `bun run license:check` |
@@ -21,17 +21,40 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |
 | `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | hook | `scripts/ci/factory-net-test.sh` |
 | `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | hook | `scripts/ci/cel-wasm-test.sh` |
-| `sandbox-suite` | Docker and SSH sandbox conformance (P0-06, P0-17), with `bun run check` on | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
+| `sandbox-suite` | Docker and SSH sandbox conformance on Node and Bun, plus Linux cross-UID preview | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
 | `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
 | `redteam` | The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy, model proxy and gates, on Docker | always | `REDTEAM_SUITE=1 bun run test packages/redteam`, after building `factory-net` |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
-Branch protection on `main` requires `CI passed` (from GitHub Actions), not each job. A job skipped by design (a hook that doesn't apply yet, or `dco` on a push) counts as passed.
+Branch protection on `main` requires `CI passed` (from GitHub Actions), not each job. It depends on both matrix job IDs, so a failure in any shard fails the aggregate check. A job skipped by design (a hook that doesn't apply yet, or `dco` on a push) counts as passed.
 
 Setup shared by the jobs lives in [`.github/actions/setup-workspace`](../.github/actions/setup-workspace/action.yml): Node 24 from `.nvmrc`, Bun 1.4.5, a cache of Bun's install cache keyed on `bun.lock`, and `bun install --frozen-lockfile`.
 
 The workflow runs on pushes to `main` and on every pull request. Its `permissions` are `contents: read`. A new run cancels the run it supersedes for the same PR or branch. No job uses a secret.
+
+## Test discovery
+
+Add a regular `*.test.ts` file under an existing workspace test directory. Vitest
+discovers files through [`vitest.config.ts`](../vitest.config.ts). Bun scans
+`packages`, `apps`, `spikes/harness-isolation` and `spikes/harness-driver`.
+The runners assign files to shards using their native `--shard` options.
+[`scripts/ci/test-shards.json`](../scripts/ci/test-shards.json) supplies the
+indices to both the workflow and the coverage check. To resize a matrix, update
+its shard count and list every index from 1 through that count.
+
+For tests that need the Docker daemon or SSH fixture, also add the repo-relative
+path to [`scripts/ci/sandbox-test-files.txt`](../scripts/ci/sandbox-test-files.txt).
+The sandbox job starts the SSH fixture, exports `SANDBOX_REFERENCE_TESTS=1` and
+the `SANDBOX_SSH_*` settings, and runs that file list under both runners. If a
+test reaches the fixture indirectly, use the fixture gate in the test so the
+coverage check can detect it. The Linux cross-UID preview runs separately after
+the sandbox runner image has been built.
+
+The regular shards keep their existing environment, including Docker on hosted
+runners. Tests that detect the daemon can run in both the shards and the sandbox
+job. Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
+dedicated jobs.
 
 ## Hooks
 
@@ -49,13 +72,10 @@ Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGR
 
 ### When the Docker suites run
 
-`sandbox-suite` and `gateway-stack` run on **every pull request and every push to `main`**. They have no path filter, for three reasons:
-
-- The sandbox suite runs `bun run check`, which covers the whole repo, so a path list would be almost the whole repo anyway.
-- The gateway stack mounts `packages/broker` into its containers and runs the unit tests of `packages/broker` and `packages/model-proxy`, and both depend on the shared lockfile. A hand-kept list of paths would be a second dependency graph that can go stale. A stale list here would skip a security check without anyone noticing.
-- Each job runs on its own runner in parallel with the rest. They are the slowest jobs in a run (about 2 to 3 minutes each locally, plus image pulls), so they set a PR's wall-clock time, and the cost is their runner minutes.
-
-To narrow this later, add a changed-paths step to `detect` and gate both jobs on it, keeping `push` to `main` unconditional. Skipped jobs count as passed in `CI passed`, so a gate would not break branch protection.
+`sandbox-suite` and `gateway-stack` run on every pull request and push to
+`main`. Both depend on shared packages and the lockfile. The gateway stack
+mounts `packages/broker` and runs the unit tests of `packages/broker` and
+`packages/model-proxy`. A path filter would need to cover those dependencies.
 
 The sandbox suite publishes its sshd fixture on an ephemeral `127.0.0.1` port (P1-29; it passes the port to the tests as `SANDBOX_SSH_PORT`). The gateway suite binds fixed ports `59000`–`59041`. Containers are named `sf-p0-17-*` and `sf-p0-08-*`, all on `127.0.0.1`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
 
@@ -102,8 +122,15 @@ To run one piece:
 | `bash scripts/ci/factory-binary-smoke.sh` | Compile and smoke-test `factory` |
 | `bash scripts/ci/factory-net-test.sh` | Go checks for `go/factory-net` |
 | `bash scripts/ci/cel-wasm-test.sh` | Go checks for `go/cel-wasm` |
-| `bash scripts/ci/sandbox-suite.sh` | Docker and SSH sandbox conformance (about 100 s; needs Docker running) |
+| `node scripts/ci/test-shards-check.ts` | Compare native shard discovery with the unsharded suites and check the sandbox file list |
+| `bash scripts/ci/sandbox-suite.sh` | Targeted Docker and SSH sandbox conformance on both runners (needs Docker running) |
 | `bash scripts/ci/gateway-stack.sh` | Gateway stack and mutation check (about 160 s; needs Docker running) |
+
+Before running the TypeScript suites locally, build the helper used in the
+binary tests with `(cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)`.
+To reproduce a single shard, run `bun run test --shard=1/3` or
+`bun run test:bun --shard=1/3`. To skip daemon-detected Docker tests locally,
+set `DOCKER_HOST=unix:///tmp/sf-no-docker.sock` with `CI` unset.
 
 ### Tools that aren't in the repo
 
@@ -173,7 +200,7 @@ Phase 1 (P1-10), verified locally on macOS arm64 with Node 24.22.3, Bun 1.4.5, D
 Not verified:
 
 - ~~The workflow has not run on GitHub Actions.~~ It has run on every push to `main` since 2026-11-24, including the Postgres service and the `ci-passed` check.
-- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts were set from local timings (20 and 25 minutes); the sandbox suite's became 40 after Wave 8 grew the suite past 20 minutes on a runner. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
+- Phase 2 Wave 5 shard and targeted sandbox timings on the two-CPU GitHub runners still need measurement. Anonymous Docker Hub pulls on shared runners can be rate-limited.
 - The Linux install paths of gitleaks and actionlint have only been checked against their published checksums, not run on a Linux machine.
 - The license check has not been run against a package set with a real GPL dependency. Its logic was checked with probes only.
 

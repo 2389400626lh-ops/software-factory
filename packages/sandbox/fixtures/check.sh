@@ -56,4 +56,15 @@ if [[ $ready != 1 ]]; then
 fi
 
 export SANDBOX_REFERENCE_TESTS=1
-bun run check
+tests=()
+while IFS= read -r file || [[ -n "$file" ]]; do
+  [[ -z "$file" ]] || tests+=("./$file")
+done < scripts/ci/sandbox-test-files.txt
+if [[ ${#tests[@]} -eq 0 ]]; then
+  echo "sandbox-suite: no test files listed" >&2
+  exit 1
+fi
+echo "sandbox-suite: Docker and SSH test files"
+printf '  %s\n' "${tests[@]}"
+bun run test "${tests[@]}"
+bun test "${tests[@]}"

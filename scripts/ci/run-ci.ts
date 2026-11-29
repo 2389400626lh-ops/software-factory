@@ -27,6 +27,7 @@ const STEPS: Step[] = [
   { name: "lint", argv: ["bun", "run", "lint"] },
   { name: "typecheck", argv: ["bun", "run", "typecheck"] },
   { name: "typecheck:ci", argv: ["bun", "run", "typecheck:ci"] },
+  { name: "test shard coverage", argv: ["node", "scripts/ci/test-shards-check.ts"] },
   { name: "ui:check", argv: ["bun", "run", "ui:check"] },
   { name: "test (Node 24, Vitest)", argv: ["bun", "run", "test"] },
   { name: "test:bun (Bun runner)", argv: ["bun", "run", "test:bun"] },

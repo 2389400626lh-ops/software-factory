@@ -1,5 +1,5 @@
-# CI for the software factory. Each job runs one script from scripts/ci/ or one
-# root `bun run` script, so `bun run ci` on a laptop runs the same things.
+# CI for the software factory. The commands in scripts/ci/ and the root
+# package scripts can also run locally.
 # docs/ci.md describes every job and how to add a hook.
 name: CI
 
@@ -33,6 +33,8 @@ jobs:
       cel_wasm: ${{ steps.detect.outputs.cel_wasm }}
       sandbox_suite: ${{ steps.detect.outputs.sandbox_suite }}
       gateway_stack: ${{ steps.detect.outputs.gateway_stack }}
+      node_shards: ${{ steps.shards.outputs.node }}
+      bun_shards: ${{ steps.shards.outputs.bun }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +45,12 @@ jobs:
         id: detect
         shell: bash
         run: bash scripts/ci/detect-hooks.sh >> "$GITHUB_OUTPUT"
+
+      - name: Read test shard matrices
+        id: shards
+        shell: bash
+        run: |
+          jq -c -r 'to_entries[] | "\(.key)=\(.value | tojson)"' scripts/ci/test-shards.json >> "$GITHUB_OUTPUT"
 
   workflows-lint:
     name: Lint workflows (actionlint)
@@ -126,6 +134,10 @@ jobs:
           bun run typecheck
           bun run typecheck:ci
 
+      - name: Check test shard and sandbox coverage
+        shell: bash
+        run: node scripts/ci/test-shards-check.ts
+
   ui-check:
     name: affectUI notice check
     runs-on: ubuntu-latest
@@ -145,10 +157,14 @@ jobs:
         run: bun run ui:check
 
   test-node:
-    name: Tests (Node 24, Vitest)
+    name: Tests (Node 24, Vitest) ${{ matrix.shard }}
+    needs: detect
     runs-on: ubuntu-latest
-    # Phase 2 Wave 2 took the suite past 15 minutes on a 2-CPU runner (Node ~16, Bun ~13).
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.detect.outputs.node_shards) }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,13 +176,19 @@ jobs:
 
       - name: Run Vitest
         shell: bash
-        run: bun run test
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bun run test --shard="$SHARD"
 
   test-bun:
-    name: Tests (Bun runner)
+    name: Tests (Bun runner) ${{ matrix.shard }}
+    needs: detect
     runs-on: ubuntu-latest
-    # Phase 2 Wave 2 took the suite past 15 minutes on a 2-CPU runner (Node ~16, Bun ~13).
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.detect.outputs.bun_shards) }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,7 +200,9 @@ jobs:
 
       - name: Run bun test
         shell: bash
-        run: bun run test:bun
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bun run test:bun --shard="$SHARD"
 
   web-build:
     name: Web app build
@@ -355,8 +379,6 @@ jobs:
     needs: detect
     if: needs.detect.outputs.sandbox_suite == 'true'
     runs-on: ubuntu-latest
-    # The whole `bun run check` with the Docker and SSH suites on, on 2 CPUs: about 20 minutes
-    # after Wave 8, so the limit leaves room.
     timeout-minutes: 40
     steps:
       - name: Check out
@@ -367,7 +389,7 @@ jobs:
       - name: Set up workspace
         uses: ./.github/actions/setup-workspace
 
-      # Starts an sshd container and runs `bun run check` with the Docker and SSH suites on.
+      # Runs the Docker and SSH test files on both runners with the SSH fixture up.
       - name: Run the Docker and SSH conformance suite
         shell: bash
         run: bash scripts/ci/sandbox-suite.sh
