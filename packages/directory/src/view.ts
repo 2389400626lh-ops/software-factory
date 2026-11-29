@@ -3,13 +3,18 @@ import type { DirectoryView } from "@agentrail/workflow";
 import type { DirectorySnapshot } from "./domain.ts";
 import {
   account,
-  type DirectoryAuthentication,
+  type DirectoryIdentity,
+  type ForgeScope,
+  type HostedAuthentication,
   identityPrincipal,
   person,
   privileged,
+  sameForge,
   sameIdentity,
   stableSubject,
 } from "./identity.ts";
+
+import { type AuthorizationScope, scopedRoles } from "./org.ts";
 
 export const permissionTable = {
   read: "viewer",
@@ -36,21 +41,35 @@ const implied: Record<Role, Role[]> = {
 };
 
 export type TeamDirectoryView = DirectoryView & {
-  authenticatedPrincipal(proof: DirectoryAuthentication): Principal;
+  resolve(identity: DirectoryIdentity): Principal;
+  canVoteOnChange(actor: Principal, contributors: readonly (Principal | null)[]): boolean;
+  expandForForge(ref: string, forge: ForgeScope): Principal[] | undefined;
+  authenticatedPrincipal(proof: HostedAuthentication): Principal;
   /** Call on the action transaction's projection with proof from the authenticated edge. */
   canActAs(
-    proof: DirectoryAuthentication,
+    proof: HostedAuthentication,
     actor: Principal,
     action: AccessAction,
     run?: { requester: Principal },
   ): boolean;
 };
 
-export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
+export function directoryView(
+  snapshot: DirectorySnapshot,
+  scope?: AuthorizationScope,
+): TeamDirectoryView {
   const user = (id: string) => snapshot.users.find((u) => u.id === id);
-  function roles(p: Principal): Role[] {
-    const u = p.kind === "user" && user(p.id);
-    return u && u.status === "active" ? [...new Set(u.roles.flatMap((r) => implied[r]))] : [];
+  function roles(p: Principal, requireForge = true): Role[] {
+    const u = p.kind === "user" ? user(p.id) : undefined;
+    if (u?.status !== "active") return [];
+    const grants = scope ? scopedRoles(snapshot, u.id, scope, requireForge) : [];
+    const local =
+      scope?.projectId !== undefined ||
+      (scope &&
+        (scope.tenantId !== snapshot.org?.tenantId || scope.teamId !== snapshot.org?.teamId))
+        ? []
+        : u.roles;
+    return [...new Set([...local, ...grants].flatMap((r) => implied[r]))];
   }
 
   // Build one-hop edges. Following the graph transitively would merge unrelated people
@@ -79,6 +98,13 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
       edge(person(name), person(id));
     }
   }
+  // Copy historical aliases through explicit merges only, in journal order.
+  for (const { from, into } of snapshot.merged ?? []) {
+    for (const p of [person(from), ...(edges.get(account(person(from)))?.values() ?? [])]) {
+      edge(p, person(into));
+      edge(person(into), p);
+    }
+  }
   const aliases = (p: Principal) => [p, ...(edges.get(account(p))?.values() ?? [])];
   function samePerson(a: Principal, b: Principal) {
     const keys = new Set(aliases(a).map(account));
@@ -90,7 +116,16 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
     roles,
     aliases,
     samePerson,
-    resolve(identity) {
+    resolve(identity: DirectoryIdentity) {
+      if (
+        identity.kind === "oidc" ||
+        identity.kind === "saml" ||
+        identity.kind === "gitlab" ||
+        identity.kind === "bitbucket"
+      ) {
+        const bound = snapshot.bindings.find((b) => !b.until && sameIdentity(b.identity, identity));
+        return bound && stableSubject(identity) ? person(bound.id) : identityPrincipal(identity);
+      }
       if (identity.kind === "github" && stableSubject(identity)) {
         const stable = snapshot.users.find((u) =>
           u.identities.some((i) => i.kind === "github" && i.id === identity.id),
@@ -106,7 +141,8 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
       // account needs the stable provider subject on both sides of authentication.
       if (
         !match ||
-        (privileged(match.roles) &&
+        ((privileged(match.roles) ||
+          (scope && snapshot.org?.grants.some((g) => g.userId === match.id))) &&
           !match.identities.some(
             (bound) =>
               stableSubject(identity) && stableSubject(bound) && sameIdentity(bound, identity),
@@ -115,12 +151,68 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
         return identityPrincipal(identity);
       return person(match.id);
     },
+    canVoteOnChange(actor, contributors) {
+      return (
+        !!scope?.forge &&
+        contributors.length > 0 &&
+        view.can(actor, "approvals.decide") &&
+        contributors.every((contributor) => contributor !== null && !samePerson(actor, contributor))
+      );
+    },
+    expandForForge(ref, forge) {
+      const login = ref.startsWith("@")
+        ? ref.slice(1)
+        : ref.startsWith("user:")
+          ? ref.slice(5)
+          : undefined;
+      if (!login) return undefined;
+      const ids = new Set(
+        snapshot.bindings
+          .filter(
+            ({ identity, until }) =>
+              !until &&
+              identity.kind === forge.kind &&
+              (identity.kind !== "gitlab" ||
+                (forge.kind === "gitlab" && identity.origin === forge.origin)) &&
+              (("login" in identity && identity.login?.toLowerCase() === login.toLowerCase()) ||
+                (ref.startsWith("user:") && identityPrincipal(identity).id === login)) &&
+              stableSubject(identity),
+          )
+          .map((b) => b.id),
+      );
+      const mapping = snapshot.forgeGroups?.find(
+        (g) => sameForge(g.forge, forge) && g.handle.toLowerCase() === login.toLowerCase(),
+      );
+      if (mapping) {
+        if (ids.size) return undefined;
+        const group = snapshot.groups.find((g) => g.id === mapping.groupId);
+        return group?.members
+          .filter(
+            (id) =>
+              user(id)?.status === "active" &&
+              snapshot.bindings.some(
+                (b) =>
+                  b.id === id &&
+                  !b.until &&
+                  (b.identity.kind === "github" ||
+                    b.identity.kind === "gitlab" ||
+                    b.identity.kind === "bitbucket") &&
+                  sameForge(b.identity, forge) &&
+                  stableSubject(b.identity),
+              ),
+          )
+          .map(person);
+      }
+      const [id] = ids;
+      return ids.size === 1 && id && user(id)?.status === "active" ? [person(id)] : undefined;
+    },
     expand(ref) {
       const [kind, id] = ref.split(":");
       if (!id) return undefined;
       const active = snapshot.users.filter((u) => u.status === "active");
       if (kind === "user") {
         if (active.some((u) => u.id === id)) return [person(id)];
+        if (scope?.forge) return view.expandForForge(ref, scope.forge);
         // A CODEOWNERS or policy login selects candidates. The actor still has to
         // authenticate by stable subject before exercising the selected permission.
         const matches = snapshot.users.filter((u) =>
@@ -146,13 +238,19 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
     },
     can(p, action, run) {
       if (
+        !scope &&
         action === "read" &&
         snapshot.defaultRole === "viewer" &&
         p.kind === "user" &&
         !user(p.id)
       )
         return true;
-      if (!roles(p).includes(permissionTable[action])) return false;
+      if (
+        !roles(p, action !== "read" && action !== "read_restricted").includes(
+          permissionTable[action],
+        )
+      )
+        return false;
       return (
         action !== "runs.act_own" || (run?.requester.kind === "user" && run.requester.id === p.id)
       );
@@ -167,6 +265,15 @@ export function directoryView(snapshot: DirectorySnapshot): TeamDirectoryView {
       return now.kind === actor.kind && now.id === actor.id && view.can(actor, action, run);
     },
     owners(repo) {
+      const forge = scope?.forge;
+      if (forge && forge.kind !== "github") {
+        const ids = new Set(
+          snapshot.forgeGroups
+            ?.filter((g) => sameForge(g.forge, forge) && g.repositoryIds.includes(repo))
+            .map((g) => g.groupId),
+        );
+        return snapshot.groups.filter((g) => ids.has(g.id));
+      }
       return snapshot.groups.filter((g) =>
         g.repos?.some((glob) =>
           new RegExp(`^${glob.replaceAll(".", "\\.").replaceAll("*", "[^/]*")}$`, "i").test(repo),
