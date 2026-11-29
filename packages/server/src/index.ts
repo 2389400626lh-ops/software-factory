@@ -24,6 +24,7 @@ export {
 } from "./context-routes.ts";
 export {
   type CatalogFact,
+  CoreAppendError,
   type CoreSource,
   type CoreSourceOptions,
   coreSource,

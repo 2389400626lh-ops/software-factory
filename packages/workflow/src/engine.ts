@@ -40,7 +40,7 @@ import {
 import type { EventStore } from "@agentrail/store";
 import { BUDGET_BOOK, budgetBookOf } from "./budget-book.ts";
 import { canonical } from "./canonical.ts";
-import type { ChangeStats } from "./cel.ts";
+import { type ChangeStats, isTemplate } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
   ApprovalPolicies,
@@ -379,9 +379,43 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       ...Object.values(v.artifacts),
       ...v.versions.filter((a) => a.type === TASKS_TYPE),
     ]);
-    const head = gitChangeOf(v);
-    const recorded = head ? recordedStats(v, head.hash) : undefined;
-    if (recorded === undefined || recorded === "unknown") await describe(head);
+    const changes = new Map<string, ArtifactRecord>();
+    const head = currentChange(v);
+    if (head) changes.set(head.hash, head);
+    for (const approval of Object.values(v.approvals)) {
+      if (approval.status !== "open") continue;
+      for (const { name, hash } of approval.bindsTo) {
+        const change = v.versions.find(
+          (a) => a.name === name && a.hash === hash && a.type === "git/change",
+        );
+        if (change) changes.set(hash, change);
+      }
+    }
+    // Opening a review also decides whether to auto-approve it. Its bindings aren't in the
+    // log yet, so load the current artifacts the pinned policy can bind before that decision.
+    if (v.current.kind === "approval" && v.current.approvalId === undefined) {
+      const config = configs.get(v.configDigest);
+      const stageId = v.current.stage.id;
+      const stage = config?.definition.spec.stages.find((s) => s.id === stageId);
+      if (config && stage?.kind === "approval") {
+        const policies = isTemplate(stage.policy)
+          ? Object.values(config.approvals)
+          : [config.approvals[stage.policy]];
+        for (const policy of policies) {
+          if (!policy) continue;
+          const names = Array.isArray(policy.binds_to) ? policy.binds_to : [policy.binds_to];
+          for (const name of names) {
+            const change = v.artifacts[name];
+            if (change?.type === "git/change") changes.set(change.hash, change);
+          }
+        }
+      }
+    }
+    for (const [hash, change] of changes) {
+      const recorded = recordedStats(v, hash);
+      if (recorded === undefined || recorded === "unknown")
+        await describe(gitChangeOf(v, hash, change));
+    }
     // A fanout's branches' changes: selection and the partitions' paths read their stats.
     for (const b of v.fanout?.branches ?? [])
       for (const a of Object.values(b.artifacts))

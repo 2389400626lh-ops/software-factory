@@ -6,7 +6,7 @@
  * (coreSource over memoryStore), and the clock is injected.
  */
 import type { EventId, FactoryEvent, LedgerEntry } from "@agentrail/contracts";
-import { coreSource } from "@agentrail/server";
+import { CoreAppendError, coreSource } from "@agentrail/server";
 import { type BlobStore, memoryBlobStore, memoryStore } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
 import { makeEntry } from "../../ledger/test/findings-ledgers.ts";
@@ -189,7 +189,7 @@ describe("the weekly findings schedule", () => {
       async append(facts) {
         appends++;
         // A conflict on some other key (a wrapped or relayed error) is not this window's report.
-        if (other) throw new Error("append findings:findings_other: key-conflict");
+        if (other) throw new CoreAppendError("findings:findings_other", "key-conflict");
         return t.source.append(facts);
       },
     };
@@ -200,6 +200,26 @@ describe("the weekly findings schedule", () => {
     await schedule.close();
     expect(appends).toBe(2);
     expect(await t.reports()).toHaveLength(1);
+  });
+
+  it("retries an unrelated append failure even when it has the old conflict message", async () => {
+    const t = await setup();
+    const message = `append findings:${WEEK}: key-conflict`;
+    let failures = 1;
+    const schedule = t.schedule({
+      source: {
+        ledger: (query) => t.source.ledger(query),
+        async append(facts) {
+          if (failures-- > 0) throw new Error(message);
+          return t.source.append(facts);
+        },
+      },
+    });
+    expect(await schedule.tick()).toMatchObject({ status: "failed", reportId: WEEK });
+    expect(t.warnings).toEqual([`Could not record the findings report ${WEEK}: ${message}`]);
+    expect(await schedule.tick()).toMatchObject({ status: "reported", reportId: WEEK });
+    expect(await t.reports()).toHaveLength(1);
+    await schedule.close();
   });
 
   it("a ledger that can't be read is a warning, not a crash, and is retried", async () => {

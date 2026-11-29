@@ -10,6 +10,7 @@
  */
 import type { FactoryEvent, TeamPolicySpec } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
+import { SYSTEM } from "../src/domain.ts";
 import {
   type ChangeStats,
   type CompiledFactory,
@@ -239,6 +240,80 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
       );
     });
   }
+
+  it("auto-approves the same two changes after a restart before the review opens", async () => {
+    const factory = await compile([reviewOf(["a", "b"])], {
+      floors: { never_auto: { paths: ["infra/**"] } },
+    });
+    const approvals = simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] });
+    const stopped = new Error("coordinator stopped before opening the approval");
+    const first = await setup({
+      factory,
+      approvals,
+      change: src,
+      scheduler: {
+        async resolverInputs() {
+          throw stopped;
+        },
+      },
+    });
+    const runId = await first.submit({ workflow: "acme.review" });
+    await expect(first.drain()).rejects.toThrow(stopped.message);
+    const pending = (await first.view(runId)).current;
+    if (pending.kind !== "approval" || pending.approvalId !== undefined)
+      throw new Error("expected an approval awaiting its opening command");
+    const warm = await first.engine.preview(
+      runId,
+      { type: "open_approval", stage: pending.stage, resolver: {} },
+      SYSTEM.coordinator,
+    );
+    expect("facts" in warm && warm.facts.map((fact) => fact.type)).toContain(
+      "approval.auto_approved",
+    );
+
+    const described: string[] = [];
+    const restarted = await setup({
+      store: first.store,
+      blobs: first.blobs,
+      clock: first.clock,
+      factory,
+      approvals,
+      engine: {
+        async describeChange(git) {
+          described.push(git.headSha);
+          return src;
+        },
+      },
+    });
+    await restarted.drain();
+    expect(await restarted.types(runId)).toContain("approval.auto_approved");
+    const { artifacts } = await restarted.view(runId);
+    expect(described.sort()).toEqual([artifacts.a?.git?.commit, artifacts.b?.git?.commit].sort());
+  });
+
+  it("restores descriptions for both changes in an already open approval", async () => {
+    const factory = await compile([reviewOf(["a", "b"])]);
+    const first = await setup({ factory });
+    const runId = await first.submit({ workflow: "acme.review" });
+    await first.drain();
+    const before = await first.view(runId);
+    expect(Object.values(before.approvals)).toMatchObject([
+      { status: "open", bindsTo: [{ name: "a" }, { name: "b" }] },
+    ]);
+
+    const restarted = await setup({
+      store: first.store,
+      blobs: first.blobs,
+      clock: first.clock,
+      factory,
+    });
+    await restarted.engine.prepare(runId);
+    for (const binding of Object.values(before.approvals).flatMap((a) => a.bindsTo)) {
+      expect(restarted.engine.deps.contents.stats(binding.hash)).toEqual(
+        first.engine.deps.contents.stats(binding.hash),
+      );
+    }
+  });
 
   it("waits for a person when a pinned pattern can't be parsed: a restriction never reads as none (M8)", async () => {
     const base = await compile([reviewOf("a")]);
