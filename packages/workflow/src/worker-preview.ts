@@ -30,6 +30,8 @@ export type PreviewMode =
 
 export type PreviewPublication = {
   url: string;
+  /** Reauthorize viewers with open WebSockets after a successful lease renewal. */
+  renewed?(): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -45,7 +47,7 @@ export type PreviewPublisher = (options: {
    * Without it, the cache's own 60 seconds bound the answer.
    */
   heartbeatMs?: number;
-  /** Number of successful renewals for this attempt. */
+  /** Number of completed renewal attempts, including transient failures. */
   renewal?(): number;
 }) => Promise<PreviewPublication>;
 
@@ -128,6 +130,8 @@ export function previewTarget(target: URL) {
   throw new Error("Preview target must be a worker-local loopback origin or Unix socket");
 }
 
+const viewerKey = (identity: TailnetIdentity) => JSON.stringify([identity.id, identity.login]);
+
 function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   const upstream = previewTarget(options.target);
   const cache = new Map<string, { allowed: boolean; until: number; renewal: number | undefined }>();
@@ -142,7 +146,8 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   const heartbeatMs = Math.min(options.heartbeatMs ?? cacheMs, cacheMs);
   let host: string | undefined;
   const live = () => host !== undefined && !options.signal.aborted && options.alive();
-  async function admits(req: IncomingMessage) {
+  // Solo admission has no viewer identity. Tailnet admission retains the identity for upgrades.
+  async function admits(req: IncomingMessage): Promise<boolean | TailnetIdentity> {
     if (!live() || req.headers.host?.toLowerCase() !== host) return false;
     if (mode.kind === "solo") return true;
     // The Unix socket is private and factory-net overwrites this header on its public listener.
@@ -150,7 +155,7 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     if (typeof addr !== "string" || !addr || addr.includes(",")) return false;
     const identity = await mode.whois(addr);
     if (!identity || !live()) return false;
-    const key = JSON.stringify([identity.id, identity.login]);
+    const key = viewerKey(identity);
     const cached = cache.get(key);
     const at = now();
     const renewal = options.renewal?.();
@@ -160,7 +165,7 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
       at < cached.until &&
       (!cached.allowed || (cached.renewal === renewal && at < confirmed + heartbeatMs))
     )
-      return cached.allowed && live();
+      return cached.allowed && live() && identity;
     const allowed = await options.viewer(identity);
     // A reply from before a renewal cannot authorize a viewer after it.
     if (renewal !== options.renewal?.()) return false;
@@ -170,7 +175,7 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
       if (oldest !== undefined) cache.delete(oldest);
     }
     cache.set(key, { allowed, until: at + cacheMs, renewal });
-    return allowed && live();
+    return allowed && live() && identity;
   }
 
   async function serve(req: IncomingMessage, res: ServerResponse) {
@@ -212,14 +217,43 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     });
   });
 
+  const viewers = new Map<string, { identity: TailnetIdentity; sockets: Set<Socket> }>();
+
+  function track(identity: TailnetIdentity, client: Socket) {
+    const key = viewerKey(identity);
+    const viewer = viewers.get(key) ?? { identity, sockets: new Set<Socket>() };
+    viewers.set(key, viewer);
+    viewer.sockets.add(client);
+    client.once("close", () => {
+      viewer.sockets.delete(client);
+      if (!viewer.sockets.size) viewers.delete(key);
+    });
+  }
+
+  async function renewed() {
+    await Promise.all(
+      Array.from(viewers.values(), async ({ identity, sockets }) => {
+        // Only these connections relied on the old admission. New ones check the new generation.
+        const previous = [...sockets];
+        try {
+          if (live() && (await options.viewer(identity))) return;
+        } catch {
+          // A failed check cannot authorize an open connection.
+        }
+        for (const socket of previous) socket.destroy();
+      }),
+    );
+  }
+
   async function upgrade(req: IncomingMessage, client: Socket, head: Buffer) {
     // Node hands the upgraded socket over without an error listener.
     client.on("error", () => client.destroy());
-    if (
-      !req.url?.startsWith("/") ||
-      req.headers.upgrade?.toLowerCase() !== "websocket" ||
-      !(await admits(req))
-    ) {
+    const generation = options.renewal?.();
+    const admitted =
+      req.url?.startsWith("/") &&
+      req.headers.upgrade?.toLowerCase() === "websocket" &&
+      (await admits(req));
+    if (!admitted) {
       if (client.writable) client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -239,11 +273,16 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     });
     origin.on("upgrade", (response, app, first) => {
       app.on("error", () => client.destroy());
-      if (!client.writable || !live()) {
+      if (
+        !client.writable ||
+        !live() ||
+        (admitted !== true && generation !== options.renewal?.())
+      ) {
         app.destroy();
         client.destroy();
         return;
       }
+      if (admitted !== true) track(admitted, client);
       client.on("close", () => app.destroy());
       app.on("close", () => client.destroy());
       const headers = Object.entries(forwarded(response.headers, true, true)).flatMap(
@@ -267,6 +306,7 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   });
   return {
     server,
+    renewed,
     enable(url: string) {
       host = new URL(url).host.toLowerCase();
     },
@@ -366,7 +406,7 @@ export function createPreviewPublisher(config: {
         options.signal.throwIfAborted();
         proxy.enable(url);
         options.signal.addEventListener("abort", stop, { once: true });
-        return { url, close };
+        return { url, close, renewed: proxy.renewed };
       }
       throw new Error("No free port in the worker preview range");
     } catch (error) {
@@ -454,6 +494,9 @@ export function attemptPreview(options: {
   }
 
   return {
+    renewed() {
+      if (!closed) void publication?.renewed?.().catch(onError);
+    },
     preview(port: number, target: URL) {
       opening ??= open(port, target);
       return opening;
