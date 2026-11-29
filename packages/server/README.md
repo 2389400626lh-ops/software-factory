@@ -87,7 +87,7 @@ With `webDir` set (a directory holding `index.html`, such as `apps/web/dist`): f
 
 ## Read models: what core has and what is derived here
 
-packages/core today has the durable log (gapless per-node ids, HLCs, receipts) and a generic per-stream projection mechanism, but **no catalog projections**: nothing in core builds `RunSummary`, `EvidenceCard` or `InboxItem`. `coreSource` therefore pages through the log in append order (`historyPage`) and folds each catalog event with `projection.ts`, in memory, rebuilt at open. Events that are not catalog events (the engine's own `effect.*` bookkeeping) are skipped. Writes go through `engine.handle` with a pass-through domain whose commands each carry one catalog fact, validated against `events.schema.json`, with the command key as the idempotency key. Another in-process writer on the same store (the Wave 2 run machine) is picked up by `sync()` or `pollMs`.
+The API pages committed events through `engine.historyPage` and checks the schema branch selected by each event type. It restores its run, evidence, inbox and ledger fold from a versioned local checkpoint, then folds the tail. Coordinators checkpoint at startup, on close, and as history grows by 1/16 of its current length (at least 256 new events). Replicas and read-only handles keep the fold in memory. Engines sharing the store handle wake the source after commit. Set `pollMs` for writers using another handle or process. Writes through the API use `engine.handle` and validate each catalog fact before commit. A repeated command key is idempotent.
 
 How the fold derives each read model, and its gaps:
 

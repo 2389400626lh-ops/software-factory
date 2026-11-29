@@ -242,21 +242,81 @@ function budgetsOf(limits: Limits | undefined): RunDetailResponse["limits"] {
   return Object.keys(out).length === 0 ? undefined : out;
 }
 
+/** Only reducer-owned maps change representation. User payloads stay ordinary JSON. */
+function snapshotRun(run: RunState) {
+  return {
+    ...run,
+    cards: [...run.cards].map(
+      ([id, card]) =>
+        [
+          id,
+          {
+            ...card,
+            rows: [...card.rows],
+            tiers: [...card.tiers],
+            recordedAt: [...card.recordedAt],
+          },
+        ] as const,
+    ),
+    manifests: [...run.manifests],
+    produced: [...run.produced],
+    openPullRequests: [...run.openPullRequests],
+    approvals: [...run.approvals],
+    stageKinds: [...run.stageKinds],
+    gateSpecs: [...run.gateSpecs],
+  };
+}
+
+function restoreRun(run: ReturnType<typeof snapshotRun>): RunState {
+  return {
+    ...run,
+    cards: new Map(
+      run.cards.map(([id, card]) => [
+        id,
+        {
+          ...card,
+          rows: new Map(card.rows),
+          tiers: new Map(card.tiers),
+          recordedAt: new Map(card.recordedAt),
+        },
+      ]),
+    ),
+    manifests: new Map(run.manifests),
+    produced: new Map(run.produced),
+    openPullRequests: new Map(run.openPullRequests),
+    approvals: new Map(run.approvals),
+    stageKinds: new Map(run.stageKinds),
+    gateSpecs: new Map(run.gateSpecs),
+  };
+}
+
+interface ProjectionSnapshot {
+  log: FactoryEvent[];
+  reports: (FindingsReportedPayload & { at: string })[];
+  runs: [string, ReturnType<typeof snapshotRun>][];
+  workItems: [string, WorkItem][];
+  artifacts: [string, ArtifactManifest][];
+  early: [string, number[]][];
+  restricted: string[];
+  blobReferences: string[];
+  tombstones: string[];
+}
+
 /** An incremental fold of the event log into API v0 read models. */
-export function createProjection(options: ProjectionOptions) {
+export function createProjection(options: ProjectionOptions, saved?: ProjectionSnapshot) {
   let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
-  const log: FactoryEvent[] = [];
-  const reports: (FindingsReportedPayload & { at: string })[] = [];
-  const positions = new Map<string, number>();
-  const runs = new Map<string, RunState>();
-  const workItems = new Map<string, WorkItem>();
-  const artifacts = new Map<string, ArtifactManifest>();
+  const log = saved?.log ?? [];
+  const reports = saved?.reports ?? [];
+  const positions = new Map<string, number>(log.map((e, i) => [e.id, i]));
+  const runs = new Map(saved?.runs.map(([id, run]) => [id, restoreRun(run)]));
+  const workItems = new Map<string, WorkItem>(saved?.workItems);
+  const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
   /** Log positions of events on a run's stream that came before its run.created. */
-  const early = new Map<string, number[]>();
-  const restricted = new Set<string>();
-  const blobReferences = new Set<string>();
-  const tombstones = new Set<string>();
+  const early = new Map<string, number[]>(saved?.early);
+  const restricted = new Set<string>(saved?.restricted);
+  const blobReferences = new Set<string>(saved?.blobReferences);
+  const tombstones = new Set<string>(saved?.tombstones);
 
   function card(run: RunState, hash: string): CardState {
     let c = run.cards.get(hash);
@@ -1207,6 +1267,17 @@ export function createProjection(options: ProjectionOptions) {
 
   return {
     apply,
+    snapshot: (): ProjectionSnapshot => ({
+      log,
+      reports,
+      runs: [...runs].map(([id, run]) => [id, snapshotRun(run)]),
+      workItems: [...workItems],
+      artifacts: [...artifacts],
+      early: [...early],
+      restricted: [...restricted],
+      blobReferences: [...blobReferences],
+      tombstones: [...tombstones],
+    }),
     /** Number of events folded so far. */
     size: () => log.length,
     /** Log position of an event id (0-based), or undefined when unknown. */

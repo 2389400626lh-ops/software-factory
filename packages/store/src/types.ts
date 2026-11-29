@@ -9,6 +9,7 @@ import type { EventEnvelope } from "@agentrail/contracts";
 export type Bucket =
   | "clock"
   | "receipt"
+  | "checkpoint"
   | "projection"
   | "lease"
   | "commit"
@@ -76,6 +77,8 @@ export interface StoreTransaction {
 }
 
 export interface EventStore {
+  /** True when the underlying connection was opened read-only. */
+  readonly readOnly?: boolean;
   transaction<T>(work: (tx: StoreTransaction) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
