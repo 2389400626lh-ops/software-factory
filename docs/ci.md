@@ -43,6 +43,13 @@ The runners assign files to shards using their native `--shard` options.
 indices to both the workflow and the coverage check. To resize a matrix, update
 its shard count and list every index from 1 through that count.
 
+Each shard installs Go from `go/factory-net/go.mod` and restores the Go cache
+keyed on `go/factory-net/go.sum`. The warm-up builds `./cmd/factory-net` with
+output directed to `/dev/null`, so dependency compilation happens before timed
+hooks in suites such as `serve-workers` and the red-team policy tests. Keep
+`go/factory-net/bin/factory-net` absent and `FACTORY_NET_BIN` unset in these
+jobs. The hooks must exercise building their own binary in a temporary directory.
+
 For tests that need the Docker daemon or SSH fixture, also add the repo-relative
 path to [`scripts/ci/sandbox-test-files.txt`](../scripts/ci/sandbox-test-files.txt).
 The sandbox job starts the SSH fixture, exports `SANDBOX_REFERENCE_TESTS=1` and
