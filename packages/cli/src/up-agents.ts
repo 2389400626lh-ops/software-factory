@@ -96,7 +96,6 @@ import type { WebSocketLike } from "@agentrail/slack";
 import type { EventStore } from "@agentrail/store";
 import {
   buildEvaluators,
-  createAgentCheckPublisher,
   createGatePassRunner,
   createGitBranchIntegrator,
   directoryBlobStore,
@@ -139,6 +138,7 @@ import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { wireAdmission } from "./up-admission.ts";
 import type { UpArgs } from "./up-args.ts";
+import { wireChecks } from "./up-checks.ts";
 import { wireContext } from "./up-context.ts";
 import { wireContextPrompt } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
@@ -726,7 +726,11 @@ export async function prepareAgents(input: {
       botLogin: bot.login,
       runBaseUrl: baseUrl,
     }));
-  const checks = createAgentCheckPublisher({
+  const checks = wireChecks({
+    path: join(input.stateDir, "check-publications.json"),
+    source,
+    now,
+    warn,
     github,
     runEvents: (runId) => runEvents(source, runId),
     changes,
@@ -1591,6 +1595,7 @@ export async function prepareAgents(input: {
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
+      checks.start(rt.pollMs ?? 1000);
       // Its failures are warnings, and the next tick retries the window.
       void findings.start();
       // Slack's Socket Mode connection and the notification outbox, now the server listens.
@@ -1616,6 +1621,7 @@ export async function prepareAgents(input: {
         intakeStop.abort();
         for (const t of timers) clearTimeout(t);
         await intake.close().catch(() => undefined);
+        await checks.close();
         await schedulerRun;
         await findings.close();
         await watchRuns().catch(() => undefined);

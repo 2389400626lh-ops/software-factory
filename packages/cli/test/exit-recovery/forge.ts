@@ -6,6 +6,7 @@ import { BOT, DONE, SLUG } from "../serve-workers/support.ts";
 export type ForgeEffect =
   | "open_pull_request"
   | "comment"
+  | "check_run"
   | "mark_ready"
   | "merge_pull_request"
   | "revert"
@@ -15,6 +16,7 @@ export type ForgeEffect =
   | "intake_rejection";
 
 function match(url: URL, method: string, body: string): ForgeEffect | undefined {
+  if (method === "POST" && url.pathname.endsWith("/check-runs")) return "check_run";
   if (method === "POST" && url.pathname.endsWith("/pulls")) return "open_pull_request";
   if (method === "POST" && /\/issues\/\d+\/comments$/.test(url.pathname)) {
     if (body.includes(DONE)) return "comment";
