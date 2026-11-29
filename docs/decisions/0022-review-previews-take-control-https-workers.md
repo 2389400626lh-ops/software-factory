@@ -1,8 +1,8 @@
 # ADR-0022: Review previews, human control of attempts, and HTTPS workers
 
-- **Status:** proposed
+- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
 - **Date:** 2026-11-29
-- **Task:** Phase 3 Wave 2, P3-21 and P3-22 · **Author:** Codex, GPT-6.2 Astra
+- **Task:** Phase 3 Wave 2, P3-21 and P3-22 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
 - **Plan sections:** architecture §5.3, §5.9, §5.10 and §8. [Wave 2 task board](../phase-3/plan.md) · [Wave 1 review, M3](../reviews/p3-r1-wave-1.md)
 
 ## Question
@@ -134,7 +134,7 @@ The worker's per-lease local relay originates end-to-end TLS 1.3 to the data ori
 ```text
 ["factory-relay-v1", origin, node, keyFingerprint, grantId, method,
  rawPathAndQuery, contentTypeOrEmpty, sha256HexOfAuthorizationOrEmptyString,
- unixMsDecimal, nonceBase64url, tlsExporterBase64url]
+ sha256HexOfXApiKeyOrEmptyString, unixMsDecimal, nonceBase64url, tlsExporterBase64url]
 ```
 
 Hash the exact Authorization field or the empty byte string. Use device v1 public key, node, time, nonce and signature header encodings, plus `x-factory-grant` for grantId. Both endpoints derive 32 bytes from the **same** established connection with TLS exporter label `EXPORTER-agentrail-relay-v1` and empty context. Disable early data. Never forward proof headers from the sandbox. Verify before reading body bytes or opening an upstream. Reject duplicate security headers, stale time (60 s window), reused per-device nonce, invalid signature, wrong exporter, unknown/revoked binding, non-worker role, stale grant or mismatched lane credential. Use a bounded replay cache that fails closed at capacity. The signed request authorizes one stream on this connection. TLS authenticates ordered body bytes and the streamed response. Terminate TLS at the verifier, including when deployed behind TCP passthrough. No intermediary may supply an exporter or trusted identity header.
@@ -178,3 +178,11 @@ P3-21 needs coordinated additions to runner/event/read schemas, generated contra
 This ADR records a design. TLS exporter parity across the deployed runtimes, cancellation under real git load, provider process quiescence, live harness resume and DB-provider cleanup still require implementation evidence. Which DB provider ships first, and which provider/driver pairs can prove quiescence, remain open. A runner without its required DB hook or an unqualified control provider must report the feature unavailable. Whether passive guidance should also exclude its author remains the separate ADR-0020 owner decision.
 
 **GO WITH CONDITIONS** for P3-21 and P3-22 implementation. Enable each capability only when its gates above pass. **NO-GO** for enabling HTTPS worker tokens without fenced streaming revocation, human input before durable attribution, or an off-host MCP path that bypasses its session hold.
+
+### P3-R2a binding revisions (M2, M4–M6, L5–L6)
+
+- **Role & fence alignment (M2):** Enrolled off-host Factory MCP peers use `NodeRole` `"mcp_client"` (unified in ADR-0021). Coordinator promotion invalidates all remote Factory MCP sessions, review leases, HTTPS data-origin grants, and control holds.
+- **Credential suspension during control hold (M4):** While a human holds interactive control, suspend the attempt's model-proxy, MCP gateway, and Factory MCP lanes (leaving only the scoped git session active), and re-enable them only upon clean resume. Verify in the Control acceptance gate.
+- **Unconditional contributor exclusion (M5):** Add `"contributor"` to the always-on exclusion set in `effectiveExclusions` (`packages/approvals/src/policies.ts`, alongside `"agent"`). The decider MUST read contributors directly from the run projection (never relying solely on optional caller input), and MUST disable earned-autonomy auto-approval whenever the contributor set is non-empty. Do not advertise `commandControl` in solo mode (where the sole owner would self-exclude from approving).
+- **Control audit transcript storage (M6):** Store the control console audit transcript as a restricted artifact (`artifact.recorded@2`, slot `"control_transcript"`, retention class `"restricted_artifacts"`), with only a digest-only admission event in the run stream.
+- **Anthropic header binding, TLS termination & preview caps (L5–L6):** Bind both `Authorization` and `x-api-key` digests in the `factory-relay-v1` signed array (above). The coordinator's HTTPS data-plane listener terminates TLS 1.3 and verifies signatures/exporters; the worker's relay originates TLS 1.3 and signs. Cross-runtime TLS exporter parity (Node 24 / Bun 1.4.5 / Go) is the first deliverable of P3-22. Enforce per-principal (default 2) and team (default 5) concurrent review-preview caps with scheduling priority strictly below agent attempts.

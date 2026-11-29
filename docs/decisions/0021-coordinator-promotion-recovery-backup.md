@@ -1,8 +1,8 @@
 # ADR-0021: Coordinator promotion, recovery and backup
 
-- **Status:** proposed
+- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
 - **Date:** 2026-11-29
-- **Task:** P3-20 · **Author:** Codex, GPT-6.2 Astra
+- **Task:** P3-20 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
 - **Plan sections:** [Architecture §2.5, §5.2 and §5.9](../architecture-plan.md), [Phase 3 Wave 2](../phase-3/plan.md)
 
 ## Question
@@ -44,7 +44,7 @@ These are the proposed public declarations and member deltas. Existing fields an
 export type AuthorityTip = { writer: NodeId; seq: number; chain: Sha256 };
 export type Successor = { node: NodeId; key: string };
 export type FenceCheck = "old_coordinator_stopped" | "forge_key_rotated" | "model_keys_rotated";
-export type OperatorFence = { operator: Principal; confirmed: FenceCheck[]; at: string };
+export type OperatorFence = { operator: Principal; confirmed: FenceCheck[]; at: string; burnedEpochs?: number[] };
 type AuthorityBase = { epoch: number; coordinator: NodeId; writer: NodeId; key: string };
 export type CoordinatorAuthority = AuthorityBase & (
   | { how: "initial" }
@@ -77,7 +77,7 @@ export type StandbyReadiness = {
 export type HandoffRequest = { operation: string; epoch: number; successor: Successor; checkpoint: CommitRef };
 export type HandoffResult = { epoch: number; final: CommitRef; inFlight: string[] };
 export type Candidate = Successor & { address: PeerAddress };
-export type NodeRole = "worker" | "replica" | "standby";
+export type NodeRole = "worker" | "replica" | "standby" | "filtered_replica" | "mcp_client";
 // SYNC_ROUTES.handoff = "/sync/v1/handoff" (POST)
 // SYNC_LIMITS gains standbys: 1, handoffDrainMs: 60_000
 // SyncHello gains epochSeen?: number, coordinatorKeySeen?: string, promotionVersion?: 1
@@ -140,6 +140,29 @@ Every authority-sensitive grant, management call (including delayed installs, re
 | Broker run tokens | Sign the authority pair, run, audience, scopes, lease and cap. Check live deadline and revocation on each exchange. End old runs/leases, invalidate signing and gateway client bindings. Bound cached upstream tokens too. |
 | MCP gateway | Check authority, broker lease and token audience on each request, including existing sessions and streams. Drop cached clients/tokens, sandbox bindings and local Factory MCP sessions, abort forwarding and invalidate gateway credentials. |
 | Model proxy | Bind hashed token records and reservations to authority and deadline. Check before forwarding, revoke local and worker tokens, stop outstanding streams and reject restoring old records. Account ambiguous spend before redispatch. |
+| HTTPS data-origin grants (ADR-0022) | Bind device key + grant ID + authority; cancel open TLS streams on revoke/expiry and tombstone through `maxExpiresAt`. |
+| Review leases & DB branches (ADR-0022) | Bind fetch-only sessions and DB branch bindings to authority + review-lease cap; withdraw viewers and drop branches on transition. |
+| Control holds & directive channel (ADR-0022) | Abort active console holds and quiesce worker directives on transition; invalidate pending command cursors. |
+| Off-host Factory MCP sessions & holds (ADR-0022) | Invalidate all remote Factory MCP sessions and local run holds on promotion (sessions are local-registry state). |
+| Unconsumed join tokens | Expire/revoke unconsumed node join tokens bound to the retired epoch so they cannot enroll against the successor. |
+
+### State outside the commit journal (P3-R2a H1)
+
+| Local state | Disposition on handoff / recovery | Consequence |
+| --- | --- | --- |
+| `AcceptedHead` (`packages/workflow/src/dispatch-records.ts`) | **Rebuild** from adopted `git/change` artifacts & lease-close events on promotion | Resumed attempts with an unchanged pushed head report cleanly on the successor (mandatory Handoff gate row). |
+| Per-lease upload receipts & path reservations | **Declared lost** (scoped to pre-promotion leases) | In-flight attempts are aborted at handoff (L4) and reclaimed on fresh leases with new reservations. |
+| Intake cursors (`up-intake-cursor.ts`) & `push-admission` | **Rebuild / dedupe** from recorded delivery IDs in adopted log | Intake resumes cleanly with deterministic delivery-ID deduplication. |
+| `people-outbox.json`, `slack-links.json`, `push-subscriptions.json`, `check-publications.json` | **Declared lost / at-least-once** (side files outside DB backup) | Notifications remain at-least-once; Slack links and push subscriptions are re-established if not copied out-of-band. |
+| Broker `runs.json` & `replay.json` | **Invalidated on promotion** | New attempts mint fresh broker run tokens under the new epoch authority. |
+| Factory MCP `sessions.ts` local hold registry | **Invalidated on promotion** | Remote/local external MCP sessions terminate on promotion; owner re-issues if needed. |
+
+### P3-R2a binding revisions (H2, M1, M3, M8, L2–L4)
+
+- **Tombstones across recovery/restore (H2):** `factory coordinator orphans` lists any `artifact.tombstoned` events found in quarantined tails and re-emits them monotonically before `resume`. Reads MUST refuse references whose retention age has lapsed even before a tombstone commits; the retention sweep is a permitted system append in `recovering` before opening sync reads. Backup bundles are restricted-custody and may outlive retention.
+- **Operator inventory & lost epochs (M1):** The operator inventory is a JSON file (`{ version: 1, revision: number, maxCapabilityLifetimeMs: number, epochs: Array<{ epoch: number, key: string, writer: NodeId, adopted?: AuthorityTip, status: "active" | "retired" | "burned" }>, candidates: Candidate[], holders: string[] }`) updated with compare-and-set on `revision`. If epoch `N+1` was issued and its only store is destroyed, recovery may burn that epoch by listing it in `OperatorFence.burnedEpochs` and advancing directly past it.
+- **Filtered stores (M3) & execution holds (M8):** `promote`, `restore`, and standby registration MUST unconditionally reject store kind `filtered/v1`, and filtered peers never count as standbys. Standby readiness and backup manifests cover live references **plus execution-held hashes**, and the `standby` role is authorized to fetch execution-held bytes (ADR-0023 M8).
+- **Existing code reconciliation & runbooks (L2–L4):** Reconcile `leases.promote()` and `PromotedStore` (`packages/core/src/{leases,authority}.ts`) so team promotion increments lease generation via the new `promote` commit (and emits `coordinator.epoch_bumped` only as informational audit or removes dead usage); compare installation keys against bound `Stored.identity` (handling legacy `""` `start` keys). If an appointed standby is lost after seal, bootstrap a new standby from the retired source's read routes and run `--recover` adopting the `retire` commit; "selected tip" means the local verified whole-log head. Handoff explicitly aborts in-flight attempts, with a deadline-lapse fallback (waiting past `maxCapabilityLifetimeMs`) if a holder fails to acknowledge revocation. Also add to the **Handoff** acceptance gate: *"a resumed attempt with an unchanged pushed head reports successfully on the successor."*
 
 `factory coordinator promote --recover --confirm old_coordinator_stopped[,forge_key_rotated,model_keys_rotated] [--allow-missing-blobs]` is an owner-local operation. Comma-delimited confirmations record facts the operator established. Refuse missing required facts. Execute in this order:
 
@@ -153,7 +176,7 @@ Every authority-sensitive grant, management call (including delayed installs, re
 
 Preserve epoch 1 bytes and their existing genesis `sha256("agentrail-commits/v1|" + writer)`. For each commit in **global journal position order**, compute `digest = sha256(canonical(commit without chain))` and `chain = sha256(prevChain + "|" + digest)` over UTF-8 with the existing `sha256:<hex>` encoding. At a transition, sequence 1's predecessor is exactly `adopted.chain`. Validate the full adopted ref against the immediately preceding journal position. All subsequent entries extend the global head. Validate repeats against the predecessor at their stored position. Only the active writer can append, with gapless per-writer sequence. This binds the transition and all preceding writers inductively to one ref, subject to SHA-256 collision resistance.
 
-Mint every promoted writer as `e<epoch>-<first 12 lowercase hex of sha256(UTF-8 key)>`, excluding the digest prefix. Epoch is a positive decimal integer without leading zeros, capped at **999999** (1 + 6 + 1 + 12 = 20 characters). Refuse exhaustion before draining. Reserve `^e[0-9]+-` at node creation, enrollment and join. Before enabling promotion, scan existing identities, event authors and legacy writers for reserved IDs and refuse activation on a namespace conflict. Never rewrite epoch 1. Equal truncated hashes do not authenticate a writer. Compare full keys, epoch, writer and opening commit. Never reuse a previously allocated writer identity for recovery.
+Mint every promoted writer as `e<epoch>-<first 12 lowercase hex of sha256(UTF-8 key)>`, excluding the digest prefix. Epoch is a positive decimal integer without leading zeros, capped at **999999** (1 + 6 + 1 + 12 = 20 characters). Refuse exhaustion before draining. Reserve the exact minted shape `^e[1-9][0-9]{0,5}-[0-9a-f]{12}$` at node creation, enrollment and join (so real hostnames such as GCP `e2-*` remain valid). Before enabling promotion, scan existing identities, event authors and legacy writers for reserved IDs and refuse activation on a namespace conflict. Never rewrite epoch 1. Equal truncated hashes do not authenticate a writer. Compare full keys, epoch, writer and opening commit. Never reuse a previously allocated writer identity for recovery.
 
 Workers and replicas persist the highest authenticated epoch and binding for the team. Follow only configured, key-pinned candidates. A hello or redirect is discovery, never proof of continuity. Validate the chain from the common prefix through each transition (including skipped epochs), increment by one, require retire naming the exact successor for handoff, and a configured recovery authority and recorded operator fence for recovery. A new replica bootstraps from the original history and baseline even if the serving peer is several epochs newer. A worker persists the opening ref from its authenticated welcome. For a one-step handoff it checks the retired predecessor’s pinned hello (successor and final head) against the new candidate’s hello (authority and adopted ref) and worker welcome (key and opening ref). If the predecessor is offline, epochs were skipped, or the move is recovery, require the owner to provision the exact new epoch, key and opening ref independently after verifying the lineage on a restricted-read replica. Discard prior assignments before claiming. Workers need no full-log access.
 

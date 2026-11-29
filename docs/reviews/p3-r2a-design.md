@@ -1,0 +1,21 @@
+# P3-R2a: Cross-vendor design review of Phase 3 Wave 2 ADRs (`0021`–`0023`)
+
+- **Reviewer:** Claude Fable 5.2 (`claudeAgent`, `effort: high`)
+- **Reviewed:** `docs/decisions/0021-coordinator-promotion-recovery-backup.md`, `0022-review-previews-take-control-https-workers.md`, `0023-restricted-artifacts-retention-filtered-replicas.md`
+- **Verdict:** **Hold (must revise before coding)** — narrowly; no redesign needed, all findings resolved via ADR revisions before Wave 2 build briefs go out.
+
+## Findings & Resolution
+
+| ID | Severity | Scope | Finding | Resolution applied to ADRs |
+| --- | --- | --- | --- | --- |
+| H1 | High | ADR-0021 | No inventory of coordinator state living outside the commit journal (`AcceptedHead`, upload receipts, intake cursors, notification side-files, broker `runs.json`, MCP `sessions.ts`), breaking resumed attempts with unchanged pushed heads after handoff. | Added "State outside the commit journal" disposition table in ADR-0021 (rebuilding `AcceptedHead` from `git/change` artifacts & lease closes, explicit dispositions for every side file) and added the unchanged-head resumed-attempt check to the Handoff gate. |
+| H2 | High | ADR-0021, ADR-0023 | Recovery/restore can silently resurrect `manual`/`secret_detected` tombstones from lost suffixes, and `recovering` opens sync reads before re-applying them. | ADR-0021 & ADR-0023 now require `factory coordinator orphans` to list & re-emit quarantined tombstones before `resume`, refuse retention-lapsed reads even before tombstone commit (allowing retention sweep in `recovering` before opening sync reads), and mark backup bundles restricted-custody. |
+| M1 | Medium | ADR-0021 | Operator inventory format undefined; lost epoch N+1 dead-ends team under strict `+1`. | Defined the operator inventory JSON schema + CAS revision and allowed recovery to burn a lost epoch (`burnedEpochs`) in the operator fence record. |
+| M2 | Medium | ADR-0021, 0022, 0023 | Fence table covered only 5 holders (missing ADR-0022 holders); `NodeRole` diverged across ADRs. | Unified `NodeRole = "worker" \| "replica" \| "standby" \| "filtered_replica" \| "mcp_client"` and added all 5 ADR-0022 capability holders to ADR-0021's fence table. |
+| M3 | Medium | ADR-0021, ADR-0023 | Filtered replicas stranded by promotion; `FRow.context` embedded mutable API `ContextRecordView`; projection inputs not journaled. | Added candidate transport identities + node-only `successor` hint, new filtered stream ID on lossy recovery, journaled projection inputs, closed `FContext` with golden fixture, and explicit `filtered/v1` store rejection in ADR-0021 `promote`/`restore`. |
+| M4 | Medium | ADR-0022 | Control hold left model, MCP gateway, and Factory MCP lanes active for a `runs.act_own` steerer. | Suspended model, MCP gateway, and Factory MCP lanes during a control hold (git-only) and re-enabled on resume; added to Control gate. |
+| M5 | Medium | ADR-0022 | Contributor exclusion missed earned-autonomy auto-approval and accepted optional caller input. | Made `contributor` always-on in `effectiveExclusions`, read directly from the run projection in the decider, disabled auto-approval whenever non-empty, and disabled `commandControl` in solo mode. |
+| M6 | Medium | ADR-0022, ADR-0023 | Control audit transcript lacked a storage contract. | Stored as `artifact.recorded@2` restricted artifact with slot `"control_transcript"` and digest-only admission event. |
+| M7 | Medium | ADR-0023 | Disclosure boundary table omitted `runSession` SSE, Factory MCP tools, outbound effects/notifications, and control output stream. | Added all four rows to ADR-0023's boundary table. |
+| M8 | Medium | ADR-0021, ADR-0023 | "Live set" mismatched across ADR-0021 and ADR-0023; standby couldn't fetch execution-held bytes. | Aligned standby readiness and backup manifests to live references + execution-held hashes, granting `standby` fetch access for execution-held bytes. |
+| L1–L9 | Low | All 3 ADRs | Reserved writer pattern collided with GCP `e2-*`; `leases.promote()`/`Stored.identity` reconciliation; lost-standby runbook; handoff aborts/lapse fallback; Anthropic `x-api-key` header binding & TLS exporter parity; review-preview caps; retention ADR-0019 note; v1 tombstone re-registration; `FRow.run` metadata. | All nine addressed in ADRs `0021`–`0023`. |

@@ -1,8 +1,8 @@
 # ADR-0023: Restricted artifacts, retention and filtered replicas
 
-- **Status:** proposed
+- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
 - **Date:** 2026-11-29
-- **Task:** P3-23 · **Author:** Codex, GPT-6.2 Astra
+- **Task:** P3-23 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
 - **Plan sections:** [§2.5 and §5.9](../architecture-plan.md), [Phase 3 Wave 2](../phase-3/plan.md)
 - **Related:** ADR-0009 (event versions), ADR-0013 (peer sync), ADR-0015 (disclosure), ADR-0019 (policy ceilings), P3-20 / ADR-0021 (standby readiness)
 
@@ -42,7 +42,7 @@ type RestrictedRevision = {
 }
 type RestrictedArtifact = {
   artifactId: Id; runId: RunId; stage: StageInstance; kind: ArtifactType
-  slot: number | "transcript"
+  slot: number | "transcript" | "control_transcript"
   sensitivity: "restricted"; blob: BlobRef; manifestBlob: BlobRef
 }
 ```
@@ -158,3 +158,20 @@ Implement schemas/types and versioned readers first, then write validation, refe
 This is a design based on source inspection. Transport behavior, replay cost, crash recovery and eviction guarantees require the tests above. P3-20's ADR-0021 is absent from this checkout; verify the successor's stream-ID persistence and standby hold inventory against its final contract. Which deployed producers have trace/preview types besides the two reserved names needs an inventory before rollout.
 
 **GO WITH CONDITIONS** for implementation. **NO-GO** for enabling filtered sync or destructive collection until the corresponding compatibility, disclosure, replay and crash tests pass.
+
+### P3-R2a binding revisions (H2, M2–M3, M7–M8, L7–L9)
+
+- **Recovery/restore tombstones (H2):** Cross-referenced with ADR-0021: quarantined tombstones are listed by `factory coordinator orphans` and re-emitted monotonically before `resume`; reads refuse retention-lapsed references even before tombstone commit, and the retention sweep may run in `recovering` before sync reads open.
+- **Unified `NodeRole` & standby execution holds (M2, M8):** Uses ADR-0021's unified `NodeRole` (`"worker" | "replica" | "standby" | "filtered_replica" | "mcp_client"`). The `standby` role is authorized to fetch execution-held hashes (while ordinary browser/replica downloads still never succeed on operational holds alone).
+- **Filtered replica continuity & closed wire schema (M3, L9):**
+  - Filtered replicas accept configured candidate transport identities and filtered hello returns a node-only `successor?: { node: string }` hint on handoff.
+  - On a lossy recovery adopting below the last published filtered head, the new coordinator mints a fresh filtered `stream` ID (journaled in the authoritative log) to force a clean bootstrap.
+  - Journal every filtered projection input (including bootstrap cut and legacy hash classification) in the authoritative log so any promoted standby reproduces identical filtered bytes.
+  - Replace `FRow.context.record: ContextRecordView` with a closed `FContext` type (`{ id, kind, revision, digest, scope, title, body, tags, paths, relations, updatedAt, actor }`, with a golden-bytes fixture) so API changes in `api.ts` never alter frozen `filtered/v1` bytes.
+  - Extend `FRow.run` with safe non-sensitive summary fields `repo?: string; stage?: string` (keeping free-text titles/descriptions out) so offline browsing identifies runs without bare IDs.
+- **Additional disclosure boundaries (M7):**
+  - `GET /api/v0/runs/:id/session` (live SSE stream): require `read_restricted` whenever the attempt's transcript/session is classified restricted.
+  - Factory MCP context & artifact tools (`context.*`, `artifacts.*`): apply the identical `read_restricted` and same-project visibility checks.
+  - Outbound effect and notification payloads derived from restricted inputs: redact/omit restricted content before leaving the coordinator.
+  - Control console output stream (`GET /session/control/:controlId/output`, ADR-0022): holder-only plus `read_restricted` for audit replay.
+- **Policy & oracle clarifications (L7–L8):** Retention intentionally uses the latest committed team policy and rejects over-ceiling repo values (deviating from ADR-0019's per-run clamping because retention governs post-run expiry). Return a uniform opaque `conflict` error (never revealing whether a hash is restricted) if identical bytes collide across classes; a v1 hash-wide tombstone permanently blocks re-registration of that hash unless explicitly superseded under v2 per-reference rules.
