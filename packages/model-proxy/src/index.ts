@@ -15,11 +15,13 @@ export {
 } from "./prices.ts";
 export { createModelProxy, type ProxyOptions, type Upstream } from "./proxy.ts";
 export {
+  DEFAULT_RUN_MAX_TOKENS,
   type LeaseTokenGrant,
   type LeaseTokenRecord,
   modelMatches,
   type RegistryOptions,
   type RunAccountRecord,
+  type RunGrantInput,
   RunRegistry,
 } from "./registry.ts";
 export { type RunningProxy, serveProxy } from "./server.ts";

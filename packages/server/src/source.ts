@@ -17,7 +17,6 @@ import {
   validate,
   type WorkItemsResponse,
 } from "@agentrail/contracts";
-import { entriesOf, initialLedgerState, inWindow, reduceLedger } from "@agentrail/ledger";
 import { createProjection, type PolicyBook, type Projection } from "./projection.ts";
 
 export type EventsResult =
@@ -90,7 +89,6 @@ export const LOCAL_OWNER: Principal = { kind: "user", id: "owner", displayName: 
 
 export interface SourceSnapshot {
   projection: ReturnType<Projection["snapshot"]>;
-  ledgerState: ReturnType<typeof initialLedgerState>;
 }
 
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
@@ -105,10 +103,6 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
     },
     saved?.projection,
   );
-  // The ledger folds the same events with @agentrail/ledger's reducer; entries are derived on
-  // read and cached until the next event.
-  let ledgerState = saved?.ledgerState ?? initialLedgerState();
-  let entries: LedgerEntry[] | undefined;
   const listeners = new Set<() => void>();
   const check = options.validateEvents ?? true;
 
@@ -136,14 +130,7 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
               .join("; ")}`,
           );
       }
-      if (projection.apply(event)) {
-        added++;
-        const next = reduceLedger(ledgerState, event);
-        if (next !== ledgerState) {
-          ledgerState = next;
-          entries = undefined;
-        }
-      }
+      if (projection.apply(event)) added++;
     }
     if (added > 0) notify();
     return added;
@@ -170,15 +157,7 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
     findingsReports: async () => projection.findingsReports(),
     restrictedBlob: async (hash) => projection.restrictedBlob(hash),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
-    async ledger(query = {}) {
-      entries ??= entriesOf(ledgerState);
-      const all = entries;
-      const kept =
-        query.from === undefined && query.to === undefined
-          ? all
-          : all.filter((entry) => inWindow(entry, query));
-      return structuredClone(kept);
-    },
+    ledger: async (query) => projection.ledgerEntries(query),
     hasRun: async (id) => projection.hasRun(id),
     head: async () => projection.head(),
     async events({ after, runId, limit }) {
@@ -199,7 +178,7 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
     source,
     append,
     size: () => projection.size(),
-    snapshot: (): SourceSnapshot => ({ projection: projection.snapshot(), ledgerState }),
+    snapshot: (): SourceSnapshot => ({ projection: projection.snapshot() }),
   };
 }
 

@@ -22,6 +22,7 @@ import type {
   GateRow,
   InboxAction,
   InboxItem,
+  LedgerEntry,
   Limits,
   Principal,
   QuestionView,
@@ -35,6 +36,7 @@ import type {
 } from "@agentrail/contracts";
 
 import { readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
+import { appliesToLedger, createIncrementalLedger, inWindow } from "@agentrail/ledger";
 import {
   type ApprovalState,
   approvalView,
@@ -307,6 +309,10 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
   const log = saved?.log ?? [];
+  const ledger = createIncrementalLedger();
+  // The checkpoint already contains the ordered catalog log backing the event feed.
+  for (const event of log) ledger.apply(event);
+  let ledgerEntries: LedgerEntry[] | undefined;
   const reports = saved?.reports ?? [];
   const positions = new Map<string, number>(log.map((e, i) => [e.id, i]));
   const runs = new Map(saved?.runs.map(([id, run]) => [id, restoreRun(run)]));
@@ -824,6 +830,10 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   function apply(event: FactoryEvent): boolean {
     if (positions.has(event.id)) return false;
     const position = log.length;
+    if (appliesToLedger(event)) {
+      ledger.apply(event);
+      ledgerEntries = undefined;
+    }
     log.push(event);
     positions.set(event.id, position);
     if (event.type === "artifact.recorded" && event.payload.manifest.sensitivity === "restricted")
@@ -1267,6 +1277,14 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
 
   return {
     apply,
+    ledgerEntries(query: { from?: string; to?: string } = {}) {
+      ledgerEntries ??= ledger.entries();
+      const entries =
+        query.from === undefined && query.to === undefined
+          ? ledgerEntries
+          : ledgerEntries.filter((entry) => inWindow(entry, query));
+      return clone(entries);
+    },
     snapshot: (): ProjectionSnapshot => ({
       log,
       reports,

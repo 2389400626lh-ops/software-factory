@@ -39,10 +39,7 @@ export interface ConnectionsOptions {
    */
   host: Omit<ConnectionHost, "authorize" | "solo">;
   /** The running broker, whose grants `connections` reports. */
-  broker: Pick<Broker, "preflight"> & {
-    /** Grant metadata, when the broker backend retains its connection time (RFC 3339). */
-    connectedAt?(key: GrantKey): Promise<string | undefined>;
-  };
+  broker: Pick<Broker, "preflight"> & Partial<Pick<Broker, "connectedAt">>;
   /** The subject team connections are stored under: the factory's bot (`bot:<team>`). */
   teamSubject: `bot:${string}`;
   /** Told after a grant is stored, so blocked runs re-check (`engine.connectionsChanged()`). */
@@ -82,7 +79,7 @@ export function connectionRoutes(
   helpers: Helpers,
 ) {
   const { error } = helpers;
-  // Preflight exposes scopes only. Remember completed grants for the lifetime of this host.
+  // Compatibility for hosts exposing only preflight.
   const grantTimes = new Map<string, string>();
 
   app.get(TEAM_API_ROUTES.connections, async (c) => {
@@ -115,8 +112,9 @@ export function connectionRoutes(
           subject: scope === "own" ? own : options.teamSubject,
         };
         if (scopes) {
-          const connectedAt =
-            (await options.broker.connectedAt?.(key)) ?? grantTimes.get(grantId(key));
+          const connectedAt = options.broker.connectedAt
+            ? await options.broker.connectedAt(key)
+            : grantTimes.get(grantId(key));
           connections.push({
             server: name,
             resource: provider.resource,
@@ -166,7 +164,7 @@ export function connectionRoutes(
         return {
           async connect(key, grant) {
             const result = await broker.connect(key, grant);
-            grantTimes.set(grantId(key), new Date().toISOString());
+            if (!options.broker.connectedAt) grantTimes.set(grantId(key), new Date().toISOString());
             changed?.(key);
             return result;
           },

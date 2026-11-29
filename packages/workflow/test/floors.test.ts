@@ -1,6 +1,7 @@
 import type { TeamPolicySpec } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
+  applyOverlay,
   type CompileError,
   compileFactory,
   type FactoryDocument,
@@ -264,6 +265,63 @@ describe("approval floors", () => {
     const w2 = custom.factory.get("web.issue-to-pr");
     expect(w2?.approvals.any_review?.exclude).toBeUndefined();
     expect(w2?.floors?.some((f) => f.subject === "any_review")).toBe(false);
+  });
+
+  it("patches static approvers and channels and reports individual missing members", () => {
+    const base = {
+      approvals: { review: { approvers: { static: ["user:alice"] }, channels: ["web"] } },
+    };
+    const errors: unknown[] = [];
+    const effective = applyOverlay(
+      base,
+      {
+        approvals: {
+          review: {
+            approvers: { static: { remove: ["user:alice", "user:missing"], add: ["user:bob"] } },
+            channels: { add: ["slack"] },
+            exclude: { remove: ["requester"] },
+          },
+        },
+      },
+      (problem) => errors.push(problem),
+    );
+    expect(effective.approvals).toEqual({
+      review: {
+        approvers: { static: ["user:bob"] },
+        channels: ["web", "slack"],
+        exclude: ["run_initiator", "agent", "last_pusher"],
+      },
+    });
+    expect(errors).toEqual([
+      expect.objectContaining({
+        code: "overlay-remove-missing",
+        path: ["spec", "approvals", "review", "approvers", "static", "remove", 1],
+      }),
+    ]);
+  });
+
+  it("restores a team exclusion removed by an approval list patch", async () => {
+    const { factory } = await compiledUnder({ floors: { approvals: { exclude: ["agent"] } } }, [
+      overlay({
+        approvals: {
+          plan_review: {
+            exclude: { remove: ["agent"], add: ["requester"] },
+            decisions: { remove: ["request_changes"] },
+          },
+        },
+      }),
+    ]);
+    const workflow = factory.get("web.issue-to-pr");
+    expect(workflow?.approvals.plan_review).toMatchObject({
+      exclude: ["requester", "agent"],
+      decisions: ["approve", "reject"],
+    });
+    expect(workflow?.floors).toContainEqual(
+      expect.objectContaining({
+        floor: "approvals.exclude",
+        subject: "plan_review",
+      }),
+    );
   });
 
   it("raises a count to min_count", async () => {

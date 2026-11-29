@@ -12,6 +12,11 @@ import { totalTokens } from "./usage.ts";
 
 export { priceFor } from "./prices.ts";
 
+export const DEFAULT_RUN_MAX_TOKENS = 50_000_000;
+
+/** At issuance the token cap can be omitted. Stored accounts always have an explicit cap. */
+export type RunGrantInput = Omit<RunGrant, "budget"> & { budget: Partial<RunGrant["budget"]> };
+
 export interface Reservation {
   runId: string;
   /** `estInputTokens + maxOutputTokens`: the worst case set aside for the request. */
@@ -79,7 +84,7 @@ export interface LeaseTokenGrant {
    * A later lease of the same run shares the run's counters: a reclaimed attempt never starts
    * over at the full limit.
    */
-  budget: RunGrant["budget"];
+  budget: RunGrantInput["budget"];
   /** Epoch milliseconds: the lease's expiry when it was minted. */
   expiresAt: number;
   /** Epoch milliseconds: the latest any renewal may move it to. */
@@ -197,9 +202,12 @@ function newToken(): string {
   return `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
-function runState(grant: RunGrant, leases: boolean): RunState {
+function runState(grant: RunGrantInput, leases: boolean): RunState {
+  const maxTokens = grant.budget.maxTokens ?? DEFAULT_RUN_MAX_TOKENS;
+  if (!Number.isFinite(maxTokens) || maxTokens < 0)
+    throw new RangeError("invalid run token budget");
   return {
-    grant,
+    grant: { ...grant, budget: { ...grant.budget, maxTokens } },
     requests: 0,
     tokens: 0,
     usd: 0,
@@ -259,7 +267,7 @@ export class RunRegistry {
    * claimed before the first `await`, so the second call is refused instead of
    * minting a credential that `revoke` could not reach.
    */
-  async issue(grant: RunGrant): Promise<string> {
+  async issue(grant: RunGrantInput): Promise<string> {
     if (this.#byRun.has(grant.runId)) throw new Error(`run ${grant.runId} already has a token`);
     const state = runState(grant, false);
     // Nothing above this line awaits. From here the run is taken, and a

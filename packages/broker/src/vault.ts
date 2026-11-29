@@ -12,6 +12,8 @@ export interface GrantKey {
 }
 
 export interface Grant {
+  /** UTC time of consent, absent on grants stored by older brokers. */
+  readonly connectedAt?: string;
   readonly refreshToken: Secret;
   /** The scopes the grant was consented for. A refresh can narrow, never widen. */
   readonly scopes: readonly string[];
