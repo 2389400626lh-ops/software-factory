@@ -385,9 +385,9 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
     return out;
   }
 
-  async function waitingForAutoMerge({ repo, number, headSha }: PullRequestQuery) {
+  async function mergeWait({ repo, number, headSha }: PullRequestQuery) {
     const { runs } = options;
-    if (!runs || !headSha) return false;
+    if (!runs || !headSha) return undefined;
     for (const runId of await runs.active()) {
       const run = await runs.view(runId);
       const current = run?.current;
@@ -398,9 +398,9 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
         continue;
       const change = gitChangeOf(run, merge.artifactHash);
       if (change?.git.repo.toLowerCase() === repo.toLowerCase() && change.git.headSha === headSha)
-        return merge.result.queueEntryId === undefined;
+        return merge.result.queueEntryId === undefined ? "auto_merge" : "merge_queue";
     }
-    return false;
+    return undefined;
   }
 
   async function queued(query: PullRequestQuery, autoMerge: unknown): Promise<boolean | undefined> {
@@ -415,10 +415,13 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
           (e.event === "added_to_merge_queue" || e.event === "removed_from_merge_queue"),
       )
       .at(-1) as Json | undefined;
-    if (last?.event === "added_to_merge_queue" || isObject(autoMerge)) return true;
+    if (last?.event === "added_to_merge_queue") return true;
     if (last?.event === "removed_from_merge_queue") return false;
-    // Ordinary merge-queue entries can have null auto_merge while their timeline catches up.
-    if (autoMerge === null && (await waitingForAutoMerge(query))) return false;
+    const wait = await mergeWait(query);
+    // Missing queue events leave membership unknown while GitHub's timeline catches up.
+    if (wait === "merge_queue") return undefined;
+    if (isObject(autoMerge)) return true;
+    if (autoMerge === null && wait === "auto_merge") return false;
     return undefined;
   }
 

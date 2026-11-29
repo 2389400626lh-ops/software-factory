@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { LedgerEntry, LedgerOutcome } from "@agentrail/contracts";
+import { type LedgerEntry, type LedgerOutcome, validate } from "@agentrail/contracts";
 import { exportJsonl, parseJsonl } from "@agentrail/ledger";
 import { coreSource } from "@agentrail/server";
 import { resolvePullRequest, sourceVerifyLog, workItemIdFor } from "@agentrail/verify";
@@ -14,21 +14,26 @@ type ResolveRuntime = StoreRuntime & {
   now?: () => number;
 };
 
-/** An exported ledger retains the edit count, with no artifact or first-pass history. */
-function resolvedEntry(entry: LedgerEntry, resolution: GateResolveArgs["outcome"], now: number) {
+function resolvedEntry(
+  entry: LedgerEntry,
+  resolution: GateResolveArgs["outcome"],
+  now: number,
+  headChanged: boolean,
+) {
   const time = Math.max(now, Date.parse(entry.updatedAt));
   const at = new Date(time).toISOString();
+  const edits = entry.outcome.edits + Number(headChanged);
   const outcome: LedgerOutcome = {
     value:
       resolution === "closed"
         ? "rejected"
-        : entry.outcome.edits > 0
+        : edits > 0
           ? "accepted_after_edits"
           : "accepted_untouched",
     basis: resolution === "closed" ? "change_closed" : "change_merged",
     determinedAt: at,
     decidedBy: entry.outcome.decidedBy === "auto" ? "auto" : "human",
-    edits: entry.outcome.edits,
+    edits,
     ...(resolution === "closed" ? { reason: "change_closed" } : {}),
   };
   return {
@@ -41,7 +46,48 @@ function resolvedEntry(entry: LedgerEntry, resolution: GateResolveArgs["outcome"
   };
 }
 
-async function resolveLedger(path: string, args: GateResolveArgs, host: string, now: number) {
+/** The current JSONL format omits artifact commits. Use the matching local verification if kept. */
+async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<string | undefined> {
+  const path = join(defaultStateDir(rt.cwd), "factory.sqlite");
+  if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const stream = `run:${entry.runId}`;
+  const store = await rt.openStore(path, { readOnly: true });
+  try {
+    return await store.transaction(async (tx) => {
+      let head: string | undefined;
+      let sameVerification = false;
+      let cursor: number | string = 0;
+      for (;;) {
+        const page = await tx.historyPage(cursor, 256);
+        for (const { event } of page) {
+          if (event.stream !== stream || event.occurredAt > entry.updatedAt) continue;
+          // Independent stores can verify the same PR under the same deterministic run ID.
+          if (event.type === "run.created")
+            sameVerification =
+              event.node === entry.provenance.node && event.occurredAt === entry.createdAt;
+          if (!sameVerification || event.type !== "artifact.recorded") continue;
+          const checked = validate("Event", event);
+          if (!checked.ok || checked.value.type !== "artifact.recorded") continue;
+          const { manifest } = checked.value.payload;
+          if (manifest.type === "git/pull_request" && manifest.git) head = manifest.git.commit;
+        }
+        const last = page.at(-1);
+        if (!last || page.length < 256) return head;
+        cursor = last.position;
+      }
+    });
+  } finally {
+    await store.close();
+  }
+}
+
+async function resolveLedger(
+  path: string,
+  args: GateResolveArgs,
+  host: string,
+  now: number,
+  rt: ResolveRuntime,
+) {
   const workItemId = await workItemIdFor(host, args.repo, args.pr);
   const { entries, problems } = parseJsonl(readFileSync(path, "utf8"));
   if (problems.length) throw Error(`Invalid ledger entry at line ${problems[0]?.line}`);
@@ -49,10 +95,18 @@ async function resolveLedger(path: string, args: GateResolveArgs, host: string, 
     .filter(({ verifyOnly, workItem }) => verifyOnly && workItem.id === workItemId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   if (!entry) return undefined;
-  const next = resolvedEntry(entry, args.outcome, now);
-  if (entry.outcome.basis === next.outcome.basis) return entry.runId;
+  const basis = args.outcome === "closed" ? "change_closed" : "change_merged";
+  if (entry.outcome.basis === basis) return entry.runId;
   if (entry.outcome.value !== "pending")
     throw Error(`Ledger entry ${entry.id} is already settled (${entry.outcome.value})`);
+  const verified =
+    args.outcome === "merged" && args.headSha ? await verifiedHead(entry, rt) : undefined;
+  const next = resolvedEntry(
+    entry,
+    args.outcome,
+    now,
+    verified !== undefined && verified !== args.headSha,
+  );
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(
@@ -73,7 +127,7 @@ export async function gateResolve(args: GateResolveArgs, rt: ResolveRuntime): Pr
     const now = rt.now ?? Date.now;
     let runId: string | undefined;
     if (args.ledgerOut !== undefined) {
-      runId = await resolveLedger(resolve(rt.cwd, args.ledgerOut), args, host, now());
+      runId = await resolveLedger(resolve(rt.cwd, args.ledgerOut), args, host, now(), rt);
     } else {
       const path = args.store
         ? resolve(rt.cwd, args.store)

@@ -79,7 +79,12 @@ type Source = {
   githubMinRank?: number;
 };
 
-export type GitHubCommentRun = { runId: string; workItemId: string; workflow: string };
+export type GitHubCommentRun = {
+  runId: string;
+  workItemId: string;
+  workflow: string;
+  guideOnGateFailure?: boolean;
+};
 
 export type GitHubCommentRunCommand = {
   deliveryId: string;
@@ -88,6 +93,8 @@ export type GitHubCommentRunCommand = {
   actor: Principal;
   authenticatedBy: GitHubCommentIdentity;
   action: GitHubCommentAction;
+  /** For next-turn guidance, capture the target's mode before persisting the command. */
+  guideOnGateFailure?: boolean;
 };
 
 export type GitHubCommentCoordinator = {
@@ -559,6 +566,9 @@ export function createPushIntake(options: PushIntakeOptions) {
           actor: requester,
           authenticatedBy: identity,
           action,
+          ...(action.kind === "guide" &&
+            action.mode === "next_turn" &&
+            run.guideOnGateFailure !== undefined && { guideOnGateFailure: run.guideOnGateFailure }),
         },
       },
     };

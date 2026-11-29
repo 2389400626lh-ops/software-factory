@@ -29,6 +29,7 @@ import { parseArgs } from "../src/args.ts";
 import { explain } from "../src/explain.ts";
 import { type GateRuntime, gateRun, judgeFrom, repoFromRemote } from "../src/gate.ts";
 import { GATE_EXIT, type GateRunArgs, parseGateArgs } from "../src/gate-args.ts";
+import { gateResolve } from "../src/gate-resolve.ts";
 import { allEvents, ledgerImport, openLog } from "../src/ledger.ts";
 import { parseLedgerArgs } from "../src/ledger-args.ts";
 
@@ -210,6 +211,47 @@ describe("factory gate run", () => {
         expect(projectLedger(events)[0]?.outcome.value).toBe("rejected");
       } finally {
         await log.close();
+      }
+    } finally {
+      await gh.close();
+    }
+  }, 20_000);
+
+  it("compares a JSONL merge head to the local verification without writing SQLite", async () => {
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    const changed = await repo.commit({ "src/app.txt": "three\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 3, base, head, labels: LABEL }),
+    ]);
+    try {
+      const { rt } = runtime(gh.fake.baseUrl);
+      expect(
+        await gateRun(args(3, { stateDir: ".factory-local", ledgerOut: "ledger.jsonl" }), rt),
+      ).toBe(0);
+      const original = readFileSync(join(scratch, "ledger.jsonl"), "utf8");
+      for (const [headSha, value, edits] of [
+        [head, "accepted_untouched", 0],
+        [changed, "accepted_after_edits", 1],
+      ] as const) {
+        const ledgerOut = `${value}.jsonl`;
+        const path = join(scratch, ledgerOut);
+        writeFileSync(path, original);
+        expect(
+          await gateResolve(
+            { repo: SLUG, pr: 3, outcome: "merged", ledgerOut, headSha },
+            {
+              ...rt,
+              openStore(path, options) {
+                expect(options).toEqual({ readOnly: true });
+                return openSqlite(sqliteOpen, path, options);
+              },
+            },
+          ),
+        ).toBe(0);
+        expect(parseJsonl(readFileSync(path, "utf8"))).toMatchObject({
+          problems: [],
+          entries: [{ outcome: { value, edits } }],
+        });
       }
     } finally {
       await gh.close();
