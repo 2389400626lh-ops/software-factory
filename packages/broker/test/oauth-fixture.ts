@@ -169,15 +169,15 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     revocationEndpoint: `${issuer}/revoke`,
     tokenEndpoint: `${issuer}/token`,
   };
-  const broker = createBroker({
+  const options = {
     issuer: "https://broker.test",
     runIssuer: "https://coord.test",
     runKeys: keys,
     clientKey: key,
     gateways: [],
     resources: [upstream],
-    vault,
-  });
+  };
+  const broker = createBroker({ ...options, vault });
   let clock = Date.now();
   const sleeps: number[] = [];
   const config = { resource, issuer, scopes: ["read", "write"], loopbackTest: true };
@@ -219,6 +219,11 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     rt,
     vault,
     broker,
+    restartBroker: async () =>
+      createBroker({
+        ...options,
+        vault: await openEncryptedVault(join(dir, "vault"), { keyFile: join(dir, "key") }),
+      }),
     upstream,
     as,
     sleeps,

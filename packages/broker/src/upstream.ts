@@ -501,7 +501,7 @@ export function createUpstreamTokenSource(
     // Store a rotated refresh token before anything else can fail: losing it
     // would strand the connection. A replaced grant is not overwritten.
     if (current() && typeof fields.refresh_token === "string" && fields.refresh_token.length > 0) {
-      await vault.put(key, { refreshToken: secret(fields.refresh_token), scopes: grant.scopes });
+      await vault.put(key, { ...grant, refreshToken: secret(fields.refresh_token) });
     }
     const accessToken = fields.access_token;
     const expiresIn = fields.expires_in;
@@ -630,7 +630,7 @@ export function createUpstreamTokenSource(
       // refresh that is storing a rotated token.
       await exclusive(connection, async () => {
         if (grant === undefined) await vault.delete(key);
-        else await vault.put(key, { refreshToken: grant.refreshToken, scopes: [...grant.scopes] });
+        else await vault.put(key, { ...grant, scopes: [...grant.scopes] });
       });
       return retire(dropped);
     },

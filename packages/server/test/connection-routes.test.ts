@@ -1,8 +1,9 @@
 // TEAM_API_ROUTES.connect and connections (P2-38): P2-29's handler behind the team middleware,
 // over the broker's synthetic MCP authorization server (packages/broker/test/oauth-fixture.ts).
+
+import { oauthFixture } from "@agentrail/broker/testing/oauth-fixture";
 import { type ConnectionsResponse, TEAM_API_ROUTES } from "@agentrail/contracts";
 import { afterEach, describe, expect, it } from "vitest";
-import { oauthFixture } from "../../broker/test/oauth-fixture.ts";
 import type { ConnectionsOptions } from "../src/index.ts";
 import { PORT } from "./helpers.ts";
 import { ALICE, OWNER_ID, soloApp, type TeamApp, teamApp, teamDirectory } from "./team-app.ts";
@@ -89,23 +90,14 @@ describe("connection routes", () => {
     expect(await (await solo(TEAM_API_ROUTES.connections)).json()).toMatchObject({
       connections: [{ scope: "own" }, { scope: "team" }],
     });
-    // A restarted host can use a broker that retained metadata for this grant.
-    const created = "2026-01-01T00:00:00.000Z";
+    const before = (await (await solo(TEAM_API_ROUTES.connections)).json()) as ConnectionsResponse;
+    const created = before.connections[0]?.connectedAt;
+    expect(created).toEqual(expect.any(String));
     const restarted = soloApp({
       connections: {
         host: { ...f.rt, servers: new Map([["tracker", f.config]]) },
         teamSubject: TEAM_BOT,
-        broker: {
-          preflight: f.broker.preflight,
-          async connectedAt(key) {
-            expect(key).toEqual({
-              issuer: f.config.issuer,
-              resource: f.config.resource,
-              subject: TEAM_BOT,
-            });
-            return created;
-          },
-        },
+        broker: await f.restartBroker(),
       },
     });
     expect(await (await restarted(TEAM_API_ROUTES.connections)).json()).toMatchObject({

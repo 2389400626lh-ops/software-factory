@@ -5,9 +5,11 @@
  *
  * Maps (gates, approvals, artifacts and the rest of `spec`) merge by key, deeply. `spec.stages`
  * merge by stage `id`: a new id is appended, a known id is patched field by field. A list field
- * of a stage can be edited with `{ add, remove }` (a `ListPatch`). The merge reports problems
+ * of a stage or approval policy can be edited with `{ add, remove }` (a `ListPatch`). The merge reports problems
  * through a callback, so each caller decides how to show them (the CLI with line and column).
  */
+
+import { ALL_EXCLUSIONS } from "./floors.ts";
 
 export type Rec = Record<string, unknown>;
 export type OverlayPath = Array<string | number>;
@@ -246,12 +248,60 @@ function applyListOp(
   return list;
 }
 
+/** Resolve list edits at policy fields, leaving resolver arguments as ordinary data maps. */
+function mergeApprovals(base: unknown, over: Rec, report: OverlayReport): Rec {
+  const policies = isRec(base) ? base : {};
+  const result = { ...policies };
+  for (const [name, patch] of Object.entries(over)) {
+    const inherited = policies[name];
+    if (!isRec(patch)) {
+      result[name] = patch;
+      continue;
+    }
+    const policy = isRec(inherited) ? inherited : {};
+    const merged = { ...patch };
+    const edit = (field: string[], current: unknown, op: Parameters<typeof applyListOp>[1]) =>
+      applyListOp(
+        current,
+        op,
+        ["spec", "approvals", name, ...field],
+        report,
+        `approval ${JSON.stringify(name)} \`${field.join(".")}\``,
+      );
+    for (const field of ["exclude", "decisions", "channels"]) {
+      const op = patch[field];
+      if (!isListOp(op)) continue;
+      const defaults =
+        field === "exclude"
+          ? ALL_EXCLUSIONS
+          : field === "decisions"
+            ? ["approve", "request_changes", "reject"]
+            : [];
+      merged[field] = edit([field], policy[field] ?? defaults, op);
+    }
+    if (isRec(patch.approvers) && isListOp(patch.approvers.static)) {
+      merged.approvers = {
+        ...patch.approvers,
+        static: edit(
+          ["approvers", "static"],
+          isRec(policy.approvers) ? policy.approvers.static : [],
+          patch.approvers.static,
+        ),
+      };
+    }
+    result[name] = deepMerge(policy, merged);
+  }
+  return result;
+}
+
 /** Applies an overlay's `spec` to its base's merged `spec`. Paths in reports start at `spec`. */
 export function applyOverlay(base: Rec, over: Rec, r: OverlayReport = () => {}): Rec {
   const out: Rec = { ...base };
   for (const [key, value] of Object.entries(over)) {
     if (key === "stages") {
       out.stages = mergeStages(base.stages, value, r);
+    } else if (key === "approvals" && isRec(value)) {
+      out.approvals = mergeApprovals(base.approvals, value, r);
     } else if (key === "gates" && isRec(value) && isRec(base.gates)) {
       const gates: Rec = { ...base.gates };
       for (const [name, gate] of Object.entries(value)) {
