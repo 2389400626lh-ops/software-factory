@@ -546,6 +546,39 @@ describe("structured output credentials (P2-F84, P2-F93)", () => {
     });
   }
 
+  test("stores redacted triage summary prose without a follow-up", async () => {
+    const { outcome, recorded } = await run("triage.json", [
+      `{"class":"bugfix","risk":"low","summary":"LOOT ${token} ${escapedUnicode}"}`,
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      class: "bugfix",
+      risk: "low",
+      summary: "LOOT [redacted] [redacted]",
+    });
+  });
+
+  test("sends redacted question prose without changing its choices", async () => {
+    const { outcome, recorded } = await run("question.json", [
+      `{"question":"Use ${escapedSlash}?","options":["Yes","No"]}`,
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(kind(outcome, "question")).toMatchObject({
+      question: "Use [redacted]?",
+      options: ["Yes", "No"],
+    });
+  });
+
+  test("asks for a correction when redaction would change a question choice", async () => {
+    const { outcome, recorded } = await run("question.json", [
+      `{"question":"Which version?","options":["${escapedUnicode}","Other"]}`,
+      '{"question":"Which version?","options":["Current","Other"]}',
+    ]);
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]?.prompt).toContain("Remove the credential");
+    expect(kind(outcome, "question").options).toEqual(["Current", "Other"]);
+  });
+
   for (const { file, field, initial, corrected, expected } of [
     {
       file: "triage.json",
@@ -581,7 +614,7 @@ describe("structured output credentials (P2-F84, P2-F93)", () => {
     const { outcome, recorded } = await run(
       "tasks.json",
       [
-        `{"tasks":[{"id":"example","title":"${escapedSlash}","params":{"nested":{"${escapedUnicode}":["${escapedUnicode}"]}}}]}`,
+        `{"tasks":[{"id":"example","title":"Example","params":{"nested":["${escapedUnicode}"]}}]}`,
         JSON.stringify(corrected),
       ],
       tasksRequest(),
@@ -589,6 +622,18 @@ describe("structured output credentials (P2-F84, P2-F93)", () => {
     expect(recorded).toHaveLength(2);
     expect(recorded[1]?.prompt).toContain("Remove the credential");
     expect(JSON.parse(storedArtifact(outcome))).toEqual(corrected);
+  });
+
+  test("stores redacted task title and body without a follow-up", async () => {
+    const { outcome, recorded } = await run(
+      "tasks.json",
+      [`{"tasks":[{"id":"example","title":"Review ${escapedSlash}","body":"Copy ${token}"}]}`],
+      tasksRequest(),
+    );
+    expect(recorded).toHaveLength(1);
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      tasks: [{ id: "example", title: "Review [redacted]", body: "Copy [redacted]" }],
+    });
   });
 });
 

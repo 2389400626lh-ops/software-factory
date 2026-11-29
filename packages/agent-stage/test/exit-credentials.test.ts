@@ -43,7 +43,7 @@ const forms = spellings(credential);
 // Each legal JSON spelling decodes to the same synthetic credential.
 const tasks = `{"tasks":[${forms
   .slice(1)
-  .map((form, i) => `{"id":"task${i}","title":"Document output","body":"${form}"}`)
+  .map((form, i) => `{"id":"task${i}","title":"Document output","params":{"ref":"${form}"}}`)
   .join(",")}]}`;
 const runId = "r_demo913";
 let dir: string;
@@ -157,7 +157,7 @@ for (const format of ["tasks", "triage"] as const) {
       const content =
         format === "triage"
           ? `{"class":"bugfix","risk":"low","summary":"Example","duplicateOf":"${form}"}`
-          : `{"tasks":[{"id":"task","title":"Document output","body":"${form}"}]}`;
+          : `{"tasks":[{"id":"task","title":"Document output","params":{"ref":"${form}"}}]}`;
       const prepared = await attempt(format, content);
       const result = await prepared.executor.run(prepared.request, hooks());
       await expectRejected(result, prepared);
@@ -168,9 +168,11 @@ for (const format of ["tasks", "triage"] as const) {
 it("rejects a credential-bearing task list and redacts the transcript, retained session and viewer SSE", async () => {
   const prepared = await attempt();
   const { executor, request, blobs } = prepared;
-  expect(JSON.parse(tasks).tasks.every((task: { body: string }) => task.body === credential)).toBe(
-    true,
-  );
+  expect(
+    JSON.parse(tasks).tasks.every(
+      (task: { params: { ref: string } }) => task.params.ref === credential,
+    ),
+  ).toBe(true);
   const lease = { leaseId: "exit52", runId, stage: request.stage };
   const ring = createSessionEventRing();
   const worker = createWorkerSession({

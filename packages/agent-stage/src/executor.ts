@@ -1641,14 +1641,45 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
     const problems: string[] = [];
     const contents: Collected["contents"] = [];
     const credentialProblem = "contains a credential. Remove the credential and rewrite the file";
+    // The text fields from checkTriage, checkQuestion and the SpawnTask schema used by checkTasks.
+    // Keys, triage class/risk/profile/duplicateOf, task id/dependsOn/params/labels and question
+    // options are protected. The question file has no id field, and SpawnTask has no workflow field.
+    const proseFields = {
+      triage: ["summary", "question"],
+      tasks: ["title", "body"],
+      question: ["question"],
+    } as const;
+    const jsonRecord = (value: unknown): Record<string, unknown> | undefined =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined;
+    const redactProse = (
+      record: Record<string, unknown> | undefined,
+      fields: readonly string[],
+    ) => {
+      if (!record) return;
+      for (const field of fields) {
+        const text = record[field];
+        if (typeof text === "string" && Object.hasOwn(record, field))
+          record[field] = this.guard.redact(text);
+      }
+    };
     const parseStructured = (
       text: string,
+      format: keyof typeof proseFields,
     ): { ok: true; value: unknown } | { ok: false; problem: string } => {
-      if (this.guard.redact(text) !== text) return { ok: false, problem: credentialProblem };
       try {
         const value: unknown = JSON.parse(text);
-        // JSON escapes can hide credentials until keys and values are decoded. Reject instead of
-        // silently changing the meaning of fields such as duplicateOf or task params.
+        const record = jsonRecord(value);
+        if (format === "tasks") {
+          if (Array.isArray(record?.tasks)) {
+            for (const task of record.tasks) redactProse(jsonRecord(task), proseFields.tasks);
+          }
+        } else {
+          redactProse(record, proseFields[format]);
+        }
+        // JSON escapes can hide credentials until decoding. Once prose is clean, any change
+        // to keys, other values, or the serialized structure requires a correction.
         let changed = false;
         redactDeep(value, (part) => {
           const redacted = this.guard.redact(part);
@@ -1657,6 +1688,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
         });
         return changed ? { ok: false, problem: credentialProblem } : { ok: true, value };
       } catch (error) {
+        if (this.guard.redact(text) !== text) return { ok: false, problem: credentialProblem };
         return { ok: false, problem: `is not valid JSON (${this.guard.redact(messageOf(error))})` };
       }
     };
@@ -1680,7 +1712,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           questionProblems: [`\`${QUESTION_FILE}\` is not UTF-8 text.`],
         });
       }
-      const parsed = parseStructured(text);
+      const parsed = parseStructured(text, "question");
       if (!parsed.ok) {
         return ok({
           problems: [],
@@ -1760,7 +1792,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
         contents.push({ output, content: redacted });
         continue;
       }
-      const parsed = parseStructured(text);
+      const parsed = parseStructured(text, output.kind === "triage" ? "triage" : "tasks");
       if (!parsed.ok) {
         problems.push(`\`${output.name}\`: \`${file}\` ${parsed.problem}.`);
         continue;
