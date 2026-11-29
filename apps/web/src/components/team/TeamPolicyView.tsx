@@ -6,9 +6,13 @@
  * the version that is current now, and saves over it only when pressed again, naming that version.
  * A policy the schema refuses (`invalid_policy`) lists each problem; nothing is saved.
  */
-import type { TeamPolicyPut, TeamPolicyResponse } from "@agentrail/contracts";
+import type {
+  TeamPolicyDryRunResponse,
+  TeamPolicyPut,
+  TeamPolicyResponse,
+} from "@agentrail/contracts";
 import { type ChangeEvent, useState } from "react";
-import type { PolicyWrite } from "../../data/client.ts";
+import type { PolicyWrite, Result } from "../../data/client.ts";
 import {
   afterSave,
   type PolicyGate,
@@ -64,10 +68,12 @@ export function PolicyRead({ current }: { current: TeamPolicyResponse }) {
 export function PolicyEditor({
   current,
   onSave,
+  onPreview,
 }: {
   current: TeamPolicyResponse;
   /** Sends the PUT; the editor handles what comes back */
   onSave: (put: TeamPolicyPut) => Promise<PolicyWrite>;
+  onPreview?: (put: TeamPolicyPut) => Promise<Result<TeamPolicyDryRunResponse>>;
 }) {
   const [text, setText] = useState(() => policyText(current.policy));
   const [reason, setReason] = useState("");
@@ -75,17 +81,29 @@ export function PolicyEditor({
   const [problems, setProblems] = useState<{ pointer: string; message: string }[]>([]);
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+  const [impact, setImpact] = useState<Result<TeamPolicyDryRunResponse>>();
   const parsed = parsePolicy(text);
-  const save = async () => {
-    if (!parsed.ok || busy) return;
+  const put = parsed.ok
+    ? {
+        policy: parsed.policy,
+        expect: gate.expect,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+      }
+    : undefined;
+  const preview = async () => {
+    if (!put || busy || !onPreview) return;
     setBusy(true);
+    setImpact(undefined);
+    setImpact(await onPreview(put));
+    setBusy(false);
+  };
+  const save = async () => {
+    if (!put || busy) return;
+    setBusy(true);
+    setImpact(undefined);
     setError(undefined);
     setProblems([]);
-    const r = await onSave({
-      policy: parsed.policy,
-      expect: gate.expect,
-      ...(reason.trim() ? { reason: reason.trim() } : {}),
-    });
+    const r = await onSave(put);
     setBusy(false);
     const next = afterSave(gate, r);
     setGate(next.gate);
@@ -111,13 +129,21 @@ export function PolicyEditor({
           minRows={14}
           maxRows={40}
           spellCheck={false}
-          onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setText(e.target.value)}
+          disabled={busy}
+          onChange={(e: ChangeEvent<HTMLTextAreaElement>) => {
+            setText(e.target.value);
+            setImpact(undefined);
+          }}
           {...(!parsed.ok ? { error: parsed.error } : {})}
         />
         <TextField
           label="Why (optional, recorded with the change)"
           value={reason}
-          onChange={(e: ChangeEvent<HTMLInputElement>) => setReason(e.target.value)}
+          disabled={busy}
+          onChange={(e: ChangeEvent<HTMLInputElement>) => {
+            setReason(e.target.value);
+            setImpact(undefined);
+          }}
         />
         {problems.length > 0 && (
           <div role="alert" data-policy-problems>
@@ -139,6 +165,11 @@ export function PolicyEditor({
           </p>
         )}
         <div className="sf-row-actions">
+          {onPreview && (
+            <Button variant="secondary" disabled={busy || !put} onClick={() => void preview()}>
+              Preview impact
+            </Button>
+          )}
           <Button
             variant={gate.state === "over" ? "destructive" : "primary"}
             disabled={busy || !parsed.ok}
@@ -150,7 +181,37 @@ export function PolicyEditor({
               : `Save as version ${gate.expect + 1}`}
           </Button>
         </div>
+        {impact &&
+          (impact.ok ? <PolicyImpact report={impact.value} /> : <p role="alert">{impact.error}</p>)}
       </div>
     </Section>
+  );
+}
+
+function PolicyImpact({ report }: { report: TeamPolicyDryRunResponse }) {
+  const { summary, impacts } = report;
+  return (
+    <div className="sf-stack" aria-live="polite">
+      <p>
+        {summary.ok} compliant · {summary.raised} raised · {summary.refused} refused
+      </p>
+      {impacts.length === 0 && <p>No configured repository workflows to evaluate.</p>}
+      {impacts
+        .filter((i) => i.status !== "ok")
+        .map((impact) => (
+          <div key={`${impact.repo}/${impact.workflow}`}>
+            <strong>
+              {impact.repo} · {impact.workflow} · {impact.status}
+            </strong>
+            <ul>
+              {[...new Set(impact.status === "raised" ? impact.raised : impact.reasons)].map(
+                (item) => (
+                  <li key={item}>{item}</li>
+                ),
+              )}
+            </ul>
+          </div>
+        ))}
+    </div>
   );
 }

@@ -236,7 +236,7 @@ describe("factory team arguments", () => {
 
   it("names the subcommands it knows, and shows help", () => {
     expect(refusal()).toMatch(
-      /team needs a subcommand: init, add, role, bind, unbind, deactivate, group/,
+      /team needs a subcommand: init, add, update, role, bind, unbind, deactivate, reactivate, default-role, group/,
     );
     expect(refusal("promote")).toMatch(/unknown team subcommand: promote/);
     expect(parseTeamArgs(["--help"])).toBe("help");
@@ -446,4 +446,25 @@ describe("factory team over the owner socket", () => {
     expect(out.stderr).toMatch(/^factory: unknown role "owner"/);
     expect(owner.seen).toHaveLength(0);
   });
+});
+
+it("sends profile updates, reactivation and default viewer changes through factory team", async () => {
+  const owner = await serve({ status: 202, body: { ok: true } });
+  for (const argv of [
+    ["update", "alice.chen", "--name", "Alice Chen"],
+    ["reactivate", "alice.chen"],
+    ["default-role", "viewer"],
+    ["default-role", "none"],
+  ]) {
+    expect((await team(owner.stateDir, ...argv)).code).toBe(0);
+  }
+  expect(parsed("update", "alice.chen", "--name", "Alice Chen")).toEqual({
+    kind: "update_user",
+    id: "alice.chen",
+    displayName: "Alice Chen",
+  });
+  expect(parsed("reactivate", "alice.chen")).toEqual({ kind: "reactivate_user", id: "alice.chen" });
+  expect(parsed("default-role", "viewer")).toEqual({ kind: "set_default_role", role: "viewer" });
+  expect(parsed("default-role", "none")).toEqual({ kind: "set_default_role", role: null });
+  expect(refusal("default-role", "admin")).toMatch(/viewer/);
 });

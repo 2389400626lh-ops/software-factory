@@ -89,7 +89,7 @@ import {
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
-import { wireAdmission } from "./up-admission.ts";
+import { previewPolicy, wireAdmission } from "./up-admission.ts";
 import { loadAgentsConfig } from "./up-agents-config.ts";
 import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
 import { inputGate } from "./up-agents-input.ts";
@@ -662,6 +662,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
   });
+  const admission = { documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames };
   const coordinator = createCoordinator({
     engine,
     factory,
@@ -674,12 +675,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
     // submit after the first `team_policy.set` would be refused `stale_policy`.
     // A built-in the team policy refuses is left out with a warning, not a failed compile (P2-F82).
-    ...wireAdmission({
-      documents,
-      loadAgent: agentLoader(factoryDir),
-      effectors: effectorNames,
-      warn,
-    }),
+    ...wireAdmission({ ...admission, warn }),
   });
 
   return startAgentsRuntime(input, config, {
@@ -703,6 +699,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     },
     contextService,
     policyService,
+    policyImpact: (candidate) => previewPolicy(admission, config.repos, candidate),
     contextPrompt,
     sessions,
     effectors: wiredEffectors,

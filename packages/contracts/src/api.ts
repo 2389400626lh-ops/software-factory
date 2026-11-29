@@ -347,6 +347,10 @@ export const TEAM_API_ROUTES = {
   users: `${API_PREFIX}/users`,
   /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
   nodes: `${API_PREFIX}/nodes`,
+  /** POST a NodeTokenRequest (nodes.manage). The response contains a one-time token. */
+  nodeTokens: `${API_PREFIX}/nodes/tokens`,
+  /** POST to revoke a device binding (nodes.manage). */
+  nodeForget: `${API_PREFIX}/nodes/:id/forget`,
   /**
    * POST, on the owner's 0600 socket only (`factory login`): a one-time code for a browser session
    * as the owner (`LoginCodeResponse`). Any other channel answers 403 `AccessError`. On a
@@ -504,6 +508,22 @@ export type TeamPolicyPut = {
   /** The version the admin read (0 for the first). Any other current version is `stale_policy`. */
   expect: number;
   reason?: string;
+};
+
+/** Advertised by GET team-policy when PUT with dryRun=true can safely preview a candidate. */
+export const TEAM_POLICY_DRY_RUN_HEADER = "x-factory-dry-run";
+
+export type TeamPolicyImpact = { repo: string; workflow: string } & (
+  | { status: "ok" }
+  | { status: "raised"; raised: string[] }
+  | { status: "refused"; reasons: string[] }
+);
+
+/** PUT team-policy?dryRun=true. Each summary count is over repository/workflow pairs. */
+export type TeamPolicyDryRunResponse = {
+  dryRun: true;
+  impacts: TeamPolicyImpact[];
+  summary: Record<TeamPolicyImpact["status"], number>;
 };
 
 /** Why a team policy change was refused. */
@@ -840,6 +860,11 @@ export type NodeSummary = {
 
 /** GET nodes */
 export type NodesResponse = { nodes: NodeSummary[] };
+
+/** Node roles supported by the current HTTPS enrollment transport. */
+export type NodeTokenRequest = { role: "replica"; pools: string[]; tags?: string[] };
+export type NodeTokenResponse = { token: string };
+export type NodeForgetResponse = { ok: true };
 
 /**
  * GET users. `full` (with identities) for callers who may `read_restricted`; `public` for the

@@ -16,7 +16,7 @@ import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import { parseTeamPolicyArgs, TEAM_POLICY_USAGE, teamPolicyCommand } from "../src/team-policy.ts";
 import { liveSessions } from "../src/up-wave4-sessions.ts";
-import { type Checkout, checkout, OWNER } from "./wave4/support.ts";
+import { type Checkout, checkout, OWNER, SLUG } from "./wave4/support.ts";
 
 const sqliteOpen = (
   process.versions.bun
@@ -38,11 +38,11 @@ afterEach(async () => {
   for (const c of made.splice(0)) await c.dispose();
 });
 
-async function onSocket(socketPath: string, method: "GET" | "PUT", body?: unknown) {
+async function onSocket(socketPath: string, method: "GET" | "PUT", body?: unknown, dryRun = false) {
   const r = await send({
     socketPath,
     method,
-    path: TEAM_API_ROUTES.teamPolicy,
+    path: `${TEAM_API_ROUTES.teamPolicy}${dryRun ? "?dryRun=true" : ""}`,
     headers: { ...OWNER_SOCKET_HEADERS, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     timeoutMs: 30_000,
@@ -82,6 +82,60 @@ describe("the team policy in factory up", () => {
     // Against a version that is no longer the head: refused, with the current one.
     const stale = await onSocket(socket, "PUT", { expect: 0, policy: POLICY });
     expect(stale).toMatchObject({ status: 409, json: { code: "stale_policy" } });
+  }, 90_000);
+
+  it("previews configured repository workflows using the admission compiler", async () => {
+    const { socket } = await coordinator();
+    const preview = (spec: unknown) =>
+      onSocket(
+        socket,
+        "PUT",
+        {
+          expect: 0,
+          policy: { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec },
+        },
+        true,
+      );
+    expect(await preview({})).toMatchObject({
+      status: 200,
+      json: {
+        dryRun: true,
+        impacts: expect.arrayContaining([{ repo: SLUG, workflow: "acme.triage@1", status: "ok" }]),
+      },
+    });
+    expect(
+      await preview({ floors: { gates: [{ kind: "llm_judge", enforcement: "soft_mandatory" }] } }),
+    ).toMatchObject({
+      status: 200,
+      json: {
+        impacts: expect.arrayContaining([
+          {
+            repo: SLUG,
+            workflow: "dev.issue-to-pr@1",
+            status: "raised",
+            raised: expect.arrayContaining([
+              expect.stringMatching(/enforcement.*"advisory" → "soft_mandatory"/),
+            ]),
+          },
+        ]),
+      },
+    });
+    expect(await preview({ allow: { harnesses: ["codex"] } })).toMatchObject({
+      status: 200,
+      json: {
+        impacts: expect.arrayContaining([
+          {
+            repo: SLUG,
+            workflow: "acme.triage@1",
+            status: "refused",
+            reasons: expect.arrayContaining([
+              expect.stringMatching(/team_policy_.*claude-code.*codex/),
+            ]),
+          },
+        ]),
+      },
+    });
+    expect(await onSocket(socket, "GET")).toEqual({ status: 200, json: { version: 0 } });
   }, 90_000);
 
   it("solo mode answers 404", async () => {

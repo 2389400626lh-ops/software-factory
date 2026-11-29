@@ -111,6 +111,11 @@ describe("routes", () => {
     await c.getBlob(BLOB_HASH.planWebhookV2);
     await c.getDirectory();
     await c.listNodes();
+    expect(await c.mintNodeToken?.({ role: "replica", pools: ["test"] })).toEqual({
+      ok: true,
+      value: { token: "test-token-minted" },
+    });
+    expect(await c.forgetNode?.("test")).toEqual({ ok: true, value: undefined });
     await c.listConnections();
     await c.connect({ server: "issues", scope: "own", flow: "device" }, () => {});
     await c.pushKey();

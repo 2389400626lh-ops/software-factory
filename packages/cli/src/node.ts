@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { link, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { API_ROUTES } from "@agentrail/contracts";
 import {
   DEVICE_ROUTES,
   deviceFingerprint,
@@ -61,6 +62,44 @@ export async function nodeCommand(
     let success = "";
     let expectedBinding: { node: string; key: string } | undefined;
     if (args.kind === "forget" || args.kind === "token") {
+      if (args.coordinator !== undefined) {
+        const origin = new URL(args.coordinator);
+        if (
+          !["http:", "https:"].includes(origin.protocol) ||
+          origin.username ||
+          origin.password ||
+          origin.pathname !== "/" ||
+          origin.search ||
+          origin.hash
+        )
+          return fail("--coordinator needs an HTTP or HTTPS origin");
+        if (args.kind === "forget" && !isNodeId(args.node)) return fail("invalid node id");
+        const path =
+          args.kind === "forget"
+            ? API_ROUTES.nodeForget.replace(":id", encodeURIComponent(args.node))
+            : API_ROUTES.nodeTokens;
+        const res = await fetch(new URL(path, origin), {
+          method: "POST",
+          headers: {
+            origin: origin.origin,
+            ...(args.kind === "token" && { "content-type": "application/json" }),
+          },
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+          ...(args.kind === "token" && {
+            body: JSON.stringify({ role: args.role, pools: args.pools, tags: args.tags ?? [] }),
+          }),
+        });
+        if (!res.ok) return fail(`coordinator refused ${args.kind} (HTTP ${res.status})`);
+        const body: unknown = await res.json();
+        if (!body || typeof body !== "object") return fail(`invalid ${args.kind} response`);
+        if (args.kind === "token" && "token" in body && typeof body.token === "string")
+          success = body.token;
+        else if (args.kind === "forget" && "ok" in body && body.ok === true)
+          success = `Forgot ${args.node}`;
+        else return fail(`invalid ${args.kind} response`);
+        return { code: 0, stdout: `${success}\n`, stderr: "" };
+      }
       const payload =
         args.kind === "forget"
           ? { node: args.node }

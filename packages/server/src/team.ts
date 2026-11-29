@@ -20,6 +20,7 @@ import {
 import {
   type AuthenticatedDirectoryCommand,
   type DirectorySnapshot,
+  type deviceDirectory,
   directoryView,
   permissionTable,
   soloDirectory,
@@ -50,6 +51,7 @@ export interface TeamOptions {
   ): Promise<{ ok: true } | { ok: false; error: DirectoryRefusal | "role_required" }>;
   node: string;
   nodes?(): MaybeAsync<NodeSummary[]>;
+  nodeAdmin?: Pick<ReturnType<typeof deviceDirectory>, "mint" | "forget">;
   replica?: { owner: Principal; reads: ReplicaReads; blobs: Pick<ReplicaBlobs, "get"> };
   tailnet?: {
     net: Pick<NetClient, "whois" | "expose" | "unexpose">;

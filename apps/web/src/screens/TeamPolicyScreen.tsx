@@ -38,6 +38,7 @@ export function TeamPolicyScreen() {
             <PolicyEditor
               key={policy.data.version}
               current={policy.data}
+              {...(client.previewTeamPolicy && { onPreview: client.previewTeamPolicy })}
               onSave={async (put) => {
                 const r = await client.putTeamPolicy(put);
                 if (r.ok) {

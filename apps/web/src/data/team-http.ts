@@ -9,6 +9,7 @@
  * says it, the API's `{ ok: false, error }`, or the broker's bare `{ error: code }`. A context
  * write refused as `stale_revision` carries the current digest.
  */
+
 import type {
   BudgetsResponse,
   ConnectionsResponse,
@@ -18,14 +19,19 @@ import type {
   ContextSearchResponse,
   ContextStaleRevision,
   ContextWriteResponse,
+  DirectoryCommand,
   FindingsReportsResponse,
+  NodeTokenRequest,
+  NodeTokenResponse,
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
   RunPreviewsResponse,
+  TeamPolicyDryRunResponse,
   TeamPolicyPut,
   TeamPolicyResponse,
 } from "@agentrail/contracts";
+import { TEAM_POLICY_DRY_RUN_HEADER } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, type Viewer } from "../model/access.ts";
 import { readConnectStream, SERVER_NAME } from "../model/connections.ts";
 import { contextQueryString, staleText } from "../model/context.ts";
@@ -58,6 +64,9 @@ type Routes = {
   context: string;
   contextRecord: string;
   teamPolicy: string;
+  users: string;
+  nodeTokens: string;
+  nodeForget: string;
   budgets: string;
   runPreviews: string;
   findingsReports: string;
@@ -84,6 +93,10 @@ export type TeamHttp = Pick<
   | "changeContextRecord"
   | "getTeamPolicy"
   | "putTeamPolicy"
+  | "previewTeamPolicy"
+  | "changeDirectory"
+  | "mintNodeToken"
+  | "forgetNode"
   | "listBudgets"
   | "listPreviews"
   | "listFindingsReports"
@@ -228,6 +241,22 @@ const isPolicyResponse = (v: unknown): v is TeamPolicyResponse =>
   (v.policy === undefined ||
     (isObject(v.policy) && v.policy.kind === "TeamPolicy" && isObject(v.policy.spec)));
 
+const isPolicyImpact = (v: unknown): v is TeamPolicyDryRunResponse =>
+  isObject(v) &&
+  v.dryRun === true &&
+  Array.isArray(v.impacts) &&
+  v.impacts.every(
+    (i) =>
+      isObject(i) &&
+      typeof i.repo === "string" &&
+      typeof i.workflow === "string" &&
+      (i.status === "ok" ||
+        (i.status === "raised" && isStrings(i.raised)) ||
+        (i.status === "refused" && isStrings(i.reasons))),
+  ) &&
+  isObject(v.summary) &&
+  [v.summary.ok, v.summary.raised, v.summary.refused].every(isNum);
+
 const SCOPES = new Set(["workflow", "group", "factory", "team"]);
 const isBudgets = (v: unknown): v is BudgetsResponse =>
   isObject(v) &&
@@ -349,7 +378,43 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
     }
   }
 
+  async function adminPost<T>(
+    path: string,
+    body: unknown,
+    guard: (value: unknown) => value is T,
+  ): Promise<Result<T>> {
+    if (!team) return noTeam;
+    try {
+      const res = await send("POST", path, body);
+      if (!res.ok) return { ok: false, error: errorOf(res.status, res.body) };
+      if (!guard(res.body)) return { ok: false, error: `Unexpected response from ${path}` };
+      return { ok: true, value: res.body };
+    } catch (e) {
+      return failed(e);
+    }
+  }
+
+  async function accepted(path: string, body?: unknown): Promise<Result> {
+    const r = await adminPost(
+      path,
+      body,
+      (value): value is { ok: true } => isObject(value) && value.ok === true,
+    );
+    return r.ok ? { ok: true, value: undefined } : r;
+  }
+
   return {
+    changeDirectory: (command: DirectoryCommand) => accepted(o.routes.users, command),
+
+    mintNodeToken: (grant: NodeTokenRequest) =>
+      adminPost(
+        o.routes.nodeTokens,
+        grant,
+        (value): value is NodeTokenResponse => isObject(value) && typeof value.token === "string",
+      ),
+
+    forgetNode: (id: string) =>
+      accepted(o.routes.nodeForget.replace(":id", encodeURIComponent(id))),
     listConnections: async () => {
       // Solo mode too: the owner on loopback (P2-F47). 404: no MCP servers configured
       const r = await get(o.routes.connections, isConnections);
@@ -476,6 +541,27 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
           };
         if (res.status === 404) return noTeam;
         return { ok: false, error: errorOf(res.status, b) };
+      } catch (e) {
+        return failed(e);
+      }
+    },
+
+    async previewTeamPolicy(put: TeamPolicyPut): Promise<Result<TeamPolicyDryRunResponse>> {
+      if (!team) return noTeam;
+      try {
+        const path = o.routes.teamPolicy;
+        const current = await o.fetch(o.url(path), { headers: { accept: "application/json" } });
+        if (!current.ok)
+          return { ok: false, error: errorOf(current.status, await bodyOf(current)) };
+        const supported = current.headers.get(TEAM_POLICY_DRY_RUN_HEADER) === "1";
+        await current.body?.cancel();
+        if (!supported)
+          return { ok: false, error: "This coordinator does not support policy previews" };
+        const res = await send("PUT", `${path}?dryRun=true`, put);
+        if (!res.ok) return { ok: false, error: errorOf(res.status, res.body) };
+        if (!isPolicyImpact(res.body))
+          return { ok: false, error: `Unexpected preview response from ${path}` };
+        return { ok: true, value: res.body };
       } catch (e) {
         return failed(e);
       }

@@ -4,12 +4,15 @@ import {
   TEAM_API_ROUTES as routes,
   SESSION_STREAM_END,
   type SessionEvent,
+  TEAM_POLICY_DRY_RUN_HEADER,
+  type TeamPolicyDryRunResponse,
   type TeamPolicyPut,
   type TeamPolicyResponse,
 } from "@agentrail/contracts";
 import type { Handled } from "@agentrail/core";
-import { PolicyError } from "@agentrail/directory";
+import { PolicyError, validatePolicyPut } from "@agentrail/directory";
 import { findingsReportItem } from "@agentrail/ledger";
+import type { TeamPolicyView } from "@agentrail/workflow";
 import type { Context, Hono } from "hono";
 import type { error, jsonBody } from "./app.ts";
 import { type BudgetSnapshot, budgetWindows } from "./budget-windows.ts";
@@ -27,6 +30,8 @@ export interface PolicyService {
 }
 export interface PolicyRoutesOptions {
   policy?: PolicyService;
+  /** Compile the coordinator's known repository workflows against the candidate. */
+  policyImpact?: (candidate: TeamPolicyView) => Promise<TeamPolicyDryRunResponse["impacts"]>;
   budgets?: () => Promise<BudgetSnapshot>;
   /** Atomically subscribes to the retained tail and live events. Closes at lease end. */
   session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent> | undefined;
@@ -68,9 +73,11 @@ export function policyRoutes(
       return next();
     });
   }
-  app.get(routes.teamPolicy, async (c) =>
-    opts.policy ? c.json(await opts.policy.read()) : error(c, 503, "policy unavailable"),
-  );
+  app.get(routes.teamPolicy, async (c) => {
+    if (!opts.policy) return error(c, 503, "policy unavailable");
+    if (opts.policyImpact && !helpers.replica) c.header(TEAM_POLICY_DRY_RUN_HEADER, "1");
+    return c.json(await opts.policy.read());
+  });
   app.put(routes.teamPolicy, async (c) => {
     const who = c.get("caller");
     if (who?.actor.kind !== "user") return denied(c, "role_required", "team_policy.manage");
@@ -91,16 +98,30 @@ export function policyRoutes(
         400,
         "expected a policy document, a nonnegative integer expect and an optional reason",
       );
+    const dryRuns = c.req.queries("dryRun") ?? [];
+    const [dryRun] = dryRuns;
+    if (dryRuns.length > 1 || (dryRun !== undefined && dryRun !== "true" && dryRun !== "false"))
+      return error(c, 400, "dryRun must be true or false");
+    const put: TeamPolicyPut = {
+      policy: b.policy as TeamPolicyPut["policy"],
+      expect: b.expect,
+      ...(b.reason === undefined ? {} : { reason: b.reason }),
+    };
     try {
-      const result = await opts.policy.set(
-        {
-          policy: b.policy as TeamPolicyPut["policy"],
-          expect: b.expect,
-          ...(b.reason === undefined ? {} : { reason: b.reason }),
-        },
-        { kind: "user", id: who.actor.id },
-        who.proof,
-      );
+      if (dryRun === "true") {
+        if (!opts.policyImpact) return error(c, 503, "policy preview unavailable");
+        const current = await opts.policy.read();
+        const digest = validatePolicyPut(put, current);
+        const impacts = await opts.policyImpact({
+          version: current.digest === digest ? current.version : current.version + 1,
+          digest,
+          policy: put.policy,
+        });
+        const summary = { ok: 0, raised: 0, refused: 0 };
+        for (const impact of impacts) summary[impact.status]++;
+        return c.json({ dryRun: true, impacts, summary } satisfies TeamPolicyDryRunResponse);
+      }
+      const result = await opts.policy.set(put, { kind: "user", id: who.actor.id }, who.proof);
       if ("error" in result) {
         const code = result.error;
         return c.json(

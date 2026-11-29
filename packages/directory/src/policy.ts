@@ -33,6 +33,46 @@ export class PolicyError extends Error {
   }
 }
 
+/** Shared by writes and read-only previews. */
+export function validatePolicyPut(put: TeamPolicyPut, current: TeamPolicyResponse): string {
+  if (put.expect !== current.version) throw new PolicyError("stale_policy", { current });
+  const parsed = validate("TeamPolicy", put.policy);
+  if (!parsed.ok)
+    throw new PolicyError("invalid_policy", {
+      problems: parsed.errors.map(({ pointer, message }) => ({ pointer, message })),
+    });
+  const seen = new Set<string>();
+  const gates = parsed.value.spec.floors?.gates ?? [];
+  for (const [i, gate] of gates.entries()) {
+    if (seen.has(gate.kind))
+      throw new PolicyError("invalid_policy", {
+        problems: [
+          { pointer: `/spec/floors/gates/${i}/kind`, message: "gate kind already listed" },
+        ],
+      });
+    seen.add(gate.kind);
+  }
+  // Each never_auto pattern with the matcher the decider applies it with (P2-R1 M8): one it
+  // can't parse would send every change to a person, so it is refused here instead.
+  const paths = parsed.value.spec.floors?.never_auto?.paths ?? [];
+  const { invalid } = parseGlobs(paths);
+  if (invalid.length > 0)
+    throw new PolicyError("invalid_policy", {
+      problems: invalid.map((bad) => ({
+        pointer: `/spec/floors/never_auto/paths/${paths.indexOf(bad.pattern)}`,
+        message: `can't be matched: ${bad.error}`,
+      })),
+    });
+  if (
+    put.reason !== undefined &&
+    (typeof put.reason !== "string" || !put.reason.length || [...put.reason].length > 500)
+  )
+    throw new PolicyError("invalid_policy", {
+      problems: [{ pointer: "/reason", message: "expected 1 to 500 characters" }],
+    });
+  return digestOf(put.policy);
+}
+
 export function policyDomain(): Domain<PolicyCommand, { teamPolicy: TeamPolicyResponse }> {
   return {
     projections: {
@@ -63,42 +103,7 @@ export function policyDomain(): Domain<PolicyCommand, { teamPolicy: TeamPolicyRe
       )
         throw new PolicyError("role_required");
       const current = views.teamPolicy;
-      if (body.expect !== current.version) throw new PolicyError("stale_policy", { current });
-      const parsed = validate("TeamPolicy", body.policy);
-      if (!parsed.ok)
-        throw new PolicyError("invalid_policy", {
-          problems: parsed.errors.map(({ pointer, message }) => ({ pointer, message })),
-        });
-      const seen = new Set<string>();
-      const gates = parsed.value.spec.floors?.gates ?? [];
-      for (const [i, gate] of gates.entries()) {
-        if (seen.has(gate.kind))
-          throw new PolicyError("invalid_policy", {
-            problems: [
-              { pointer: `/spec/floors/gates/${i}/kind`, message: "gate kind already listed" },
-            ],
-          });
-        seen.add(gate.kind);
-      }
-      // Each never_auto pattern with the matcher the decider applies it with (P2-R1 M8): one it
-      // can't parse would send every change to a person, so it is refused here instead.
-      const paths = parsed.value.spec.floors?.never_auto?.paths ?? [];
-      const { invalid } = parseGlobs(paths);
-      if (invalid.length > 0)
-        throw new PolicyError("invalid_policy", {
-          problems: invalid.map((bad) => ({
-            pointer: `/spec/floors/never_auto/paths/${paths.indexOf(bad.pattern)}`,
-            message: `can't be matched: ${bad.error}`,
-          })),
-        });
-      if (
-        body.reason !== undefined &&
-        (typeof body.reason !== "string" || !body.reason.length || [...body.reason].length > 500)
-      )
-        throw new PolicyError("invalid_policy", {
-          problems: [{ pointer: "/reason", message: "expected 1 to 500 characters" }],
-        });
-      const digest = digestOf(body.policy);
+      const digest = validatePolicyPut(body, current);
       if (current.digest === digest) return [];
       return [
         {
