@@ -1,3 +1,4 @@
+export { type ActionLedgerEntry, actionLedgerEntry } from "./action-ledger.ts";
 export { blobEvidenceSink, directoryBlobStore, UNKNOWN_MEDIA_TYPE } from "./blobs.ts";
 export {
   createGitBranchIntegrator,

@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { type McpGrant, validateRef } from "@agentrail/contracts";
 import { parseDocument, stringify } from "yaml";
 
@@ -14,6 +15,8 @@ export interface GatewayUpstream {
   readonly resource: string;
   /** The reachable MCP endpoint, when it differs from the resource URI. */
   readonly endpoint?: string;
+  /** PEM-encoded CA certificates for this HTTPS endpoint. */
+  readonly caBundlePem?: string;
 }
 
 /** Trusted deployment input. The coordinator supplies validated profile grants. */
@@ -61,6 +64,23 @@ function secureEndpoint(value: string) {
   );
 }
 
+export function gatewayCaPath(server: string): string {
+  return `/run/sf/mcp-ca-${server}.pem`;
+}
+
+function validCaBundle(pem: string): boolean {
+  if (typeof pem !== "string" || pem.length > 1024 * 1024) return false;
+  const certificate =
+    /-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----/g;
+  const certificates = pem.match(certificate);
+  if (!certificates || pem.replace(certificate, "").trim() !== "") return false;
+  try {
+    return certificates.every((cert) => new X509Certificate(cert).ca);
+  } catch {
+    return false;
+  }
+}
+
 function configFor(input: GatewayDeployment): GatewayResult<unknown, "invalid_deployment"> {
   const { port, grants, upstreams, coordinator, broker } = input;
   const tokenEndpoint = httpUrl(broker.tokenEndpoint);
@@ -104,17 +124,28 @@ function configFor(input: GatewayDeployment): GatewayResult<unknown, "invalid_de
     ) {
       return { ok: false, error: { code: "invalid_deployment", path: `grants[${index}].server` } };
     }
+    if (
+      upstream.caBundlePem !== undefined &&
+      (new URL(upstream.endpoint ?? upstream.resource).protocol !== "https:" ||
+        !validCaBundle(upstream.caBundlePem))
+    ) {
+      return {
+        ok: false,
+        error: { code: "invalid_deployment", path: `upstreams.${grant.server}.caBundlePem` },
+      };
+    }
     selected.set(grant.server, upstream);
   }
 
   const targets = [...selected.values()]
     .sort((a, b) => (a.server < b.server ? -1 : 1))
-    .map(({ server: name, resource, endpoint }) => {
+    .map(({ server: name, resource, endpoint, caBundlePem }) => {
       return {
         name,
         condition: `${JSON.stringify(name)} in jwt.allowed`,
         mcp: { host: endpoint ?? resource },
         policies: {
+          ...(caBundlePem === undefined ? {} : { backendTLS: { root: gatewayCaPath(name) } }),
           backendAuth: {
             oauthTokenExchange: {
               host: tokenEndpoint.host,

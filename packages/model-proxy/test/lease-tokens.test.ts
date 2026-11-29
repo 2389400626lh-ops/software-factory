@@ -445,3 +445,56 @@ describe("a lease token's renewal, looked at first", () => {
     expect(h.registry.leaseRenewal("mt:unknown", 15_000)).toBeUndefined();
   });
 });
+
+describe("per-attempt stage token cap", () => {
+  it("reserves against the stage cap atomically and leaves tokens for the next stage", async () => {
+    const { registry, handler } = harness();
+    const first = lease({ stageMaxTokens: 100 });
+    const token = await registry.issueLease(first);
+    const pending = registry.reserve(first.runId, "test-model", 30, 20, "openai", first.id);
+    expect(pending.ok).toBe(true);
+    expect(registry.reserve(first.runId, "test-model", 30, 21, "openai", first.id)).toMatchObject({
+      ok: false,
+      code: "budget",
+      reason: expect.stringContaining("stage token"),
+    });
+    if (!pending.ok) throw Error(pending.reason);
+    registry.settle(pending.reservation, "test-model", {
+      inputTokens: 30,
+      outputTokens: 20,
+      cacheTokens: 0,
+    });
+    const refused = await handler(chat(token));
+    expect(refused.status).toBe(402);
+    expect(await refused.text()).toContain("stage token");
+    const later = await registry.issueLease(lease({ leaseId: "r_1:review:1:g1e1" }));
+    expect((await handler(chat(later))).status).toBe(200);
+  });
+
+  it("reports the run cap when it is lower than the stage cap", async () => {
+    const { registry, handler } = harness();
+    const token = await registry.issueLease(
+      lease({ budget: { maxTokens: 40 }, stageMaxTokens: 100 }),
+    );
+    const refused = await handler(chat(token));
+    expect(refused.status).toBe(402);
+    expect(await refused.text()).toContain("run token");
+  });
+
+  it("charges outstanding stage reservations on restore", async () => {
+    const { registry } = harness();
+    const grant = lease({ stageMaxTokens: 60 });
+    await registry.issueLease(grant);
+    expect(registry.reserve(grant.runId, "test-model", 20, 30, "openai", grant.id).ok).toBe(true);
+    const account = registry.runAccount(grant.runId);
+    const token = registry.leaseRecord(grant.id);
+    if (!account || !token) throw Error("Missing persisted account");
+    const restored = new RunRegistry({ now: () => 1 });
+    expect(restored.restoreRun(account)).toBe(true);
+    expect(restored.restoreLease(token)).toBe(true);
+    expect(restored.reserve(grant.runId, "test-model", 10, 1, "openai", grant.id)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("stage token"),
+    });
+  });
+});

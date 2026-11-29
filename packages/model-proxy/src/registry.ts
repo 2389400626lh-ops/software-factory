@@ -19,6 +19,7 @@ export type RunGrantInput = Omit<RunGrant, "budget"> & { budget: Partial<RunGran
 
 export interface Reservation {
   runId: string;
+  stageLeaseId?: string;
   /** `estInputTokens + maxOutputTokens`: the worst case set aside for the request. */
   tokens: number;
   usd: number;
@@ -42,7 +43,10 @@ export type ReserveResult =
       reason: string;
     };
 
+type StageSpend = { tokens: number; reservedTokens: number };
+
 interface RunState {
+  stageSpend: Map<string, StageSpend>;
   grant: RunGrant;
   requests: number;
   tokens: number;
@@ -59,6 +63,7 @@ interface RunState {
 
 /** One lease's token (ADR-0018): it lapses with the lease, and its spend counts for the run. */
 interface LeaseState {
+  stageMaxTokens?: number;
   id: string;
   leaseId: string;
   runId: string;
@@ -85,6 +90,8 @@ export interface LeaseTokenGrant {
    * over at the full limit.
    */
   budget: RunGrantInput["budget"];
+  /** Optional cap for this stage attempt, independent of the run's shared budget. */
+  stageMaxTokens?: number;
   /** Epoch milliseconds: the lease's expiry when it was minted. */
   expiresAt: number;
   /** Epoch milliseconds: the latest any renewal may move it to. */
@@ -98,6 +105,7 @@ export interface LeaseTokenGrant {
  * Its run's scope and spend are the run's account (`RunAccountRecord`), restored first.
  */
 export interface LeaseTokenRecord {
+  stageMaxTokens?: number;
   id: string;
   leaseId: string;
   runId: string;
@@ -114,6 +122,8 @@ export interface LeaseTokenRecord {
  * so a restored token, or one minted later, has only what the run has left.
  */
 export interface RunAccountRecord {
+  /** Spend for live capped leases, saved atomically with the run's spend. */
+  stageSpend?: ({ leaseId: string } & StageSpend)[];
   runId: string;
   providers: Provider[];
   models: string[];
@@ -202,11 +212,16 @@ function newToken(): string {
   return `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+function validStageCap(cap: number | undefined): boolean {
+  return cap === undefined || (Number.isSafeInteger(cap) && cap >= 0);
+}
+
 function runState(grant: RunGrantInput, leases: boolean): RunState {
   const maxTokens = grant.budget.maxTokens ?? DEFAULT_RUN_MAX_TOKENS;
   if (!Number.isFinite(maxTokens) || maxTokens < 0)
     throw new RangeError("invalid run token budget");
   return {
+    stageSpend: new Map(),
     grant: { ...grant, budget: { ...grant.budget, maxTokens } },
     requests: 0,
     tokens: 0,
@@ -296,6 +311,8 @@ export class RunRegistry {
     if (this.#tombstones.has(grant.id)) throw new Error(`lease token ${grant.id} was revoked`);
     if (this.#leases.has(grant.id)) throw new Error(`lease token ${grant.id} was already minted`);
     if (!(grant.expiresAt <= grant.cap)) throw new Error("a lease token expires within its cap");
+    const { stageMaxTokens } = grant;
+    if (!validStageCap(stageMaxTokens)) throw Error("stageMaxTokens must be a nonnegative integer");
     const existing = this.#byRun.get(grant.runId)?.state;
     if (existing && !existing.leases)
       throw new Error(`run ${grant.runId} has a run token, not lease tokens`);
@@ -316,6 +333,7 @@ export class RunRegistry {
       );
     if (existing) this.rescopeLeaseRun(grant.runId, grant);
     const lease: LeaseState = {
+      ...(stageMaxTokens === undefined ? {} : { stageMaxTokens }),
       id: grant.id,
       leaseId: grant.leaseId,
       runId: grant.runId,
@@ -335,6 +353,8 @@ export class RunRegistry {
       this.#leases.delete(grant.id);
       throw cause;
     }
+    if (!lease.revoked && stageMaxTokens !== undefined)
+      state.stageSpend.set(lease.id, { tokens: 0, reservedTokens: 0 });
     if (lease.revoked) throw new Error(`lease token ${grant.id} was revoked`);
     lease.hash = hash;
     this.#byHash.set(hash, { state, lease });
@@ -376,6 +396,7 @@ export class RunRegistry {
     const live = !lease.revoked;
     lease.revoked = true;
     this.#leases.delete(id);
+    this.#byRun.get(lease.runId)?.state.stageSpend.delete(id);
     if (lease.hash) this.#byHash.delete(lease.hash);
     return live;
   }
@@ -392,6 +413,7 @@ export class RunRegistry {
       expiresAt: lease.expiresAt,
       cap: lease.cap,
       hash: lease.hash,
+      ...(lease.stageMaxTokens === undefined ? {} : { stageMaxTokens: lease.stageMaxTokens }),
     };
   }
 
@@ -403,11 +425,13 @@ export class RunRegistry {
     const state = this.#byRun.get(runId)?.state;
     if (!state?.leases || state.revoked) return undefined;
     const { providers, models, budget } = state.grant;
+    const stageSpend = [...state.stageSpend].map(([leaseId, spend]) => ({ leaseId, ...spend }));
     return {
       runId,
       providers: [...providers],
       models: [...models],
       budget: { ...budget },
+      ...(stageSpend.length ? { stageSpend } : {}),
       requests: state.requests,
       tokens: state.tokens,
       usd: state.usd,
@@ -462,6 +486,22 @@ export class RunRegistry {
       },
       true,
     );
+    if (record.stageSpend !== undefined && !Array.isArray(record.stageSpend)) return false;
+    for (const spend of record.stageSpend ?? []) {
+      if (
+        !spend ||
+        typeof spend.leaseId !== "string" ||
+        state.stageSpend.has(spend.leaseId) ||
+        !count(spend.tokens) ||
+        !count(spend.reservedTokens) ||
+        !Number.isFinite(spend.tokens + spend.reservedTokens)
+      )
+        return false;
+      state.stageSpend.set(spend.leaseId, {
+        tokens: spend.tokens + spend.reservedTokens,
+        reservedTokens: 0,
+      });
+    }
     state.requests = record.requests;
     state.tokens = record.tokens + record.reservedTokens;
     state.usd = record.usd + record.reservedUsd;
@@ -531,8 +571,14 @@ export class RunRegistry {
     if (this.#tombstones.has(record.id) || this.#leases.has(record.id)) return false;
     if (this.#now() >= record.expiresAt || !/^[a-f0-9]{64}$/.test(record.hash)) return false;
     const state = this.#byRun.get(record.runId)?.state;
-    if (!state?.leases || state.revoked) return false;
+    if (!state?.leases || state.revoked || !validStageCap(record.stageMaxTokens)) return false;
+    const { stageMaxTokens } = record;
+    if (stageMaxTokens !== undefined && !state.stageSpend.has(record.id)) {
+      // A newly issued token can be persisted before it has any recorded requests.
+      state.stageSpend.set(record.id, { tokens: 0, reservedTokens: 0 });
+    }
     const lease: LeaseState = {
+      ...(stageMaxTokens === undefined ? {} : { stageMaxTokens }),
       id: record.id,
       leaseId: record.leaseId,
       runId: record.runId,
@@ -633,8 +679,8 @@ export class RunRegistry {
     if (this.#now() >= s.grant.expiresAt) {
       return { ok: false, code: "expired", reason: "run expired" };
     }
+    const l = lease === undefined ? undefined : this.#leases.get(lease);
     if (lease !== undefined || s.leases) {
-      const l = lease === undefined ? undefined : this.#leases.get(lease);
       if (!l || l.revoked || l.runId !== runId)
         return { ok: false, code: "revoked", reason: "lease token revoked" };
       if (this.#now() >= l.expiresAt)
@@ -643,11 +689,18 @@ export class RunRegistry {
     if (s.held !== undefined) return { ok: false, code: "unavailable", reason: s.held };
     const b = s.grant.budget;
     if (b.maxRequests !== undefined && s.requests >= b.maxRequests) {
-      return { ok: false, code: "budget", reason: "request budget used up" };
+      return { ok: false, code: "budget", reason: "run request budget used up" };
     }
     const tokens = estInputTokens + maxOutputTokens;
-    if (s.tokens + s.reservedTokens + tokens > b.maxTokens) {
-      return { ok: false, code: "budget", reason: "token budget would be exceeded" };
+    const stage = l?.stageMaxTokens === undefined ? undefined : s.stageSpend.get(l.id);
+    const runRemaining = b.maxTokens - s.tokens - s.reservedTokens;
+    const stageRemaining =
+      stage && l?.stageMaxTokens !== undefined
+        ? l.stageMaxTokens - stage.tokens - stage.reservedTokens
+        : Infinity;
+    if (tokens > Math.min(runRemaining, stageRemaining)) {
+      const scope = stageRemaining < runRemaining ? "stage" : "run";
+      return { ok: false, code: "budget", reason: `${scope} token budget would be exceeded` };
     }
     let usd = 0;
     if (b.maxUsd !== undefined) {
@@ -665,25 +718,37 @@ export class RunRegistry {
       } else {
         usd = estimateReserveUsd(price, estInputTokens, maxOutputTokens);
         if (s.usd + s.reservedUsd + usd > b.maxUsd) {
-          return { ok: false, code: "budget", reason: "dollar budget would be exceeded" };
+          return { ok: false, code: "budget", reason: "run dollar budget would be exceeded" };
         }
       }
     }
     s.requests += 1;
     s.reservedTokens += tokens;
     s.reservedUsd += usd;
+    if (stage) stage.reservedTokens += tokens;
     // Kept before the request is sent (H6): a restart charges what was set aside here.
     if (!this.#account(s)) {
       s.requests -= 1;
       s.reservedTokens -= tokens;
       s.reservedUsd -= usd;
+      if (stage) stage.reservedTokens -= tokens;
       return {
         ok: false,
         code: "unavailable",
         reason: "the proxy can't record this request's spend",
       };
     }
-    return { ok: true, reservation: { runId, tokens, usd, estInputTokens, maxOutputTokens } };
+    return {
+      ok: true,
+      reservation: {
+        runId,
+        tokens,
+        usd,
+        estInputTokens,
+        maxOutputTokens,
+        ...(stage && l ? { stageLeaseId: l.id } : {}),
+      },
+    };
   }
 
   /**
@@ -695,12 +760,28 @@ export class RunRegistry {
     if (!s) return;
     s.reservedTokens = Math.max(0, s.reservedTokens - reservation.tokens);
     s.reservedUsd = Math.max(0, s.reservedUsd - reservation.usd);
-    s.tokens += totalTokens(usage);
+    const tokens = totalTokens(usage);
+    s.tokens += tokens;
+    const stage =
+      reservation.stageLeaseId === undefined
+        ? undefined
+        : s.stageSpend.get(reservation.stageLeaseId);
+    if (stage) {
+      stage.reservedTokens = Math.max(0, stage.reservedTokens - reservation.tokens);
+      stage.tokens += tokens;
+    }
     const price = model ? priceFor(this.#prices, model, provider) : undefined;
     if (price) {
       s.usd += usageCostUsd(price, usage);
     }
     this.#account(s);
+  }
+
+  /** Stage allowance after settled usage, for the proxy's streaming cutoff. */
+  stageTokensRemaining(runId: string, leaseId: string): number | undefined {
+    const cap = this.#leases.get(leaseId)?.stageMaxTokens;
+    const stage = this.#byRun.get(runId)?.state.stageSpend.get(leaseId);
+    return cap === undefined || !stage ? undefined : cap - stage.tokens;
   }
 
   /** Tokens already settled for the run (not counting other requests in flight). */

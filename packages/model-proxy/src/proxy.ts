@@ -365,7 +365,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
             return jsonError(401, "authentication_error", "invalid or expired run token");
           }
           record({ ...base, model, status: 402, outcome: "refused_budget" });
-          return jsonError(402, "budget_exceeded", `run budget: ${reserved.reason}`);
+          return jsonError(402, "budget_exceeded", reserved.reason);
         }
         reservation = reserved.reservation;
       }
@@ -451,6 +451,10 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const reader = res.body.getReader();
     const settledBefore = opts.registry.settledTokens(runId);
     const limit = opts.registry.maxTokens(runId);
+    const stageLimit =
+      reservation?.stageLeaseId === undefined
+        ? undefined
+        : opts.registry.stageTokensRemaining(runId, reservation.stageLeaseId);
     const settledUsdBefore = opts.registry.settledUsd(runId);
     const usdLimit = opts.registry.maxUsd(runId);
     const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
@@ -465,15 +469,23 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           }
           tracker.push(value);
           controller.enqueue(value);
-          const overTokens = settledBefore + totalTokens(tracker.usage) > limit;
+          const tokens = totalTokens(tracker.usage);
+          const overTokens = settledBefore + tokens > limit;
+          const overStage = stageLimit !== undefined && tokens > stageLimit;
           const overUsd =
             usdLimit !== undefined &&
             streamPrice !== undefined &&
             settledUsdBefore + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
-          if (overTokens || overUsd) {
+          if (overTokens || overStage || overUsd) {
             const msg = `event: error\ndata: ${JSON.stringify({
               type: "error",
-              error: { type: "budget_exceeded", message: "run budget used up" },
+              error: {
+                type: "budget_exceeded",
+                message:
+                  !overTokens && overStage && !overUsd
+                    ? "stage token budget used up"
+                    : "run budget used up",
+              },
             })}\n\n`;
             controller.enqueue(new TextEncoder().encode(msg));
             abort.abort();

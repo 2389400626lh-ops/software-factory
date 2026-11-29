@@ -6,6 +6,7 @@ import {
   GATEWAY_SIGNING_KEY_PATH,
   type GatewayDeployment,
   type GatewayResult,
+  gatewayCaPath,
   generateGatewayConfig,
   lintGatewayConfig,
 } from "./config.ts";
@@ -41,6 +42,12 @@ export interface DockerGatewayLaunch {
     readonly target: typeof GATEWAY_SIGNING_KEY_PATH;
     readonly readOnly: true;
   };
+  /** Stage each bundle as a read-only mount at its target before starting the container. */
+  readonly caBundles?: readonly {
+    readonly contents: string;
+    readonly target: string;
+    readonly readOnly: true;
+  }[];
   /** Pass through a private channel. Do not echo this object in diagnostics. */
   readonly env: { readonly SESSION_KEY: string };
   readonly readOnly: true;
@@ -137,7 +144,14 @@ export async function superviseGateway(
   const lint = lintGatewayConfig(generated.value, options.deployment);
   if (!lint.ok) return lint;
 
+  const granted = new Set(options.deployment.grants.map(({ server }) => server));
+  const caBundles = options.deployment.upstreams.flatMap(({ server, caBundlePem }) =>
+    caBundlePem === undefined || !granted.has(server)
+      ? []
+      : [{ contents: caBundlePem, target: gatewayCaPath(server), readOnly: true as const }],
+  );
   const launch: DockerGatewayLaunch = {
+    ...(caBundles.length ? { caBundles } : {}),
     image: PINNED_GATEWAY_IMAGE,
     name: options.name,
     network: options.network,
