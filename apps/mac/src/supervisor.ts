@@ -54,6 +54,8 @@ export interface EngineStatus {
 export interface SupervisorOptions {
   /** The engine, such as ["/Applications/…/factory"] or ["bun", "packages/cli/src/bin.ts"]. */
   command: string[];
+  /** A remote coordinator or externally managed replica. Never spawn or signal its process. */
+  attachUrl?: string;
   /** Arguments after `up --port <n>`, such as ["--demo", "--web-dir", dir]. */
   args?: string[];
   env?: Record<string, string | undefined>;
@@ -173,7 +175,7 @@ export function superviseEngine(options: SupervisorOptions) {
     status = { state, restarts };
     if (extra.url !== undefined) status.url = extra.url;
     if (extra.version !== undefined) status.version = extra.version;
-    if (state === "running") status.protocol = protocol;
+    if (state === "running" && !options.attachUrl) status.protocol = protocol;
     if (extra.pid !== undefined) status.pid = extra.pid;
     if (extra.retryInMs !== undefined) status.retryInMs = extra.retryInMs;
     if (lastExit) status.lastExit = lastExit;
@@ -183,6 +185,10 @@ export function superviseEngine(options: SupervisorOptions) {
   function launch() {
     cancelTimer?.();
     cancelTimer = undefined;
+    if (options.attachUrl) {
+      emit("running", { url: options.attachUrl });
+      return;
+    }
     portTaken = false;
     let flagRefused = false;
     const startedWith = protocol;
