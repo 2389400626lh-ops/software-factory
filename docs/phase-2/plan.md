@@ -1240,6 +1240,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 | P2-F99 | Astra | `c494a70` | R5e M2, as EXIT-R4: the intake rejection reply made durable |
 | P2-F100 | Sol | `375a05c` | R5e M1, L1–L5 |
 | P2-F101 | Astra | `ae1546a` | R5f L1, L2: an undeliverable intake reply stops after a day; a delivered reply's row is cleared |
+| P2-F102 | Sol | `131084b` | The gated SSH preview case, never green since P2-41. The fixture's sshd refused the preview's local forward. Now permitted to one loopback port, and run in the sandbox job |
 
 **Reviews.** Details: [`docs/reviews/p2-r5-wave-5.md`](../reviews/p2-r5-wave-5.md).
 
@@ -1304,6 +1305,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 
 **Needs the owner.**
 - **Reinstall the Slack app** with the three history scopes.
+- **An SSH VM that serves previews** needs `AllowTcpForwarding yes` with `PermitOpen 127.0.0.1:<port>` for each preview port (ADR-0012).
 - **Fill in** the design-partner guide's contact channel.
 - **The live checks** that Wave 5's fixtures can't stand in for:
   - two machines on a tailnet: a direct argv and env scan of a worker host, and physical isolation;
@@ -1316,7 +1318,6 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 **Accepted lows and limits.**
 - In solo mode, saturating the 1,024-token registry can fail an attempt (see above).
 - A note written after a restart, carrying a lease URL of a custom (non-factory-net) form issued before it, is not recognized by value.
-- The SSH preview case (`SF_P2_41_SSH_PREVIEW`) is lead-run: its 60 s limit fired locally.
 - **P2-R5f L3:** `profile`, `labels`, `dependsOn` and `id` in a structured output are sent back by default (not listed as prose), but no shipped test pins each one.
 - **P2-R5f L4:** the shard check recognizes one spelling of each environment gate.
 - P2-R5c2's cosmetic low: `docs/team-quickstart.md` lacks a period after the installation id link.
@@ -1332,4 +1333,4 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 - the MCP gateway;
 - packaging, the release build and its smoke test.
 
-The one exception is the gated SSH preview case, `SF_P2_41_SSH_PREVIEW`. It timed out at 60 s; see P2-F102.
+The one exception was the gated SSH preview case, `SF_P2_41_SSH_PREVIEW`, which timed out at 60 s. P2-F102 found that the fixture's sshd refused the preview's local forward. The case now passes, and it runs in the sandbox job. ADR-0012 now lets operators permit local forwards to the preview ports only.
