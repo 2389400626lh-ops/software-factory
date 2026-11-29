@@ -45,3 +45,10 @@ Run budget enforcement math and pre-run cost/duration estimation for the softwar
 | `wait` | 0 | 0 | 1.0 |
 | `fanout` | 450,000 | 18,000 | 12.0 |
 | `loop` | 450,000 | 18,000 | 20.0 |
+
+## Hosted metering integration
+
+- Pin each version in `createModelPriceCatalog`. Call `rateModelObservation` from the platform proxy with authoritative provider token classes and metadata for the selected credential. Keep unresolved observations pending for settlement. `accountRef` identifies the actual provider billing account across all participating scopes.
+- Use `computeMeterRow` with a stable reference to the fenced allocation-to-release interval. For storage, write verified creation and final deletion facts under the physical owner project, and write one byte-time charge per generation and configured UTC close. Keep the original physical event time and generation on replay. Use `rateStorageByteTime` with the configured storage rate.
+- Apply `METERING_SCHEMA_SQL` with hosted team policies on both tables. Bind `appendMeterRow` to one team transaction and roll it back on write failure. Grant the metering writer insert/read privileges on usage facts. Bind outbox delivery to exclusive per-key ownership across the attempt, network call and acknowledgement. A dispatcher can use a session-level lock while committing the attempt marker before contacting the sink. An unknown receipt outcome stays pending for settlement.
+- Close against independent provider statements and physical inventories with `reconcilePeriod` using the billing interval's boundaries. For late adjustments load all eligible original rows for that provider account, product and billing period before allocating. Re-run the applicable close after posting those scoped deltas. Keep archived imports outside the destination settlement inputs.

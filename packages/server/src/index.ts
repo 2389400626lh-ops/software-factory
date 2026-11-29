@@ -71,4 +71,5 @@ export {
 } from "./source.ts";
 export { frame, type SseHub, type SseOptions, type SseQuery, sseHub } from "./sse.ts";
 export { contentType, notBuiltPage, resolveInside, serveStatic } from "./static.ts";
+export * from "./status-routes.ts";
 export { eventDisclosure, type TeamOptions } from "./team.ts";
