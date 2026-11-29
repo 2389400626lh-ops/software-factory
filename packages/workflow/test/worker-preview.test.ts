@@ -271,6 +271,95 @@ it("carries a WebSocket upgrade and closes an existing connection with its previ
   }
 });
 
+it("rechecks open WebSockets per viewer and refuses a handshake from before renewal", async () => {
+  const waiting = Promise.withResolvers<void>();
+  const finishHandshake = Promise.withResolvers<void>();
+  const app = createServer().listen(0, "127.0.0.1");
+  app.on("upgrade", async (req, socket) => {
+    if (req.url === "/pending") {
+      waiting.resolve();
+      await finishHandshake.promise;
+    }
+    socket.on("error", () => socket.destroy());
+    socket.on("end", () => socket.destroy());
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    );
+  });
+  await once(app, "listening");
+  const address = app.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP address");
+  let gate = "";
+  let generation = 0;
+  const checked: string[] = [];
+  const publish = createPreviewPublisher({
+    ports: [await availablePort()],
+    mode: {
+      kind: "tailnet",
+      async whois(addr) {
+        return { kind: "tailnet", id: addr, login: addr };
+      },
+      async expose(_port, socket) {
+        gate = socket;
+        return { ok: true, value: { url: "http://preview.test:7400" } };
+      },
+      async unexpose() {},
+    },
+  });
+  const preview = await publish({
+    port: address.port,
+    target: new URL(`http://127.0.0.1:${address.port}`),
+    signal: new AbortController().signal,
+    alive: () => true,
+    renewal: () => generation,
+    async viewer(identity) {
+      checked.push(identity.login);
+      return generation === 0 || identity.login === "max";
+    },
+  });
+  function connect(viewer: string, path = "/") {
+    const req = request({
+      socketPath: gate,
+      path,
+      headers: {
+        host: "preview.test:7400",
+        "factory-net-remote-addr": viewer,
+        connection: "Upgrade",
+        upgrade: "websocket",
+      },
+    });
+    const upgraded = once(req, "upgrade");
+    req.end();
+    return upgraded;
+  }
+  try {
+    const [, first] = await connect("vik");
+    const [, second] = await connect("vik");
+    const [, other] = await connect("max");
+    const wait = { signal: AbortSignal.timeout(3_000) };
+    const closed = Promise.all([once(first, "close", wait), once(second, "close", wait)]);
+    const pending = connect("max", "/pending").then(
+      () => true,
+      () => false,
+    );
+    await waiting.promise;
+    checked.length = 0;
+    generation++;
+    await preview.renewed?.();
+    finishHandshake.resolve();
+    await closed;
+    expect(await pending).toBe(false);
+    expect(checked.sort()).toEqual(["max", "vik"]);
+    expect(first.destroyed && second.destroyed).toBe(true);
+    expect(other.destroyed).toBe(false);
+    other.destroy();
+  } finally {
+    finishHandshake.resolve();
+    await preview.close();
+    app.close();
+  }
+});
+
 it("survives disconnected WebSocket clients during authorization and after upgrade", async () => {
   await promisify(execFile)(
     process.execPath,
