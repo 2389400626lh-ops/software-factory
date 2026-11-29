@@ -119,7 +119,14 @@ export function forgeEffects() {
                 state: "open",
                 created_at: createdAt,
               }));
-          return Response.json([...reverts, ...originals], { headers: response.headers });
+          const pulls = [...reverts, ...originals];
+          const state = url.searchParams.get("state") ?? "open";
+          return Response.json(
+            state === "all" ? pulls : pulls.filter((pull) => pull.state === state),
+            {
+              headers: response.headers,
+            },
+          );
         }
         if (url.pathname === "/graphql" && String(init.body).includes("query EffectPullRequest")) {
           const result = (await response.json()) as {
