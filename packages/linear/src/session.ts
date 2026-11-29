@@ -96,8 +96,23 @@ function bodyOf(delivery: VerifiedDelivery): JsonObject | undefined {
   }
 }
 
+export type LinearClockSkew = {
+  code: "linear_clock_skew";
+  sourceId: string;
+  /** Signed webhook time minus local time, in milliseconds. */
+  skewMs: number;
+  toleranceMs: number;
+};
+
+export type LinearSessionAdapterOptions = LinearInstallation & {
+  onClockSkew?: (diagnostic: LinearClockSkew) => void;
+};
+
+const CLOCK_SKEW_WARNING_MS = 5 * 60_000;
+const SIGNATURE_TOLERANCE_MS = 60_000;
+
 /** Extends P2-04's signed Linear transport for one installed app and both session events. */
-export function createLinearSessionAdapter(installation: LinearInstallation) {
+export function createLinearSessionAdapter(installation: LinearSessionAdapterOptions) {
   if (!uuid(installation.organizationId) || !uuid(installation.appUserId))
     throw Error("Linear installation requires workspace and app user UUIDs");
 
@@ -193,7 +208,22 @@ export function createLinearSessionAdapter(installation: LinearInstallation) {
           }
         : verified;
     },
-    freshness: linearAdapter.freshness,
+    freshness(delivery, now, maxAgeMs) {
+      const refusal = linearAdapter.freshness(delivery, now, maxAgeMs);
+      if (!refusal || delivery.signedAt === undefined || !Number.isFinite(now)) return refusal;
+      const skewMs = delivery.signedAt - now;
+      if (Math.abs(skewMs) <= CLOCK_SKEW_WARNING_MS) return refusal;
+      installation.onClockSkew?.({
+        code: "linear_clock_skew",
+        sourceId: delivery.sourceId,
+        skewMs,
+        toleranceMs: SIGNATURE_TOLERANCE_MS,
+      });
+      return {
+        ...refusal,
+        message: `Linear webhook clock skew ${skewMs} ms exceeds the ${SIGNATURE_TOLERANCE_MS} ms signature window`,
+      };
+    },
     verify(delivery, secrets, now) {
       const verified = adapter.authenticate(delivery, secrets);
       return verified.ok ? (adapter.freshness(verified.delivery, now) ?? verified) : verified;

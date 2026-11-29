@@ -13,6 +13,7 @@ import {
   LINEAR_SESSION_CREATED,
   LINEAR_SESSION_PROMPTED,
   pollLinearSessions,
+  pollLinearSinceCursor,
 } from "../src/index.ts";
 import {
   appUserId,
@@ -601,3 +602,61 @@ describe("Linear app progress effects", () => {
     expect(api.operations.filter((name) => name === "CreateActivity")).toHaveLength(1);
   });
 });
+
+for (const skewMs of [-600_000, 600_000]) {
+  it(`polls in Linear server time with a local clock offset of ${skewMs}ms`, async () => {
+    const api = await fakeGraphql((operation, variables) => {
+      const sessions = operation === "PollSessions";
+      if (!sessions) {
+        expect(Date.parse(String(variables.since))).toBe(start - 60_000);
+        expect(Date.parse(String(variables.through))).toBeGreaterThan(start);
+      }
+      return {
+        data: {
+          ...appActor,
+          ...(sessions ? { agentSessions: page([graphqlSession]) } : { agentActivities: page([]) }),
+        },
+      };
+    });
+    expect(
+      await pollLinearSinceCursor(
+        api.client,
+        {
+          ...installation,
+          sourceId,
+          now: start + skewMs,
+          serverCursor: start,
+          overlapMs: 60_000,
+          initialLookbackMs: 60_000,
+        },
+        signal,
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { serverCursor: start, observations: [{ externalId: graphqlSession.id }] },
+    });
+  });
+
+  it(`diagnoses authenticated webhook skew of ${skewMs}ms and keeps the replay window`, () => {
+    const diagnostics: unknown[] = [];
+    const adapter = createLinearSessionAdapter({
+      ...installation,
+      onClockSkew: (diagnostic) => diagnostics.push(diagnostic),
+    });
+    const delivery = signed(created, start + skewMs);
+    expect(
+      adapter.verify(delivery, { sourceId, secrets: ["test-token-invalid"] }, start + skewMs).ok,
+    ).toBe(false);
+    expect(diagnostics).toEqual([]);
+    expect(adapter.verify(delivery, { sourceId, secrets: [secret] }, start + skewMs)).toMatchObject(
+      {
+        ok: false,
+        code: "stale",
+        message: expect.stringContaining("clock skew"),
+      },
+    );
+    expect(diagnostics).toEqual([
+      { code: "linear_clock_skew", sourceId, skewMs: -skewMs, toleranceMs: 60_000 },
+    ]);
+  });
+}

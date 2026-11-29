@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { rootCertificates } from "node:tls";
 import { expect, it } from "vitest";
 import { parse } from "yaml";
 import {
@@ -200,4 +201,41 @@ it("resets the restart budget after a minute of uptime", async () => {
   );
   expect(result.ok).toBe(true);
   expect(starts).toBe(5);
+});
+
+it("passes validated CA contents to the Docker runner as a read-only mount", async () => {
+  const caBundlePem = rootCertificates[0];
+  if (!caBundlePem) throw Error("Missing CA fixture");
+  const controller = new AbortController();
+  const launches: DockerGatewayLaunch[] = [];
+  expect(
+    await superviseGateway(
+      {
+        ...options,
+        deployment: {
+          ...spikeDeployment,
+          upstreams: spikeDeployment.upstreams.map((upstream) =>
+            upstream.server === "tracker"
+              ? { ...upstream, endpoint: "https://tracker.example.test/mcp", caBundlePem }
+              : upstream,
+          ),
+        },
+      },
+      {
+        async start(launch) {
+          launches.push(launch);
+          controller.abort();
+          return "test-container";
+        },
+        async wait() {
+          throw Error("Expected cancellation");
+        },
+        async remove() {},
+      },
+      controller.signal,
+    ),
+  ).toEqual({ ok: true, value: undefined });
+  expect(launches[0]?.caBundles).toEqual([
+    { contents: caBundlePem, target: "/run/sf/mcp-ca-tracker.pem", readOnly: true },
+  ]);
 });

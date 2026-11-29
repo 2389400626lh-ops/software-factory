@@ -172,3 +172,50 @@ export async function pollLinearSessions(
     ),
   };
 }
+
+/** Bound the clock allowance for bootstrapping a cursor and reading ahead of local time. */
+export const LINEAR_POLL_CLOCK_ALLOWANCE_MS = 15 * 60_000;
+
+export type LinearCursorPoll = LinearInstallation & {
+  sourceId: string;
+  now: number;
+  /** Latest Linear event time committed by the caller. Undefined on the first poll. */
+  serverCursor?: number;
+  initialLookbackMs: number;
+  overlapMs: number;
+};
+
+/** Persist the returned cursor only after all observations have been admitted. */
+export async function pollLinearSinceCursor(
+  client: LinearClient,
+  poll: LinearCursorPoll,
+  signal: AbortSignal,
+): Promise<LinearResult<{ observations: IntakeObservation[]; serverCursor?: number }>> {
+  const { now, serverCursor, initialLookbackMs, overlapMs } = poll;
+  const allowance = LINEAR_POLL_CLOCK_ALLOWANCE_MS;
+  if (
+    ![now, initialLookbackMs, overlapMs].every(
+      (value) => Number.isSafeInteger(value) && value >= 0,
+    ) ||
+    (serverCursor !== undefined && (!Number.isSafeInteger(serverCursor) || serverCursor < 0))
+  )
+    throw Error("Invalid Linear cursor poll");
+
+  const since = Math.max(
+    0,
+    serverCursor === undefined ? now - initialLookbackMs - allowance : serverCursor - overlapMs,
+  );
+  const through = Math.max(now + allowance + 1, (serverCursor ?? 0) + 1);
+  const result = await pollLinearSessions(client, { ...poll, since, through }, signal);
+  if (!result.ok) return result;
+
+  const latest = timestamp(result.value.at(-1)?.occurredAt);
+  const next = latest === undefined ? serverCursor : Math.max(serverCursor ?? 0, latest);
+  return {
+    ok: true,
+    value: {
+      observations: result.value,
+      ...(next === undefined ? {} : { serverCursor: next }),
+    },
+  };
+}
