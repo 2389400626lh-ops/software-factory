@@ -646,6 +646,28 @@ describe("secrets", () => {
     );
   });
 
+  // Synthetic 24-byte key.
+  const webhookKey = "/+AB".repeat(8);
+  for (const [context, text] of [
+    ["an underscore suffix", `whsec_${webhookKey}_old`],
+    ["extra padding", `whsec_${webhookKey}===`],
+    ["an underscore prefix", `MY_whsec_${webhookKey}`],
+  ] as const) {
+    it(`detects Standard Webhooks keys with ${context}`, () => {
+      const guard = createSecretGuard();
+      expect(guard.redact(text)).not.toMatch(/[A-Za-z0-9+/]{32}/);
+      expect(guard.checkEnv({ CUSTOM_VALUE: text })).toEqual(["CUSTOM_VALUE"]);
+    });
+  }
+
+  it("leaves short Standard Webhooks lookalikes alone", () => {
+    const guard = createSecretGuard();
+    for (const text of ["whsec_", "whsec_example", `whsec_${webhookKey.slice(0, 31)}`]) {
+      expect(guard.redact(text)).toBe(text);
+      expect(guard.checkEnv({ CUSTOM_VALUE: text })).toEqual([]);
+    }
+  });
+
   it("redacts the session URL and its secret parts, everywhere in a value", () => {
     const guard = createSecretGuard();
     const url = "http://127.0.0.1:7400/s/0123456789abcdef0123456789abcdef/repo.git";

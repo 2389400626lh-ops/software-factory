@@ -5,7 +5,11 @@ import { join, relative } from "node:path";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
 import { createLocalProvider } from "@agentrail/sandbox/local";
-import { createSessionEventRing, createWorkerSession } from "@agentrail/workflow";
+import {
+  type AgentStageOutcome,
+  createSessionEventRing,
+  createWorkerSession,
+} from "@agentrail/workflow";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
   canary,
@@ -35,6 +39,12 @@ import {
 
 const credential = canary("upstream-git");
 const secrets = new Map([["upstream git", credential]]);
+const forms = spellings(credential);
+// Each legal JSON spelling decodes to the same synthetic credential.
+const tasks = `{"tasks":[${forms
+  .slice(1)
+  .map((form, i) => `{"id":"task${i}","title":"Document output","body":"${form}"}`)
+  .join(",")}]}`;
 const runId = "r_demo913";
 let dir: string;
 let forge: Awaited<ReturnType<typeof forgeRepository>>;
@@ -51,7 +61,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-async function attempt() {
+async function attempt(format: "tasks" | "triage" = "tasks", content = tasks) {
   const agent = await loadAgent(defaultAgentsFactoryDir(), "triage");
   if (!agent.ok) throw Error(agent.error.message);
   const blobs = memoryBlobs();
@@ -61,27 +71,17 @@ async function attempt() {
   );
   const stdout = join(dir, "events.jsonl");
   await writeFile(stdout, fixture.replaceAll(FAKE_TOKEN, JSON.stringify(credential).slice(1, -1)));
-  // Each JSON spelling decodes to the same synthetic credential.
-  const forms = spellings(credential);
-  const tasks =
-    '{"tasks":[' +
-    forms
-      .slice(1)
-      .map((form, i) => `{"id":"task${i}","title":"Document output","body":"${form}"}`)
-      .join(",") +
-    "]}";
-  const taskFile = join(dir, "tasks.json");
-  await writeFile(taskFile, tasks);
+  const file = `${format}.json`;
+  const source = join(dir, file);
+  await writeFile(source, content);
   const fake = await fakeHarness({
     dir,
     sessionId: CLAUDE_DOCS,
-    turns: [
-      {
-        prompt: HEADINGS.workItem,
-        stdout: relative(FIXTURES_DIR, stdout),
-        run: `mkdir -p .factory-out && cp '${taskFile.replaceAll("'", "'\\''")}' .factory-out/tasks.json`,
-      },
-    ],
+    turns: [HEADINGS.workItem, HEADINGS.followUp].map((prompt) => ({
+      prompt,
+      stdout: relative(FIXTURES_DIR, stdout),
+      run: `mkdir -p .factory-out && cp '${source.replaceAll("'", "'\\''")}' .factory-out/${file}`,
+    })),
   });
   const executor = createAgentStageExecutor({
     sandboxes: {
@@ -96,6 +96,7 @@ async function attempt() {
       value: { token: credential, expiresAt: Date.now() + 600_000 },
     }),
     blobs,
+    maxFollowUps: 1,
     modelProxyUrl: "http://127.0.0.1:9",
     harnesses: { "claude-code": fake.factory },
     skills: {
@@ -108,9 +109,27 @@ async function attempt() {
     runId,
     agent: agent.value,
     baseSha: forge.baseSha,
-    outputs: [{ name: "tasks", type: "factory/tasks" }],
+    outputs: [{ name: format, type: `factory/${format}` }],
   });
-  return { blobs, fake, executor, request, tasks };
+  return { blobs, fake, executor, request };
+}
+
+async function expectRejected(
+  result: AgentStageOutcome,
+  { blobs, fake }: Awaited<ReturnType<typeof attempt>>,
+) {
+  if (result.kind !== "failed") throw Error("expected the credential-bearing output to fail");
+  expect(result.error.code).toBe("output_invalid");
+  expect(result.error.message).toContain("Remove the credential");
+  expect(matches(result.error.message, secrets)).toEqual([]);
+  const turns = await fake.recorded();
+  expect(turns).toHaveLength(2);
+  expect(turns[1]?.prompt).toContain("Remove the credential");
+  expect(matches(turns[1]?.prompt ?? "", secrets)).toEqual([]);
+  expect([...blobs.stored.values()].some((blob) => blob.mediaType === "application/json")).toBe(
+    false,
+  );
+  return result;
 }
 
 it("refuses a known forge credential in context pack text and briefing text before sending a turn", async () => {
@@ -130,8 +149,25 @@ it("refuses a known forge credential in context pack text and briefing text befo
   expect(proxy.tokens.length).toBe(forms.length * 2);
 }, 90_000);
 
-it("redacts the stored task list, transcript, retained session and viewer SSE after a recorded turn", async () => {
-  const { executor, request, blobs, tasks } = await attempt();
+for (const format of ["tasks", "triage"] as const) {
+  it(`asks for correction for each credential spelling in ${format}`, async () => {
+    // Write one spelling per attempt so the raw scan cannot mask a decoded-only case.
+    // The raw canary contains a literal control character and is rejected before JSON parsing.
+    for (const form of forms) {
+      const content =
+        format === "triage"
+          ? `{"class":"bugfix","risk":"low","summary":"Example","duplicateOf":"${form}"}`
+          : `{"tasks":[{"id":"task","title":"Document output","body":"${form}"}]}`;
+      const prepared = await attempt(format, content);
+      const result = await prepared.executor.run(prepared.request, hooks());
+      await expectRejected(result, prepared);
+    }
+  }, 90_000);
+}
+
+it("rejects a credential-bearing task list and redacts the transcript, retained session and viewer SSE", async () => {
+  const prepared = await attempt();
+  const { executor, request, blobs } = prepared;
   expect(JSON.parse(tasks).tasks.every((task: { body: string }) => task.body === credential)).toBe(
     true,
   );
@@ -146,14 +182,11 @@ it("redacts the stored task list, transcript, retained session and viewer SSE af
     wave4: { session: sessionFromRing(ring, { leases: () => [lease.leaseId] }) },
   });
   try {
-    const result = await executor.run(request, hooks({ onEvent: worker.onEvent }));
-    expect(result.kind).toBe("submitted");
-    if (result.kind !== "submitted") throw Error("no submitted task list");
-    expect(proxy.tokens.includes(credential)).toBe(true);
-    const stored = text(blobs, result.artifacts[0]?.hash ?? "");
-    expect(JSON.parse(stored).tasks.map((t: { body: string }) => t.body)).toEqual(
-      Array(spellings(credential).length - 1).fill("[redacted]"),
+    const result = await expectRejected(
+      await executor.run(request, hooks({ onEvent: worker.onEvent })),
+      prepared,
     );
+    expect(proxy.tokens.includes(credential)).toBe(true);
     await worker.finish();
     const held = ring.subscribe(
       lease.leaseId,

@@ -20,7 +20,7 @@ const CREDENTIAL_SHAPES: readonly RegExp[] = [
   /\blin_api_[A-Za-z0-9]{20,}/g,
   /\btskey-(?:auth|client|api)-[A-Za-z0-9_-]{16,}/g,
   // Standard Webhooks signing keys have at least 24 bytes (32 base64 characters).
-  /\bwhsec_[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9_+/=])/g,
+  /(?<![A-Za-z0-9])whsec_[A-Za-z0-9+/]{32,}={0,2}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /-----BEGIN ([A-Z ]*PRIVATE KEY)-----(?:[A-Za-z0-9+/=\s]|\\[nr])*(?:-----END \1-----)?/g,
 ];
