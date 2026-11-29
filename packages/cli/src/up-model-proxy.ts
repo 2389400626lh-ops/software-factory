@@ -69,6 +69,7 @@ import {
   branchAgent,
   type CompiledFactory,
   type CompiledWorkflow,
+  harnessRefusal,
   modelRefusal,
   restrictsModels,
 } from "@agentrail/workflow";
@@ -447,6 +448,8 @@ export function workflowModelGrant(
   const defaults = workflow.definition.spec.defaults;
   const allow = workflow.policy?.allow;
   const restricted = restrictsModels(allow);
+  const label = `team policy v${workflow.teamPolicy?.version ?? 0}`;
+  const refused: string[] = [];
   for (const stage of agentStagesOf(workflow)) {
     const agent = workflow.agents[stage.agent ?? stage.id]?.meta;
     const harness =
@@ -455,6 +458,11 @@ export function workflowModelGrant(
       defaults?.harness ??
       workflow.factoryDefaults.harness ??
       "claude-code";
+    const denied = harnessRefusal(allow, harness, label);
+    if (denied !== undefined) {
+      refused.push(`Stage ${stage.id}'s ${denied}.`);
+      continue;
+    }
     const pinned = workflow.harnessModels?.[harness];
     const installed = defaultHarnessModel(harness);
     // The route the harness speaks, by its default model's vendor: the pinned one when there is.
@@ -479,9 +487,7 @@ export function workflowModelGrant(
       wanted.add(gate.model);
     }
   }
-  const label = `team policy v${workflow.teamPolicy?.version ?? 0}`;
   const models: string[] = [];
-  const refused: string[] = [];
   for (const model of wanted) {
     const why = modelRefusal(allow, model, label);
     if (why === undefined) models.push(model);
@@ -729,11 +735,13 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     if (!entry.running) {
       const running = (async () => {
         try {
-          const { limits } = await from.runConfig(runId);
+          const { limits, workflow } = await from.runConfig(runId);
           const spent = options.spentBy ? await options.spentBy(runId) : undefined;
           // Ended meanwhile (`revokeEnded`): the registry refuses it now.
           if (checks.get(runId) !== entry) return undefined;
           registry.tightenRun(runId, budget(limits, spent));
+          registry.rescopeLeaseRun(runId, leaseScope(runId, workflow, from));
+          if (!persist()) throw new Error("could not persist the restored account");
           checks.delete(runId);
           registry.releaseRun(runId);
           return undefined;
@@ -813,6 +821,18 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   const refusedMints = new Set<string>();
   /** Runs whose token left a model out (the pinned policy doesn't allow it), each logged once. */
   const leftOut = new Set<string>();
+  function leaseScope(runId: string, workflow: CompiledWorkflow, from: LeaseTokenSource) {
+    // From the run's pinned config alone, checked against its pinned policy (P2-F81).
+    const grant = workflowModelGrant(workflow, from.judgeCatalog, from.authorLogin);
+    if (grant.refused.length > 0 && !leftOut.has(runId)) {
+      leftOut.add(runId);
+      for (const why of grant.refused)
+        options.log?.(
+          `model proxy: run ${runId}'s token leaves out a model its pinned workflow would use: ${guard.redact(why)}`,
+        );
+    }
+    return scope(grant.models);
+  }
   function leaseTokens(given: LeaseTokenSource): LeaseTokens {
     source = given;
     // Every restored run's check starts now, so its first request rarely waits for it (N2).
@@ -832,20 +852,11 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
           if (held !== undefined) throw new Error(held);
           const { limits, workflow } = await given.runConfig(lease.runId);
           const spent = options.spentBy ? await options.spentBy(lease.runId) : undefined;
-          // From the run's pinned config alone, checked against its pinned policy (P2-F81).
-          const grant = workflowModelGrant(workflow, given.judgeCatalog, given.authorLogin);
-          if (grant.refused.length > 0 && !leftOut.has(lease.runId)) {
-            leftOut.add(lease.runId);
-            for (const why of grant.refused)
-              options.log?.(
-                `model proxy: run ${lease.runId}'s token leaves out a model its pinned workflow would use: ${guard.redact(why)}`,
-              );
-          }
           const token = await registry.issueLease({
             id: lease.id,
             leaseId: lease.leaseId,
             runId: lease.runId,
-            ...scope(grant.models),
+            ...leaseScope(lease.runId, workflow, given),
             budget: budget(limits, spent),
             expiresAt: lease.expiresAt,
             cap: lease.cap,

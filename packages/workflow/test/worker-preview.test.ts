@@ -29,6 +29,9 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
   let gate = "";
   let unpublished = 0;
   let allowed = 0;
+  let renewal = 0;
+  const pending = Promise.withResolvers<void>();
+  const pendingAnswer = Promise.withResolvers<boolean>();
   let leaseLive = true;
   let now = 0;
   const publish = createPreviewPublisher({
@@ -54,7 +57,12 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     target: new URL(`http://127.0.0.1:${address.port}`),
     signal: signal.signal,
     alive: () => leaseLive && !signal.signal.aborted,
+    renewal: () => renewal,
     async viewer(identity) {
+      if (identity.id === "pending") {
+        pending.resolve();
+        return pendingAnswer.promise;
+      }
       allowed++;
       return identity.id === "bound";
     },
@@ -110,6 +118,12 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     now += 60_000;
     expect((await get("bound")).status).toBe(200);
     expect(allowed).toBe(3);
+    // A delayed pre-renewal admission cannot repopulate the cache or forward this request.
+    const delayed = get("pending");
+    await pending.promise;
+    renewal++;
+    pendingAnswer.resolve(true);
+    expect((await delayed).status).toBe(403);
     leaseLive = false;
     expect((await get("bound")).status).toBe(403);
     signal.abort();
@@ -130,6 +144,8 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
   let gate = "";
   let now = 0;
   let leaseLive = true;
+  let renewal = 0;
+  let removed = "";
   const asked: string[] = [];
   const publish = createPreviewPublisher({
     now: () => now,
@@ -152,11 +168,12 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
     target: new URL(`http://127.0.0.1:${address.port}`),
     signal: signal.signal,
     heartbeatMs: 1_000,
+    renewal: () => renewal,
     // The worker hasn't heard of the lease's end: only the coordinator knows.
     alive: () => true,
     async viewer(identity) {
       asked.push(String(identity.id));
-      return leaseLive && identity.id !== "stranger";
+      return leaseLive && identity.id !== "stranger" && identity.id !== removed;
     },
   });
   const get = (name: string) =>
@@ -188,20 +205,24 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
     now = 2_100;
     expect(await get("vik")).toBe(200);
     expect(asked).toEqual(["vik", "stranger", "max"]);
+    removed = "vik";
+    renewal++;
+    expect(await get("vik")).toBe(403);
+    expect(await get("max")).toBe(200);
     // The lease ends at the coordinator. One heartbeat after its last confirmation, the cached
     // admission is not used: the coordinator is asked, and refuses.
     leaseLive = false;
-    now = 2_300;
+    now = 3_200;
     expect(await get("vik")).toBe(403);
     expect(await get("max")).toBe(403);
-    expect(asked).toEqual(["vik", "stranger", "max", "vik", "max"]);
+    expect(asked).toEqual(["vik", "stranger", "max", "vik", "max", "max"]);
     // The refusal is kept: nothing is asked again within the cache's time.
     now = 30_000;
     expect(await get("vik")).toBe(403);
-    expect(asked).toHaveLength(5);
+    expect(asked).toHaveLength(6);
     // The stranger's refusal, too, was kept for its full 60 seconds.
     expect(await get("stranger")).toBe(403);
-    expect(asked).toHaveLength(5);
+    expect(asked).toHaveLength(6);
   } finally {
     signal.abort();
     await preview.close();

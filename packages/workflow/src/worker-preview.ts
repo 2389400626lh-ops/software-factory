@@ -45,6 +45,8 @@ export type PreviewPublisher = (options: {
    * Without it, the cache's own 60 seconds bound the answer.
    */
   heartbeatMs?: number;
+  /** Number of successful renewals for this attempt. */
+  renewal?(): number;
 }) => Promise<PreviewPublication>;
 
 type GateOptions = Parameters<PreviewPublisher>[0];
@@ -128,7 +130,7 @@ export function previewTarget(target: URL) {
 
 function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
   const upstream = previewTarget(options.target);
-  const cache = new Map<string, { allowed: boolean; until: number }>();
+  const cache = new Map<string, { allowed: boolean; until: number; renewal: number | undefined }>();
   /**
    * When the coordinator last confirmed the lease live: the time it was asked for an answer that
    * admitted a viewer (it admits only under the live lease). ADR-0020 §3 keeps an answer "never
@@ -151,16 +153,23 @@ function gate(mode: PreviewMode, options: GateOptions, now: () => number) {
     const key = JSON.stringify([identity.id, identity.login]);
     const cached = cache.get(key);
     const at = now();
+    const renewal = options.renewal?.();
     // A refusal may be kept its full time; an admission only while the lease is confirmed.
-    if (cached && at < cached.until && (!cached.allowed || at < confirmed + heartbeatMs))
+    if (
+      cached &&
+      at < cached.until &&
+      (!cached.allowed || (cached.renewal === renewal && at < confirmed + heartbeatMs))
+    )
       return cached.allowed && live();
     const allowed = await options.viewer(identity);
+    // A reply from before a renewal cannot authorize a viewer after it.
+    if (renewal !== options.renewal?.()) return false;
     if (allowed) confirmed = Math.max(confirmed, at);
     if (cache.size >= maxCachedViewers) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
-    cache.set(key, { allowed, until: at + cacheMs });
+    cache.set(key, { allowed, until: at + cacheMs, renewal });
     return allowed && live();
   }
 
@@ -375,6 +384,7 @@ export function attemptPreview(options: {
   lease: LeaseGrant;
   signal: AbortSignal;
   alive(): boolean;
+  renewal?(): number;
   onError(error: unknown): void;
 }) {
   const { service, worker, lease, alive, onError } = options;
@@ -418,6 +428,7 @@ export function attemptPreview(options: {
         target,
         signal,
         heartbeatMs: lease.heartbeatMs,
+        ...(options.renewal ? { renewal: options.renewal } : {}),
         alive: () => !closed && previewId !== undefined && alive(),
         async viewer(identity) {
           if (!service.previewViewer) return false;

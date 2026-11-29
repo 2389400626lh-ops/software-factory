@@ -170,6 +170,17 @@ describe("a lease's model token under a pinned model policy", () => {
     expect(workflowModels(workflow)).toEqual([OTHER]);
   });
 
+  it("omits a refused harness's model and an OpenAI judge under an Anthropic-only policy", async () => {
+    const workflow = await workflowOf({
+      teamPolicy: POLICY,
+      policy: { allow: { harnesses: [], providers: ["anthropic"] } },
+      harnessModels: { "claude-code": PINNED },
+      gates: { review: { kind: "llm_judge", model: "openai/*", enforcement: "advisory" } as never },
+    });
+    expect(workflowModels(workflow)).toEqual([]);
+    expect(workflowModelGrant(workflow).refused).toHaveLength(2);
+  });
+
   it("checks the final grant against the pinned policy", async () => {
     const base = await workflowOf({});
     // The pinned default itself isn't allowed (a config whose policy and pin disagree): refused.

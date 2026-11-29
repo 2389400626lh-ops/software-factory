@@ -100,6 +100,7 @@ type Attempt = {
   timer?: unknown;
   done: Promise<void>;
   previewExpires: number;
+  renewals: number;
   armPreview?(): void;
 };
 
@@ -202,6 +203,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     const previewSent = performance.now();
     const r = await service.renew(worker, attempt.assignment.lease.fence);
     if (r.ok) {
+      attempt.renewals++;
       if (!attempt.deadline) {
         attempt.previewExpires = previewSent + r.value.ttlMs;
         attempt.armPreview?.();
@@ -304,6 +306,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       options.previews && service.previewOpened
         ? attemptPreview({
             publish: options.previews,
+            renewal: () => attempt.renewals,
             service,
             worker,
             lease,
@@ -420,6 +423,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       lost: false,
       ...(deadline ? { deadline } : {}),
       done: Promise.resolve(),
+      renewals: 0,
       previewExpires: performance.now() + Math.min(lease.remainingMs, lease.ttlMs),
     };
     attempts.set(lease.leaseId, attempt);
