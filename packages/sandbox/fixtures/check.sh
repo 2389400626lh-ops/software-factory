@@ -66,5 +66,5 @@ if [[ ${#tests[@]} -eq 0 ]]; then
 fi
 echo "sandbox-suite: Docker and SSH test files"
 printf '  %s\n' "${tests[@]}"
-bun run test "${tests[@]}"
+bun run test --no-file-parallelism "${tests[@]}"
 bun test "${tests[@]}"
