@@ -24,7 +24,8 @@ import {
 import type { PromptContext } from "../../agent-stage/src/prompt.ts";
 import { setup as workflowFixture } from "../../workflow/test/fixture.ts";
 import { wireContext } from "../src/up-context.ts";
-import { wireContextPrompt } from "../src/up-context-prompt.ts";
+import { wireContextPrompt, wireCoordinatorCredentials } from "../src/up-context-prompt.ts";
+import { memorySecretStore } from "../src/up-secrets.ts";
 
 const START = Date.parse("2026-11-27T09:00:00.000Z");
 const WEB = "acme/web";
@@ -172,6 +173,69 @@ describe("wireContextPrompt (P2-42)", () => {
     const request = stageRequest();
     const baseline = initialPrompt(promptContextFor(request));
     expect(initialPrompt(promptContextFor(request, undefined))).toBe(baseline);
+  });
+
+  it("scrubs registered credentials and shapes before dispatching the pack and briefing", async () => {
+    const f = setup();
+    const opaque = `test-token-coordinator-${"opaque".repeat(120)}`;
+    const registry = wireCoordinatorCredentials(
+      { OPENAI_API_KEY: "test-token-model-key" },
+      f.clock,
+    );
+    const store = registry.secretStore(
+      memorySecretStore({ "intake.demo.signing_secret": `test-token-first\n${opaque}` }),
+    );
+    await store.get("intake.demo.signing_secret");
+    await store.set("linear.token", "test-token-linear-current");
+    await store.create("linear.token", "test-token-linear-discarded");
+    const git = registry.gitCredential(async () => ({
+      ok: true,
+      value: { token: "test-token-git", expiresAt: f.clock() + 60_000 },
+    }));
+    await git(WEB, new AbortController().signal);
+    expect([...registry.credentials()]).toEqual(
+      expect.arrayContaining([
+        "test-token-model-key",
+        opaque,
+        "test-token-first",
+        "test-token-linear-current",
+        "test-token-git",
+      ]),
+    );
+    expect([...registry.credentials()]).not.toContain("test-token-linear-discarded");
+    const shapes = `sk-ant-test-token-${"a".repeat(24)} ghp_${"b".repeat(36)}`;
+    const text = `visible ${opaque} ${shapes} test-token-during-briefing`;
+    await f.addRecord("conv_cents", "convention", {
+      scope: { level: "repository", repository: WEB },
+      title: "Accounting",
+      body: text,
+    });
+    await f.reserve({
+      id: "other",
+      repository: WEB,
+      paths: ["billing/**"],
+      holder: { kind: "run", runId: "r_other" },
+    });
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      credentials: registry.credentials,
+      seedsFor: () => ["conv_cents"],
+      defaultBudgetTokens: 170,
+      async runTitle() {
+        await store.set("linear.token", "test-token-during-briefing");
+        return text;
+      },
+    });
+    const built = await load?.(stageRequest());
+    expect(
+      built?.pack?.items[0]?.text.endsWith("visible [redacted] [redacted] [redacted] [redacted]"),
+    ).toBe(true);
+    expect(
+      built?.briefing?.entries[0]?.title === "visible [redacted] [redacted] [redacted] [redacted]",
+    ).toBe(true);
+    f.advance(60_000);
+    expect([...registry.credentials()]).not.toContain("test-token-git");
   });
 
   it("builds a fenced context pack with agent-written records marked and instruction payloads trapped", async () => {

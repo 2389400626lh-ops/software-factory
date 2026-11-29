@@ -32,7 +32,7 @@ import type {
   ContextRecordKind,
   ContextReservationHolder,
 } from "@agentrail/contracts";
-import type { AgentStageRequest } from "@agentrail/workflow";
+import type { AgentStageRequest, LeaseAccess } from "@agentrail/workflow";
 import {
   BRIEFING_LIMITS,
   CONTEXT_SECTION_OVERHEAD_TOKENS,
@@ -43,6 +43,68 @@ import {
   type PromptContextPack,
   type PromptIntentBriefing,
 } from "../../agent-stage/src/context.ts";
+import { createSecretGuard, redactDeep } from "../../agent-stage/src/secrets.ts";
+import type { SecretStore } from "./up-secrets.ts";
+
+/** Observe credentials already obtained by factory up. Reading the list never fetches a secret. */
+export function wireCoordinatorCredentials(
+  env: Record<string, string | undefined>,
+  now = Date.now,
+) {
+  const stored = new Map<string, string[]>();
+  const expiring = new Map<string, number>();
+  const register = (name: string, value: string | undefined) => {
+    if (!value) stored.delete(name);
+    else if (name.startsWith("intake.") && name.endsWith(".signing_secret"))
+      stored.set(name, [
+        value,
+        ...value
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean),
+      ]);
+    else stored.set(name, [value]);
+  };
+  type GitCredential = NonNullable<LeaseAccess["git"]>["credential"];
+  return {
+    *credentials() {
+      for (const value of [env.GITHUB_TOKEN, env.ANTHROPIC_API_KEY, env.OPENAI_API_KEY])
+        if (value) yield value;
+      for (const values of stored.values()) yield* values;
+      for (const [token, expiry] of expiring) {
+        if (expiry > now()) yield token;
+        else expiring.delete(token);
+      }
+    },
+    gitCredential(resolve: GitCredential): GitCredential {
+      return async (repo, signal) => {
+        const result = await resolve(repo, signal);
+        if (result.ok) expiring.set(result.value.token, result.value.expiresAt);
+        return result;
+      };
+    },
+    secretStore(store: SecretStore): SecretStore {
+      return {
+        where: store.where,
+        howToStore: (name) => store.howToStore(name),
+        async get(name) {
+          const value = await store.get(name);
+          register(name, value);
+          return value;
+        },
+        async set(name, value) {
+          await store.set(name, value);
+          register(name, value);
+        },
+        async create(name, value) {
+          const result = await store.create(name, value);
+          register(name, result.value);
+          return result;
+        },
+      };
+    },
+  };
+}
 
 /** Default context pack budget when a stage has no task profile. */
 export const DEFAULT_CONTEXT_BUDGET_TOKENS = 4000;
@@ -59,6 +121,8 @@ const INCLUDE_TO_KIND: Record<IncludeKind, ContextRecordKind> = {
 };
 
 export type WireContextPromptOptions = {
+  /** Current credentials registered by the coordinator. Shapes are always scrubbed. */
+  credentials?: () => Iterable<string>;
   /**
    * The team context service (`context.attach(engine.core.handle)` in `up-agents.ts`).
    * Omit (or pass `undefined`) when no context service is configured.
@@ -111,6 +175,7 @@ function packView(
   view: ContextView,
   repository: string | undefined,
   allowed: ReadonlySet<ContextRecordKind> | undefined,
+  redact: (text: string) => string,
 ): ContextView {
   const keep = (record: ContextRecord | undefined): record is ContextRecord => {
     if (record === undefined) return false;
@@ -118,7 +183,16 @@ function packView(
     const { scope } = record.content;
     return scope.level === "team" || scope.repository === repository;
   };
-  const records = () => view.records().filter(keep);
+  // A seed body can be cut mid-credential by assemblePack. Scrub it before budgeting.
+  const scrub = (record: ContextRecord): ContextRecord => ({
+    ...record,
+    content: {
+      ...record.content,
+      body: redact(record.content.body),
+      title: redact(record.content.title),
+    },
+  });
+  const records = () => view.records().filter(keep).map(scrub);
   return {
     get position() {
       return view.position;
@@ -128,11 +202,11 @@ function packView(
     },
     get: (id) => {
       const record = view.get(id);
-      return keep(record) ? record : undefined;
+      return keep(record) ? scrub(record) : undefined;
     },
     revision: (id, revision) => {
       const record = view.revision(id, revision);
-      return keep(record) ? record : undefined;
+      return keep(record) ? scrub(record) : undefined;
     },
     history: (id) => (keep(view.get(id)) ? view.history(id) : []),
     records,
@@ -266,41 +340,7 @@ export function wireContextPrompt(
       if (signal?.aborted) return undefined;
       const seeds = collectValidSeeds([resolvedSeeds]);
 
-      // 3. Build the context pack within the task profile's token budget (accounting for the
-      //    `# Context` wrapper and fence so the whole section fits inside the profile budget).
-      // Capped here rather than in the schema (P2-R2 L7): the request carrying the pack must fit
-      // the commit that hands it over.
-      const budgetTokens = Math.min(
-        request.profile?.spec.context.budget_tokens ?? defaultBudgetTokens,
-        MAX_CONTEXT_BUDGET_TOKENS,
-      );
-      const packBudget = Math.max(0, budgetTokens - CONTEXT_SECTION_OVERHEAD_TOKENS);
-      let pack: PromptContextPack | undefined;
-      if (packBudget > 0) {
-        const include = request.profile?.spec.context.include;
-        const allowed =
-          include && include.length > 0
-            ? new Set(include.map((k) => INCLUDE_TO_KIND[k]))
-            : undefined;
-        const text = request.workItem.title.slice(0, PACK_LIMITS.text);
-        const assembled = assemblePack(packView(view, repository, allowed), {
-          budget: { tokens: packBudget },
-          ...(repository ? { repository } : {}),
-          ...(repository && ownPaths.length > 0 ? { paths: ownPaths } : {}),
-          ...(seeds.length > 0 ? { seeds } : {}),
-          ...(text ? { text } : {}),
-        });
-        if (assembled.ok && assembled.pack.items.length > 0) {
-          pack = {
-            asOf: assembled.pack.asOf,
-            budget: { tokens: budgetTokens, used: assembled.pack.budget.used },
-            items: assembled.pack.items,
-            omittedCount: assembled.pack.omittedCount,
-          };
-        }
-      }
-
-      // 4. Build the intent briefing from other live reservations in the same repository.
+      // 3. Build the intent briefing from other live reservations in the same repository.
       //    Never reads or exposes private content (no reservation purpose, bodies, or artifacts).
       let briefing: PromptIntentBriefing | undefined;
       if (repository) {
@@ -364,11 +404,52 @@ export function wireContextPrompt(
         }
       }
 
+      // Read credentials after the asynchronous lookups. A token may have rotated while
+      // waiting for paths or a title. From here through handoff, assembly is synchronous.
+      const guard = createSecretGuard();
+      for (const value of options.credentials?.() ?? []) guard.addCredential(value);
+      // 4. Build the context pack within the task profile's token budget (accounting for the
+      //    `# Context` wrapper and fence so the whole section fits inside the profile budget).
+      // Capped here rather than in the schema (P2-R2 L7): the request carrying the pack must fit
+      // the commit that hands it over.
+      const budgetTokens = Math.min(
+        request.profile?.spec.context.budget_tokens ?? defaultBudgetTokens,
+        MAX_CONTEXT_BUDGET_TOKENS,
+      );
+      const packBudget = Math.max(0, budgetTokens - CONTEXT_SECTION_OVERHEAD_TOKENS);
+      let pack: PromptContextPack | undefined;
+      if (packBudget > 0) {
+        const include = request.profile?.spec.context.include;
+        const allowed =
+          include && include.length > 0
+            ? new Set(include.map((k) => INCLUDE_TO_KIND[k]))
+            : undefined;
+        const text = request.workItem.title.slice(0, PACK_LIMITS.text);
+        const assembled = assemblePack(packView(view, repository, allowed, guard.redact), {
+          budget: { tokens: packBudget },
+          ...(repository ? { repository } : {}),
+          ...(repository && ownPaths.length > 0 ? { paths: ownPaths } : {}),
+          ...(seeds.length > 0 ? { seeds } : {}),
+          ...(text ? { text } : {}),
+        });
+        if (assembled.ok && assembled.pack.items.length > 0) {
+          pack = {
+            asOf: assembled.pack.asOf,
+            budget: { tokens: budgetTokens, used: assembled.pack.budget.used },
+            items: assembled.pack.items,
+            omittedCount: assembled.pack.omittedCount,
+          };
+        }
+      }
+
       if (!pack && !briefing) return undefined;
-      return {
-        ...(pack ? { pack } : {}),
-        ...(briefing ? { briefing } : {}),
-      };
+      return redactDeep(
+        {
+          ...(pack ? { pack } : {}),
+          ...(briefing ? { briefing } : {}),
+        },
+        guard.redact,
+      );
     } catch (error) {
       if (!signal?.aborted) {
         options.onWarning?.(

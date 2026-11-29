@@ -16,6 +16,7 @@ export function liveGuidance(
   live: LiveSession | undefined,
   session: HarnessSession,
   capabilities: HarnessCapabilities,
+  scrub: (message: string) => string = (message) => message,
 ) {
   const queue: LiveGuidance[] = [];
   let canResume = Boolean(session.sessionId);
@@ -76,7 +77,9 @@ export function liveGuidance(
           /[\r\n]/g,
           " ",
         );
-        return `Guidance from ${name} (${guide.from.kind}), sent through the factory:\n${guide.message}`;
+        return scrub(
+          `Guidance from ${name} (${guide.from.kind}), sent through the factory:\n${guide.message}`,
+        );
       });
       return {
         prompt: [
