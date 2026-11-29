@@ -505,6 +505,8 @@ describe("a renewal whose access is gone", () => {
   const notFound = { ok: false as const, error: { code: "not_found", message: "gone" } };
   const unreachable = { ok: false as const, error: { code: "unreachable", message: "down" } };
   function access(answers: { git?: object; plane?: object; model?: object }) {
+    const store = memoryStore();
+    const revocations: [string, number | undefined][] = [];
     const plan = {
       identity: { coordinator: "coord", key: "k" },
       socketPath: "/tmp/none.sock",
@@ -514,7 +516,10 @@ describe("a renewal whose access is gone", () => {
           stop: async () => ({ ok: true }),
           installGrant: async () => ({ ok: true, value: undefined }),
           renewGrant: async () => answers.plane ?? { ok: true, value: undefined },
-          revokeGrant: async () => ({ ok: true, value: undefined }),
+          async revokeGrant(id: string, cap?: number) {
+            revocations.push([id, cap]);
+            return { ok: true, value: undefined };
+          },
         },
       },
     } as unknown as ServeWorkersPlan;
@@ -532,11 +537,12 @@ describe("a renewal whose access is gone", () => {
     } as unknown as NonNullable<LeaseAccess["model"]>;
     const leased = serveWorkersAccess({
       plan,
+      store,
       gitProxy: git,
       gitCredential: async () => ({ ok: true, value: { token: "test-token-forge", expiresAt: 1 } }),
       model,
     });
-    return { plan, leased };
+    return { plan, leased, store, revocations };
   }
 
   it("is noted when its enforcer says it's gone, and not for a transport error", async () => {
@@ -557,6 +563,23 @@ describe("a renewal whose access is gone", () => {
     await down.leased.git?.proxy.extend?.("gs:l1", 5);
     await down.leased.dataPlane?.renewGrant("dp:l1", 5);
     expect([...(down.plan.lost ?? [])]).toEqual([]);
+  });
+
+  it("passes the persisted lease cap even if this process never installed its grant", async () => {
+    const { leased, store, revocations } = access({});
+    const leaseId = "r_1:implement:1:g1e1";
+    const cap = Date.now() + 24 * 60 * 60 * 1000;
+    await leaseRecords(store).granted({
+      leaseId,
+      fence: { stream: "r_1", holder: "worker-a", epoch: 1, generation: 1 },
+      worker: "worker-a",
+      runId: "r_1",
+      stage: { id: "implement", attempt: 1, iteration: 0 },
+      cap,
+      dataPlane: { grantId: `dp:${leaseId}` },
+    } as unknown as AccessRecord);
+    await leased.dataPlane?.revokeGrant(`dp:${leaseId}`);
+    expect(revocations).toEqual([[`dp:${leaseId}`, cap]]);
   });
 
   it("hands the lease back and tells the worker plainly, once", async () => {

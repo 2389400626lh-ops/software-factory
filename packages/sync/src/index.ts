@@ -59,7 +59,13 @@ export {
   sqliteReplicaStore,
 } from "./replica.ts";
 export { type LocalReplicator, type ReplicatorSettings, replicator } from "./replicator.ts";
-export { type PeerSeen, type SyncRoutesOptions, syncRoutes, syncServer } from "./routes.ts";
+export {
+  type PeerSeen,
+  type SyncRoutesOptions,
+  syncPeerHandler,
+  syncRoutes,
+  syncServer,
+} from "./routes.ts";
 export {
   type CoreLog,
   type LogSource,

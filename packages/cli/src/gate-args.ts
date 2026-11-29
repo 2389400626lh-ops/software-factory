@@ -150,3 +150,79 @@ gate run exit codes: 0 satisfied, or skipped (not matched, draft, closed, head m
 1 a mandatory gate failed; 2 usage or credentials; 3 a gate error, an inconclusive gate,
 or verification itself failed. An already verified head exits with its earlier outcome's code.
 `;
+
+export type GateResolveArgs = {
+  repo: string;
+  pr: number;
+  outcome: "merged" | "closed";
+  headSha?: string;
+  store?: string;
+  ledgerOut?: string;
+};
+
+export function parseGateResolveArgs(
+  argv: readonly string[],
+): { ok: true; args: GateResolveArgs } | { ok: false; message: string } | "help" {
+  const args: Partial<GateResolveArgs> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const word = argv[i] as string;
+    if (word === "--help" || word === "-h") return "help";
+    const [flag, inline] = word.split(/=(.*)/s);
+    const value = () => inline ?? argv[++i];
+    switch (flag) {
+      case "--repo": {
+        const repo = value();
+        if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo))
+          return { ok: false, message: "--repo needs owner/name" };
+        args.repo = repo;
+        break;
+      }
+      case "--pr": {
+        const pr = value();
+        if (!pr || !/^[1-9]\d{0,9}$/.test(pr))
+          return { ok: false, message: "--pr needs a pull request number" };
+        args.pr = Number(pr);
+        break;
+      }
+      case "--outcome": {
+        const outcome = value();
+        if (outcome !== "merged" && outcome !== "closed")
+          return { ok: false, message: "--outcome needs merged or closed" };
+        args.outcome = outcome;
+        break;
+      }
+      case "--head": {
+        const head = value();
+        if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head))
+          return { ok: false, message: "--head needs a full commit id" };
+        args.headSha = head;
+        break;
+      }
+      case "--store":
+      case "--ledger-out": {
+        const path = value();
+        if (!path || path.startsWith("--")) return { ok: false, message: `${flag} needs a file` };
+        if (flag === "--store") args.store = path;
+        else args.ledgerOut = path;
+        break;
+      }
+      default:
+        return { ok: false, message: `unknown gate resolve option: ${word}` };
+    }
+  }
+  const { repo, pr, outcome, store, ledgerOut } = args;
+  if (!repo || !pr || !outcome)
+    return { ok: false, message: "gate resolve needs --repo, --pr and --outcome" };
+  if (store && ledgerOut)
+    return { ok: false, message: "--store and --ledger-out are mutually exclusive" };
+  return { ok: true, args: { ...args, repo, pr, outcome } };
+}
+
+export const GATE_RESOLVE_USAGE_LINE =
+  "factory gate resolve --repo <owner/name> --pr <n> --outcome <merged|closed>\n                       [--head <sha>] [--store <file.sqlite> | --ledger-out <file.jsonl>]";
+
+export const GATE_RESOLVE_USAGE = `gate resolve  Record an observed PR merge or closure without running gates.
+  --store <file>       Update an existing SQLite event log (default: the local factory store).
+  --ledger-out <file>  Finalize an existing JSONL export from gate run in place.
+  --head <sha>         The observed head for the event log. Defaults to the latest recorded head.
+`;

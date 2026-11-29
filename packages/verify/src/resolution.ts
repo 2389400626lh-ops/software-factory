@@ -16,7 +16,7 @@ import type { VerifyFact, VerifyLog } from "./log.ts";
 import { localPeriod } from "./periods.ts";
 import { FINAL, runStateOf } from "./state.ts";
 
-export type PullRequestResolution = {
+type PullRequestResolutionFields = {
   /** "owner/name". */
   repo: string;
   number: number;
@@ -28,9 +28,18 @@ export type PullRequestResolution = {
   mergeSha?: string;
   by?: Principal;
   url?: string;
-  observedVia: "webhook" | "poll" | "action";
   /** When it happened, ms since the epoch (default: now). */
   at?: number;
+};
+
+export type PullRequestResolution = PullRequestResolutionFields & {
+  observedVia: "webhook" | "poll" | "action";
+};
+
+type ActionResolution = Omit<PullRequestResolutionFields, "headSha"> & {
+  observedVia: "action";
+  /** The observed head, or the latest recorded PR artifact when omitted. */
+  headSha?: string;
 };
 
 export type ResolveOutcome =
@@ -50,7 +59,7 @@ export type RunResolution = Omit<PullRequestResolution, "repo" | "number">;
  */
 export async function resolvePullRequest(
   log: VerifyLog,
-  resolution: PullRequestResolution,
+  resolution: PullRequestResolution | ActionResolution,
   options: { host?: string; now?: () => number; reopens?: number } = {},
 ): Promise<{ ok: true; value: ResolveOutcome } | { ok: false; error: string }> {
   const host = options.host ?? "github.com";
@@ -67,6 +76,7 @@ const sameResolution = (e: FactoryEvent, resolution: RunResolution) =>
   e.payload.headSha === resolution.headSha;
 
 type Resolved = { ok: true; value: ResolveOutcome } | { ok: false; error: string };
+type ResolutionInput = RunResolution | Omit<ActionResolution, "repo" | "number">;
 
 /**
  * `resolvePullRequest` for a caller that already has the run id (the poller). Takes the run's
@@ -75,7 +85,7 @@ type Resolved = { ok: true; value: ResolveOutcome } | { ok: false; error: string
 export function resolveRun(
   log: VerifyLog,
   runId: string,
-  resolution: RunResolution,
+  resolution: ResolutionInput,
   options: { now?: () => number } = {},
 ): Promise<Resolved> {
   return withRunLock(log, runId, () => resolveLocked(log, runId, resolution, options));
@@ -84,12 +94,31 @@ export function resolveRun(
 async function resolveLocked(
   log: VerifyLog,
   runId: string,
-  resolution: RunResolution,
+  input: ResolutionInput,
   options: { now?: () => number },
 ): Promise<Resolved> {
   const events = await log.runEvents(runId);
   const state = runStateOf(events);
   if (!state.created) return { ok: true, value: { status: "no_run", runId } };
+
+  const artifact =
+    input.observedVia === "action"
+      ? events.findLast(
+          (e) =>
+            e.type === "artifact.recorded" &&
+            e.payload.manifest.type === "git/pull_request" &&
+            e.payload.manifest.git !== undefined &&
+            (input.headSha === undefined || e.payload.manifest.git.commit === input.headSha),
+        )
+      : undefined;
+  const manifest = artifact?.type === "artifact.recorded" ? artifact.payload.manifest : undefined;
+  const headSha = input.headSha ?? manifest?.git?.commit;
+  if (!headSha) return { ok: false, error: "No verified head is recorded. Supply --head <sha>." };
+  const resolution: RunResolution = {
+    ...input,
+    headSha,
+    ...(input.artifactHash === undefined && manifest ? { artifactHash: manifest.hash } : {}),
+  };
 
   const at = resolution.at ?? (options.now ?? Date.now)();
   const stream = `run:${runId}`;

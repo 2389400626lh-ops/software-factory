@@ -55,8 +55,13 @@ export function createDataPlaneClient(options: { socketPath: string; timeoutMs?:
     renewGrant(id: string, expiresAt: number): Promise<Result<void>> {
       return mutate("PUT", grantPath(id), JSON.stringify({ expiresAt }));
     },
-    revokeGrant(id: string): Promise<Result<void>> {
-      return mutate("DELETE", grantPath(id));
+    /** Carry the hard cap so a pending install cannot outlive the revocation tombstone. */
+    revokeGrant(id: string, maxExpiresAt?: number): Promise<Result<void>> {
+      return mutate(
+        "DELETE",
+        grantPath(id),
+        maxExpiresAt === undefined ? undefined : JSON.stringify({ maxExpiresAt }),
+      );
     },
   };
 }

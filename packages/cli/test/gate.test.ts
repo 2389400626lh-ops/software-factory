@@ -3,10 +3,13 @@
  * repository, validate's real loader for the base `.factory/`, the local verifier, and a SQLite
  * event store (in memory, or in a state directory).
  */
+import { execFile } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { validate } from "@agentrail/contracts";
 import { type AppCredentials, type CredentialStore, secret } from "@agentrail/github-app";
 import { parseJsonl, projectLedger } from "@agentrail/ledger";
@@ -157,6 +160,61 @@ describe("factory gate run", () => {
       await gh.close();
     }
   });
+
+  it("finalizes an Action ledger and records a closure in SQLite through the CLI", async () => {
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 3, base, head, labels: LABEL }),
+    ]);
+    try {
+      const { rt } = runtime(gh.fake.baseUrl);
+      rt.env = { ...rt.env, GITHUB_RUN_ID: "4242", GITHUB_REPOSITORY: SLUG };
+      expect(await gateRun(args(3, { stateDir: "state", ledgerOut: "ledger.jsonl" }), rt)).toBe(0);
+      const bin = fileURLToPath(new URL("../src/bin.ts", import.meta.url));
+      const exec = promisify(execFile);
+      const resolve = (...extra: string[]) =>
+        exec(process.execPath, [bin, "gate", "resolve", ...extra], { cwd: scratch });
+      expect((await resolve("--help")).stdout).toContain("gate resolve");
+      expect(
+        parseArgs(["gate", "resolve", "--repo", SLUG, "--pr", "3", "--outcome", "open"]),
+      ).toMatchObject({ command: "error" });
+      const flags = ["--repo", SLUG, "--pr", "3"];
+      await resolve(...flags, "--outcome", "merged", "--ledger-out", "ledger.jsonl");
+      const path = join(scratch, "ledger.jsonl");
+      const bytes = readFileSync(path, "utf8");
+      expect(parseJsonl(bytes)).toMatchObject({
+        problems: [],
+        entries: [
+          {
+            outcome: { value: "accepted_untouched", basis: "change_merged" },
+            provenance: { kind: "github_action" },
+          },
+        ],
+      });
+      await resolve(...flags, "--outcome", "merged", "--ledger-out", "ledger.jsonl");
+      expect(readFileSync(path, "utf8")).toBe(bytes);
+
+      await resolve(...flags, "--outcome", "closed", "--store", "state/factory.sqlite");
+      const log = await openLog(rt, join(scratch, "state"));
+      try {
+        const events = await allEvents(log.source);
+        expect(events.filter(({ type }) => type === "change.resolved")).toEqual([
+          expect.objectContaining({
+            payload: expect.objectContaining({
+              resolution: "closed",
+              observedVia: "action",
+              headSha: head,
+            }),
+          }),
+        ]);
+        expect(projectLedger(events)[0]?.outcome.value).toBe("rejected");
+      } finally {
+        await log.close();
+      }
+    } finally {
+      await gh.close();
+    }
+  }, 20_000);
 
   it("exits 1 on a failed mandatory gate, 0 for a skipped PR, 3 for a base that doesn't validate", async () => {
     const touchesCi = await repo.commit({ ".github/workflows/x.yml": "on: push\n" });

@@ -11,7 +11,16 @@ import {
   type FindingsArgs,
   parseFindingsArgs,
 } from "./findings-args.ts";
-import { GATE_USAGE, GATE_USAGE_LINE, type GateRunArgs, parseGateArgs } from "./gate-args.ts";
+import {
+  GATE_RESOLVE_USAGE,
+  GATE_RESOLVE_USAGE_LINE,
+  GATE_USAGE,
+  GATE_USAGE_LINE,
+  type GateResolveArgs,
+  type GateRunArgs,
+  parseGateArgs,
+  parseGateResolveArgs,
+} from "./gate-args.ts";
 import { APP_USAGE } from "./github-app.ts";
 import {
   INIT_USAGE,
@@ -97,6 +106,7 @@ export type Parsed =
   | { command: "worker"; args: WorkerArgs }
   | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
+  | { command: "gate-resolve"; args: GateResolveArgs }
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
   | { command: "team"; args: TeamArgs }
@@ -149,6 +159,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
       : { command: "error", message: replica.message };
   }
   if (command === "gate") {
+    if (args[0] === "resolve") {
+      const parsed = parseGateResolveArgs(args.slice(1));
+      if (parsed === "help") return { command: "help" };
+      return parsed.ok
+        ? { command: "gate-resolve", args: parsed.args }
+        : { command: "error", message: parsed.message };
+    }
     const gate = parseGateArgs(args);
     if (gate === "help") return { command: "help" };
     return gate.ok
@@ -290,6 +307,7 @@ Usage:
   ${MCP_SESSION_USAGE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
+  ${GATE_RESOLVE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
   ${FINDINGS_USAGE_LINE}
   ${TEAM_USAGE_LINE}
@@ -334,6 +352,7 @@ ${RELAY_USAGE}
 ${WORKER_USAGE}
 ${REPLICA_USAGE}
 ${GATE_USAGE}
+${GATE_RESOLVE_USAGE}
 ${LEDGER_USAGE}
 ${FINDINGS_USAGE}
 ${TEAM_USAGE}
