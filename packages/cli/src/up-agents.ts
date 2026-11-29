@@ -76,7 +76,6 @@ import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CredentialStore } from "@agentrail/github-app";
 import {
   type Connection,
-  createWorkIntake,
   type RejectionNotice,
   reader,
   repository,
@@ -96,7 +95,6 @@ import type { WebSocketLike } from "@agentrail/slack";
 import type { EventStore } from "@agentrail/store";
 import {
   buildEvaluators,
-  createAgentCheckPublisher,
   createGatePassRunner,
   createGitBranchIntegrator,
   directoryBlobStore,
@@ -139,8 +137,9 @@ import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { wireAdmission } from "./up-admission.ts";
 import type { UpArgs } from "./up-args.ts";
+import { wireChecks } from "./up-checks.ts";
 import { wireContext } from "./up-context.ts";
-import { wireContextPrompt } from "./up-context-prompt.ts";
+import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
 import { type FindingsSchedule, wireFindings } from "./up-findings.ts";
@@ -153,6 +152,7 @@ import {
   resolverInputs,
 } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
+import { intakeWithReplies } from "./up-intake-replies.ts";
 import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
@@ -458,6 +458,7 @@ export async function prepareAgents(input: {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
+  const textCredentials = wireCoordinatorCredentials(env, now, warn);
   /** Closed until recovery is done, and again from the start of shutdown (P2-R3a M7). */
   const gate = inputGate();
 
@@ -524,7 +525,7 @@ export async function prepareAgents(input: {
     sources: intakeSources,
     factory,
     name: factoryDoc?.metadata?.name ?? "factory",
-    secrets: () => rt.secrets ?? platformSecretStore(),
+    secrets: () => textCredentials.secretStore(rt.secrets ?? platformSecretStore()),
     hooks: args.hooksPort !== undefined,
   });
   for (const w of integrations.warnings) warn(w);
@@ -726,7 +727,11 @@ export async function prepareAgents(input: {
       botLogin: bot.login,
       runBaseUrl: baseUrl,
     }));
-  const checks = createAgentCheckPublisher({
+  const checks = wireChecks({
+    path: join(input.stateDir, "check-publications.json"),
+    source,
+    now,
+    warn,
     github,
     runEvents: (runId) => runEvents(source, runId),
     changes,
@@ -849,6 +854,7 @@ export async function prepareAgents(input: {
   // paths are its partition's (P2-F74, P2-49); no contract names a work item's seeds, so none.
   const contextPrompt = wireContextPrompt({
     service: contextService,
+    credentials: textCredentials.credentials,
     clock: now,
     pathsFor: partitionPaths(engine),
     onWarning: warn,
@@ -1014,7 +1020,7 @@ export async function prepareAgents(input: {
     if (!workflow) throw new Error("missing pinned workflow");
     return { limits: view.limits ?? limitsOf(workflow), workflow };
   }
-  const gitCredential: AgentStageDeps["gitCredential"] =
+  const resolveGitCredential: AgentStageDeps["gitCredential"] =
     rt.gitCredential ??
     (async (_repo, signal) => {
       const provider = connection.tokenProvider;
@@ -1032,6 +1038,7 @@ export async function prepareAgents(input: {
         error: { code: "credential_unavailable", message: "no installation token" },
       };
     });
+  const gitCredential = textCredentials.gitCredential(resolveGitCredential);
   const executor = laneExecutor({
     sandboxes,
     tokens: modelProxy.tokens,
@@ -1114,6 +1121,7 @@ export async function prepareAgents(input: {
           localWorker: false,
           node: plan.identity.coordinator,
           access: {
+            credentials: textCredentials.credentials,
             ...serveWorkersAccess({
               plan,
               gitProxy: gitProxy as GitProxy,
@@ -1128,6 +1136,7 @@ export async function prepareAgents(input: {
           // Solo: the in-process executor opens its own git session; a Factory MCP session, the
           // one untrusted worker here, gets a loopback one from the dispatcher (P2-F49, R3b H3).
           access: {
+            credentials: textCredentials.credentials,
             git: factoryMcpGitAccess(gitProxy as GitProxy, gitCredential),
             ...(mcp ? { broker: mcp.leaseAccess } : {}),
           },
@@ -1177,10 +1186,12 @@ export async function prepareAgents(input: {
 
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
-  let intake: ReturnType<typeof createWorkIntake>;
+  let intake: ReturnType<typeof intakeWithReplies>;
   try {
-    intake = createWorkIntake({
+    intake = intakeWithReplies({
       ...connection,
+      repliesPath: join(input.stateDir, `intake-replies-${encodeURIComponent(host)}.json`),
+      monotonic: rt.coreMonotonic ?? (() => performance.now()),
       cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
       now,
       onError: warn,
@@ -1395,6 +1406,7 @@ export async function prepareAgents(input: {
             }
           : {}),
         now,
+        ...(rt.coreMonotonic && { monotonic: rt.coreMonotonic }),
         onWarning: (message) => warn(`people: ${message}`),
       });
     }
@@ -1591,6 +1603,7 @@ export async function prepareAgents(input: {
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
+      checks.start(rt.pollMs ?? 1000);
       // Its failures are warnings, and the next tick retries the window.
       void findings.start();
       // Slack's Socket Mode connection and the notification outbox, now the server listens.
@@ -1616,6 +1629,7 @@ export async function prepareAgents(input: {
         intakeStop.abort();
         for (const t of timers) clearTimeout(t);
         await intake.close().catch(() => undefined);
+        await checks.close();
         await schedulerRun;
         await findings.close();
         await watchRuns().catch(() => undefined);

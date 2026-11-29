@@ -128,7 +128,7 @@ async function mint(tokens: LeaseTokens, l: ReturnType<typeof lease>) {
 }
 
 /** A model request asking for `max` output tokens, on a connection of its own. */
-function ask(url: string, token: string, max = 10) {
+function ask(url: string, token: string, max = 10, model = MODEL) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
     const req = request(
       `${url}/anthropic/v1/messages`,
@@ -147,7 +147,7 @@ function ask(url: string, token: string, max = 10) {
       },
     );
     req.on("error", reject);
-    req.end(JSON.stringify({ model: MODEL, max_tokens: max }));
+    req.end(JSON.stringify({ model, max_tokens: max }));
   });
 }
 
@@ -271,6 +271,68 @@ describe("a run taken back after a restart", () => {
     const token = await mint(before.leaseTokens(source), lease(1));
     await stop(before);
     return token;
+  }
+
+  for (const action of ["restore", "mint"] as const) {
+    it(`replaces the shared account scope on ${action} before an old token can spend`, async () => {
+      const fake = provider();
+      const before = await start({ fetch: fake.fetch });
+      // An older build granted the workflow's judge wildcard without checking its policy.
+      const workflow = {
+        definition: { spec: { stages: [{ id: "work", kind: "agent" }] } },
+        factoryDefaults: { model: `anthropic/${MODEL}` },
+        agents: {},
+        gates: { review: { kind: "llm_judge", model: "anthropic/*" } },
+      };
+      const legacy = before.leaseTokens({
+        runConfig: async () => ({ limits: {}, workflow: workflow as never }),
+      });
+      const old = await mint(legacy, lease(1));
+      expect((await ask(before.url, old, 10, "legacy")).status).toBe(200);
+      const checked = Promise.withResolvers<void>();
+      const checking = Promise.withResolvers<void>();
+      const pinned = {
+        async runConfig() {
+          return {
+            limits: {},
+            workflow: {
+              ...workflow,
+              teamPolicy: { version: 1, digest: `sha256:${"1".repeat(64)}` },
+              policy: { allow: { models: [`anthropic/${MODEL}`] } },
+            } as never,
+          };
+        },
+      };
+      let proxy = before;
+      if (action === "restore") {
+        await stop(before);
+        proxy = await start({
+          fetch: fake.fetch,
+          spentBy: async () => {
+            await checked.promise;
+            return { tokens: 20, usd: 0 };
+          },
+          live: async () => {
+            checking.resolve();
+            return true;
+          },
+        });
+        proxy.leaseTokens(pinned);
+      } else {
+        await mint(proxy.leaseTokens(pinned), lease(2));
+      }
+      const request = ask(proxy.url, old, 10, "legacy");
+      if (action === "restore") await checking.promise;
+      checked.resolve();
+      expect((await request).status).toBe(403);
+      expect((await ask(proxy.url, old)).status).toBe(200);
+      expect(fake.calls()).toBe(2);
+      expect(proxy.registry.runAccount("r_1")).toMatchObject({
+        requests: 2,
+        tokens: 12,
+        models: [`anthropic/${MODEL}`],
+      });
+    });
   }
 
   it("spends nothing until its recorded spend is checked, then only what is left", async () => {

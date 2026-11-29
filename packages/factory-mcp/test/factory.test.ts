@@ -109,6 +109,7 @@ async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: 
         }),
       }),
       access: {
+        credentials: () => ["test-token-registered-opaque"],
         dataPlane: plane.plane,
         model: fakeModelTokens(clock).model,
         git: factoryMcpGitAccess(liveGit?.proxy ?? git.proxy, async () => ({
@@ -415,6 +416,7 @@ it("lets each branch's session read the blackboard and append under its own leas
   ).rejects.toThrow();
   const notes = (await f.t.events(f.runId)).filter((e) => e.type === "blackboard.note_appended");
   expect(notes.map((e) => (e.payload as { branch: string }).branch)).toEqual(["b1", "b2"]);
+  expect((notes[0]?.payload as { text: string } | undefined)?.text).toBe(text);
   // A session scoped without the blackboard doesn't see it.
   const narrow = await client(
     await f.sessions.child(f.token, {
@@ -426,6 +428,105 @@ it("lets each branch's session read the blackboard and append under its own leas
   );
   expect(await narrow.list()).toEqual(["work.get", "work.claim"]);
   await Promise.all([one.close(), two.close(), narrow.close()]);
+});
+
+it("scrubs blackboard notes before storage and sibling reads and deduplicates after restart", async () => {
+  // factory-net uses a loopback port, the dispatcher-assigned id and a 32-byte base64url secret.
+  const git = fakeGitProxy({ now: Date.now() });
+  const f = await fixture("acme.fanout", {
+    baseSha: "1".repeat(40),
+    proxy: {
+      ...git.proxy,
+      async open(request) {
+        const opened = await git.proxy.open(request);
+        if (!opened.ok) return opened;
+        return {
+          ok: true,
+          value: {
+            ...opened.value,
+            remoteUrl: `http://127.0.0.1:7070/${opened.value.id}/${"a".repeat(43)}`,
+          },
+        };
+      },
+    },
+  });
+  const one = await client(f.token, f.handle);
+  const two = await client(await f.sessions.issue(f.grant), f.handle);
+  try {
+    const a = (await one.call("work.claim", { key: "one" })).claim;
+    const b = (await two.call("work.claim", { key: "two" })).claim;
+    expect((await two.call("progress", { leaseId: b.leaseId, key: "renew" })).ok).toBe(true);
+    const values = [
+      f.token,
+      a.remoteUrl,
+      b.remoteUrl,
+      "test-token-model-2",
+      "test-token-registered-opaque",
+      `ghp_${"b".repeat(36)}`,
+    ];
+    const text = `check ${values.join(" ")}`;
+    const clean = `check ${values.map(() => "[redacted]").join(" ")}`;
+    const args = { leaseId: a.leaseId, text };
+    const receipt = await one.call("blackboard.append", args);
+    expect(receipt.ok).toBe(true);
+    const read = await two.call("blackboard.read", { leaseId: b.leaseId });
+    expect(read.notes[0].text === clean).toBe(true);
+    const restarted = await setup({
+      store: f.t.store,
+      blobs: f.t.blobs,
+      factory: f.t.factory,
+      clock: f.clock,
+      scheduler: { localWorker: false },
+    });
+    const wire = wireFactoryMcp({
+      engine: restarted.engine,
+      dispatcher: restarted.scheduler.workers,
+      context: f.ctx.service,
+      origin,
+    });
+    const again = await client(f.token, wire.handle);
+    try {
+      expect(await again.call("blackboard.append", args)).toEqual(receipt);
+      const relayedUrl = b.remoteUrl.replace("127.0.0.1:7070/", "[::1]:6060/git/");
+      const ordinaryUrl = `http://127.0.0.1:7070/docs/${"x".repeat(43)}`;
+      const dockerHosts = ["host.docker.internal", "10.0.0.1", "172.17.0.1", "192.168.1.1"];
+      const dockerUrls = dockerHosts.map((host, i) => {
+        const token = String(i).repeat(43);
+        return `http://${host}:7070/gs:fixture/${token} ${token}`;
+      });
+      const unmatched = [
+        ordinaryUrl,
+        `http://localhost:7070/gs:fixture/${"y".repeat(44)}`,
+        `http://172.32.0.1:7070/gs:fixture/${"z".repeat(43)}`,
+      ].join(" ");
+      const next = await again.call("blackboard.append", {
+        leaseId: a.leaseId,
+        previousDigest: receipt.digest,
+        text: [b.remoteUrl, relayedUrl, ...dockerUrls, unmatched].join(" "),
+      });
+      expect(next.ok).toBe(true);
+      const board = await again.call("blackboard.read", { leaseId: a.leaseId });
+      const expected = [
+        "[redacted]",
+        "[redacted]",
+        ...dockerHosts.map(() => "[redacted] [redacted]"),
+        unmatched,
+      ].join(" ");
+      expect(board.notes[1].text === expected).toBe(true);
+      const events = (await f.t.events(f.runId)).filter(
+        (e) => e.type === "blackboard.note_appended",
+      );
+      expect(events[1]?.payload.text === expected).toBe(true);
+    } finally {
+      await again.close();
+    }
+    const events = (await f.t.events(f.runId)).filter((e) => e.type === "blackboard.note_appended");
+    expect(events).toHaveLength(2);
+    expect((events[0]?.payload as { text: string } | undefined)?.text === clean).toBe(true);
+    expect(values.some((value) => JSON.stringify(events).includes(value))).toBe(false);
+  } finally {
+    await Promise.all([one.close(), two.close()]);
+  }
 });
 
 it("pages blackboard notes using the returned cursor and checks the page arguments", async () => {

@@ -217,7 +217,8 @@ describe("factory up --serve-workers with workers in other processes", () => {
 
   it("a coordinator restart with an attempt running and a comment in flight: one pull request and one comment each", async () => {
     h = await crossProcessHarness();
-    const timing = { ttlMs: 12_000, heartbeatMs: 2000, monotonicScale: 100 };
+    // Keep the lease live through a slow restart on a loaded runner.
+    const timing = { ttlMs: 30_000, heartbeatMs: 2000, monotonicScale: 100 };
     let c = await h.coordinator(timing);
     const w = await h.worker("a", "wait");
     // The first run goes through to its comment, which GitHub commits and never answers.
@@ -264,9 +265,17 @@ describe("factory up --serve-workers with workers in other processes", () => {
   (hasFactoryNet ? it : it.skip)(
     "an attempt's lane and git session outlive a coordinator restart on this machine, with the production git proxy",
     async () => {
-      h = await crossProcessHarness();
-      const timing = { ttlMs: 12_000, heartbeatMs: 2000, gitProxy: "kept" as const };
+      const harness = await crossProcessHarness();
+      h = harness;
+      const timing = { ttlMs: 30_000, heartbeatMs: 2000, gitProxy: "kept" as const };
       let c = await h.coordinator(timing);
+      const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+        kind: "initialize",
+        id: "tester.owner",
+        github: { kind: "github", login: "tester", id: 4242 },
+      });
+      expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+      h.readAsOwner();
       const w = await h.worker("a", "wait", { lane: true });
       const issue = h.issue("Keep the lane");
       const runId = await h.runOf(issue.number);
@@ -277,13 +286,35 @@ describe("factory up --serve-workers with workers in other processes", () => {
         probeOf(runId, 0, (l) => l.git === true && l.model === 200),
         "the lane's model calls and the session working",
       );
+      async function leaseExpiry() {
+        const nodes = await ownerGet<NodesResponse>(harness, TEAM_API_ROUTES.nodes);
+        const running = nodes.nodes.find((node) => node.id === "worker-a")?.running;
+        const lease = running?.find((entry) => entry.runId === runId);
+        if (!lease) throw Error("The worker has no live lease for this run");
+        return Date.parse(lease.leaseExpiresAt);
+      }
+      const before = await leaseExpiry();
       await c.kill();
+      const killedAt = Date.now();
       c = await h.coordinator(timing);
       const back = Date.now();
       // The lane opened before the restart reaches the restarted proxy, with the lease's token.
       await w.waitFor(
         probeOf(runId, back, (l) => l.git === true && l.model === 200),
         "the same lane and session working after the restart",
+      );
+      // A renewal racing the pre-kill read could only extend to killedAt + TTL.
+      await h.until(
+        async () => ({
+          expiry: await leaseExpiry(),
+          grants: grantedTo(await harness.detail(runId)),
+        }),
+        ({ expiry, grants }) =>
+          expiry > Math.max(before, killedAt + timing.ttlMs) &&
+          grants.length === 1 &&
+          grants[0] === "worker-a",
+        "the original lease renewed after restart",
+        30_000,
       );
       // The attempt pushes through the session it opened before the restart, and the restarted
       // coordinator freezes and reads that session to accept the report.
@@ -315,7 +346,8 @@ describe("factory up --serve-workers with workers in other processes", () => {
       async () => {
         h = await crossProcessHarness({ shortPaths: true });
         if (!(await h.tailnet())) throw new Error("no factory-net");
-        const timing = { ttlMs: 12_000, heartbeatMs: 2000, tailnet: true };
+        // Keep the lease live through a slow restart on a loaded runner.
+        const timing = { ttlMs: 30_000, heartbeatMs: 2000, tailnet: true };
         let c = await h.coordinator(timing);
         const w = await h.worker("a", "wait", { tailnet: true });
         const issue = h.issue(`Restart ${how}`);

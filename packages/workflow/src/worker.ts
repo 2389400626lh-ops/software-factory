@@ -100,6 +100,7 @@ type Attempt = {
   timer?: unknown;
   done: Promise<void>;
   previewExpires: number;
+  renewals: number;
   armPreview?(): void;
 };
 
@@ -191,6 +192,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   async function renew(
     attempt: Attempt,
     receive: ReturnType<typeof createWorkerSession>["receive"],
+    previewRenewed?: () => void,
   ): Promise<boolean> {
     if (attempt.lost) return false;
     const deadline = attempt.deadline;
@@ -200,14 +202,19 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     }
     const n = deadline?.sent(at());
     const previewSent = performance.now();
-    const r = await service.renew(worker, attempt.assignment.lease.fence);
+    const r = await service.renew(worker, attempt.assignment.lease.fence).finally(() => {
+      attempt.renewals++;
+    });
     if (r.ok) {
       if (!attempt.deadline) {
         attempt.previewExpires = previewSent + r.value.ttlMs;
         attempt.armPreview?.();
       }
       if (deadline && n !== undefined && deadline.renewed(n, at(), r.value.ttlMs)) arm(attempt);
-      if (!attempt.lost) receive(r.value.guidance ?? []);
+      if (!attempt.lost) {
+        previewRenewed?.();
+        receive(r.value.guidance ?? []);
+      }
       return !attempt.lost;
     }
     if (r.error.code === "stale_fence" || r.error.code === "not_allowed") {
@@ -304,6 +311,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       options.previews && service.previewOpened
         ? attemptPreview({
             publish: options.previews,
+            renewal: () => attempt.renewals,
             service,
             worker,
             lease,
@@ -362,7 +370,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         signal: attempt.controller.signal,
         heartbeatMs: lease.heartbeatMs,
         async heartbeat() {
-          return renew(attempt, session.receive);
+          return renew(attempt, session.receive, preview?.renewed);
         },
         ...(service.sessionEvents ? { onEvent: session.onEvent } : {}),
         lease: { leaseId: lease.leaseId, fence: lease.fence },
@@ -420,6 +428,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       lost: false,
       ...(deadline ? { deadline } : {}),
       done: Promise.resolve(),
+      renewals: 0,
       previewExpires: performance.now() + Math.min(lease.remainingMs, lease.ttlMs),
     };
     attempts.set(lease.leaseId, attempt);

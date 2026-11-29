@@ -175,6 +175,7 @@ import {
   checkTaskList,
   childCap,
   type Lineage,
+  outputOf,
   parseSpawnTimer,
   producedBy,
   SPAWN_LIMITS,
@@ -2423,8 +2424,7 @@ function recordArtifact(m: M, a: ProducedArtifact, stage: StageInstance, derived
 function inputHashes(m: M, stage: AgentStage): string[] {
   const out: string[] = [];
   for (const ref of stage.inputs ?? []) {
-    const name = ref.split(".").pop() as string;
-    const a = m.s.artifacts[name];
+    const a = outputOf(m.s, ref);
     if (a) out.push(a.hash);
   }
   return out;

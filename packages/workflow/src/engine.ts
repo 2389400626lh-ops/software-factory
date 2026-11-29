@@ -40,7 +40,7 @@ import {
 import type { EventStore } from "@agentrail/store";
 import { BUDGET_BOOK, budgetBookOf } from "./budget-book.ts";
 import { canonical } from "./canonical.ts";
-import type { ChangeStats } from "./cel.ts";
+import { type ChangeStats, isTemplate } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
   ApprovalPolicies,
@@ -180,6 +180,7 @@ function awaitingConnections(v: RunView): boolean {
 }
 
 const MAX_JSON_BYTES = 256 * 1024;
+const APPROVAL_DESCRIBE_RETRY_MS = 30_000;
 
 export const runStream = (runId: string) => `run:${runId}`;
 export const runIdOfStream = (stream: string) =>
@@ -224,6 +225,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const configs = new Map<string, CompiledWorkflow>();
   const contents = new Map<string, unknown>();
   const stats = new Map<string, ChangeStats>();
+  const approvalDescribeRetryAt = new Map<string, number>();
   /** Each spawned run's lineage as last read (P2-40b), until the run ends. */
   const lineage = new Map<string, Lineage>();
   /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
@@ -354,12 +356,21 @@ export function workflowEngine(options: WorkflowEngineOptions) {
 
   async function describe(
     change: (ProducedArtifact & { git: GitChange }) | undefined,
+    forApproval = false,
   ): Promise<ChangeStats | undefined> {
     if (!change) return undefined;
-    const known = stats.get(change.hash);
+    const { hash, git } = change;
+    const known = stats.get(hash);
     if (known || !options.describeChange) return known;
-    const found = await options.describeChange(change.git);
-    if (found) stats.set(change.hash, found);
+    const retryAt = approvalDescribeRetryAt.get(hash);
+    if (forApproval && retryAt !== undefined && clock() < retryAt) return undefined;
+    const found = await options.describeChange(git);
+    if (found) {
+      stats.set(hash, found);
+      approvalDescribeRetryAt.delete(hash);
+    } else if (forApproval) {
+      approvalDescribeRetryAt.set(hash, clock() + APPROVAL_DESCRIBE_RETRY_MS);
+    }
     return found;
   }
 
@@ -379,9 +390,44 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       ...Object.values(v.artifacts),
       ...v.versions.filter((a) => a.type === TASKS_TYPE),
     ]);
-    const head = gitChangeOf(v);
-    const recorded = head ? recordedStats(v, head.hash) : undefined;
-    if (recorded === undefined || recorded === "unknown") await describe(head);
+    const changes = new Map<string, { artifact: ArtifactRecord; forApproval: boolean }>();
+    const head = currentChange(v);
+    if (head) changes.set(head.hash, { artifact: head, forApproval: false });
+    for (const approval of Object.values(v.approvals)) {
+      if (approval.status !== "open") continue;
+      for (const { name, hash } of approval.bindsTo) {
+        const change = v.versions.find(
+          (a) => a.name === name && a.hash === hash && a.type === "git/change",
+        );
+        if (change) changes.set(hash, { artifact: change, forApproval: true });
+      }
+    }
+    // Opening a review also decides whether to auto-approve it. Its bindings aren't in the
+    // log yet, so load the current artifacts the pinned policy can bind before that decision.
+    if (v.current.kind === "approval" && v.current.approvalId === undefined) {
+      const config = configs.get(v.configDigest);
+      const stageId = v.current.stage.id;
+      const stage = config?.definition.spec.stages.find((s) => s.id === stageId);
+      if (config && stage?.kind === "approval") {
+        const policies = isTemplate(stage.policy)
+          ? Object.values(config.approvals)
+          : [config.approvals[stage.policy]];
+        for (const policy of policies) {
+          if (!policy) continue;
+          const names = Array.isArray(policy.binds_to) ? policy.binds_to : [policy.binds_to];
+          for (const name of names) {
+            const change = v.artifacts[name];
+            if (change?.type === "git/change")
+              changes.set(change.hash, { artifact: change, forApproval: true });
+          }
+        }
+      }
+    }
+    for (const [hash, { artifact, forApproval }] of changes) {
+      const recorded = recordedStats(v, hash);
+      if (recorded === undefined || recorded === "unknown")
+        await describe(gitChangeOf(v, hash, artifact), forApproval);
+    }
     // A fanout's branches' changes: selection and the partitions' paths read their stats.
     for (const b of v.fanout?.branches ?? [])
       for (const a of Object.values(b.artifacts))

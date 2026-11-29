@@ -10,18 +10,18 @@ import type {
 } from "@agentrail/workflow";
 import { previewTarget } from "../../workflow/src/worker-preview.ts";
 
-type GuidedTurn = { prompt: string; delivery: GuidanceDelivery };
+type GuidedTurn = { prompt: string; delivery: GuidanceDelivery[] };
 
 export function liveGuidance(
   live: LiveSession | undefined,
   session: HarnessSession,
   capabilities: HarnessCapabilities,
+  scrub: (message: string) => string = (message) => message,
 ) {
   const queue: LiveGuidance[] = [];
   let canResume = Boolean(session.sessionId);
   let active: { canFollow: boolean; requested?: string } | undefined;
   let pendingInterrupt: string | undefined;
-  let interruptedBy: string | undefined;
 
   function interrupt() {
     if (
@@ -67,31 +67,36 @@ export function liveGuidance(
           live?.delivered({ id: guide.id, outcome: "unsupported" });
         return undefined;
       }
-      interruptedBy = interrupted ?? interruptedBy;
-      const guide = queue.shift();
-      if (!guide) return undefined;
-      const outcome = guide.id === interruptedBy ? "interrupted" : "next_turn";
-      if (guide.id === pendingInterrupt) pendingInterrupt = undefined;
-      if (guide.id === interruptedBy) interruptedBy = undefined;
-      const name = (guide.fromName ?? guide.from.displayName ?? guide.from.id).replace(
-        /[\r\n]/g,
-        " ",
-      );
+      // Include everything through the last queued interrupt in its follow-up turn. If the active turn
+      // finished naturally before the interrupt landed, its guidance still goes together.
+      const through = queue.findLastIndex((guide) => guide.mode === "interrupt");
+      const guides = queue.splice(0, Math.max(1, through + 1));
+      pendingInterrupt = undefined;
+      const messages = guides.map((guide) => {
+        const name = (guide.fromName ?? guide.from.displayName ?? guide.from.id).replace(
+          /[\r\n]/g,
+          " ",
+        );
+        return scrub(
+          `Guidance from ${name} (${guide.from.kind}), sent through the factory:\n${guide.message}`,
+        );
+      });
       return {
         prompt: [
           "# Live guidance",
-          `Guidance from ${name} (${guide.from.kind}), sent through the factory:`,
-          guide.message,
+          ...messages,
           "",
           "The stage's original rules, permissions and required outputs still apply.",
         ].join("\n"),
-        delivery: {
+        delivery: guides.map((guide) => ({
           id: guide.id,
-          outcome,
-        },
+          outcome: guide.id === interrupted ? "interrupted" : "next_turn",
+        })),
       };
     },
-    delivered: (delivery: GuidanceDelivery) => live?.delivered(delivery),
+    delivered(deliveries: GuidanceDelivery[]) {
+      for (const delivery of deliveries) live?.delivered(delivery);
+    },
     close: () => unsubscribe?.(),
   };
 }

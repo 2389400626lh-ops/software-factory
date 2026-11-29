@@ -660,6 +660,7 @@ async function compileOne(
    */
   const agentBody = async (
     stage: AgentStage,
+    stageIndex: number,
     path: (...rest: Array<string | number>) => Array<string | number>,
     idPath: Array<string | number>,
   ) => {
@@ -670,13 +671,40 @@ async function compileOne(
           "unknown-artifact",
           `output ${out} isn't declared in spec.artifacts`,
         );
-    for (const [j, input] of (stage.inputs ?? []).entries())
-      if (!((input.split(".").pop() as string) in artifacts))
+    for (const [j, input] of (stage.inputs ?? []).entries()) {
+      const { name, producer } = taskSource(input);
+      if (!(name in artifacts)) {
         ctx.err(
           path("inputs", j),
           "unknown-artifact",
           `input ${input} isn't declared in spec.artifacts`,
         );
+        continue;
+      }
+      if (producer === undefined) continue;
+      const sourceIndex = stages.findIndex((s) => s.id === producer);
+      const source = stages[sourceIndex];
+      if (source === undefined) {
+        ctx.err(path("inputs", j), "unknown-stage", `input ${input} names no stage ${producer}`);
+        continue;
+      }
+      if (sourceIndex >= stageIndex) {
+        ctx.err(path("inputs", j), "input-order", `input ${input} must name an earlier stage`);
+        continue;
+      }
+      const outputs =
+        source.kind === "agent"
+          ? source.outputs
+          : source.kind === "fanout"
+            ? source.stage.outputs
+            : undefined;
+      if (!outputs?.includes(name))
+        ctx.err(
+          path("inputs", j),
+          "unknown-output",
+          `input ${input} names ${name}, which stage ${producer} doesn't output`,
+        );
+    }
     const name = stage.agent ?? stage.id;
     const loaded = await ctx.options.loadAgent(name);
     if (!loaded.ok)
@@ -797,7 +825,7 @@ async function compileOne(
 
   for (const [i, stage] of stages.entries()) {
     if (stage.kind === "agent") {
-      await agentBody(stage, (...rest) => at(i, ...rest), at(i, "id"));
+      await agentBody(stage, i, (...rest) => at(i, ...rest), at(i, "id"));
       for (const [j, g] of (stage.gates ?? []).entries()) gate(g, at(i, "gates", j));
       if (
         stage.on_gate_fail &&
@@ -811,6 +839,7 @@ async function compileOne(
     } else if (stage.kind === "fanout") {
       await agentBody(
         { ...stage.stage, id: stage.id, kind: "agent" } as AgentStage,
+        i,
         (...rest) => at(i, "stage", ...rest),
         at(i, "id"),
       );

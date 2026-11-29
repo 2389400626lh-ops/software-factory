@@ -217,6 +217,10 @@ export async function fakeWebApi(socketUrl: () => string) {
     if (request.headers.authorization !== `Bearer ${expected}`)
       return reply(200, { ok: false, error: "invalid_auth" });
     if (method === "apps.connections.open") return reply(200, { ok: true, url: socketUrl() });
+    if (method === "conversations.open") {
+      const user = (body as { users?: string })?.users;
+      return reply(200, { ok: true, channel: { id: `D${user}` } });
+    }
     if (method === "chat.postMessage") {
       const channel = (body as { channel?: string })?.channel;
       return reply(200, { ok: true, channel, ts: `1795600000.${String(++ts).padStart(6, "0")}` });

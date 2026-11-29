@@ -29,6 +29,9 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
   let gate = "";
   let unpublished = 0;
   let allowed = 0;
+  let renewal = 0;
+  const pending = Promise.withResolvers<void>();
+  const pendingAnswer = Promise.withResolvers<boolean>();
   let leaseLive = true;
   let now = 0;
   const publish = createPreviewPublisher({
@@ -54,7 +57,12 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     target: new URL(`http://127.0.0.1:${address.port}`),
     signal: signal.signal,
     alive: () => leaseLive && !signal.signal.aborted,
+    renewal: () => renewal,
     async viewer(identity) {
+      if (identity.id === "pending") {
+        pending.resolve();
+        return pendingAnswer.promise;
+      }
       allowed++;
       return identity.id === "bound";
     },
@@ -110,6 +118,12 @@ it("refuses unauthenticated and denied viewers, strips cookies, and interrupts a
     now += 60_000;
     expect((await get("bound")).status).toBe(200);
     expect(allowed).toBe(3);
+    // A delayed pre-renewal admission cannot repopulate the cache or forward this request.
+    const delayed = get("pending");
+    await pending.promise;
+    renewal++;
+    pendingAnswer.resolve(true);
+    expect((await delayed).status).toBe(403);
     leaseLive = false;
     expect((await get("bound")).status).toBe(403);
     signal.abort();
@@ -130,6 +144,8 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
   let gate = "";
   let now = 0;
   let leaseLive = true;
+  let renewal = 0;
+  let removed = "";
   const asked: string[] = [];
   const publish = createPreviewPublisher({
     now: () => now,
@@ -152,11 +168,12 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
     target: new URL(`http://127.0.0.1:${address.port}`),
     signal: signal.signal,
     heartbeatMs: 1_000,
+    renewal: () => renewal,
     // The worker hasn't heard of the lease's end: only the coordinator knows.
     alive: () => true,
     async viewer(identity) {
       asked.push(String(identity.id));
-      return leaseLive && identity.id !== "stranger";
+      return leaseLive && identity.id !== "stranger" && identity.id !== removed;
     },
   });
   const get = (name: string) =>
@@ -188,20 +205,24 @@ it("keeps an admission one heartbeat past the coordinator's last confirmation, t
     now = 2_100;
     expect(await get("vik")).toBe(200);
     expect(asked).toEqual(["vik", "stranger", "max"]);
+    removed = "vik";
+    renewal++;
+    expect(await get("vik")).toBe(403);
+    expect(await get("max")).toBe(200);
     // The lease ends at the coordinator. One heartbeat after its last confirmation, the cached
     // admission is not used: the coordinator is asked, and refuses.
     leaseLive = false;
-    now = 2_300;
+    now = 3_200;
     expect(await get("vik")).toBe(403);
     expect(await get("max")).toBe(403);
-    expect(asked).toEqual(["vik", "stranger", "max", "vik", "max"]);
+    expect(asked).toEqual(["vik", "stranger", "max", "vik", "max", "max"]);
     // The refusal is kept: nothing is asked again within the cache's time.
     now = 30_000;
     expect(await get("vik")).toBe(403);
-    expect(asked).toHaveLength(5);
+    expect(asked).toHaveLength(6);
     // The stranger's refusal, too, was kept for its full 60 seconds.
     expect(await get("stranger")).toBe(403);
-    expect(asked).toHaveLength(5);
+    expect(asked).toHaveLength(6);
   } finally {
     signal.abort();
     await preview.close();
@@ -245,6 +266,95 @@ it("carries a WebSocket upgrade and closes an existing connection with its previ
     await preview.close();
     await closed;
   } finally {
+    await preview.close();
+    app.close();
+  }
+});
+
+it("rechecks open WebSockets per viewer and refuses a handshake from before renewal", async () => {
+  const waiting = Promise.withResolvers<void>();
+  const finishHandshake = Promise.withResolvers<void>();
+  const app = createServer().listen(0, "127.0.0.1");
+  app.on("upgrade", async (req, socket) => {
+    if (req.url === "/pending") {
+      waiting.resolve();
+      await finishHandshake.promise;
+    }
+    socket.on("error", () => socket.destroy());
+    socket.on("end", () => socket.destroy());
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    );
+  });
+  await once(app, "listening");
+  const address = app.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP address");
+  let gate = "";
+  let generation = 0;
+  const checked: string[] = [];
+  const publish = createPreviewPublisher({
+    ports: [await availablePort()],
+    mode: {
+      kind: "tailnet",
+      async whois(addr) {
+        return { kind: "tailnet", id: addr, login: addr };
+      },
+      async expose(_port, socket) {
+        gate = socket;
+        return { ok: true, value: { url: "http://preview.test:7400" } };
+      },
+      async unexpose() {},
+    },
+  });
+  const preview = await publish({
+    port: address.port,
+    target: new URL(`http://127.0.0.1:${address.port}`),
+    signal: new AbortController().signal,
+    alive: () => true,
+    renewal: () => generation,
+    async viewer(identity) {
+      checked.push(identity.login);
+      return generation === 0 || identity.login === "max";
+    },
+  });
+  function connect(viewer: string, path = "/") {
+    const req = request({
+      socketPath: gate,
+      path,
+      headers: {
+        host: "preview.test:7400",
+        "factory-net-remote-addr": viewer,
+        connection: "Upgrade",
+        upgrade: "websocket",
+      },
+    });
+    const upgraded = once(req, "upgrade");
+    req.end();
+    return upgraded;
+  }
+  try {
+    const [, first] = await connect("vik");
+    const [, second] = await connect("vik");
+    const [, other] = await connect("max");
+    const wait = { signal: AbortSignal.timeout(3_000) };
+    const closed = Promise.all([once(first, "close", wait), once(second, "close", wait)]);
+    const pending = connect("max", "/pending").then(
+      () => true,
+      () => false,
+    );
+    await waiting.promise;
+    checked.length = 0;
+    generation++;
+    await preview.renewed?.();
+    finishHandshake.resolve();
+    await closed;
+    expect(await pending).toBe(false);
+    expect(checked.sort()).toEqual(["max", "vik"]);
+    expect(first.destroyed && second.destroyed).toBe(true);
+    expect(other.destroyed).toBe(false);
+    other.destroy();
+  } finally {
+    finishHandshake.resolve();
     await preview.close();
     app.close();
   }

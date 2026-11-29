@@ -25,7 +25,7 @@ import {
   renderFindingsJson,
   renderFindingsMarkdown,
 } from "@agentrail/ledger";
-import type { CoreSource } from "@agentrail/server";
+import { CoreAppendError, type CoreSource } from "@agentrail/server";
 import type { BlobStore } from "@agentrail/workflow";
 
 /** How often the timer checks whether a week has ended. An hour after the week, at the latest. */
@@ -67,15 +67,9 @@ export type FindingsSchedule = {
 
 const noop = () => {};
 
-/**
- * Was this the store refusing the findings append itself, under its own key, because the window
- * already has a report with other content? `coreSource.append` reports a refused command as
- * `append <key>: <error>`, and has no structured error, so this matches that whole message for
- * this key exactly. Any other error, including one from mining or storing a blob whose message
- * merely ends the same way, is a failure, and the next tick retries.
- */
+/** The store refused this report's key because the window already has a report. */
 const isOwnKeyConflict = (error: unknown, key: string): boolean =>
-  error instanceof Error && error.message === `append ${key}: key-conflict`;
+  error instanceof CoreAppendError && error.code === "key-conflict" && error.key === key;
 
 export function wireFindings(options: FindingsOptions): FindingsSchedule {
   const { source, blobs, onWarning } = options;

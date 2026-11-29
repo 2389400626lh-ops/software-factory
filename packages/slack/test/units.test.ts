@@ -270,7 +270,9 @@ describe("Web API client", () => {
     cleanup.push(web.close);
     const api = slackWebApi({ appToken: APP_TOKEN, botToken: BOT_TOKEN, baseUrl: web.baseUrl });
     expect(await api.openConnection()).toEqual({ ok: true, value: "ws://127.0.0.1:1/link" });
-    expect(await api.postMessage({ channel: "C0FACTORY", text: "hi" })).toMatchObject({
+    expect(
+      await api.postMessage({ channel: "C0FACTORY", text: "hi", deliveryKey: "test-delivery" }),
+    ).toMatchObject({
       ok: true,
       value: { channel: "C0FACTORY" },
     });
@@ -278,6 +280,12 @@ describe("Web API client", () => {
       ["apps.connections.open", `Bearer ${APP_TOKEN}`],
       ["chat.postMessage", `Bearer ${BOT_TOKEN}`],
     ]);
+    expect(web.callsTo("chat.postMessage")[0]?.body).toMatchObject({
+      metadata: {
+        event_type: "agentrail_factory_delivery",
+        event_payload: { delivery_key: "test-delivery" },
+      },
+    });
     const wrong = slackWebApi({
       appToken: "test-token-wrong",
       botToken: "test-token-wrong",
@@ -295,6 +303,67 @@ describe("Web API client", () => {
     expect(await api.update({ channel: "C0FACTORY", ts: "1.2", text: "x" })).toEqual({
       ok: false,
       error: "http_502",
+    });
+  });
+
+  it("looks through bounded channel history for the factory's delivery metadata", async () => {
+    const requests: URL[] = [];
+    const metadata = {
+      event_type: "agentrail_factory_delivery",
+      event_payload: { delivery_key: "test-delivery" },
+    };
+    const api = slackWebApi({
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      async fetch(url, request) {
+        expect(request.method).toBe("GET");
+        expect(new Headers(request.headers).get("authorization")).toBe(`Bearer ${BOT_TOKEN}`);
+        requests.push(url);
+        return Response.json(
+          url.searchParams.get("cursor") === "next"
+            ? { ok: true, messages: [{ ts: "10.2", metadata }] }
+            : {
+                ok: true,
+                messages: [{ ts: "12.2", metadata: { ...metadata, event_type: "another_app" } }],
+                has_more: true,
+                response_metadata: { next_cursor: "next" },
+              },
+        );
+      },
+    });
+    expect(await api.findMessage("D0FACTORY", "test-delivery", 10_100)).toEqual({
+      ok: true,
+      value: { channel: "D0FACTORY", ts: "10.2" },
+    });
+    expect(await api.findMessage("D0FACTORY", "missing-delivery", 10_100)).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    for (const url of requests) {
+      expect(url.pathname).toBe("/api/conversations.history");
+      expect(url.searchParams.get("channel")).toBe("D0FACTORY");
+      expect(url.searchParams.get("oldest")).toBe("10.100");
+      expect(url.searchParams.get("include_all_metadata")).toBe("true");
+    }
+  });
+
+  it("reports refused or incomplete history as a lookup failure", async () => {
+    const pages = [
+      { ok: false, error: "missing_scope" },
+      { ok: true, messages: [], has_more: true },
+    ];
+    const api = slackWebApi({
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      fetch: async () => Response.json(pages.shift()),
+    });
+    expect(await api.findMessage("D0FACTORY", "test-delivery", 0)).toEqual({
+      ok: false,
+      error: "missing_scope",
+    });
+    expect(await api.findMessage("D0FACTORY", "test-delivery", 0)).toEqual({
+      ok: false,
+      error: "incomplete_history",
     });
   });
 

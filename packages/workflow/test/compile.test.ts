@@ -21,6 +21,70 @@ const wf = (file: string, data: Record<string, unknown>): FactoryDocument => ({
 });
 
 describe("compileFactory", () => {
+  it("refuses qualified agent inputs with an unknown stage or a missing output", async () => {
+    const result = await compileFactory(
+      [
+        factoryYaml(),
+        runnerYaml,
+        wf(".factory/workflows/inputs.yaml", {
+          metadata: { name: "inputs", version: 1 },
+          spec: {
+            artifacts: { change: { type: "git/change" }, notes: { type: "doc/markdown" } },
+            stages: [
+              { id: "make", kind: "agent", outputs: ["notes"] },
+              {
+                id: "use",
+                kind: "agent",
+                inputs: ["nosuchstage.change", "make.change"],
+                outputs: ["change"],
+              },
+            ],
+          },
+        }),
+      ],
+      { loadAgent },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map(({ path, code }) => [path, code])).toEqual([
+      ["/spec/stages/1/inputs/0", "unknown-stage"],
+      ["/spec/stages/1/inputs/1", "unknown-output"],
+    ]);
+  });
+
+  for (const producer of ["earlier", "consumer", "later"]) {
+    it(`checks the stage order for an input from ${producer}`, async () => {
+      const result = await compileFactory(
+        [
+          factoryYaml(),
+          runnerYaml,
+          wf(".factory/workflows/inputs.yaml", {
+            metadata: { name: "inputs", version: 1 },
+            spec: {
+              artifacts: { change: { type: "git/change" } },
+              stages: [
+                { id: "earlier", kind: "agent", outputs: ["change"] },
+                {
+                  id: "consumer",
+                  kind: "agent",
+                  inputs: [`${producer}.change`],
+                  outputs: ["change"],
+                },
+                { id: "later", kind: "agent", outputs: ["change"] },
+              ],
+            },
+          }),
+        ],
+        { loadAgent },
+      );
+      expect(result.ok).toBe(producer === "earlier");
+      if (!result.ok)
+        expect(result.error).toMatchObject([
+          { path: "/spec/stages/1/inputs/0", code: "input-order" },
+        ]);
+    });
+  }
+
   it("compiles the built-in dev.issue-to-pr with everything its stages use", async () => {
     const factory = await compileWith();
     const w = factory.get("dev.issue-to-pr");

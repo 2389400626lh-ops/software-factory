@@ -1,0 +1,2 @@
+packages/cli/test/exit-credentials-gateway.test.ts # Uses a private Docker stub and imports only scanTree from the shared red-team helper.
+packages/cli/test/serve-workers-parts.test.ts request # The request helper creates fixture provider data from the docker or ssh type.

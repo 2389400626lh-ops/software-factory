@@ -2,6 +2,7 @@ import {
   type AccessAction,
   type DirectoryAuthentication,
   TEAM_API_ROUTES as routes,
+  SESSION_STREAM_END,
   type SessionEvent,
   type TeamPolicyPut,
   type TeamPolicyResponse,
@@ -138,8 +139,15 @@ export function policyRoutes(
     if (!(await source.hasRun(id))) return error(c, 404, "unknown run");
     if (helpers.replica || !opts.session) return error(c, 404, "live sessions unavailable");
     const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
+    if (signal.aborted) return error(c, 503, "session stream unavailable");
     const session = opts.session(id, signal);
-    if (!session) return c.body(null, 204);
+    const end = `event: ${SESSION_STREAM_END}\ndata: {}\n\n`;
+    const headers = {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store",
+      "x-accel-buffering": "no",
+    };
+    if (!session) return new Response(end, { headers });
     const encoder = new TextEncoder();
     const comment = encoder.encode(": keepalive\n\n");
     let stop: (() => void) | undefined;
@@ -167,19 +175,17 @@ export function policyRoutes(
           }
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         },
+        async flush(controller) {
+          if ((await helpers.mayRead(c)) && !signal.aborted)
+            controller.enqueue(encoder.encode(end));
+        },
       },
       undefined,
       { highWaterMark: 1 },
     );
     const clear = () => stop?.();
     void session.pipeTo(frames.writable, { signal }).then(clear, clear);
-    return new Response(frames.readable, {
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-store",
-        "x-accel-buffering": "no",
-      },
-    });
+    return new Response(frames.readable, { headers });
   });
   return () => shutdown.abort();
 }

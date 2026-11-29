@@ -63,13 +63,14 @@ function tool<T extends z.ZodObject>(
     },
   };
 }
-function tools(opts: Options, s: Session) {
+function tools(opts: Options, s: Session, bearer: string) {
   const { context } = opts;
   const work = sessionWork(
     opts.dispatcher,
     opts.claimRun ?? opts.dispatcher.claimRun,
     s,
     opts.engine,
+    bearer,
   );
   const by = (op: Scope, k: string) => ({
     key: JSON.stringify([s.worker, op, k]),
@@ -266,7 +267,7 @@ export function factoryMcpHandler(opts: Options) {
     if (!s) return new Response(null, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
     if (request.method !== "POST")
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
-    const available = tools(opts, s);
+    const available = tools(opts, s, token);
     const server = new Server(
       { name: "factory", version: "0.0.0" },
       { capabilities: { tools: {} } },

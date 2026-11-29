@@ -306,6 +306,7 @@ export class RunRegistry {
         },
         true,
       );
+    if (existing) this.rescopeLeaseRun(grant.runId, grant);
     const lease: LeaseState = {
       id: grant.id,
       leaseId: grant.leaseId,
@@ -473,6 +474,14 @@ export class RunRegistry {
     return true;
   }
 
+  /** Update the shared grant in place so a lookup waiting on the restore check sees the new scope. */
+  rescopeLeaseRun(runId: string, scope: Pick<RunGrant, "providers" | "models">): void {
+    const state = this.#byRun.get(runId)?.state;
+    if (!state?.leases) return;
+    state.grant.providers = [...scope.providers];
+    state.grant.models = [...scope.models];
+  }
+
   /** Lets a held run spend again (`holdRun`). */
   releaseRun(runId: string): void {
     const state = this.#byRun.get(runId)?.state;
@@ -500,10 +509,7 @@ export class RunRegistry {
         ? b.maxUsd
         : Math.min(b.maxUsd ?? Number.POSITIVE_INFINITY, spentUsd + Math.max(0, remaining.maxUsd));
     if (tokens === b.maxTokens && usd === b.maxUsd) return;
-    state.grant = {
-      ...state.grant,
-      budget: { ...b, maxTokens: tokens, ...(usd === undefined ? {} : { maxUsd: usd }) },
-    };
+    state.grant.budget = { ...b, maxTokens: tokens, ...(usd === undefined ? {} : { maxUsd: usd }) };
     this.#account(state);
   }
 

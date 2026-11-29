@@ -339,3 +339,18 @@ REDTEAM_SUITE=1 bun run test packages/redteam/test/phase2-{previews,guidance,ses
 
 - The previews and guidance suites need Go: session-world.ts builds factory-net's test node once per world (about five seconds). Without Go they are skipped; under `REDTEAM_SUITE=1` they fail instead. The policy suite's `factory up` half needs factory-net or Go, as `phase2-team.test.ts` does.
 - None of these suites needs Docker, and none starts a container.
+
+## Phase 2 exit: credentials
+
+The [credential-custody matrix](../../docs/phase-2/exit-credentials.md) maps intentional access, test evidence, inferred exclusions and open boundaries. The opt-in Docker case runs one recorded attempt with issued Factory MCP bearers and fake upstreams. The matrix marks sandbox exclusion of Slack, Linear and intake secrets as inferred from coordinator integration wiring and the worker claim.
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+(cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
+REDTEAM_SUITE=1 REDTEAM_RESOURCE_PREFIX=sf-p2-f92 bun run test packages/redteam/test/exit-credentials
+REDTEAM_SUITE=1 REDTEAM_RESOURCE_PREFIX=sf-p2-f92 bun test packages/redteam/test/exit-credentials
+```
+
+Run the Docker commands serially. The companion unit and cross-process tests run in the normal suite.
+
+P2-F85 added evidence for registered and credential-shaped text in prompts and blackboard notes. The matrix records the remaining evidence gaps, including arbitrary opaque values outside the tested scrubbing paths.

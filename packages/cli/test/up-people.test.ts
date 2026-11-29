@@ -90,6 +90,8 @@ async function fixture() {
   const posts: { url: URL; request: RequestInit }[] = [];
   const transport: NotificationTransport = async (url, request) => {
     posts.push({ url, request });
+    if (url.pathname.endsWith("conversations.open"))
+      return Response.json({ ok: true, channel: { id: "D001" } });
     return Response.json({ ok: true, ts: "1.1", channel: "D001" });
   };
   const opts: PeopleOptions = {
@@ -243,10 +245,166 @@ it("excludes the web requester on all three channels after their Slack identity 
   // An independent approver's tap can close the same approval.
   await manage({ kind: "bind_identity", id: admin.id, identity: { ...slackId, user: "UADMIN" } });
   await people.slack?.handle(approveClick("UADMIN", value), t.clock.now);
-  await people.slack?.idle();
+  await people.poll();
   expect(posts.at(-1)?.url.pathname).toBe("/api/chat.update");
   expect(posts.at(-1)?.request.body).toContain("Approved by");
 });
+
+it("recovers a Slack vote when the coordinator committed before the outbox could checkpoint it", async () => {
+  const { opts, source, submit, posts, t } = await fixture();
+  const run = await submit();
+  const approval = (await source.getRun(run))?.approvals?.at(-1);
+  if (!approval) throw Error("Missing approval");
+  let crash = true;
+  const options: PeopleOptions = {
+    ...opts,
+    coordinator: {
+      ...opts.coordinator,
+      async act(...args) {
+        const result = await opts.coordinator.act(...args);
+        if (crash) {
+          expect(result.ok).toBe(true);
+          return { ok: false, error: { code: "act_failed", message: "synthetic lost receipt" } };
+        }
+        return result;
+      },
+    },
+  };
+  const people = await wirePeople(options);
+  const click = approveClick(
+    DEV,
+    encodeCardValue({
+      v: 1,
+      run,
+      approval: approval.approvalId,
+      bindsTo: approval.bindsTo,
+    }),
+  );
+  expect(await people.slack?.handle(click, t.clock.now)).toMatchObject({ ack: false });
+  // No replay before the simulated process dies.
+  await people.stop();
+  expect(posts.filter(({ url }) => url.pathname.endsWith("chat.update"))).toHaveLength(0);
+  crash = false;
+  t.clock.now += 10_000;
+  const restarted = await wirePeople(options);
+  await restarted.poll();
+  expect((await t.events(run)).filter((e) => e.type === "approval.decided")).toHaveLength(1);
+  const updates = posts.filter(({ url }) => url.pathname.endsWith("chat.update"));
+  expect(updates).toHaveLength(1);
+  expect(updates[0]?.request.body).toContain("Approved by");
+  await restarted.stop();
+});
+
+for (const recovery of [
+  "found",
+  "missing",
+  "missing_scope",
+  "network_failure",
+  "unsent",
+] as const) {
+  it(`handles a ${recovery} Slack post reservation across restart`, async () => {
+    const { opts, t, submit } = await fixture();
+    const calls: string[] = [];
+    const posts: Record<string, unknown>[] = [];
+    const warnings: string[] = [];
+    let mono = 100;
+    let crashed = false;
+    const options: PeopleOptions = {
+      ...opts,
+      monotonic: () => mono,
+      onWarning: (message) => warnings.push(message),
+      async transport(url, request) {
+        const method = url.pathname.split("/").at(-1) as string;
+        calls.push(method);
+        switch (method) {
+          case "conversations.open":
+            return recovery === "unsent" && !crashed
+              ? new Response(null, { status: 503 })
+              : Response.json({ ok: true, channel: { id: "D001" } });
+          case "conversations.history":
+            expect(url.searchParams.get("channel")).toBe("D001");
+            if (recovery === "missing_scope") return Response.json({ ok: false, error: recovery });
+            if (recovery === "network_failure") throw Error("synthetic network failure");
+            return Response.json({
+              ok: true,
+              messages: recovery === "found" ? [{ ...posts[0], ts: "1.1" }] : [],
+            });
+          case "chat.postMessage":
+            posts.push(JSON.parse(String(request.body)));
+            return crashed
+              ? Response.json({ ok: true, channel: "D001", ts: "1.1" })
+              : new Response(null, { status: 503 });
+          default:
+            throw Error(`Unexpected Slack method ${method}`);
+        }
+      },
+    };
+    const first = await wirePeople(options);
+    await submit();
+    await first.poll();
+    expect(posts).toHaveLength(recovery === "unsent" ? 0 : 1);
+    await first.stop();
+
+    const before = calls.length;
+    t.clock.now += 600_000;
+    mono += 100;
+    crashed = true;
+    let restored = await wirePeople(options);
+    if (recovery === "unsent") {
+      await restored.poll();
+      expect(calls.slice(before)).toEqual(["conversations.open", "chat.postMessage"]);
+      expect(posts).toHaveLength(1);
+      await restored.stop();
+      return;
+    }
+    mono += 119_999;
+    await restored.poll();
+    expect(calls).toHaveLength(before);
+    mono++;
+    await restored.poll();
+    expect(calls[before]).toBe("conversations.history");
+    if (recovery === "missing") {
+      expect(posts).toHaveLength(2);
+      expect(posts[1]).toEqual(posts[0]);
+    } else {
+      expect(posts).toHaveLength(1);
+    }
+    if (recovery === "network_failure") {
+      t.clock.now += 60_000;
+      await restored.poll();
+      // A restart must preserve the two failed lookups and start another ambiguity hold.
+      await restored.stop();
+      restored = await wirePeople(options);
+      mono += 120_000;
+      t.clock.now += 60_000;
+      await restored.poll();
+      expect(calls.slice(before)).toEqual(Array(3).fill("conversations.history"));
+    }
+    if (recovery === "network_failure" || recovery === "missing_scope") {
+      const read = () =>
+        JSON.parse(readFileSync(join(opts.stateDir, "people-outbox.json"), "utf8"));
+      expect(read().pending).toEqual([
+        expect.objectContaining({
+          lookupFailures: recovery === "network_failure" ? 3 : 1,
+          unsettled: expect.objectContaining({
+            code: "outcome_unknown",
+            error: recovery === "network_failure" ? "network" : "missing_scope",
+          }),
+        }),
+      ]);
+      expect(warnings.join(" ")).toContain("needs review");
+      const checked = calls.length;
+      t.clock.now += 600_000;
+      mono += 120_000;
+      await restored.stop();
+      restored = await wirePeople(options);
+      mono += 120_000;
+      await restored.poll();
+      expect(calls).toHaveLength(checked);
+    }
+    await restored.stop();
+  });
+}
 
 it("restarts pending Slack, encrypted push and signed webhook deliveries with the same webhook ids", async () => {
   const { opts, t, submit } = await fixture();
@@ -255,7 +413,8 @@ it("restarts pending Slack, encrypted push and signed webhook deliveries with th
     "sign",
     "verify",
   ]);
-  const calls: { host: string; id: string | null; body: RequestInit["body"] }[] = [];
+  const calls: { host: string; method: string; id: string | null; body: RequestInit["body"] }[] =
+    [];
   let healthy = false;
   const options: PeopleOptions = {
     ...opts,
@@ -270,9 +429,12 @@ it("restarts pending Slack, encrypted push and signed webhook deliveries with th
     transport: async (url, init) => {
       calls.push({
         host: url.host,
+        method: url.pathname,
         id: new Headers(init.headers).get("webhook-id"),
         body: init.body,
       });
+      if (healthy && url.pathname.endsWith("conversations.open"))
+        return Response.json({ ok: true, channel: { id: "D001" } });
       return healthy
         ? Response.json({ ok: true, channel: "D001", ts: "1.1" })
         : new Response(null, { status: 503 });
@@ -304,7 +466,9 @@ it("restarts pending Slack, encrypted push and signed webhook deliveries with th
   healthy = true;
   await reopened.poll();
   expect(calls.filter((c) => c.id)).toEqual(webhooks);
-  expect(calls.find((c) => c.host === "slack.com")?.body).toContain("factory.approve");
+  expect(calls.find((c) => c.method.endsWith("chat.postMessage"))?.body).toContain(
+    "factory.approve",
+  );
   expect(calls.find((c) => c.host === "push.example.test")?.body).toBeInstanceOf(Uint8Array);
   calls.length = 0;
   await (await wirePeople(options)).poll();

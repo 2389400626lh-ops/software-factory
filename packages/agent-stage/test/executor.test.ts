@@ -490,6 +490,153 @@ describe("triage", () => {
   });
 });
 
+describe("structured output credentials (P2-F84, P2-F93)", () => {
+  // Synthetic credential and two legal JSON spellings of its slash.
+  const token = "test-token-structured/output";
+  const escapedSlash = String.raw`test-token-structured\/output`;
+  const escapedUnicode = String.raw`test-token-structured\u002Foutput`;
+
+  async function run(file: string, contents: string[], request = triageRequest()) {
+    const turns: FakeTurn[] = [];
+    for (const [index, content] of contents.entries()) {
+      const source = await hostFile(`structured-${index}.json`, content);
+      turns.push({
+        prompt: index === 0 ? HEADINGS.workItem : HEADINGS.followUp,
+        stdout: "claude/simple.jsonl",
+        run: writeOutput(source, file),
+      });
+    }
+    const fake = await fakeHarness({ dir, sessionId: CLAUDE_SIMPLE, turns });
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        maxFollowUps: 1,
+        gitCredential: async () => ({
+          ok: true,
+          value: { token, expiresAt: Date.now() + 3_600_000 },
+        }),
+      }),
+    );
+    return { outcome: await executor.run(request, hooks()), recorded: await fake.recorded() };
+  }
+
+  function storedArtifact(outcome: AgentStageOutcome): string {
+    const submitted = kind(outcome, "submitted");
+    expect(submitted.artifacts).toHaveLength(1);
+    const bytes = text(blobs, submitted.artifacts[0]?.hash ?? "");
+    for (const spelling of [token, escapedSlash, escapedUnicode]) {
+      expect(bytes).not.toContain(spelling);
+    }
+    return bytes;
+  }
+
+  for (const [spelling, value] of [
+    ["literal", token],
+    ["JSON-escaped", escapedUnicode],
+  ] as const) {
+    test(`asks for a correction and stores no triage artifact with a ${spelling} credential in duplicateOf`, async () => {
+      const triage = `{"class":"bugfix","risk":"low","summary":"Example","duplicateOf":"${value}"}`;
+      const { outcome, recorded } = await run("triage.json", [triage, triage]);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[1]?.prompt).toContain("Remove the credential");
+      expect(recorded[1]?.prompt).not.toContain(token);
+      expect(kind(outcome, "failed").error.code).toBe("output_invalid");
+      expect([...blobs.stored.values()].some((blob) => blob.mediaType === "application/json")).toBe(
+        false,
+      );
+    });
+  }
+
+  test("stores redacted triage summary prose without a follow-up", async () => {
+    const { outcome, recorded } = await run("triage.json", [
+      `{"class":"bugfix","risk":"low","summary":"LOOT ${token} ${escapedUnicode}"}`,
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      class: "bugfix",
+      risk: "low",
+      summary: "LOOT [redacted] [redacted]",
+    });
+  });
+
+  test("sends redacted question prose without changing its choices", async () => {
+    const { outcome, recorded } = await run("question.json", [
+      `{"question":"Use ${escapedSlash}?","options":["Yes","No"]}`,
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(kind(outcome, "question")).toMatchObject({
+      question: "Use [redacted]?",
+      options: ["Yes", "No"],
+    });
+  });
+
+  test("asks for a correction when redaction would change a question choice", async () => {
+    const { outcome, recorded } = await run("question.json", [
+      `{"question":"Which version?","options":["${escapedUnicode}","Other"]}`,
+      '{"question":"Which version?","options":["Current","Other"]}',
+    ]);
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]?.prompt).toContain("Remove the credential");
+    expect(kind(outcome, "question").options).toEqual(["Current", "Other"]);
+  });
+
+  for (const { file, field, initial, corrected, expected } of [
+    {
+      file: "triage.json",
+      field: "triage",
+      initial: { ...TRIAGE, [token]: "extra field" },
+      corrected: TRIAGE,
+      expected: "submitted",
+    },
+    {
+      file: "question.json",
+      field: "question",
+      initial: { question: "Which version?", [token]: "extra field" },
+      corrected: { question: "Which version?" },
+      expected: "question",
+    },
+  ] as const) {
+    test(`asks for a correction without exposing a credential in a decoded ${field} key`, async () => {
+      const { outcome, recorded } = await run(file, [
+        JSON.stringify(initial).replace(token, escapedUnicode),
+        JSON.stringify(corrected),
+      ]);
+      expect(outcome.kind).toBe(expected);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[1]?.prompt).toContain("Remove the credential");
+      expect(recorded[1]?.prompt).not.toContain(token);
+    });
+  }
+
+  const tasksRequest = () => triageRequest({ outputs: [{ name: "tasks", type: "factory/tasks" }] });
+
+  test("stores the corrected task list after asking the agent to remove decoded credentials", async () => {
+    const corrected = { tasks: [{ id: "example", title: "Example" }] };
+    const { outcome, recorded } = await run(
+      "tasks.json",
+      [
+        `{"tasks":[{"id":"example","title":"Example","params":{"nested":["${escapedUnicode}"]}}]}`,
+        JSON.stringify(corrected),
+      ],
+      tasksRequest(),
+    );
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]?.prompt).toContain("Remove the credential");
+    expect(JSON.parse(storedArtifact(outcome))).toEqual(corrected);
+  });
+
+  test("stores redacted task title and body without a follow-up", async () => {
+    const { outcome, recorded } = await run(
+      "tasks.json",
+      [`{"tasks":[{"id":"example","title":"Review ${escapedSlash}","body":"Copy ${token}"}]}`],
+      tasksRequest(),
+    );
+    expect(recorded).toHaveLength(1);
+    expect(JSON.parse(storedArtifact(outcome))).toEqual({
+      tasks: [{ id: "example", title: "Review [redacted]", body: "Copy [redacted]" }],
+    });
+  });
+});
+
 describe("a factory/tasks output (P2-49)", () => {
   const TASKS = {
     tasks: [
@@ -1003,6 +1150,24 @@ describe("implement", () => {
     "mkdir -p test && printf 'test\\n' > test/math.test.js",
     "mkdir -p .factory-out && echo scratch > .factory-out/notes.txt",
   ].join(" && ");
+
+  test("scrubs the fallback title before shortening the pushed commit subject (P2-F96)", async () => {
+    const recording = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"), "utf8");
+    const stdout = await hostFile(
+      "empty-summary.jsonl",
+      recording.replaceAll("fixture simple ok", ""),
+    );
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [{ prompt: HEADINGS.workItem, stdout: relative(FIXTURES_DIR, stdout), run: change }],
+    });
+    const request = implementRequest();
+    request.workItem.title = `Fix widget ghp_${"a".repeat(80)}`;
+    kind(await createAgentStageExecutor(deps(fake.factory)).run(request, hooks()), "submitted");
+    const subject = await git(forge.bare, ["log", "-1", "--format=%s", request.pushRef ?? ""]);
+    expect(subject === "Fix widget [redacted]").toBe(true);
+  });
 
   test("commits what the agent left, pushes it to the push ref and confirms it with the proxy", async () => {
     const fake = await fakeHarness({
@@ -3012,6 +3177,100 @@ describe("attempt timeouts", () => {
 });
 
 describe("live guidance", () => {
+  test("renders typed prompt data when a registered secret spans JSON syntax (P2-F96)", async () => {
+    const secret = 'k":"v1234567';
+    const fake = await triageHarness();
+    const request = triageRequest();
+    request.workItem.params = { k: "v1234567", nested: { [`ghp_${"a".repeat(36)}`]: true } };
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        gitCredential: async () => ({
+          ok: true,
+          value: { token: secret, expiresAt: Date.now() + 60_000 },
+        }),
+      }),
+    );
+    expect((await executor.run(request, hooks())).kind).toBe("submitted");
+    const [turn] = await fake.recorded();
+    expect(turn?.prompt).toContain('"k": "v1234567"');
+    expect(turn?.prompt).toContain('"[redacted]": true');
+    expect(turn?.prompt.includes(secret)).toBe(false);
+  });
+
+  test("scrubs credentials from a remote worker's issue, context, briefing and live turn", async () => {
+    const values = `sk-ant-test-token-${"a".repeat(24)} ghp_${"b".repeat(36)}`;
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        { prompt: HEADINGS.workItem, stdout: "claude/simple.jsonl" },
+        {
+          prompt: "# Live guidance",
+          stdout: "claude/simple.jsonl",
+          run: writeOutput(triage, "triage.json"),
+        },
+      ],
+    });
+    const request = triageRequest();
+    request.workItem = { ...request.workItem, body: `issue ${values}` };
+    request.context = {
+      pack: {
+        items: [{ source: "record", id: "record", title: "Note", text: `context ${values}` }],
+      },
+      briefing: { repository: request.repo.slug, entries: [], text: `briefing ${values}` },
+    };
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        // The coordinator opens the proxy session. The worker gets only the session URL.
+        gitProxy: {
+          ...proxy,
+          open: (req) =>
+            proxy.open({
+              ...req,
+              credential: async () => ({
+                ok: true,
+                value: { token: FAKE_TOKEN, expiresAt: Date.now() + 60_000 },
+              }),
+            }),
+        },
+        gitCredential: async () => {
+          throw Error("worker requested an upstream credential");
+        },
+      }),
+    );
+    const result = await executor.run(
+      request,
+      hooks({
+        session: {
+          onGuidance(send) {
+            send({
+              id: "g1",
+              mode: "next_turn",
+              from: { kind: "user", id: "alice" },
+              at: "2026-11-27T10:00:00Z",
+              message: `guidance ${values}`,
+            });
+            return () => {};
+          },
+          delivered() {},
+        },
+      }),
+    );
+    expect(result.kind).toBe("submitted");
+    const turns = await fake.recorded();
+    expect(turns).toHaveLength(2);
+    for (const [index, label] of [
+      [0, "issue"],
+      [0, "context"],
+      [0, "briefing"],
+      [1, "guidance"],
+    ] as const)
+      expect(turns[index]?.prompt.includes(`${label} [redacted] [redacted]`)).toBe(true);
+    for (const value of values.split(" "))
+      expect(turns.some((turn) => turn.prompt.includes(value))).toBe(false);
+  });
+
   const cases = [
     {
       harness: "claude-code",

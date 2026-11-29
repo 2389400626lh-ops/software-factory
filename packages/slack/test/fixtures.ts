@@ -75,9 +75,10 @@ export function appMention(user: string, text: string, eventId = "Ev0TEST01"): E
 export function approveClick(
   user: string,
   value: string,
-  options: { actionTs?: string; team?: string; messageTs?: string } = {},
+  options: { actionTs?: string; team?: string; messageTs?: string; channel?: string } = {},
 ): Envelope {
   const team = options.team ?? TEAM;
+  const channel = options.channel ?? CHANNEL;
   return {
     envelope_id: nextEnvelopeId(),
     type: "interactive",
@@ -90,12 +91,12 @@ export function approveClick(
       container: {
         type: "message",
         message_ts: options.messageTs ?? "1795600000.000001",
-        channel_id: CHANNEL,
+        channel_id: channel,
         is_ephemeral: false,
       },
       trigger_id: `1000.3000.${user}`,
       team: { id: team, domain: "acme-test" },
-      channel: { id: CHANNEL, name: "factory" },
+      channel: { id: channel, name: "factory" },
       response_url: "https://hooks.slack.invalid/actions/test",
       actions: [
         {

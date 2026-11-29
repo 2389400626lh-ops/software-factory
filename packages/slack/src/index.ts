@@ -5,8 +5,10 @@ export {
   createSlackApp,
   type SlackApp,
   type SlackAppOptions,
+  type SlackApprovalVote,
   type SlackIntake,
   slackIdentity,
+  submitSlackVote,
 } from "./app.ts";
 export {
   APPROVE_ACTION_ID,

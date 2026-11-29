@@ -119,6 +119,30 @@ import {
 import { signOffHistory } from "./sign-off.ts";
 import { type FetchedSkill, fetchSkills, renderSkills, type SkillFetcher } from "./skills.ts";
 
+/**
+ * Scrub the strings rendered from a typed request, keeping its object fields and arrays.
+ * Only work-item parameters have client-defined keys, which are rendered as data too.
+ */
+export function redactPromptStrings<T>(
+  value: T,
+  redact: (text: string) => string,
+  params?: Readonly<Record<string, unknown>>,
+): T {
+  function walk(item: unknown, redactKeys: boolean): unknown {
+    if (typeof item === "string") return redact(item);
+    if (Array.isArray(item)) return item.map((entry) => walk(entry, redactKeys));
+    if (item === null || typeof item !== "object") return item;
+    const freeForm = redactKeys || item === params;
+    return Object.fromEntries(
+      Object.entries(item).map(([key, entry]) => [
+        freeForm ? redact(key) : key,
+        walk(entry, freeForm),
+      ]),
+    );
+  }
+  return walk(value, false) as T;
+}
+
 export type HarnessFactoryContext = {
   sandbox: Sandbox;
   /** The workspace root's absolute path inside the sandbox. */
@@ -839,6 +863,22 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!started.ok) return this.failed(started.error);
 
+    // Scrub the source strings before fencing, marking agent-written lines, or cutting a
+    // briefing title to length. A registered credential still refuses the turn.
+    let knownCredential = false;
+    const untrusted = redactPromptStrings(
+      {
+        workItem: request.workItem,
+        ...(request.context && { context: request.context }),
+        ...(request.feedback && { feedback: request.feedback }),
+        ...(request.answer && { answer: request.answer }),
+      },
+      (text) => {
+        if (this.guard.leaks(text)) knownCredential = true;
+        return this.guard.redact(text);
+      },
+      request.workItem.params,
+    );
     const context: PromptContext = {
       request,
       outputs: this.outputs,
@@ -847,9 +887,27 @@ class Attempt {
       start: this.checkedOut?.start ?? request.repo.baseSha,
       ...(this.checkedOut?.continued ? { continued: this.checkedOut.continued } : {}),
     };
+    const render = started.value.resumed ? resumePrompt : initialPrompt;
+    // A resumed turn omits the original issue and pack. Refuse only a credential this turn
+    // would actually send, including one in trusted instructions (checked again in runTurn).
+    if (knownCredential && this.guard.leaks(render(context)))
+      return this.failed({
+        code: "secret_in_prompt",
+        message: "the prompt would carry a credential into the sandbox",
+        retryable: false,
+      });
     if (this.session && this.hooks.session)
-      this.guiding = liveGuidance(this.hooks.session, this.session, driver.value.capabilities());
-    const basePrompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+      this.guiding = liveGuidance(
+        this.hooks.session,
+        this.session,
+        driver.value.capabilities(),
+        // runTurn refuses a message carrying a registered credential.
+        (message) => (this.guard.leaks(message) ? message : this.guard.redact(message)),
+      );
+    const basePrompt = render({
+      ...context,
+      request: { ...request, ...untrusted },
+    });
     const prompt =
       preview && this.closePreview
         ? `${basePrompt}
@@ -1582,6 +1640,58 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
   async collect(): Promise<Step<Collected>> {
     const problems: string[] = [];
     const contents: Collected["contents"] = [];
+    const credentialProblem = "contains a credential. Remove the credential and rewrite the file";
+    // The text fields from checkTriage, checkQuestion and the SpawnTask schema used by checkTasks.
+    // Keys, triage class/risk/profile/duplicateOf, task id/dependsOn/params/labels and question
+    // options are protected. The question file has no id field, and SpawnTask has no workflow field.
+    const proseFields = {
+      triage: ["summary", "question"],
+      tasks: ["title", "body"],
+      question: ["question"],
+    } as const;
+    const jsonRecord = (value: unknown): Record<string, unknown> | undefined =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined;
+    const redactProse = (
+      record: Record<string, unknown> | undefined,
+      fields: readonly string[],
+    ) => {
+      if (!record) return;
+      for (const field of fields) {
+        const text = record[field];
+        if (typeof text === "string" && Object.hasOwn(record, field))
+          record[field] = this.guard.redact(text);
+      }
+    };
+    const parseStructured = (
+      text: string,
+      format: keyof typeof proseFields,
+    ): { ok: true; value: unknown } | { ok: false; problem: string } => {
+      try {
+        const value: unknown = JSON.parse(text);
+        const record = jsonRecord(value);
+        if (format === "tasks") {
+          if (Array.isArray(record?.tasks)) {
+            for (const task of record.tasks) redactProse(jsonRecord(task), proseFields.tasks);
+          }
+        } else {
+          redactProse(record, proseFields[format]);
+        }
+        // JSON escapes can hide credentials until decoding. Once prose is clean, any change
+        // to keys, other values, or the serialized structure requires a correction.
+        let changed = false;
+        redactDeep(value, (part) => {
+          const redacted = this.guard.redact(part);
+          changed ||= redacted !== part;
+          return redacted;
+        });
+        return changed ? { ok: false, problem: credentialProblem } : { ok: true, value };
+      } catch (error) {
+        if (this.guard.redact(text) !== text) return { ok: false, problem: credentialProblem };
+        return { ok: false, problem: `is not valid JSON (${this.guard.redact(messageOf(error))})` };
+      }
+    };
     // Precedence: question.json > no-op.md > stage outputs.
     const questionBytes = await this.readOutput(QUESTION_FILE);
     if (questionBytes !== undefined) {
@@ -1594,7 +1704,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       }
       let text: string;
       try {
-        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(questionBytes));
+        text = new TextDecoder("utf-8", { fatal: true }).decode(questionBytes);
       } catch {
         return ok({
           problems: [],
@@ -1602,17 +1712,15 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           questionProblems: [`\`${QUESTION_FILE}\` is not UTF-8 text.`],
         });
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch (error) {
+      const parsed = parseStructured(text, "question");
+      if (!parsed.ok) {
         return ok({
           problems: [],
           contents: [],
-          questionProblems: [`\`${QUESTION_FILE}\` is not valid JSON (${messageOf(error)}).`],
+          questionProblems: [`\`${QUESTION_FILE}\` ${parsed.problem}.`],
         });
       }
-      const checked = checkQuestion(parsed);
+      const checked = checkQuestion(parsed.value);
       if (!checked.ok) {
         return ok({
           problems: [],
@@ -1670,36 +1778,36 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       }
       let text: string;
       try {
-        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         problems.push(`\`${output.name}\`: \`${file}\` is not UTF-8 text.`);
         continue;
       }
-      if (output.kind === "triage") {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-        } catch (error) {
-          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
+      if (output.kind !== "triage" && output.format !== "tasks") {
+        const redacted = this.guard.redact(text);
+        if (redacted.trim() === "") {
+          problems.push(`\`${output.name}\`: \`${file}\` is empty.`);
           continue;
         }
-        const checked = checkTriage(parsed);
+        contents.push({ output, content: redacted });
+        continue;
+      }
+      const parsed = parseStructured(text, output.kind === "triage" ? "triage" : "tasks");
+      if (!parsed.ok) {
+        problems.push(`\`${output.name}\`: \`${file}\` ${parsed.problem}.`);
+        continue;
+      }
+      if (output.kind === "triage") {
+        const checked = checkTriage(parsed.value);
         if (!checked.ok) {
           problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
           continue;
         }
         contents.push({ output, content: triageJson(checked.value) });
-      } else if (output.format === "tasks") {
+      } else {
         // A spawn stage's task list (P2-40b, P2-49): checked whole before it is submitted, so a
         // list the coordinator would refuse is fixed in the follow-up turn instead.
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-        } catch (error) {
-          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
-          continue;
-        }
-        const checked = checkTasks(parsed);
+        const checked = checkTasks(parsed.value);
         if (!checked.ok) {
           problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
           continue;
@@ -1713,12 +1821,6 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           continue;
         }
         contents.push({ output, content: stored.value });
-      } else {
-        if (text.trim() === "") {
-          problems.push(`\`${output.name}\`: \`${file}\` is empty.`);
-          continue;
-        }
-        contents.push({ output, content: text });
       }
     }
     return ok({ problems, contents });
@@ -1965,7 +2067,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
     }
     const change = this.outputs.find((o) => o.kind === "change");
     if (change && request.pushRef) {
-      const pushed = await this.pushChange(commitMessage(request, this.summary));
+      const pushed = await this.pushChange(commitMessage(request, this.summary, this.guard.redact));
       if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
       if (!pushed.ok) return this.failedWithEvidence(pushed.error, true);
       if (!pushed.value) {

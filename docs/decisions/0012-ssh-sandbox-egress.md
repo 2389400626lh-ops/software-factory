@@ -37,7 +37,12 @@ The `port` setting defaults to 22 and `workspaceParent` defaults to `/tmp` in th
 
 ## Operator responsibilities
 
-Use a dedicated, unprivileged account in a VM exclusive to the factory. Deny workload access to external and private IPv4 and IPv6 destinations, including DNS and metadata services. Limit loopback access to the two proxy listeners and keep unrelated services and credentials off the VM. Configure sshd to allow remote TCP forwarding with `GatewayPorts no`, and prohibit agent forwarding, local forwarding, and other ways for the workload to cross the boundary. Reclaim leftover workspaces and processes before handing a VM to another trust domain. Configure a preinstalled harness, Git and Python 3.12 or newer. The reference SSH provider manages a directory and processes. VM provisioning, firewall administration and resets belong to the operator.
+Use a dedicated, unprivileged account in a VM exclusive to the factory. Deny workload access to external and private IPv4 and IPv6 destinations, including DNS and metadata services. Limit loopback access to the two proxy listeners and keep unrelated services and credentials off the VM. Configure sshd to allow remote TCP forwarding with `GatewayPorts no`, and prohibit agent forwarding, local forwarding, and other ways for the workload to cross the boundary.
+
+**Previews (Wave 5, ADR-0020 §2).** A preview over SSH is a local forward that the factory's own SSH client opens on the ControlMaster, to the app's port on the VM's loopback. So where a runner declares a preview, allow local TCP forwarding (`AllowTcpForwarding yes`) to those ports only: `PermitOpen 127.0.0.1:<port>` for each, and nothing else.
+- **What it doesn't open:** the direction is the factory host's into the VM. The workload gains no route out.
+- **Without previews,** keep `AllowTcpForwarding remote`.
+- **The CI fixture** (`packages/sandbox/fixtures/compose.yaml`) permits one preview port this way, and the SSH preview case runs in the sandbox job. Reclaim leftover workspaces and processes before handing a VM to another trust domain. Configure a preinstalled harness, Git and Python 3.12 or newer. The reference SSH provider manages a directory and processes. VM provisioning, firewall administration and resets belong to the operator.
 
 Use one lane per SSH endpoint and enough independent VMs for concurrent work. The factory reserves an endpoint within a process. Operators must prevent aliases and other workers from sharing the same VM concurrently. The reverse ports match the two host ports, so both ports must be free on the VM. If another process binds one first, setup fails.
 

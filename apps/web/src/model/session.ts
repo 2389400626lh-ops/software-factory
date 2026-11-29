@@ -285,14 +285,10 @@ export const runningKey = (attempts: readonly StageRun[]): string | undefined =>
     ? undefined
     : attempts.map((a) => a.leaseId ?? `${a.stageId}:${a.branch ?? ""}:${a.attempt}`).join(" ");
 
-export type SessionState = "connecting" | "live" | "reconnecting" | "offline" | "ended";
+export type SessionState = StreamState | "ended";
 
-/**
- * What the session panel says. The stream ends when the lease does, and the browser would only
- * reconnect to an empty stream: so it is "ended" as soon as the run has no running attempt, whatever
- * the stream says.
- */
-export function sessionState(running: boolean, stream: StreamState): SessionState {
+/** Either the run detail or the session stream can report the last lease ended first. */
+export function sessionState(running: boolean, stream: SessionState): SessionState {
   return running ? stream : "ended";
 }
 

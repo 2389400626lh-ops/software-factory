@@ -22,6 +22,8 @@ for (const reason of ["report", "release", "expire", "cancel", "restart"] as con
   it(`unpublishes before processing the terminal worker action after ${reason}`, async () => {
     let time = 100;
     let authorityEpoch = 1;
+    let transientFailure = false;
+    let refreshes = 0;
     const timers = new Map<object, () => void>();
     const running = Promise.withResolvers<AgentStageHooks>();
     const finish = Promise.withResolvers<AgentStageOutcome>();
@@ -59,6 +61,7 @@ for (const reason of ["report", "release", "expire", "cancel", "restart"] as con
         return { ok: true, value: assignment };
       },
       async renew() {
+        if (transientFailure) return { ok: false, error: { code: "unavailable", message: "busy" } };
         return authorityEpoch === fence.epoch
           ? { ok: true, value: { leaseId, expiresAt: time + ttlMs, ttlMs } }
           : { ok: false, error: { code: "stale_fence", message: "old epoch" } };
@@ -83,6 +86,7 @@ for (const reason of ["report", "release", "expire", "cancel", "restart"] as con
         return { ok: true, value: { leaseId } };
       },
     };
+    let renewal: (() => number) | undefined;
     const worker = createWorkerRunner({
       service,
       worker: "box",
@@ -105,12 +109,18 @@ for (const reason of ["report", "release", "expire", "cancel", "restart"] as con
           timers.delete(handle as object);
         },
       },
-      previews: async () => ({
-        url: "http://preview.test:7400",
-        async close() {
-          calls.push("unpublish");
-        },
-      }),
+      previews: async (options) => {
+        renewal = options.renewal;
+        return {
+          url: "http://preview.test:7400",
+          async renewed() {
+            refreshes++;
+          },
+          async close() {
+            calls.push("unpublish");
+          },
+        };
+      },
       executor: {
         async run(_request, hooks) {
           hooks.signal.addEventListener(
@@ -129,7 +139,17 @@ for (const reason of ["report", "release", "expire", "cancel", "restart"] as con
     try {
       expect(await worker.poll()).toBe(true);
       const hooks = await running.promise;
-      if (reason === "report") finish.resolve(finishOutcome);
+      if (reason === "report") {
+        const before = renewal?.();
+        expect(await hooks.heartbeat()).toBe(true);
+        expect(renewal?.()).not.toBe(before);
+        const afterSuccess = renewal?.();
+        transientFailure = true;
+        expect(await hooks.heartbeat()).toBe(true);
+        expect(renewal?.()).not.toBe(afterSuccess);
+        expect(refreshes).toBe(1);
+        finish.resolve(finishOutcome);
+      }
       if (reason === "release") await worker.stop();
       if (reason === "cancel") worker.abort(leaseId);
       if (reason === "expire") {

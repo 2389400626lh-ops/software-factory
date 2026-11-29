@@ -1,17 +1,18 @@
 import type { HarnessCapabilities, HarnessSession } from "@agentrail/harness";
 import { type Sandbox, SandboxError } from "@agentrail/sandbox";
-import type { LiveGuidance, LiveSession } from "@agentrail/workflow";
+import type { GuidanceDelivery, LiveGuidance, LiveSession } from "@agentrail/workflow";
 import { expect, it } from "vitest";
 import { liveGuidance, startPreview } from "../src/session.ts";
 
-it("interrupts behind queued next-turn guidance and preserves FIFO delivery", () => {
+function checkGuidanceTurn(secondMode: LiveGuidance["mode"]) {
   let receive: (guide: LiveGuidance) => void = () => {};
+  const deliveries: GuidanceDelivery[] = [];
   const live: LiveSession = {
     onGuidance(listener) {
       receive = listener;
       return () => {};
     },
-    delivered() {},
+    delivered: (d) => deliveries.push(d),
   };
   let interruptions = 0;
   const session = {
@@ -36,13 +37,30 @@ it("interrupts behind queued next-turn guidance and preserves FIFO delivery", ()
   guiding.begin(true);
   send("first", "next_turn");
   expect(interruptions).toBe(0);
-  send("second", "interrupt");
+  send("second", secondMode);
+  send("third", "interrupt");
   expect(interruptions).toBe(1);
-  expect(guiding.next(guiding.end())?.delivery).toEqual({ id: "first", outcome: "next_turn" });
+  const turn = guiding.next(guiding.end());
+  expect(turn?.prompt).toMatch(/first[\s\S]*second[\s\S]*third/);
+  expect(deliveries).toEqual([]);
+  if (!turn) throw Error("missing guidance turn");
+  guiding.delivered(turn.delivery);
   guiding.begin(true);
   expect(interruptions).toBe(1);
-  expect(guiding.next(guiding.end())?.delivery).toEqual({ id: "second", outcome: "interrupted" });
+  expect(deliveries).toEqual([
+    { id: "first", outcome: "next_turn" },
+    { id: "second", outcome: secondMode === "interrupt" ? "interrupted" : "next_turn" },
+    { id: "third", outcome: secondMode === "interrupt" ? "next_turn" : "interrupted" },
+  ]);
   expect(guiding.next()).toBeUndefined();
+}
+
+it("interrupts behind queued next-turn guidance and preserves FIFO delivery", () => {
+  checkGuidanceTurn("next_turn");
+});
+
+it("delivers two queued interrupts together without interrupting their follow-up", () => {
+  checkGuidanceTurn("interrupt");
 });
 
 it("notes an unavailable preview without starting its command", async () => {

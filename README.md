@@ -2,7 +2,7 @@
 
 An open-source, local-first software factory for small teams. Agents do the work. Verification gates check it in a fresh sandbox. A human approves the exact artifact, and only then does an effector apply it.
 
-> **Status:** Phase 2, being integrated; nothing is published yet, so for now you run it from source.
+> **Status:** Phase 2 is in final integration. The 0.2 release is pending owner approval. Nothing is published yet, so for now you run it from source.
 > - **Phase 1 is built:** milestones 1a (verify pull requests) and 1b (issue to merged pull request, with agents).
 > - **Phase 2 adds team mode:** a coordinator with workers and replicas (2a); people across Slack, web push and webhooks, and intake from Sentry, PagerDuty and Linear (2b); credentials and MCP (2c); and several agents with context (2d). That last part covers fanout and spawn, team policy floors and group budgets, previews and live guidance.
 > - **Phase 2's checks against live services are still to run.** Those are Slack, Linear, an MCP server with OAuth, two machines on a tailnet, and a phone for web push. See [the Phase 2 plan](docs/phase-2/plan.md).
@@ -25,6 +25,8 @@ The [Phase 2 plan](docs/phase-2/plan.md#what-phase-2-doesnt-promise) has the ful
 
 ## More
 
+- Team setup: [team quickstart](docs/team-quickstart.md) and [operator runbooks](docs/runbooks/)
+- Four-week pilot: [design-partner guide](docs/design-partners.md)
 - Design: [docs/architecture-plan.md](docs/architecture-plan.md)
 - Current task board: [docs/phase-2/plan.md](docs/phase-2/plan.md) ([Phase 1's](docs/phase-1/plan.md), [Phase 0's](docs/phase-0/plan.md) and its [report](docs/phase-0/report.md))
 - Decisions: [docs/decisions/](docs/decisions/)
