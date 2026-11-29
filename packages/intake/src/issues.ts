@@ -151,7 +151,12 @@ export async function findRequester(
  * The requester's role on the repository, as a rank (`roleRank`). A custom role falls back to
  * its base permission. Not a collaborator (404): none.
  */
-export async function permissionRank(get: Get, repo: string, user: string): Promise<number> {
+export async function permissionRank(
+  get: Get,
+  repo: string,
+  user: string,
+  expectedId?: number,
+): Promise<number> {
   const response = await get(
     `repos/${repo}/collaborators/${encodeURIComponent(user)}/permission`,
     null,
@@ -159,6 +164,7 @@ export async function permissionRank(get: Get, repo: string, user: string): Prom
   );
   if (response.status === 404) return 0;
   const body = object(await response.json());
+  if (expectedId !== undefined && object(body.user).id !== expectedId) return 0;
   const role = roleRank(body.role_name);
   if (role !== undefined) return role;
   const permission = roleRank(body.permission);
