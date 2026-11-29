@@ -17,11 +17,13 @@
 import { createHash } from "node:crypto";
 import {
   accessFor,
+  type ContextAccess,
   type ContextCommand,
   type ContextRecord,
   type ContextService,
   RECORD_KINDS,
   type RecordSummary,
+  type RestrictedRevision,
   SEARCH_LIMITS,
   type SearchQuery,
   validId,
@@ -41,6 +43,7 @@ import {
   type ContextWriteInfo,
   type ContextWriteResponse,
   type EventId,
+  type Sha256,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
@@ -54,7 +57,22 @@ export type ContextRoutesService = Pick<
 >;
 
 export interface ContextRoutesOptions {
-  service: ContextRoutesService;
+  service: ContextRoutesService & Partial<Pick<ContextService, "restrictedVersions">>;
+  /** Resolve live grants, project membership and reference availability on each invocation. */
+  restrictedAccess?(c: Context<ServerEnv>): ContextAccess;
+  /** Resolve visibility and the particular revision, even if another revision has identical bytes. */
+  expired?(
+    c: Context<ServerEnv>,
+    h: RestrictedRevision,
+    event: EventId,
+  ): Promise<
+    | {
+        sha256: Sha256;
+        reason: "retention" | "manual" | "secret_detected";
+        tombstonedAt: string;
+      }
+    | undefined
+  >;
 }
 
 type Helpers = {
@@ -89,6 +107,7 @@ export function writeInfo(written: Written): ContextWriteInfo {
 function summaryView(record: RecordSummary | ContextRecord) {
   return {
     id: record.id,
+    ...(record.sensitivity && { sensitivity: record.sensitivity }),
     kind: record.kind,
     revision: record.revision,
     digest: record.digest,
@@ -240,14 +259,18 @@ export function contextRoutes(
     return service ? helpers.caller(c) : undefined;
   }
 
+  function access(c: Context<ServerEnv>): ContextAccess | undefined {
+    const who = caller(c);
+    return who?.view.can(who.actor, "read_restricted") ? options?.restrictedAccess?.(c) : undefined;
+  }
   async function written(
-    c: Context,
+    c: Context<ServerEnv>,
     recordId: string,
     events: readonly EventId[],
     status: 200 | 201,
     change?: ContextRecordChange,
   ) {
-    const history = await service?.history(recordId);
+    const history = await service?.history(recordId, access(c));
     const event = events.at(-1);
     // A replay returns the original event ids, even if later revisions have already committed.
     let record = history?.find((r) => r.event === event);
@@ -273,7 +296,7 @@ export function contextRoutes(
     if (!service || !caller(c)) return error(c, 404, "no team context");
     const query = searchQuery(new URL(c.req.url));
     if (typeof query === "string") return error(c, 400, query);
-    const page = await service.search(query);
+    const page = await service.search(query, access(c));
     if (!page.ok) return error(c, 400, page.detail);
     const hits = page.hits.map(
       ({ record, snippet }): ContextSearchHit => ({
@@ -301,7 +324,19 @@ export function contextRoutes(
       return error(c, 400, "a context record is { kind, content }");
     if (!(RECORD_KINDS as readonly string[]).includes(body.kind))
       return error(c, 400, "unknown record kind");
-    const record = { kind: body.kind as ContextRecordKind, content: body.content as never };
+    if (
+      body.sensitivity !== undefined &&
+      body.sensitivity !== "normal" &&
+      body.sensitivity !== "restricted"
+    )
+      return error(c, 400, "invalid sensitivity");
+    if (body.sensitivity === "restricted" && !access(c))
+      return denied(c, "role_required", "read_restricted");
+    const record = {
+      ...(body.sensitivity === "restricted" && { sensitivity: "restricted" as const }),
+      kind: body.kind as ContextRecordKind,
+      content: body.content as never,
+    };
     const command: ContextCommand = {
       kind: "create",
       recordId: "",
@@ -321,7 +356,43 @@ export function contextRoutes(
   app.get(TEAM_API_ROUTES.contextRecord, async (c) => {
     if (!service || !caller(c)) return error(c, 404, "no team context");
     const id = c.req.param("id");
-    const record = validId(id) ? await service.get(id) : undefined;
+    if (!validId(id)) return error(c, 404, `unknown context record: ${id}`);
+    const versions = await service.restrictedVersions?.(id);
+    if (versions?.length) {
+      const current = versions.at(-1)!;
+      const allow = access(c);
+      if (!allow) return error(c, 404, `unknown context record: ${id}`);
+      const revisions = [];
+      for (const { record, ref } of versions) {
+        if (
+          !(await allow(ref.handle, ref.event)) &&
+          !(await options?.expired?.(c, ref.handle, ref.event))
+        )
+          continue;
+        revisions.push({
+          revision: record.revision,
+          digest: record.digest,
+          status: record.status,
+          written: writeInfo(record.written),
+        });
+      }
+      const { ref, record } = current;
+      const full = (await allow(ref.handle, ref.event)) ? await service.get(id, allow) : undefined;
+      if (full && full.revision === record.revision && (await allow(ref.handle, ref.event)))
+        return c.json({ record: recordView(full), revisions });
+      const tombstone = await options?.expired?.(c, ref.handle, ref.event);
+      if (!tombstone) return error(c, 404, `unknown context record: ${id}`);
+      return c.json({
+        record: {
+          ...record,
+          created: writeInfo(record.created),
+          written: writeInfo(record.written),
+          availability: { state: "tombstoned", tombstone },
+        },
+        revisions,
+      });
+    }
+    const record = await service.get(id);
     if (!record) return error(c, 404, `unknown context record: ${id}`);
     const revisions = (await service.history(id)).map((r) => ({
       revision: r.revision,
@@ -345,7 +416,7 @@ export function contextRoutes(
     if (!parsed.ok) return parsed.response;
     const change = parseChange(parsed.value);
     if (typeof change === "string") return error(c, 400, change);
-    const current = await service.get(id);
+    const current = await service.get(id, access(c));
     if (!current) return error(c, 404, `unknown context record: ${id}`);
     const command: ContextCommand =
       change.kind === "revise"
@@ -375,6 +446,7 @@ export function contextRoutes(
 
 function parseChange(value: unknown): ContextRecordChange | string {
   if (!isRecord(value)) return "a change is { kind: 'revise' | 'retire', expect, … }";
+  if ("sensitivity" in value) return "sensitivity is immutable";
   const { kind, expect } = value;
   if (typeof expect !== "string" || !SHA256.test(expect))
     return "expect is the digest of the revision read (sha256:<hex>)";

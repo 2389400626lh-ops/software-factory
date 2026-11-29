@@ -3,7 +3,7 @@
  * mining and the rendering are @agentrail/ledger's (`mineFindings`, `renderFindingsMarkdown`,
  * `renderFindingsJson`); this reads the entries and picks the window.
  *
- * The entries come from the event store `factory up` writes, folded with `projectLedger`, or from
+ * The entries come from the event store `factory up` writes, folded by physical stream, or from
  * a ledger JSONL file. The store is opened read-only (`openStoreReadOnly`), so findings never
  * writes it. A store a running `factory up` holds is refused, not read: `factory up` keeps
  * SQLite's exclusive lock until it stops, so no other process can read one consistent state.
@@ -15,14 +15,12 @@ import {
   type FindingsWindow,
   mineFindings,
   parseJsonl,
-  projectLedger,
   renderFindingsJson,
   renderFindingsMarkdown,
 } from "@agentrail/ledger";
-import { coreSource } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import type { FindingsArgs } from "./findings-args.ts";
-import { allEvents, type StoreRuntime } from "./ledger.ts";
+import { readLedgerEntries, type StoreRuntime } from "./ledger.ts";
 import { defaultStateDir } from "./up.ts";
 
 export type FindingsRuntime = Pick<StoreRuntime, "openStore" | "cwd" | "out" | "err"> & {
@@ -188,12 +186,7 @@ async function fromStore(dir: string, rt: FindingsRuntime): Promise<LedgerEntry[
     return undefined;
   }
   try {
-    const source = await coreSource(opened.store, { readOnly: true });
-    try {
-      return projectLedger(await allEvents(source));
-    } finally {
-      await source.close();
-    }
+    return await readLedgerEntries(opened.store);
   } catch (error) {
     rt.err(refusalMessage("findings", path, refusal(error), ""));
     return undefined;

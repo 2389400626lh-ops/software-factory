@@ -5,9 +5,10 @@ import type {
   StageInstance,
   Usage,
 } from "@agentrail/contracts";
-import { gitChangeHash } from "../canonical.ts";
+import { type ArtifactManifest, validate, validateRef } from "@agentrail/contracts";
+import { canonical, gitChangeHash, hashBytes } from "../canonical.ts";
 import type { CompiledWorkflow } from "../compile.ts";
-import type { ProducedArtifact, TriageResult } from "../contract.ts";
+import type { BlobStore, ProducedArtifact, TriageResult } from "../contract.ts";
 import { checkTaskList, outputOf, TASKS_TYPE } from "../spawn.ts";
 import {
   currentChange,
@@ -17,7 +18,59 @@ import {
   type RunView,
   TRANSCRIPT_TYPE,
 } from "../state.ts";
-import { type DecisionContext, emit } from "./context.ts";
+import { type DecisionContext, emit, refuse, stageDef } from "./context.ts";
+
+/** Enable only after peers and replay support @2. The transaction-scoped
+ * recorder resolves the verified, staged manifest and claims both hashes. */
+export const restrictedArtifactId = (
+  commandKey: string,
+  stage: StageInstance,
+  slot: RestrictedArtifact["slot"],
+) => "art_" + hashBytes(canonical({ commandKey, stage, slot })).slice(7);
+
+export interface RestrictedArtifactRecorder {
+  /** Register the public hash and check derivations in the same transaction. */
+  registerNormal(manifest: ArtifactManifest): boolean;
+  claim(
+    manifest: ArtifactManifest,
+    slot: RestrictedArtifact["slot"],
+  ): RestrictedArtifact | undefined;
+}
+function emitArtifact(m: DecisionContext, { manifest }: { manifest: ArtifactManifest }) {
+  const recorder = (m.deps as typeof m.deps & { restrictedRecorder?: RestrictedArtifactRecorder })
+    .restrictedRecorder;
+  if (!recorder || manifest.sensitivity !== "restricted") {
+    if (recorder && !recorder.registerNormal(manifest)) return refuse("conflict", "conflict");
+    emit(m, "artifact.recorded", { manifest });
+    return;
+  }
+  const stage = stageDef(m, manifest.producedBy.stage.id);
+  const slot =
+    manifest.type === TRANSCRIPT_TYPE
+      ? "transcript"
+      : stage?.kind === "agent"
+        ? stage.outputs.indexOf(manifest.name)
+        : -1;
+  if (slot === -1) refuse("conflict", "conflict");
+  const handle = recorder.claim(manifest, slot);
+  if (
+    !handle ||
+    !validRestrictedArtifact(handle) ||
+    handle.slot !== slot ||
+    handle.blob.sha256 !== manifest.hash ||
+    handle.runId !== manifest.producedBy.runId ||
+    canonical(handle.stage) !== canonical(manifest.producedBy.stage) ||
+    handle.kind !== manifest.type ||
+    handle.manifestBlob.sha256 !== hashBytes(manifestBytes(manifest, handle.blob.sizeBytes))
+  )
+    return refuse("conflict", "conflict");
+  // The current decision uses its already verified manifest. Only the handle
+  // enters the durable fact list; replay resolves the pinned slot independently.
+  emit(m, "artifact.recorded", { manifest });
+  const fact = m.facts[m.facts.length - 1]!;
+  fact.typeVersion = 2;
+  fact.payload = { ...handle };
+}
 
 /**
  * An attempt's transcript, as evidence of the stage (never one of the run's named artifacts).
@@ -30,7 +83,7 @@ export function recordTranscript(
   transcript: EvidenceRef | undefined,
 ) {
   if (transcript === undefined) return;
-  emit(m, "artifact.recorded", {
+  emitArtifact(m, {
     manifest: {
       hash: transcript.hash,
       name: "transcript",
@@ -169,7 +222,7 @@ export function recordArtifact(
     return;
   }
   const decl = m.config.definition.spec.artifacts?.[a.name];
-  emit(m, "artifact.recorded", {
+  emitArtifact(m, {
     manifest: {
       hash: a.hash,
       name: a.name,
@@ -223,4 +276,219 @@ export function inputHashes(m: DecisionContext, stage: AgentStage): string[] {
 /** The pull request the run opened, from its effects. */
 export function pullNumberOf(view: RunView): number | undefined {
   return latestPull(view)?.number;
+}
+
+function manifestBytes(manifest: ArtifactManifest, sizeBytes: number) {
+  return canonical(
+    manifest.type === TRANSCRIPT_TYPE && manifest.sizeBytes === 0
+      ? { ...manifest, sizeBytes }
+      : manifest,
+  );
+}
+
+/** Stage both immutable blobs under the publisher's hash reservations. The
+ * coordinator calls this before append and checks the pinned output slot again
+ * in the command transaction. Legacy transcripts recorded size zero. */
+export async function prepareRestrictedArtifact(
+  blobs: BlobStore,
+  manifest: ArtifactManifest,
+  binding: {
+    artifactId: string;
+    runId: string;
+    stage: StageInstance;
+    kind: string;
+    slot: number | "transcript" | "control_transcript";
+  },
+) {
+  const { artifactId, runId, stage, kind, slot } = binding;
+  if (
+    !validate("ArtifactManifest", manifest).ok ||
+    manifest.sensitivity !== "restricted" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(artifactId) ||
+    runId !== manifest.producedBy.runId ||
+    canonical(stage) !== canonical(manifest.producedBy.stage) ||
+    kind !== manifest.type ||
+    !(typeof slot === "number"
+      ? Number.isSafeInteger(slot) && slot >= 0
+      : slot === "control_transcript" || (slot === "transcript" && kind === TRANSCRIPT_TYPE))
+  )
+    throw new Error("invalid artifact binding");
+  const mediaType = manifest.git
+    ? "application/json"
+    : kind === TRANSCRIPT_TYPE
+      ? "application/x-ndjson"
+      : "application/octet-stream";
+  if (!/^[a-z0-9][a-z0-9.+_-]*\/[a-z0-9][a-z0-9.+_-]*$/i.test(mediaType))
+    throw new Error("invalid artifact media type");
+  if (manifest.git) {
+    const { repo, commit, baseCommit } = manifest.git;
+    const pointer = canonical({ repo, commit, baseCommit });
+    if (
+      hashBytes(pointer) !== manifest.hash ||
+      (await blobs.put(pointer, mediaType)) !== manifest.hash
+    )
+      throw new Error("invalid git pointer");
+  }
+  const body = await blobs.get(manifest.hash);
+  if (
+    !body ||
+    hashBytes(body.content) !== manifest.hash ||
+    body.content.length > 256 * 1024 * 1024 ||
+    (!manifest.git &&
+      body.content.length !== manifest.sizeBytes &&
+      !(kind === TRANSCRIPT_TYPE && manifest.sizeBytes === 0))
+  )
+    throw new Error("invalid artifact content");
+  const bytes = new TextEncoder().encode(manifestBytes(manifest, body.content.length));
+  const sha256 = await blobs.put(bytes, "application/json");
+  const stored = await blobs.get(sha256);
+  if (
+    hashBytes(bytes) !== sha256 ||
+    !stored ||
+    stored.mediaType !== "application/json" ||
+    hashBytes(stored.content) !== sha256
+  )
+    throw new Error("invalid manifest blob");
+  return {
+    type: "artifact.recorded",
+    typeVersion: 2,
+    payload: {
+      artifactId,
+      runId,
+      stage,
+      kind,
+      slot,
+      sensitivity: "restricted",
+      blob: { sha256: manifest.hash, sizeBytes: body.content.length, mediaType },
+      manifestBlob: { sha256, sizeBytes: bytes.length, mediaType: "application/json" },
+    },
+  } as const;
+}
+
+export type RestrictedArtifact = Awaited<ReturnType<typeof prepareRestrictedArtifact>>["payload"];
+/** Validate the handle independently of the private manifest, including on
+ * replay after deletion. The recorder additionally verifies the staged bytes. */
+export function validRestrictedArtifact(value: unknown): value is RestrictedArtifact {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  const closed = (o: Record<string, unknown>, required: string[]) =>
+    Object.keys(o).length === required.length && required.every((k) => Object.hasOwn(o, k));
+  function blob(value: unknown, manifest: boolean) {
+    if (!value || typeof value !== "object") return false;
+    const b = value as Record<string, unknown>;
+    return (
+      closed(b, ["sha256", "sizeBytes", "mediaType"]) &&
+      typeof b.sha256 === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(b.sha256) &&
+      Number.isSafeInteger(b.sizeBytes) &&
+      Number(b.sizeBytes) >= 0 &&
+      Number(b.sizeBytes) <= 256 * 1024 * 1024 &&
+      typeof b.mediaType === "string" &&
+      (manifest
+        ? b.mediaType === "application/json"
+        : /^[a-z0-9][a-z0-9.+_-]*\/[a-z0-9][a-z0-9.+_-]*$/i.test(b.mediaType))
+    );
+  }
+  return (
+    closed(v, [
+      "artifactId",
+      "runId",
+      "stage",
+      "kind",
+      "slot",
+      "sensitivity",
+      "blob",
+      "manifestBlob",
+    ]) &&
+    typeof v.artifactId === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v.artifactId) &&
+    typeof v.runId === "string" &&
+    /^r_[A-Za-z0-9]{1,40}$/.test(v.runId) &&
+    validateRef(
+      "https://schemas.agentrail.dev/factory/v1beta1/artifact-manifest.schema.json#/$defs/StageInstance",
+      v.stage,
+    ).ok &&
+    typeof v.kind === "string" &&
+    /^[a-z][a-z0-9_]*\/[a-z][a-z0-9_]*$/.test(v.kind) &&
+    v.sensitivity === "restricted" &&
+    ((Number.isSafeInteger(v.slot) && Number(v.slot) >= 0) ||
+      (v.kind === TRANSCRIPT_TYPE && v.slot === "transcript") ||
+      v.slot === "control_transcript") &&
+    blob(v.blob, false) &&
+    blob(v.manifestBlob, true)
+  );
+}
+
+/** Execution linkage after collection: the slot refers to the pinned workflow's
+ * declaration. All byte-dependent git or manifest details require hydration. */
+export function restrictedArtifactReplay(
+  handle: RestrictedArtifact,
+  config: CompiledWorkflow,
+  occurredAt: string,
+) {
+  const stage = config.definition.spec.stages.find((s) => s.id === handle.stage.id);
+  const name =
+    typeof handle.slot === "number"
+      ? stage?.kind === "agent"
+        ? stage.outputs[handle.slot]
+        : undefined
+      : handle.slot;
+  if (!name) throw new Error("invalid restricted artifact slot");
+  return {
+    name,
+    type: handle.kind,
+    hash: handle.blob.sha256,
+    sizeBytes: handle.blob.sizeBytes,
+    mediaType: handle.blob.mediaType,
+    stage: handle.stage,
+    recordedAt: occurredAt,
+  };
+}
+
+/** Resolve a private manifest only after checking both exact references. A
+ * live hash on another reference cannot make this object's expired link live. */
+export async function hydrateRestrictedArtifact(
+  handle: RestrictedArtifact,
+  blobs: Pick<BlobStore, "get">,
+  allowed: (handle: RestrictedArtifact) => Promise<boolean>,
+) {
+  if (!validRestrictedArtifact(handle) || !(await allowed(handle))) return;
+  const [body, stored] = await Promise.all([
+    blobs.get(handle.blob.sha256),
+    blobs.get(handle.manifestBlob.sha256),
+  ]);
+  if (
+    !body ||
+    !stored ||
+    stored.mediaType !== "application/json" ||
+    body.content.length !== handle.blob.sizeBytes ||
+    stored.content.length !== handle.manifestBlob.sizeBytes ||
+    hashBytes(body.content) !== handle.blob.sha256 ||
+    hashBytes(stored.content) !== handle.manifestBlob.sha256
+  )
+    throw new Error("restricted artifact unavailable");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stored.content));
+  } catch {
+    throw new Error("restricted artifact unavailable");
+  }
+  const checked = validate("ArtifactManifest", parsed);
+  if (!checked.ok) throw new Error("invalid restricted manifest");
+  const m = checked.value;
+  if (
+    m.sensitivity !== "restricted" ||
+    m.hash !== handle.blob.sha256 ||
+    m.type !== handle.kind ||
+    m.producedBy.runId !== handle.runId ||
+    canonical(m.producedBy.stage) !== canonical(handle.stage) ||
+    hashBytes(canonical(m)) !== handle.manifestBlob.sha256 ||
+    (m.git
+      ? hashBytes(
+          canonical({ repo: m.git.repo, commit: m.git.commit, baseCommit: m.git.baseCommit }),
+        ) !== m.hash
+      : m.sizeBytes !== body.content.length)
+  )
+    throw new Error("invalid restricted manifest");
+  return (await allowed(handle)) ? { content: body.content, manifest: m } : undefined;
 }
