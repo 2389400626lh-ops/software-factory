@@ -15,6 +15,8 @@
     "pg": "^8.16.3"
   },
   "devDependencies": {
-    "@types/pg": "^8.15.5"
+    "@agentrail/core": "workspace:*",
+    "@types/pg": "^8.15.5",
+    "fast-check": "4.11.0"
   }
 }

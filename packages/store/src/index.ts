@@ -1,3 +1,19 @@
+export {
+  type CredentialKind,
+  credentialDigest,
+  PreScopeLookup,
+  type ScopeHit,
+} from "./pre-scope.ts";
+export { verifyRlsCatalog } from "./tenant-catalog.ts";
+export type { TenantTransaction } from "./tenant-postgres.ts";
+export { hostedRoleDdl, hostedSchemaDdl, sideStateTables } from "./tenant-schema.ts";
+export {
+  deriveTeamLockKey,
+  provisionHostedTeam,
+  type TeamScope,
+  TenantScopedStore,
+} from "./tenant-store.ts";
+
 import type { EventEnvelope } from "@agentrail/contracts";
 import { Kysely, PostgresDialect, type SqliteDatabase, SqliteDialect, sql } from "kysely";
 import pg from "pg";
