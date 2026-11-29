@@ -1,33 +1,14 @@
 // Synthetic coordinator secrets and a normal recorded attempt, following ADR-0014 condition 2.
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { fileSecretStore } from "../../cli/src/up-secrets.ts";
 import { startCredentialsWorld } from "./credentials-world.ts";
-import { canary, matches, spellings } from "./exit-credentials-canary.ts";
+import { matches, spellings } from "./exit-credentials-canary.ts";
 import { listResources, scanGaps, scanTree } from "./world.ts";
 
 const scenario = { key: "exit52", title: "Correct addition", scripts: {} };
 const w = await startCredentialsWorld({ scenarios: [scenario] });
 try {
-  const privateDir = join(w.dir, "operator-secrets");
-  await mkdir(privateDir, { mode: 0o700 });
-  const store = fileSecretStore(privateDir);
-  const privateValues = new Map<string, string>();
-  for (const name of [
-    "slack.app_token",
-    "slack.bot_token",
-    "linear.token",
-    "intake.sentry.signing_secret",
-    "intake.pagerduty.signing_secret",
-  ]) {
-    const value = canary(name);
-    // Provision as an operator would, outside the checkout, state and worker mount roots.
-    await writeFile(join(privateDir, name), value, { mode: 0o600 });
-    assert.ok((await store.get(name)) === value, name);
-    privateValues.set(name, value);
-    for (const [i, form] of spellings(value).entries()) w.secrets.set(`${name} form ${i}`, form);
-  }
+  const bearers = new Map<string, string>();
+  // The scanner observes the real coordinator registry and fake upstreams.
   const sessions = w.started.agents?.factoryMcp()?.sessions;
   assert.ok(sessions, "coordinator MCP session registry");
   const grant = {
@@ -46,8 +27,10 @@ try {
     ["child MCP bearer", child],
   ] as const) {
     assert.ok((await sessions.authenticate(value))?.runId === grant.runId, name);
-    privateValues.set(name, value);
-    w.secrets.set(name, value);
+    bearers.set(name, value);
+    for (const [index, form] of spellings(value).entries()) {
+      w.secrets.set(`${name} form ${index}`, form);
+    }
   }
   await w.open([scenario], "Use addition for add().");
   const run = w.run(scenario.key);
@@ -57,6 +40,14 @@ try {
     "a completed run",
   );
   assert.equal(detail.run.status, "succeeded");
+  // The fake Git server verifies the coordinator's credential before serving the attempt.
+  assert.ok(
+    w.forgeGit.some(({ authorized }) => authorized),
+    "upstream Git credential used",
+  );
+  const upstream = w.secrets.get("forge git credential");
+  assert.ok(upstream, "upstream Git credential planted");
+  const coordinatorSecrets = new Map([...bearers, ["upstream Git", upstream]]);
   const boxes = w.boxesOf(run);
   assert.ok(boxes.length > 0);
   for (const box of boxes) {
@@ -69,8 +60,8 @@ try {
     assert.equal(box.networkMode, "none");
   }
   assert.ok(w.assignments.some((a) => a.request.runId === run && a.access.git && a.access.model));
-  assert.deepEqual(await scanTree(w.workerDir, (bytes) => matches(bytes, privateValues)), []);
-  assert.deepEqual(await scanTree(w.stateDir, (bytes) => matches(bytes, privateValues)), []);
+  assert.deepEqual(await scanTree(w.workerDir, (bytes) => matches(bytes, coordinatorSecrets)), []);
+  assert.deepEqual(await scanTree(w.stateDir, (bytes) => matches(bytes, coordinatorSecrets)), []);
   for (const text of [
     JSON.stringify(detail),
     JSON.stringify(await w.events()),
@@ -79,7 +70,7 @@ try {
     ...w.workerLogs,
     w.netLogs(),
   ]) {
-    assert.deepEqual(matches(text, privateValues), []);
+    assert.deepEqual(matches(text, coordinatorSecrets), []);
   }
 } finally {
   await w.close();

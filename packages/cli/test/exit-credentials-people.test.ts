@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { coreSource } from "@agentrail/server";
 import { expect, it } from "vitest";
-import { canary, matches } from "../../redteam/test/exit-credentials-canary.ts";
+import {
+  canary,
+  matches,
+  webhookKeySpellings,
+} from "../../redteam/test/exit-credentials-canary.ts";
 import { owner, setup } from "../../workflow/test/fixture.ts";
 import { wirePeople } from "../src/up-people.ts";
 import { directoryNow } from "../src/up-serve-workers.ts";
@@ -12,12 +16,9 @@ import { directoryNow } from "../src/up-serve-workers.ts";
 it("checkpoints webhook retries and dead letters without retaining the signing key or response body", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "sf-p2-52b-people-"));
   const path = join(stateDir, "people-outbox.json");
-  const key = canary("outbound-signing");
+  const key = Buffer.from(canary("outbound-signing"));
   const diagnostic = canary("receiver-diagnostic");
-  const secrets = new Map([
-    ["signing key", key],
-    ["receiver body", diagnostic],
-  ]);
+  const secrets = new Map([...webhookKeySpellings(key), ["receiver body", diagnostic]]);
   const t = await setup();
   const source = await coreSource(t.store, { owner });
   let now = Date.UTC(2026, 0, 1);
@@ -33,7 +34,7 @@ it("checkpoints webhook retries and dead letters without retaining the signing k
     webBaseUrl: "https://factory.example.test",
     now: () => now,
     onWarning: (message) => warnings.push(message),
-    webhooks: [{ id: "one", url: "https://hook.example.test", secret: Buffer.from(key) }],
+    webhooks: [{ id: "one", url: "https://hook.example.test", secret: key }],
     async transport(_url, init) {
       pending.push(await readFile(path, "utf8"));
       const headers = new Headers(init.headers);

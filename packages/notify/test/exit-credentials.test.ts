@@ -1,7 +1,12 @@
 // Synthetic coordinator signing key and lifecycle event following Standard Webhooks.
 import { createDecipheriv, createECDH, hkdfSync } from "node:crypto";
 import { expect, it } from "vitest";
-import { canary, matches, spellings } from "../../redteam/test/exit-credentials-canary.ts";
+import {
+  canary,
+  matches,
+  spellings,
+  webhookKeySpellings,
+} from "../../redteam/test/exit-credentials-canary.ts";
 import {
   createVapidSigner,
   createWebhookSender,
@@ -12,8 +17,8 @@ import {
 
 it("sends a verifiable signature and lifecycle fields without the key or private event detail", async () => {
   const value = canary("outbound-hmac");
-  const secrets = new Map([["signing key", value]]);
-  const key = new TextEncoder().encode(value);
+  const key = Buffer.from(value);
+  const secrets = new Map(webhookKeySpellings(key));
   const verify = await createWebhookVerifier(key);
   const event = {
     id: "n1:1",

@@ -69,7 +69,12 @@ it("scrubs registered forge credentials from the archive and restored harness st
           .trimEnd()
           .split("\n")
           .map((line) => JSON.parse(line)),
-      ).toEqual(Array(3).fill({ marker: "resume progress", credential: "[redacted]" }));
+      ).toEqual(
+        Array(spellings(credential).length - 1).fill({
+          marker: "resume progress",
+          credential: "[redacted]",
+        }),
+      );
     }
   } finally {
     await Promise.all([oldBox.destroy(), newBox.destroy()]);

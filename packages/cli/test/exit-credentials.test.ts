@@ -2,6 +2,7 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { readdir, readFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -50,7 +51,14 @@ async function availablePort() {
 }
 
 it("keeps provisioned credentials out of the running worker, its state, the replica and run detail", async () => {
+  const modelKey = "test-token-anthropic";
+  const forgeKey = "test-token-forge";
+  const forgeAuth: boolean[] = [];
   const h = await crossProcessHarness({
+    interceptForge: (next) => async (url, init) => {
+      forgeAuth.push(new Headers(init.headers).get("authorization") === `Bearer ${forgeKey}`);
+      return next(url, init);
+    },
     shortPaths: true,
     files: {
       "factory.yaml": factory,
@@ -76,14 +84,32 @@ spec:
     "slack.bot_token": BOT_TOKEN,
   };
   const secrets = new Map(Object.entries(stored));
-  // Provisioned by the cross-process coordinator fixture and exercised by the worker's git
-  // and model requests. All three are different from the worker's own lease access.
-  secrets.set("model provider", "test-token-anthropic");
-  secrets.set("git upstream", "test-token-upstream");
-  secrets.set("forge API", "test-token-forge");
+  secrets.set("model provider", modelKey);
+  secrets.set("forge API", forgeKey);
+  // The fake Git RPC strips the credential. The Docker case uses a Git server that verifies it.
+  const modelAuth: boolean[] = [];
+  const model = createHttpServer((req, res) => {
+    modelAuth.push(req.headers["x-api-key"] === modelKey);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_exit",
+          content: [],
+          usage: { input_tokens: 3, output_tokens: 2 },
+        }),
+      );
+    });
+  });
   try {
+    model.listen(0, "127.0.0.1");
+    await once(model, "listening");
+    const address = model.address();
+    if (!address || typeof address === "string") throw Error("no model receiver port");
     const hooksPort = await availablePort();
     const coord = await h.coordinator({
+      modelUpstream: `http://127.0.0.1:${address.port}`,
       ttlMs: 30_000,
       heartbeatMs: 2000,
       extra: { hooksPort },
@@ -171,6 +197,8 @@ spec:
       "the completed run",
     );
     expect(done.run.status).toBe("succeeded");
+    expect(modelAuth, "fake model saw the coordinator's key").toContain(true);
+    expect(forgeAuth, "fake forge API saw the coordinator's bearer").toContain(true);
     const replicaDir = join(h.dir, "replica");
     const sqlite = (
       process.versions.bun
@@ -227,6 +255,8 @@ spec:
   } finally {
     await replica?.close();
     await h.close();
+    model.closeAllConnections();
+    await new Promise<void>((done) => model.close(() => done()));
     await slack.close();
     await socket.close();
   }
