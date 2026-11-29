@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EventEnvelope, Sha256 } from "@agentrail/contracts";
@@ -23,6 +23,7 @@ import {
   resumeCoordinator,
 } from "../src/coordinator.ts";
 import { installationKey } from "../src/coordinator-identity.ts";
+import { runAsync } from "../src/main.ts";
 
 const driver = (
   process.versions.bun
@@ -465,3 +466,30 @@ it("burns only the explicitly fenced missing epoch and rejects a filtered replic
       await replica.close();
     }
   }));
+
+it("captures the coordinator's SQLite journal through the public factory backup command", async () => {
+  const root = await mkdtemp(join(tmpdir(), "sf-p3-27-backup-"));
+  try {
+    const dir = join(root, ".factory-local");
+    await mkdir(dir, { mode: 0o700 });
+    const db = await openSqlite(driver, join(dir, "factory.sqlite"));
+    try {
+      await engine(db, "writer", domain, Date.now, { identity: old }).baseline();
+    } finally {
+      await db.close();
+    }
+    const result = await runAsync(["backup", "snapshot"], { cwd: root });
+    expect(result.code, result.stderr).toBe(0);
+    const manifest = JSON.parse(await readFile(join(root, "snapshot", "manifest.json"), "utf8"));
+    expect(manifest.authority).toMatchObject({
+      coordinator: old.coordinator,
+      key: old.key,
+      epoch: 1,
+    });
+    const orphans = await runAsync(["coordinator", "orphans"], { cwd: root });
+    expect(orphans.code, orphans.stderr).toBe(0);
+    expect(JSON.parse(orphans.stdout)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
