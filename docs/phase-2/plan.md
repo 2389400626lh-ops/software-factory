@@ -1198,3 +1198,138 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 - `engine.prepare` describing every change an open approval binds (today one unknown after a restart goes to a person).
 - A structured key-conflict error from `coreSource.append`.
 - The `worker.ts` renewal refresh for cached preview viewers.
+
+### Wave 5 (integrated into `phase-2/wave-5`, 2026-11-29)
+
+**Who did what (the owner's rule for this wave).** GPT-6.2 Sol and Astra built every task and every fix round. Claude and Gemini 4 Neon guided and monitored:
+- the lead (Opus 5.5) wrote the briefs and the Wave 5-0 contracts, read each task's plan, steered, decided, and integrated;
+- Neon reviewed the two exit suites' plans (P2-G1) and reviewed code (P2-R5b, P2-R5d);
+- Claude Fable 5.2 reviewed code (P2-R5a, P2-R5e, P2-R5f), and Claude Sonnet 5.5 reviewed the docs against the code (P2-R5c, P2-R5c2).
+
+**One task stopped under its brief's refusal rule.** P2-52 (Astra) declined to reproduce a credential-disclosure path as a test. Its tests were kept. The rest went to two tasks worded as defensive work: P2-52b (the matrix) and P2-F84 (the fix).
+
+| Task | Model | Merge | What it built |
+|---|---|---|---|
+| Wave 5-0 | lead | `1be18ea` | `AttemptBriefing.omitted`; `runSession` ends with `event: end` (`SESSION_STREAM_END`) |
+| P2-51, 51b–51f | GPT-6.2 Sol | `d9fb8df`, `d3149ad`, `d16e6bc`, `fce7e5f`, `3ade823`, `75d5e8b` | CI: four Vitest and three Bun shards; Go warmed before tests; the Docker and SSH files serial in the sandbox job only; MCP suites in the sandbox job; the red team on both runners; `test-shards-check.ts` with a reviewed exemption list |
+| P2-52, P2-52b | GPT-6.2 Astra, Sol | `0f9398d` | The credential custody matrix (`docs/phase-2/exit-credentials.md`) and its boundary tests |
+| P2-53 | GPT-6.2 Sol | `515d94a` | The recovery matrix (`docs/phase-2/exit-recovery.md`) and five process-level suites, with findings EXIT-R1 to EXIT-R3 |
+| P2-54 | GPT-6.2 Sol | `5014756` | `docs/team-quickstart.md`, `docs/runbooks/` (restart, worker offline, upgrade, backups), and their doc test |
+| P2-55 | GPT-6.2 Astra | `2ace761` | Model grants checked against the pinned policy's harnesses; restored accounts re-scoped; preview admissions refreshed on renewal |
+| P2-56 | GPT-6.2 Sol | `4dc3e54` | A structured append error; `engine.prepare` describing every bound change; qualified agent-stage inputs |
+| P2-57 | GPT-6.2 Astra | `5bc8be5` | A stalled subscriber's queue capped; an interrupt carrying queued guidance; the briefing's `omitted`; `event: end` on the server and the web client |
+| P2-58 | GPT-6.2 Sol | `104461c` | `CHANGELOG.md`'s Unreleased (0.2.0) draft, `docs/design-partners.md`, README links |
+
+| Fix | Model | Merge | Findings |
+|---|---|---|---|
+| P2-F84 | Sol | `ea36675` | P2-G1: structured outputs redacted after parsing; the `whsec_` shape; the judge proxy loopback or HTTPS |
+| P2-F85 | Astra | `12ece19` | P2-52b: people's and clients' text scrubbed before prompts and the log (context, briefing, work item, guidance, blackboard notes) |
+| P2-F86 | Sol | `9fead4e` | R5c H1 (`--git-port`), M1–M3, L1–L10; the doc test checks `factory-net` lines |
+| P2-F87 | Sol | `3c8fad9` | The restart tests' lease outlives a slow restart |
+| P2-F88 | Astra | `d50f8be` | R5b M1, L1 |
+| P2-F89 | Astra | `339c578` | R5b M2, M3, L2, L3 |
+| P2-F90 | Sol | `3f5cd3b` | EXIT-R1, EXIT-R2: Slack posts as lookup effects with the two-minute hold; a durable card update |
+| P2-F91 | Astra | `6a11edc` | EXIT-R3: check-run publication as a durable job |
+| P2-F92 | Sol | `fab5fa6` | R5a M1, L3–L7 |
+| P2-F93 | Sol | `4a4b52c` | R5a L8, L9 |
+| P2-F94 | Sol | `b4f8397` | R5a L10, L11 |
+| P2-F95 | Sol | `ab53849` | The matrix cites files, test names and source fragments, not line numbers |
+| P2-F96 | Astra | `d287bce` | R5d L1–L4 |
+| P2-F97 | Astra | `d4af348` | R5d L5 |
+| P2-F98 | Sol | `b272af0` | The lead's narrowing of P2-F93 (the Phase 1 red team had failed on CI) |
+| P2-F99 | Astra | `c494a70` | R5e M2, as EXIT-R4: the intake rejection reply made durable |
+| P2-F100 | Sol | `375a05c` | R5e M1, L1–L5 |
+| P2-F101 | Astra | `ae1546a` | R5f L1, L2: an undeliverable intake reply stops after a day; a delivered reply's row is cleared |
+
+**Reviews.** Details: [`docs/reviews/p2-r5-wave-5.md`](../reviews/p2-r5-wave-5.md).
+
+| Review | Model | At | Verdict |
+|---|---|---|---|
+| P2-G1, plan guidance | Gemini 4 Neon | `1be18ea` | The leads P2-52 and P2-53 then confirmed: redaction before parsing, Slack posts at least once |
+| P2-R5b | Gemini 4 Neon | `5bc8be5` | No-go: 3 medium, 3 low. Fixed in P2-F88, P2-F89 |
+| P2-R5c, the docs | Claude Sonnet 5.5 | `5014756` | Not ready: 1 high, 3 medium, 10 low. Fixed in P2-F86 |
+| P2-R5c2 | Claude Sonnet 5.5 | `9fead4e` | Ready for a design partner |
+| P2-R5a | Claude Fable 5.2 | `4dc3e54` | Go for CI, P2-F84 and P2-56; no-go for the credential evidence (1 medium, 11 low). Fixed in P2-F92 to F94, P2-51d, 51e |
+| P2-R5d | Gemini 4 Neon | `3f5cd3b` | Go: 0 high, 0 medium, 5 low. Fixed in P2-F96, P2-F97 |
+| P2-R5e | Claude Fable 5.2 | `3f5cd3b` | Go for CI and P2-F87; no-go for the recovery evidence (1 high, 2 medium, 9 low). Fixed in P2-F95, P2-F99, P2-F100, P2-51f |
+| P2-R5f, the last re-check | Claude Fable 5.2 | `c494a70` | Go for the exit evidence (recovery and credentials): 0 high, 0 medium, 4 low. Two fixed in P2-F101; two accepted (below) |
+
+**The lead's decisions.**
+- **EXIT-R1 to EXIT-R4 are fixed to meet ADR-0018,** not written into it as exceptions: Slack posts are lookup effects, the vote's card update is durable, a check run is a durable job, and the intake rejection reply is held and looked up.
+- **A credential in an agent's structured output** (P2-F93, narrowed by P2-F98): free text (summaries, titles, bodies, question prose) is stored redacted; keys and fields the factory acts on (ids, enums, `duplicateOf`, `params`, `dependsOn`, question choices) go back to the agent for correction.
+- **A qualified agent-stage input** must name an earlier stage, as a spawn's `from` does (P2-F94).
+- **The coordinator's credential registry** holds at most 1,024 live git tokens. A live one is never evicted. In team mode a new one at the cap is a retryable refusal, with one warning. In solo mode the in-process attempt can fail with `credential_unavailable` after its infrastructure retry, a documented limit.
+- **The restart-time shape rule** recognizes factory-net's git session URLs (loopback and Docker hosts, a `gs:` path, a 43-character secret). A custom proxy URL of another form is recognized only while the issuing process lives.
+- **The CI job matrix:** Docker and SSH test files run serially, in the sandbox job only, on both runners. The shards exclude them.
+
+**CI on GitHub's runners (PR #23).**
+- **Run 3** (`3ade823`, all green): Vitest 5m16s, 9m00s, 6m05s and 11m48s; Bun 4m32s, 9m52s and 6m37s; the sandbox job 12m16s of 40; the red team 9m23s.
+- Wave 4's Node job had taken 23m45s of 25, and its sandbox job 34m35s of 40.
+- **Runs 1, 2, 4 and 5 failed** on what the fix rounds then fixed:
+  - a cold Go build inside a 120 s hook;
+  - Docker contention in the parallel sandbox job;
+  - a stale line anchor in the matrix;
+  - the Phase 1 red team after P2-F93.
+- **Run 7** (`c494a70`, the final head, all green):
+  - Vitest 5m11s, 8m19s, 4m46s and 10m52s, at most 43% of 25 minutes;
+  - Bun 5m23s, 8m59s and 7m32s;
+  - the sandbox job 12m35s of 40;
+  - the red team 10m17s on Vitest and 9m08s on Bun;
+  - the gateway stack 6m15s; Postgres 2m59s.
+
+**Behaviour changes.**
+- **Slack:**
+  - every post carries a delivery key in its metadata;
+  - after a crash, a delivery that may have been sent is held two minutes, looked up in the channel's history, and posted only if absent;
+  - a lookup that can't be settled is held for a person.
+  - **The Slack app needs `channels:history`, `groups:history` and `im:history`:** reinstall existing apps.
+- **Check runs** are a durable job (`check-publications.json`), retried with backoff for a day, then recorded as `effect.failed` on stream `check-publications`.
+- **The intake rejection reply** is durable (`up-intake-replies.ts`), with the same hold and marker lookup.
+- **Credentials:**
+  - the coordinator scrubs the context pack and briefing;
+  - workers redact credential shapes in the work item, context, briefing and live guidance;
+  - blackboard notes are scrubbed before they're stored;
+  - a fallback commit message uses the scrubbed title;
+  - the secret guard knows Standard Webhooks secrets (`whsec_…`);
+  - the judge's proxy URL must be HTTPS, or loopback with an explicit port.
+- **Sessions:**
+  - the live session stream ends with `event: end`, and a 503 during shutdown;
+  - an interrupt delivers every queued item up to the last interrupt in one turn;
+  - a stalled viewer's queue is capped at 1,000 events and 16 MiB.
+- **Previews:** an open preview WebSocket is closed when its viewer is revoked, at the next renewal.
+- **Model proxy:** grants and restored accounts follow the run's pinned policy, harnesses included.
+- **Engine:**
+  - a failed describe of a bound change is retried after 30 s;
+  - qualified agent-stage inputs read the named earlier stage's output.
+
+**Needs the owner.**
+- **Reinstall the Slack app** with the three history scopes.
+- **Fill in** the design-partner guide's contact channel.
+- **The live checks** that Wave 5's fixtures can't stand in for:
+  - two machines on a tailnet: a direct argv and env scan of a worker host, and physical isolation;
+  - the hosted Tailscale OAuth enrollment;
+  - provider commit latency;
+  - a live Slack history lookup;
+  - the release, cold image pulls on GitHub's runners.
+- **The decisions still on defaults,** from Wave 4's list.
+
+**Accepted lows and limits.**
+- In solo mode, saturating the 1,024-token registry can fail an attempt (see above).
+- A note written after a restart, carrying a lease URL of a custom (non-factory-net) form issued before it, is not recognized by value.
+- The SSH preview case (`SF_P2_41_SSH_PREVIEW`) is lead-run: its 60 s limit fired locally.
+- **P2-R5f L3:** `profile`, `labels`, `dependsOn` and `id` in a structured output are sent back by default (not listed as prose), but no shipped test pins each one.
+- **P2-R5f L4:** the shard check recognizes one spelling of each environment gate.
+- P2-R5c2's cosmetic low: `docs/team-quickstart.md` lacks a period after the installation id link.
+
+**The lead's serial run, at `c494a70`.** Every CI suite, one at a time, all passed:
+- the full check: Vitest 4,885 tests, and Bun;
+- `typecheck:ci`, the shard check, actionlint, the secret scan, the web build, licences, DCO;
+- factory-net, cel-wasm, the binary smoke test;
+- store-postgres;
+- the sandbox suite: 189 tests on each runner;
+- the gateway stack;
+- the red team on Vitest and on Bun;
+- the MCP gateway;
+- packaging, the release build and its smoke test.
+
+The one exception is the gated SSH preview case, `SF_P2_41_SSH_PREVIEW`. It timed out at 60 s; see P2-F102.
