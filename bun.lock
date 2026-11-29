@@ -72,10 +72,20 @@
         "fast-check": "4.11.0",
       },
     },
+    "packages/blobs": {
+      "name": "@agentrail/blobs",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/net": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+        "saxes": "6.0.0",
+      },
+    },
     "packages/broker": {
       "name": "@agentrail/broker",
       "version": "0.0.0",
       "dependencies": {
+        "@agentrail/blobs": "workspace:*",
         "@agentrail/net": "workspace:*",
         "jose": "6.2.18",
       },
@@ -600,6 +610,8 @@
     "@agentrail/agent-stage": ["@agentrail/agent-stage@workspace:packages/agent-stage"],
 
     "@agentrail/approvals": ["@agentrail/approvals@workspace:packages/approvals"],
+
+    "@agentrail/blobs": ["@agentrail/blobs@workspace:packages/blobs"],
 
     "@agentrail/broker": ["@agentrail/broker@workspace:packages/broker"],
 
