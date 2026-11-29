@@ -3,6 +3,8 @@ export { run } from "./main.ts";
 export { readDeviceProfile } from "./node.ts";
 export { wireDeviceCoordinator } from "./node-admin.ts";
 export type { Problem } from "./problems.ts";
+export { type RelayRuntime, relay } from "./relay.ts";
+export { parseRelayArgs, type RelayArgs } from "./relay-args.ts";
 export type {
   CelChecker,
   CelCheckRequest,

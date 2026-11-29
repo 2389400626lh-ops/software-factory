@@ -10,6 +10,7 @@ import type { StoreRuntime } from "./ledger.ts";
 import { loginCommand } from "./login.ts";
 import { mcpSessionCommand } from "./mcp-session.ts";
 import { nodeCommand } from "./node.ts";
+import { RELAY_USAGE } from "./relay-args.ts";
 import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
@@ -39,6 +40,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
   switch (parsed.command) {
     case "help":
       return { code: 0, stdout: USAGE, stderr: "" };
+    case "relay-help":
+      return { code: 0, stdout: RELAY_USAGE, stderr: "" };
     case "version":
       return { code: 0, stdout: `${VERSION}\n`, stderr: "" };
     case "error":
@@ -50,9 +53,10 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: "factory: github-app runs only from the factory binary\n",
       };
     case "up":
+    case "relay":
     case "worker":
     case "replica":
-      // Long-running and asynchronous: bin.ts starts them with up(), worker() and replica().
+      // bin.ts owns the runtime adapters and signal handlers for long-running commands.
       return {
         code: 2,
         stdout: "",

@@ -12,6 +12,7 @@ import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
+import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
@@ -84,6 +85,16 @@ if (parsed.command === "connect") {
     cwd: process.cwd(),
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
+  });
+} else if (parsed.command === "relay") {
+  process.exitCode = await relay(parsed.args, {
+    cwd: process.cwd(),
+    env: process.env,
+    serve: process.versions.bun ? serveBun : serveNode,
+    sqlite,
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    stop: stopSignal(),
   });
 } else if (parsed.command === "worker") {
   process.exitCode = await worker(parsed.args, {
