@@ -11,7 +11,10 @@ it.skipIf(process.env.REDTEAM_SUITE !== "1")(
     // process so parallel Vitest workers and Bun's shared module cache cannot change ownership.
     const fixture = fileURLToPath(new URL("./exit-credentials-world.ts", import.meta.url));
     const { stdout } = await promisify(execFile)(process.execPath, [fixture], {
-      env: { ...process.env, REDTEAM_RESOURCE_PREFIX: "sf-p2-52" },
+      env: {
+        ...process.env,
+        REDTEAM_RESOURCE_PREFIX: process.env.REDTEAM_RESOURCE_PREFIX ?? "sf-p2-52b",
+      },
       timeout: 850_000,
     });
     expect(stdout.trim()).toBe("verified and closed");

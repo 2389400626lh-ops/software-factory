@@ -50,9 +50,11 @@ async function availablePort() {
 }
 
 it("keeps provisioned credentials out of the running worker, its state, the replica and run detail", async () => {
-  const h = await crossProcessHarness({ shortPaths: true, files: {
-    "factory.yaml": factory,
-    "workflows/acme.yaml": `apiVersion: factory/v1beta1
+  const h = await crossProcessHarness({
+    shortPaths: true,
+    files: {
+      "factory.yaml": factory,
+      "workflows/acme.yaml": `apiVersion: factory/v1beta1
 kind: WorkflowTemplate
 metadata: { name: acme.remote, version: 1 }
 spec:
@@ -60,7 +62,8 @@ spec:
   stages:
     - { id: implement, kind: agent, agent: implement, permissions: workspace_write, outputs: [change] }
 `,
-  } });
+    },
+  });
   const socket = await fakeSocketModeServer();
   const slack = await fakeWebApi(socket.url);
   let replica: ReplicaStarted | undefined;
@@ -124,25 +127,42 @@ spec:
       worker.lines.some((l) => l.event === "model" && l.runId === run && l.status === 200),
     ).toBe(true);
 
-    const pid = worker.child.pid;
-    if (!pid) throw Error("no running worker PID");
-    // Read just this fixture child and keep only match labels. Check argv and env are visible.
+    // Inspect only our fixture children and report match labels rather than their arguments.
     if (process.platform === "darwin" || process.platform === "linux") {
-      const [argv, env] =
-        process.platform === "linux"
-          ? await Promise.all([readFile(`/proc/${pid}/cmdline`), readFile(`/proc/${pid}/environ`)])
-          : await Promise.all(
-              [["-ww"], ["-Eww"]].map(async (flags) =>
-                Buffer.from(
-                  (await promisify(execFile)("ps", [...flags, "-p", String(pid), "-o", "command="]))
-                    .stdout,
+      for (const [child, script] of [
+        [worker.child, "worker-proc.ts"],
+        [coord.child, "coordinator-proc.ts"],
+      ] as const) {
+        const pid = child.pid;
+        if (!pid) throw Error(`no running ${script} PID`);
+        const [argv, env] =
+          process.platform === "linux"
+            ? await Promise.all([
+                readFile(`/proc/${pid}/cmdline`),
+                readFile(`/proc/${pid}/environ`),
+              ])
+            : await Promise.all(
+                [["-ww"], ["-Eww"]].map(async (flags) =>
+                  Buffer.from(
+                    (
+                      await promisify(execFile)("ps", [
+                        ...flags,
+                        "-p",
+                        String(pid),
+                        "-o",
+                        "command=",
+                      ])
+                    ).stdout,
+                  ),
                 ),
-              ),
-            );
-      expect(argv?.includes("worker-proc.ts")).toBe(true);
-      expect(env?.includes("PATH=")).toBe(true);
-      expect(matches(argv ?? "", secrets)).toEqual([]);
-      expect(matches(env ?? "", secrets)).toEqual([]);
+              );
+        expect(argv?.includes(script)).toBe(true);
+        expect(matches(argv ?? "", secrets), script).toEqual([]);
+        if (script === "worker-proc.ts") {
+          expect(env?.includes("PATH=")).toBe(true);
+          expect(matches(env ?? "", secrets)).toEqual([]);
+        }
+      }
     }
     await h.release(run);
     const done = await h.until(

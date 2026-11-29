@@ -339,3 +339,22 @@ REDTEAM_SUITE=1 bun run test packages/redteam/test/phase2-{previews,guidance,ses
 
 - The previews and guidance suites need Go: session-world.ts builds factory-net's test node once per world (about five seconds). Without Go they are skipped; under `REDTEAM_SUITE=1` they fail instead. The policy suite's `factory up` half needs factory-net or Go, as `phase2-team.test.ts` does.
 - None of these suites needs Docker, and none starts a container.
+
+## Phase 2 exit: credentials
+
+The [credential-custody matrix](../../docs/phase-2/exit-credentials.md) maps intentional access, test evidence, inferred exclusions and open boundaries. The opt-in Docker case runs one recorded attempt with synthetic credentials and fake upstreams.
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+(cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
+REDTEAM_SUITE=1 REDTEAM_RESOURCE_PREFIX=sf-p2-52b bun run test packages/redteam/test/exit-credentials
+REDTEAM_SUITE=1 REDTEAM_RESOURCE_PREFIX=sf-p2-52b bun test packages/redteam/test/exit-credentials
+```
+
+Run the Docker commands serially. The companion unit and cross-process tests run in the normal suite.
+
+Open boundaries from source review:
+
+- P2-F84 is in progress for redaction order in stored task and triage artifacts, the outbound `whsec_` shape, and the judge proxy accepting non-loopback HTTP.
+- Prompt input from context, briefing, work items or guidance can carry a credential the local guard has not registered.
+- An authorized Factory MCP blackboard writer can submit credential-bearing note text verbatim. The event, sibling reads and replicas can retain that text.
