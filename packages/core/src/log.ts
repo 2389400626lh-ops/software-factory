@@ -17,6 +17,7 @@ import {
   type LogCommit,
   type QueueChange,
 } from "./commit.ts";
+import { emptyLineage, extendLineage, type Lineage, sameTip } from "./lineage.ts";
 
 /** A transaction whose commit would be over the limit. Nothing of it is kept. */
 export class CommitTooLarge extends Error {
@@ -54,7 +55,16 @@ export async function appendCommit(
   limit: number,
 ) {
   const last = await journal(tx).last(body.writer);
-  const { commit, bytes } = chained(last?.chain ?? genesis(body.writer), {
+  const previous = await journal(tx).head();
+  if (
+    body.authority?.kind === "promote"
+      ? last ||
+        body.authority.authority.writer !== body.writer ||
+        !sameTip(previous, body.authority.authority.adopted)
+      : previous && previous.writer !== body.writer
+  )
+    throw new Error("writer transition requires exact adoption");
+  const { commit, bytes } = chained(previous?.chain ?? genesis(body.writer), {
     ...body,
     seq: (last?.seq ?? 0) + 1,
   });
@@ -254,4 +264,23 @@ export async function importLegacy(
   await batches(rows, (items) => ({ queue: items }));
   await tx.activateJournal();
   return baseline;
+}
+
+/** Read all commits from a single transaction, including legacy oversized entries. */
+export async function* orderedCommits(tx: StoreTransaction) {
+  const end = await journal(tx).head();
+  for (let pos = 1; end && pos <= end.position; pos++) yield await hydrate(tx, await read(tx, pos));
+}
+export async function verifyJournal(tx: StoreTransaction) {
+  let prefix = emptyLineage();
+  let position = 0;
+  for await (const commit of orderedCommits(tx)) {
+    const index = await journal(tx).find(commit.writer, commit.seq);
+    if (index?.position !== ++position || !sameTip(index, commit))
+      throw new Error("invalid commit index");
+    prefix = extendLineage(prefix, commit);
+  }
+  if (!prefix.authority || !prefix.baseline || !sameTip(prefix.tip, await head(tx)))
+    throw new Error("incomplete journal");
+  return prefix as Lineage & Required<Pick<Lineage, "authority" | "baseline" | "tip">>;
 }

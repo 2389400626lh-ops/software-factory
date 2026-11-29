@@ -15,7 +15,8 @@ export type Bucket =
   | "commit"
   | "authority"
   | "attempt"
-  | "effect";
+  | "effect"
+  | "orphan";
 export type Queue = "effect" | "timer";
 export interface Pending {
   kind: Queue;
@@ -73,11 +74,14 @@ export interface StoreTransaction {
    * Phase 1's, untouched, or fully migrated: opening it changes nothing by itself. A Phase 1
    * binary refuses a version 3 store, so it can never append events without commits.
    */
+  resetReplica?(): Promise<void>;
+  activatePromotion?(): Promise<void>;
   activateJournal?(): Promise<void>;
 }
 
 export interface EventStore {
   /** True when the underlying connection was opened read-only. */
+  snapshotSqlite?(path: string): Promise<void>;
   readonly readOnly?: boolean;
   transaction<T>(work: (tx: StoreTransaction) => Promise<T>): Promise<T>;
   close(): Promise<void>;

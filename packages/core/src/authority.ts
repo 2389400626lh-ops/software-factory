@@ -1,13 +1,5 @@
-/**
- * A store's one authority record (ADR-0018). A coordinator's store holds the authority its
- * `start` commit carries; a replica's holds the one it follows. The record is written once and
- * the role never changes, so a replica's copy can't start writing and a coordinator's store
- * can't be turned into a copy of another.
- *
- * Phase 3: this is all the authority Phase 2 has. One coordinator writes a team's log, for good;
- * replicas never promote. Handoff, retirement, recovery and epochs that change hands come with
- * promotion.
- */
+import { isDeepStrictEqual } from "node:util";
+/** Durable store role, installation binding and lifecycle admission (ADRs 0018 and 0021). */
 import type { NodeId } from "@agentrail/contracts";
 import { journal, PHASE1_SCHEMA, type StoreTransaction } from "@agentrail/store";
 import type { AuthorityState, Baseline, CoordinatorAuthority } from "./commit.ts";
@@ -16,6 +8,10 @@ export type Identity = { coordinator: NodeId; key: string };
 export type Stored =
   | {
       role: "coordinator";
+      lifecycle?:
+        | { state: "handing_off" | "retired"; successor: import("./commit.ts").Successor }
+        | { state: "recovering" };
+
       /** As the `start` commit carries it. */
       authority: CoordinatorAuthority;
       baseline: Baseline;
@@ -25,6 +21,8 @@ export type Stored =
   | {
       role: "replica";
       following?: CoordinatorAuthority;
+      source?: CoordinatorAuthority;
+      lineage?: import("./lineage.ts").Lineage;
       /** Set once the `start` commit is held. */
       baseline?: Baseline;
       /** What the legacy commits ingested so far carried. */
@@ -81,22 +79,12 @@ export async function adopt(tx: StoreTransaction, record: Stored & { role: "repl
   await storeRole(tx, record);
 }
 
-/**
- * A team's log starts at epoch 1 and stays there, and the epoch is the lease generation
- * (ADR-0018). A store promoted in solo mode has a higher generation, with leases granted under
- * it, while its `start` commit (written already, or by the migration) says epoch 1. Binding it
- * to a team would have the coordinator advertise one epoch and its journal record another, so a
- * team's coordinator refuses the store instead.
- *
- * A store that is bound already is held to the same: nothing in this version moves a bound
- * store's generation (`promote` is solo mode's), so one above 1 was bound when it should have
- * been refused, and its coordinator would advertise an epoch its log never started. The
- * generation, when either is so, and whether the store is `bound`.
- */
+/** Reject a solo generation bump on team startup. A verified promoted epoch owns its generation. */
 export async function promoted(tx: StoreTransaction, self: Self, stored: Stored | undefined) {
   if (self.role === "replica" || self.identity === undefined) return undefined;
   if (stored?.role === "replica") return undefined;
   const now = await generation(tx);
+  if (stored?.authority.how !== "initial" && stored?.authority.epoch === now) return undefined;
   if (now <= 1) return undefined;
   const bound = stored !== undefined && (stored.identity ?? named(stored.authority)) !== undefined;
   return { generation: now, bound };
@@ -166,6 +154,12 @@ export async function standing(
   if (foreign || self.role === "replica" || (await promoted(tx, self, stored)) !== undefined)
     return { writes: false, bound, state: { state: "replica" } };
   const authority = stored?.authority ?? initial(self);
+  if (stored?.lifecycle)
+    return {
+      writes: false,
+      bound,
+      state: { ...stored.lifecycle, authority: { ...authority, ...held } },
+    };
   return {
     writes: true,
     bound,
@@ -187,12 +181,18 @@ export async function follow(tx: StoreTransaction, self: Self, authority: Coordi
   if (stored?.role === "coordinator" || (!stored && self.role !== "replica"))
     return { ok: false, error: "not-replica" } as const;
   if (!stored && (await populated(tx))) return { ok: false, error: "populated" } as const;
-  const now = stored?.following;
+  const now = stored?.source ?? stored?.following;
+  if (now && authority.epoch > now.epoch && authority.how !== "initial" && stored) {
+    await storeRole(tx, { ...stored, source: authority });
+    return { ok: true, epoch: authority.epoch } as const;
+  }
   if (
     now &&
-    (now.writer !== authority.writer ||
+    (now.epoch !== authority.epoch ||
+      now.writer !== authority.writer ||
       now.key !== authority.key ||
-      now.coordinator !== authority.coordinator)
+      now.coordinator !== authority.coordinator ||
+      (now.how !== "initial" && !isDeepStrictEqual(now, authority)))
   )
     return { ok: false, error: "conflict" } as const;
   if (!now) {

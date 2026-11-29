@@ -85,7 +85,8 @@ export function replicaBlobs(options: ReplicaBlobsOptions): LocalReplicaBlobs {
   async function get(hash: Sha256, signal?: AbortSignal) {
     if (!isHash(hash)) return null;
     const local = await cache.get(hash);
-    if (local) return local;
+    if (local && sha256(local.content) === hash) return local;
+    if (local) await cache.remove?.(hash);
     let pending = inFlight.get(hash);
     if (!pending) {
       pending = fetch(hash, signal).finally(() => inFlight.delete(hash));
@@ -105,7 +106,8 @@ export function replicaBlobs(options: ReplicaBlobsOptions): LocalReplicaBlobs {
           missing.push(hash);
           continue;
         }
-        if (isHash(hash) && (await cache.get(hash))) continue;
+        const local = isHash(hash) && (await cache.get(hash));
+        if (local && sha256(local.content) === hash) continue;
         try {
           if (await get(hash, signal)) fetched++;
           else missing.push(hash);
@@ -130,4 +132,58 @@ export function referencedBlobs(
   const hashes = new Set<Sha256>();
   for (const event of events) for (const hash of blobRefs(event)) hashes.add(hash);
   return [...hashes];
+}
+
+/** Reconstruct from durable events on restart. Execution holds remain independent of public retention. */
+export function standbyReferences(
+  events: Iterable<EventEnvelope>,
+  live: BlobReferences,
+  executionHeld: ReadonlyMap<Sha256, readonly string[]> = new Map(),
+) {
+  const refs = new Map<Sha256, Set<string>>();
+  const dead = new Set<Sha256>();
+  function add(hash: Sha256, run: string) {
+    const runs = refs.get(hash) ?? new Set<string>();
+    runs.add(run);
+    refs.set(hash, runs);
+  }
+  for (const e of events) {
+    if (e.type === "artifact.tombstoned") {
+      const hash = (e.payload as { hash: Sha256 }).hash;
+      dead.add(hash);
+      refs.delete(hash);
+      continue;
+    }
+    const run = e.stream.startsWith("run:") ? e.stream.slice(4) : "*";
+    for (const hash of live(e)) if (!dead.has(hash)) add(hash, run);
+  }
+  for (const [hash, runs] of executionHeld)
+    for (const run of runs.length ? runs : ["*"]) add(hash, run);
+  return refs;
+}
+
+export async function standbyReadiness(
+  refs: ReadonlyMap<Sha256, Set<string>>,
+  blobs: ReplicaBlobs,
+  baseline: boolean,
+  caughtUp: boolean,
+  signal?: AbortSignal,
+) {
+  const { missing } = await blobs.pin([...refs.keys()].sort(), signal);
+  const runs = new Map<string, Sha256[]>();
+  for (const hash of missing)
+    for (const run of refs.get(hash) ?? ["*"]) {
+      const held = runs.get(run) ?? [];
+      held.push(hash);
+      runs.set(run, held);
+    }
+  return {
+    readiness: {
+      caughtUp,
+      missingBlobs: missing.length,
+      missing: missing.slice(0, 32),
+      ready: baseline && caughtUp && !missing.length,
+    },
+    holds: [...runs].map(([runId, missing]) => ({ runId, missing })),
+  };
 }
