@@ -64,7 +64,11 @@ describe("worker data plane", () => {
       req.setEncoding("utf8");
       let body = "";
       for await (const chunk of req) body += chunk;
-      requests.push({ method: req.method, path: req.url, body: JSON.parse(body) });
+      requests.push({
+        method: req.method,
+        path: req.url,
+        body: body ? JSON.parse(body) : undefined,
+      });
       if (req.method === "PUT") {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { code: "bad_request", message: "expiry exceeds cap" } }));
@@ -88,6 +92,8 @@ describe("worker data plane", () => {
         ok: false,
         error: { code: "bad_request", status: 400 },
       });
+      expect((await client.revokeGrant(grant.id)).ok).toBe(true);
+      expect((await client.revokeGrant(grant.id, maxExpiresAt)).ok).toBe(true);
       expect(requests).toEqual([
         { method: "POST", path: "/data-plane/grants", body: grant },
         {
@@ -95,6 +101,8 @@ describe("worker data plane", () => {
           path: "/data-plane/grants/dp%3Alease-test",
           body: { expiresAt: maxExpiresAt + 1 },
         },
+        { method: "DELETE", path: "/data-plane/grants/dp%3Alease-test", body: undefined },
+        { method: "DELETE", path: "/data-plane/grants/dp%3Alease-test", body: { maxExpiresAt } },
       ]);
     } finally {
       await listener.close();

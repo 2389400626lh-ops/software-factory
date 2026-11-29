@@ -38,6 +38,7 @@ import {
   gitChangeOf,
   type LiveCheckResult,
   latestPull,
+  type PullRequestQuery,
   type PullState,
   type Result,
   type RevertFound,
@@ -310,6 +311,8 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
 
 export type ForgeObserverOptions = {
   get: ReturnType<typeof intakeReader>["get"];
+  /** The persisted merge receipt distinguishes a legacy auto-merge from a merge-queue entry. */
+  runs?: ReviewBridgeOptions["runs"];
   /** Check runs the factory publishes itself, never counted as CI. Default: "Factory gates". */
   ownChecks?: readonly string[];
   /**
@@ -348,7 +351,9 @@ const PASSING = new Set(["success", "neutral", "skipped"]);
  *
  * - **Pull requests** (`pulls/<n>`): merged (with the merge commit and the head it merged), closed,
  *   or open. An open one is in the merge queue when its latest `added_to_merge_queue` /
- *   `removed_from_merge_queue` issue event is the first (no such event: unknown).
+ *   `removed_from_merge_queue` issue event is the first. Older Factory versions requested
+ *   auto-merge instead and recorded no queue entry ID. An explicit null auto_merge means that
+ *   legacy wait has been cancelled.
  * - **Live gates** on the merge commit: its check runs and commit statuses, the factory's own
  *   check left out. `builtin.required_checks` with `checks:` (or `external_check`'s `name`) needs
  *   each named one present and passing; without names, every check that ran must pass, and a
@@ -380,7 +385,26 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
     return out;
   }
 
-  async function queued(repo: string, number: number): Promise<boolean | undefined> {
+  async function waitingForAutoMerge({ repo, number, headSha }: PullRequestQuery) {
+    const { runs } = options;
+    if (!runs || !headSha) return false;
+    for (const runId of await runs.active()) {
+      const run = await runs.view(runId);
+      const current = run?.current;
+      if (!run || current?.kind !== "effect" || !current.queued || !current.key) continue;
+      if ((current.queued.number ?? latestPull(run)?.number) !== number) continue;
+      const merge = run.effects[current.key];
+      if (merge?.effect !== "github.merge_pull_request" || merge.result?.status !== "queued")
+        continue;
+      const change = gitChangeOf(run, merge.artifactHash);
+      if (change?.git.repo.toLowerCase() === repo.toLowerCase() && change.git.headSha === headSha)
+        return merge.result.queueEntryId === undefined;
+    }
+    return false;
+  }
+
+  async function queued(query: PullRequestQuery, autoMerge: unknown): Promise<boolean | undefined> {
+    const { repo, number } = query;
     const events = await pages(`repos/${repo}/issues/${number}/events?per_page=100`, (b) =>
       Array.isArray(b) ? b : [],
     );
@@ -391,7 +415,11 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
           (e.event === "added_to_merge_queue" || e.event === "removed_from_merge_queue"),
       )
       .at(-1) as Json | undefined;
-    return last === undefined ? undefined : last.event === "added_to_merge_queue";
+    if (last?.event === "added_to_merge_queue" || isObject(autoMerge)) return true;
+    if (last?.event === "removed_from_merge_queue") return false;
+    // Ordinary merge-queue entries can have null auto_merge while their timeline catches up.
+    if (autoMerge === null && (await waitingForAutoMerge(query))) return false;
+    return undefined;
   }
 
   async function checks(repo: string, commit: string): Promise<Map<string, CheckState>> {
@@ -427,7 +455,8 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
   }
 
   return {
-    async pullRequest({ repo, number }) {
+    async pullRequest(query) {
+      const { repo, number } = query;
       try {
         const { body } = await json(`repos/${repo}/pulls/${number}`);
         if (!isObject(body) || body.number !== number) return failure("unexpected pull request");
@@ -447,7 +476,7 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
           };
         } else if (body.state === "closed") state = { state: "closed", ...base };
         else {
-          const inQueue = await queued(repo, number);
+          const inQueue = await queued(query, body.auto_merge);
           state = { state: "open", ...base, ...(inQueue === undefined ? {} : { queued: inQueue }) };
         }
         return { ok: true, value: state };

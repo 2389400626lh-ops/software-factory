@@ -229,28 +229,44 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
  * route group with the longest prefix its path is under. An unknown path is 404 only after
  * authentication, so the routes can't be mapped from outside.
  */
-export function syncServer(options: {
-  authenticator: PeerAuthenticator;
+type RouterOptions = {
   routes: readonly SyncRoutes[];
-  /** Told when a route throws: a bug, answered 503 without its details. */
+  /** Told when authentication or a route throws: a bug, answered 503 without its details. */
   onError?: (error: unknown) => void;
-}): (caller: TransportCaller, request: InboundPeerRequest) => Promise<PeerResponse> {
+};
+
+function unavailable(options: RouterOptions, error: unknown): PeerResponse {
+  options.onError?.(error);
+  return errorResponse(
+    syncError("unavailable", "this node couldn't answer", { retryAfterMs: 1000 }),
+  );
+}
+
+/** Routes a request whose identity was already checked before reading the body. */
+export function syncPeerHandler(options: RouterOptions) {
   const groups = [...options.routes].sort((a, b) => b.prefix.length - a.prefix.length);
   const under = (prefix: string, pathname: string) =>
     pathname === prefix || pathname.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`);
-  return async (caller, request) => {
+  return async (peer: PeerIdentity, request: InboundPeerRequest): Promise<PeerResponse> => {
     try {
-      const who = await options.authenticator.authenticate(caller);
-      if (!who.ok) return errorResponse(who.error);
       const { pathname } = splitPath(request.path);
       const group = groups.find((candidate) => under(candidate.prefix, pathname));
       if (!group) return errorResponse(syncError("not_found", "no such sync route"));
-      return await group.handle(who.value, request);
+      return await group.handle(peer, request);
     } catch (error) {
-      options.onError?.(error);
-      return errorResponse(
-        syncError("unavailable", "this node couldn't answer", { retryAfterMs: 1000 }),
-      );
+      return unavailable(options, error);
+    }
+  };
+}
+
+export function syncServer(options: RouterOptions & { authenticator: PeerAuthenticator }) {
+  const handle = syncPeerHandler(options);
+  return async (caller: TransportCaller, request: InboundPeerRequest): Promise<PeerResponse> => {
+    try {
+      const who = await options.authenticator.authenticate(caller);
+      return who.ok ? await handle(who.value, request) : errorResponse(who.error);
+    } catch (error) {
+      return unavailable(options, error);
     }
   };
 }

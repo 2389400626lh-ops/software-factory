@@ -9,6 +9,7 @@
  * |---|---|---|
  * | `integrations.slack` (`team`) | the Slack app (up-people.ts) | `slack.app_token`, `slack.bot_token` |
  * | a `sentry.*`, `pagerduty.*` or `linear.*` intake source with an id | push intake (up-intake.ts): the webhook listener (`--hooks-port`), the relay | `intake.<source>.signing_secret` (one per line, for rotation) |
+ * | `github.issue_comment` with an id | GitHub polling and signed webhooks | optional `intake.<source>.signing_secret` for webhooks |
  * | `integrations.relay` (`origin`, `endpoints`) | the relay client for those sources | `relay.<source>.private_key` (PEM, or the PEM in base64) |
  * | `integrations.linear` | Linear's sessions, effectors and polling | `linear.token` |
  * | `integrations.mcp` (`servers`), and the profiles' `mcp` grants | the gateway and broker (up-mcp.ts) | made on first use: `mcp.client_key`, `mcp.vault_key` |
@@ -25,7 +26,7 @@ import {
   type SigningKey,
 } from "@agentrail/broker";
 import type { Integrations, McpGrant } from "@agentrail/contracts";
-import type { SourceSecrets, WorkSourceConfig } from "@agentrail/intake";
+import { GITHUB_ISSUE_COMMENT, type SourceSecrets, type WorkSourceConfig } from "@agentrail/intake";
 import { LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED } from "@agentrail/linear";
 import type { CompiledFactory } from "@agentrail/workflow";
 import type { McpUpstream } from "./up-mcp.ts";
@@ -64,7 +65,7 @@ export type WebhookSettings = { id: string; url: string; secret: Uint8Array };
 
 export type IntegrationSettings = {
   slack?: SlackSettings;
-  /** The push sources (Sentry, PagerDuty, Linear) and their signing secrets. */
+  /** The push sources (Sentry, PagerDuty, Linear, GitHub comments) and their signing secrets. */
   push?: {
     sources: WorkSourceConfig[];
     sourceSecrets: SourceSecrets[];
@@ -79,7 +80,8 @@ export type IntegrationSettings = {
   warnings: string[];
 };
 
-const PUSH_TYPE = /^(sentry|pagerduty|linear)\./;
+const pushType = (type: string) =>
+  type === GITHUB_ISSUE_COMMENT || /^(sentry|pagerduty|linear)\./.test(type);
 /** The intake source types a Linear agent session arrives as: what `integrations.linear` serves. */
 const LINEAR_SESSION_TYPES: ReadonlySet<string> = new Set([
   LINEAR_SESSION_CREATED,
@@ -217,14 +219,14 @@ export async function loadIntegrations(input: {
       `intake sources ${slackSources.map((s) => s.id ?? s.type).join(", ")} need the Slack app (integrations.slack in factory.yaml); they receive nothing`,
     );
 
-  // Push intake: Sentry, PagerDuty and Linear sources with an id. One without an id has no
+  // Push intake sources need an id. One without an id has no
   // route to receive deliveries on, so it stays as it was before Wave 3: said, and ignored.
-  const unrouted = input.sources.filter((s) => PUSH_TYPE.test(s.type) && !s.id);
+  const unrouted = input.sources.filter((s) => pushType(s.type) && !s.id);
   if (unrouted.length)
     warnings.push(
       `intake sources ${[...new Set(unrouted.map((s) => s.type))].join(", ")} have no id, so they have no webhook route and receive nothing: give each an id`,
     );
-  const push = input.sources.filter((s) => PUSH_TYPE.test(s.type) && s.id);
+  const push = input.sources.filter((s) => pushType(s.type) && s.id);
   const linear = config.linear;
   if (linear && !push.some((s) => s.id === linear.source))
     throw new Error(
@@ -249,8 +251,10 @@ export async function loadIntegrations(input: {
     const ids = [...new Set(push.map((s) => s.id).filter((id): id is string => !!id))];
     const sourceSecrets: SourceSecrets[] = [];
     for (const id of ids) {
-      // A Linear source that is only polled needs no webhook secret.
-      const polledOnly = linear?.source === id && linear.poll === true;
+      // GitHub comments are polled even when no webhook is configured.
+      const github = push.some((s) => s.id === id && s.type === GITHUB_ISSUE_COMMENT);
+      if (github && !input.hooks) continue;
+      const polledOnly = github || (linear?.source === id && linear.poll === true);
       const value = await secrets().get(`intake.${id}.signing_secret`);
       if (value === undefined) {
         if (!polledOnly) missing.push(`intake.${id}.signing_secret`);
@@ -272,9 +276,12 @@ export async function loadIntegrations(input: {
         throw new Error(`the secret ${name} in ${secrets().where} isn't a PEM private key`);
       relays.push({ origin: config.relay?.origin as string, sourceId, endpointId, privateKey });
     }
-    if (!input.hooks && relays.length === 0 && !(linear?.poll === true))
+    const webhookIds = ids.filter(
+      (id) => !push.some((s) => s.id === id && s.type === GITHUB_ISSUE_COMMENT),
+    );
+    if (!input.hooks && webhookIds.length && relays.length === 0 && !(linear?.poll === true))
       warnings.push(
-        `intake sources ${ids.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
+        `intake sources ${webhookIds.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
       );
     let linearSettings: LinearSettings | undefined;
     if (linear) {

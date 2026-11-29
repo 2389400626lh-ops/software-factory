@@ -84,6 +84,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "connect":
     case "node":
     case "gate":
+    case "gate-resolve":
     case "ledger":
     case "plan":
     case "explain":

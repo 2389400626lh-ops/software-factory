@@ -31,12 +31,14 @@ export interface PrivateUnixListener {
 export async function listenPrivateUnix(
   handle: RequestListener,
   stateDir: string,
+  options?: { authorizeContinue?: boolean },
 ): Promise<PrivateUnixListener> {
   if (!isAbsolute(stateDir))
     throw new Error("private Unix listener requires an absolute state dir");
   const dir = await mkdtemp(join(base(stateDir), "fn-"));
   const socket = join(dir, "http.sock");
   const server = createServer(handle);
+  if (options?.authorizeContinue) server.on("checkContinue", handle);
   let closing: Promise<void> | undefined;
   function close(): Promise<void> {
     closing ??= new Promise<void>((resolve) => {

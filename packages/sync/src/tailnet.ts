@@ -12,20 +12,25 @@
 import type { NodeId, Principal } from "@agentrail/contracts";
 import { listenPrivateUnix, type NetClient, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
 import type { DirectoryView } from "@agentrail/workflow";
-import { isNodeId, syncError } from "./codec.ts";
+import { errorResponse, isNodeId, splitPath, syncError } from "./codec.ts";
 import {
   FACTORY_CAPABILITY,
+  type InboundPeerRequest,
   NODE_HEADER,
   type NodeGrant,
   type NodeRole,
   type PeerAuthenticator,
   type PeerIdentity,
   type PeerListener,
+  type PeerResponse,
   type PeerTransport,
+  SYNC_LIMITS,
+  SYNC_PREFIX,
+  SYNC_ROUTES,
   type SyncError,
   type TransportError,
 } from "./contract.ts";
-import { serveHttp } from "./http.ts";
+import { serveAdmittedHttp } from "./http.ts";
 import type { NodeKeys } from "./keys.ts";
 
 export type TailnetTransportOptions = {
@@ -83,23 +88,61 @@ export type TailnetListenerOptions = {
   stateDir: string;
   /** The tailnet port peers call. Never the browser API's. */
   port: number;
+  authenticator: PeerAuthenticator;
+  onError?: (error: unknown) => void;
 };
+
+function requiredRole(path: string): NodeRole | undefined {
+  const { pathname } = splitPath(path);
+  if (pathname.startsWith(SYNC_ROUTES.worker)) return "worker";
+  if (pathname === SYNC_ROUTES.log) return "replica";
+  if (!pathname.startsWith(`${SYNC_PREFIX}/`)) return undefined;
+  const [first = "", ...parts] = pathname.slice(SYNC_PREFIX.length + 1).split("/");
+  try {
+    const route = decodeURIComponent(first);
+    if ((route === "commits" && parts.length === 2) || (route === "blobs" && parts.length === 1))
+      return "replica";
+  } catch {
+    // The route handler reports malformed paths.
+  }
+}
 
 /**
  * Serves the sync routes on a tailnet port, behind a socket only factory-net reaches. A caller is
  * whatever `Factory-Net-Remote-Addr` says, which the authenticator resolves with WhoIs.
  */
-export function tailnetListener(options: TailnetListenerOptions): PeerListener {
+export function tailnetListener(options: TailnetListenerOptions): {
+  listen(
+    handle: (peer: PeerIdentity, request: InboundPeerRequest) => Promise<PeerResponse>,
+    signal: AbortSignal,
+  ): ReturnType<PeerListener["listen"]>;
+} {
   const { net, stateDir, port } = options;
   return {
     async listen(handle, signal) {
       const local = await listenPrivateUnix(
-        serveHttp(handle, (headers) => ({
-          transport: "tailnet",
-          declaredNode: headers[NODE_HEADER] ?? "",
-          remoteAddr: headers[REMOTE_ADDR_HEADER] ?? "",
-        })),
+        serveAdmittedHttp(async (head) => {
+          try {
+            const who = await options.authenticator.authenticate({
+              transport: "tailnet",
+              declaredNode: head.headers[NODE_HEADER] ?? "",
+              remoteAddr: head.headers[REMOTE_ADDR_HEADER] ?? "",
+            });
+            if (!who.ok) return errorResponse(who.error);
+            const role = requiredRole(head.path);
+            if (role && !who.value.roles.includes(role))
+              return errorResponse(syncError("forbidden", `only a ${role} may call this route`));
+            return {
+              limit: head.method === "PUT" ? SYNC_LIMITS.blobBytes : SYNC_LIMITS.requestBytes,
+              receive: (request) => handle(who.value, request),
+            };
+          } catch (error) {
+            options.onError?.(error);
+            throw error;
+          }
+        }),
         stateDir,
+        { authorizeContinue: true },
       );
       let host: string;
       try {

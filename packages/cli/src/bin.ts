@@ -8,6 +8,7 @@ import { parseArgs } from "./args.ts";
 import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
+import { gateResolve } from "./gate-resolve.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
@@ -48,7 +49,11 @@ if (parsed.command === "connect") {
     console.log,
     console.error,
   );
-} else if (parsed.command === "gate" || parsed.command === "ledger") {
+} else if (
+  parsed.command === "gate" ||
+  parsed.command === "gate-resolve" ||
+  parsed.command === "ledger"
+) {
   const sqliteDriver = await sqlite();
   const io = {
     openStore: (path: string) => openSqlite(sqliteDriver, path),
@@ -66,6 +71,8 @@ if (parsed.command === "connect") {
       credentials: () => platformCredentialStore(),
       signal: abort.signal,
     });
+  } else if (parsed.command === "gate-resolve") {
+    process.exitCode = await gateResolve(parsed.args, { ...io, env: process.env });
   } else process.exitCode = await ledgerImport(parsed.args, io);
 } else if (parsed.command === "plan") {
   const abort = new AbortController();
