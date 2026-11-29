@@ -16,9 +16,11 @@ export interface RelayRuntime {
 }
 
 export async function relay(args: RelayArgs, rt: RelayRuntime): Promise<number> {
-  const accountToken = rt.env[args.tokenEnv];
-  if (!accountToken?.trim()) {
-    rt.err(`factory relay serve: set ${args.tokenEnv} to a registration token\n`);
+  const accountToken = rt.env[args.tokenEnv]?.trim();
+  if (!accountToken || accountToken.length < 16) {
+    rt.err(
+      `factory relay serve: set ${args.tokenEnv} to a registration token of at least 16 characters\n`,
+    );
     return 1;
   }
 

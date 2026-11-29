@@ -156,3 +156,14 @@ it("allows static list patches only in approval overrides", () => {
     false,
   );
 });
+
+it("bounds paths on anchored review comments", () => {
+  const ref = "events.schema.json#/$defs/ApprovalDecidedPayload/properties/comments/items";
+  for (const [length, ok] of [
+    [0, false],
+    [1, true],
+    [512, true],
+    [513, false],
+  ] as const)
+    expect(validateRef(ref, { text: "Revise", path: "a".repeat(length) }).ok).toBe(ok);
+});

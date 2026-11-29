@@ -4,6 +4,12 @@ import { parseArgs } from "node:util";
 
 export type Mode = "solo" | "coordinator" | "replica" | "remote";
 
+function privateHttpHost(host: string) {
+  if (["127.0.0.1", "[::1]", "localhost"].includes(host) || host.endsWith(".ts.net")) return true;
+  const cgnat = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
+  return cgnat !== null && Number(cgnat[1]) >= 64 && Number(cgnat[1]) <= 127;
+}
+
 export function connectionConfig(argv: string[], defaultState: string, cwd = process.cwd()) {
   const { values } = parseArgs({
     args: argv.filter((arg) => arg !== "--"),
@@ -53,6 +59,10 @@ export function connectionConfig(argv: string[], defaultState: string, cwd = pro
       (mode === "replica" && (url.protocol !== "http:" || url.hostname !== "127.0.0.1"))
     )
       throw new Error("Expected an HTTP origin, on loopback for a replica");
+    if (mode === "remote" && url.protocol === "http:" && !privateHttpHost(url.hostname))
+      throw new Error(
+        "Remote HTTP requires a loopback or Tailscale host. Use HTTPS for public hosts.",
+      );
     origin = url.origin;
   }
   const coordinatorArgs = ["--agents", "--serve-workers"];

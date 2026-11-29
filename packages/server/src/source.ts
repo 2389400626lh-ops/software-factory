@@ -92,7 +92,10 @@ export interface SourceSnapshot {
 }
 
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
-export function projectionSource(options: MemorySourceOptions = {}, saved?: SourceSnapshot) {
+export function projectionSource(
+  options: MemorySourceOptions = {},
+  saved?: { state: SourceSnapshot; history: () => AsyncIterable<FactoryEvent> },
+) {
   let book = options.policies;
   const { policies: _policies, ...rest } = options;
   const projection: Projection = createProjection(
@@ -101,8 +104,18 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
       owner: options.owner ?? LOCAL_OWNER,
       policies: () => book,
     },
-    saved?.projection,
+    saved?.state.projection,
   );
+  const history = saved?.history;
+  let loading: Promise<void> | undefined;
+  function loadHistory() {
+    if (history)
+      loading ??= projection.restoreHistory(history()).catch((error) => {
+        loading = undefined;
+        throw error;
+      });
+    return loading;
+  }
   const listeners = new Set<() => void>();
   const check = options.validateEvents ?? true;
 
@@ -143,6 +156,8 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
     },
     listRuns: async () => projection.listRuns(),
     async getRun(id, viewer) {
+      if (!projection.hasRun(id)) return undefined;
+      await loadHistory();
       const digest = projection.approvalConfigDigest(id);
       if (digest) await book?.prime?.(digest);
       return projection.getRun(id, viewer);
@@ -161,6 +176,7 @@ export function projectionSource(options: MemorySourceOptions = {}, saved?: Sour
     hasRun: async (id) => projection.hasRun(id),
     head: async () => projection.head(),
     async events({ after, runId, limit }) {
+      await loadHistory();
       let position = -1;
       if (after !== undefined) {
         const found = projection.position(after);

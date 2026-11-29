@@ -42,6 +42,8 @@ export class CoreAppendError extends Error {
 }
 
 export interface CoreSourceOptions {
+  /** Skip shared checkpoint writes for one-shot readers. */
+  readOnly?: boolean;
   /** The local node id that appends (default "local"). */
   node?: string;
   identity?: EngineOptions["identity"];
@@ -78,7 +80,7 @@ function catalogEvent(event: EventEnvelope): event is FactoryEvent {
 }
 
 // Bump the key when the reducer or snapshot format changes. The log remains authoritative.
-const CHECKPOINT = "server-read-models/v2";
+const CHECKPOINT = "server-read-models/v3";
 interface Checkpoint {
   cursor: number | string;
   skipped: number;
@@ -94,27 +96,60 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     () => at ?? Date.now(),
     options.identity ? { identity: options.identity } : {},
   );
-  const raw = await writer.checkpoint(CHECKPOINT);
-  const saved: Checkpoint | undefined =
-    raw === undefined ? undefined : JSON.parse(gunzipSync(Buffer.from(raw, "base64")).toString());
-  const inner = projectionSource(
-    {
-      validateEvents: false,
-      ...(options.owner ? { owner: options.owner } : {}),
-      ...(options.policies ? { policies: options.policies } : {}),
-    },
-    saved?.state,
-  );
-  let cursor = saved?.cursor ?? 0;
-  let skipped = saved?.skipped ?? 0;
+  const projectionOptions = {
+    validateEvents: false,
+    ...(options.owner ? { owner: options.owner } : {}),
+    ...(options.policies ? { policies: options.policies } : {}),
+  };
+  function warn(error: unknown) {
+    if (options.onError) options.onError(error);
+    else console.warn("Server read-model checkpoint unavailable", error);
+  }
+  async function* historyThrough(end: number | string) {
+    let position: number | string = 0;
+    while (BigInt(position) < BigInt(end)) {
+      const page = await writer.historyPage(position, 256);
+      if (!page.length) throw new Error("Checkpoint exceeds stored history");
+      for (const row of page) {
+        position = row.position;
+        if (catalogEvent(row.event)) yield row.event;
+        if (BigInt(position) === BigInt(end)) return;
+      }
+    }
+  }
+  async function restore() {
+    try {
+      const raw = await writer.checkpoint(CHECKPOINT);
+      if (raw !== undefined) {
+        const { cursor, skipped, state }: Checkpoint = JSON.parse(
+          gunzipSync(Buffer.from(raw, "base64")).toString(),
+        );
+        const inner = projectionSource(projectionOptions, {
+          state,
+          history: () => historyThrough(cursor),
+        });
+        return { inner, cursor, skipped };
+      }
+    } catch (error) {
+      warn(error);
+    }
+    return { inner: projectionSource(projectionOptions), cursor: 0, skipped: 0 };
+  }
+  const restored = await restore();
+  const inner = restored.inner;
+  let { cursor, skipped } = restored;
   let pending = 0;
 
   async function checkpoint() {
-    if (pending === 0) return;
-    await writer.saveCheckpoint(CHECKPOINT, cursor, () => {
-      const data: Checkpoint = { cursor, skipped, state: inner.snapshot() };
-      return gzipSync(JSON.stringify(data), { level: 1 }).toString("base64");
-    });
+    if (pending === 0 || options.readOnly) return;
+    try {
+      await writer.saveCheckpoint(CHECKPOINT, cursor, () => {
+        const data: Checkpoint = { cursor, skipped, state: inner.snapshot() };
+        return gzipSync(JSON.stringify(data), { level: 1 }).toString("base64");
+      });
+    } catch (error) {
+      warn(error);
+    }
     pending = 0;
   }
 
@@ -144,8 +179,6 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
         pending += page.length;
         if (page.length < 256) break;
       }
-      // A snapshot includes the catalog log backing the event feed. Space them farther
-      // apart as it grows, so doubling history costs O(N) snapshot bytes over those writes.
       if (pending >= Math.max(256, Math.ceil((inner.size() + skipped) / 16))) await checkpoint();
       return added;
     });

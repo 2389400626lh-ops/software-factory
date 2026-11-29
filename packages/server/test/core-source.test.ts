@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { API_ROUTES, validate } from "@agentrail/contracts";
 import { engine } from "@agentrail/core";
 import { type EventStore, openSqlite } from "@agentrail/store";
@@ -273,6 +274,9 @@ it("restores the durable checkpoint after an unclean close and folds only its ta
       ]);
     };
     expect(await views(source)).toBe(await views(full));
+    expect(await source.events({ limit: events.length })).toEqual(
+      await full.events({ limit: events.length }),
+    );
     expect(source.skipped()).toBe(1);
     expect(reads[0]).toBe(seed.length);
     await source.close();
@@ -344,6 +348,15 @@ it("resumes 2,000 committed catalog events with a single tail read", async () =>
     const cold = await coreSource(store);
     const coldMs = performance.now() - coldStart;
     await cold.close();
+    const raw = await store.transaction((tx) =>
+      tx.get("checkpoint", JSON.stringify(["snapshot", "server-read-models/v3"])),
+    );
+    const payload = gunzipSync(Buffer.from(raw ?? "", "base64")).toString();
+    const { projection } = JSON.parse(payload).state;
+    expect(projection.ledger).toBeDefined();
+    expect(projection.log).toBeUndefined();
+    expect(projection.events).toBeUndefined();
+    expect(payload).not.toContain('"typeVersion"');
     const reads: (number | string)[] = [];
     const start = performance.now();
     const warm = await coreSource(tracePages(store, reads));
@@ -356,4 +369,64 @@ it("resumes 2,000 committed catalog events with a single tail read", async () =>
   } finally {
     await store.close();
   }
+});
+
+it("skips all checkpoint writes for a read-only source on a writable coordinator", async () => {
+  const store = memoryStore();
+  const writer = await coreSource(store);
+  await writer.append(keyed(demo().seed.slice(0, 1), "setup"));
+  await writer.close();
+  const [event] = toEvents(demo().live, "other");
+  if (!event) throw Error("empty fixture");
+  await store.transaction((tx) => tx.append(event));
+  let writes = 0;
+  const reader: EventStore = {
+    ...store,
+    transaction: (work) =>
+      store.transaction((tx) =>
+        work({
+          ...tx,
+          put(bucket, key, value) {
+            if (bucket === "checkpoint") writes++;
+            return tx.put(bucket, key, value);
+          },
+        }),
+      ),
+  };
+  const source = await coreSource(reader, { readOnly: true });
+  expect(await source.head()).toBe(event.id);
+  await source.close();
+  expect(writes).toBe(0);
+  await store.close();
+});
+
+it("can start from durable events when a checkpoint cannot be decoded or saved", async () => {
+  const store = memoryStore();
+  const writer = await coreSource(store);
+  await writer.append(keyed(demo().seed.slice(0, 1), "setup"));
+  await writer.close();
+  const warnings: unknown[] = [];
+  const broken: EventStore = {
+    ...store,
+    transaction: (work) =>
+      store.transaction((tx) =>
+        work({
+          ...tx,
+          async get(bucket, key) {
+            if (bucket === "checkpoint" && key.includes("snapshot")) return "invalid-gzip";
+            if (bucket === "checkpoint") return undefined;
+            return tx.get(bucket, key);
+          },
+          async put(bucket, key, value) {
+            if (bucket === "checkpoint") throw new Error("checkpoint write failed");
+            return tx.put(bucket, key, value);
+          },
+        }),
+      ),
+  };
+  const source = await coreSource(broken, { onError: (error) => warnings.push(error) });
+  expect(await source.head()).toBe(await writer.head());
+  expect(warnings).toHaveLength(2);
+  await source.close();
+  await store.close();
 });

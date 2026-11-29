@@ -198,6 +198,43 @@ it("authenticates a configured HTTPS destination and checks Origin against that 
   expect((await handle(request(remote, remote, f.token))).status).toBe(401);
 });
 
+it.each(["ask", "propose_action"] as const)(
+  "requires context.record to record %s under a live lease",
+  async (name) => {
+    const f = await fixture();
+    const calls: string[] = [];
+    const handle = configured(f, {
+      onAsk: async () => {
+        calls.push("ask");
+        return { ok: true, questionId: "q1" };
+      },
+      onProposeAction: async () => {
+        calls.push("propose_action");
+        return { ok: true, proposalId: "p1" };
+      },
+    });
+    const session = await client(
+      await f.sessions.issue({ ...f.grant, scopes: ["work.claim", name] }),
+      handle,
+    );
+    try {
+      const { claim } = await session.call("work.claim", { key: "lease" });
+      const args =
+        name === "ask"
+          ? { question: "Which branch?" }
+          : { action: "github.comment", summary: "Post result" };
+      expect(await session.call(name, { ...args, leaseId: claim.leaseId, key: "record" })).toEqual({
+        ok: false,
+        error: "scope_required",
+        scope: "context.record",
+      });
+      expect(calls).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  },
+);
+
 it("records bounded questions and action proposals only under the caller's live lease", async () => {
   const f = await fixture();
   const records: unknown[] = [];

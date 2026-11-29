@@ -231,7 +231,7 @@ export type LedgerTime = {
   agentActiveMs?: number;
   /** From run creation to finishedAt (or updatedAt while pending). */
   wallClockMs: number;
-  /** Time people spent reviewing, when a client measured it. No catalog event carries it yet. */
+  /** Elapsed time waiting for human approval across approval stages and revisions, in milliseconds. */
   humanReviewMs?: number;
   /**
    * From the first approval request to the decision. For a verify-only run: from the first

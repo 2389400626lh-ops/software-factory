@@ -91,3 +91,22 @@ describe("every other action keeps its shape", () => {
     );
   });
 });
+
+it("passes bounded review anchors through to the coordinator", () => {
+  const decision = (path: unknown, quote: unknown) => ({
+    kind: "decide",
+    approvalId: "review",
+    decision: "request_changes",
+    bindsTo: [{ name: "change", hash: `sha256:${"a".repeat(64)}` }],
+    comments: [{ text: "Please revise.", path, quote }],
+  });
+  const body = decision("a".repeat(512), "q".repeat(500));
+  expect(parseAction(body)).toEqual(body);
+  for (const [path, quote] of [
+    ["", "q"],
+    ["a".repeat(513), "q"],
+    ["p", ""],
+    ["p", "q".repeat(501)],
+  ])
+    expect(parseAction(decision(path, quote))).toBe("invalid field: comments");
+});
