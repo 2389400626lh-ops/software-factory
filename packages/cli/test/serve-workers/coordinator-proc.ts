@@ -12,6 +12,7 @@ import { importSigningKey } from "../../../broker/src/index.ts";
 import { up } from "../../src/up.ts";
 import { superviseGitProxy } from "../../src/up-git-proxy.ts";
 import { memorySecretStore } from "../../src/up-secrets.ts";
+import { type RecoveryOptions, recoveryRuntime } from "../exit-recovery/checkpoints.ts";
 import { fakeMcpAuthorization, fakeMcpGateway } from "../wave3/support.ts";
 import { gitRpcClient } from "./git-rpc.ts";
 
@@ -27,6 +28,7 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   ttlMs: number;
   heartbeatMs: number;
   monotonicScale?: number;
+  effectVisibilityMs?: number;
   /** More of `factory up`'s options (the HTTPS listener's). */
   extra?: Record<string, unknown>;
   /**
@@ -38,6 +40,7 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   forgeHttp?: string;
   /** Wave 3's integrations, faked here (support.ts's `CoordinatorOptions.wave3`). */
   wave3?: { secrets: Record<string, string>; slackApi: string };
+  recovery?: RecoveryOptions;
 };
 
 // Gone with the test that started it.
@@ -100,6 +103,7 @@ async function wave3(w: NonNullable<typeof config.wave3>) {
   };
 }
 const integrations = config.wave3 ? await wave3(config.wave3) : {};
+const recovery = config.recovery && recoveryRuntime(config.recovery);
 
 process.exitCode = await up(
   {
@@ -115,11 +119,15 @@ process.exitCode = await up(
   },
   {
     serve,
-    openStore: (path) => openSqlite(sqlite, path),
+    async openStore(path) {
+      const store = await openSqlite(sqlite, path);
+      return recovery?.store(store) ?? store;
+    },
     cwd: config.checkout,
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
     stop,
+    ...(recovery?.now && { now: recovery.now }),
     agents: {
       connection: {
         host: "github.example",
@@ -166,11 +174,14 @@ process.exitCode = await up(
       leaseTtlMs: config.ttlMs,
       heartbeatMs: config.heartbeatMs,
       // A lookup's redelivery waits two minutes on this clock (ADR-0018): faster here.
-      coreMonotonic: () => startedAt + (performance.now() - startedAt) * scale,
+      coreMonotonic:
+        recovery?.monotonic ?? (() => startedAt + (performance.now() - startedAt) * scale),
       // A delivery the coordinator lost track of is taken again after this (default 5 min).
-      effectVisibilityMs: 3000,
+      effectVisibilityMs: config.effectVisibilityMs ?? 3000,
       serveWorkers: { machineKey: () => "machine:test-coordinator" },
       ...integrations,
+      ...recovery?.agents,
+      ...(recovery?.now && { now: recovery.now }),
     },
   },
 );

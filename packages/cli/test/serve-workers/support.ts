@@ -193,7 +193,15 @@ function spawnBinary(command: string, args: string[]): Proc {
 }
 
 /** A GitHub served over HTTP from the forge, whose comment answers a test can hold. */
-async function forgeServer(forge: AgentForge) {
+export type ForgeFetch = NonNullable<AgentForge["connection"]["fetch"]>;
+type ForgeInterceptor = (
+  next: ForgeFetch,
+  forge: AgentForge,
+) => (...args: Parameters<ForgeFetch>) => Promise<Response | undefined>;
+
+async function forgeServer(forge: AgentForge, intercept?: ForgeInterceptor) {
+  const fetch = forge.connection.fetch as ForgeFetch;
+  const handle = intercept?.(fetch, forge) ?? fetch;
   let hold: ((body: string) => boolean) | undefined;
   const held: { body: string; res: ServerResponse }[] = [];
   const heldWaiters = new Set<() => void>();
@@ -205,10 +213,15 @@ async function forgeServer(forge: AgentForge) {
       const url = new URL(req.url ?? "/", forge.connection.baseUrl);
       const headers: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers[k] = v;
-      const answer = await (forge.connection.fetch as NonNullable<typeof forge.connection.fetch>)(
-        url,
-        { method: req.method ?? "GET", headers, ...(body ? { body } : {}) },
-      );
+      const answer = await handle(url, {
+        method: req.method ?? "GET",
+        headers,
+        ...(body ? { body } : {}),
+      });
+      if (!answer) {
+        res.destroy();
+        return;
+      }
       const comment = req.method === "POST" && /\/issues\/\d+\/comments$/.test(url.pathname);
       if (comment && hold?.(body)) {
         // GitHub committed it; the answer never reaches the coordinator.
@@ -373,6 +386,7 @@ export type CoordinatorOptions = {
   modelUpstream?: string;
   /** How much faster the engine's monotonic clock runs: a lookup's redelivery waits 2 min on it. */
   monotonicScale?: number;
+  effectVisibilityMs?: number;
   /** More of `factory up`'s options. */
   extra?: Record<string, unknown>;
   /**
@@ -391,9 +405,14 @@ export type CoordinatorOptions = {
    * Mode URL comes from there too), and the MCP gateway and authorization server, in process.
    */
   wave3?: { secrets: Record<string, string>; slackApi: string };
+  recovery?: import("../exit-recovery/checkpoints.ts").RecoveryOptions;
 };
 
 export type WorkerOptions = {
+  /** A forwarding socket the test can disconnect without stopping the coordinator. */
+  socket?: string;
+  /** A synthetic response to submit when the requested outputs include a review response. */
+  reviewReply?: string;
   /**
    * The attempt opens one production sandbox lane (up-sandboxes.ts) when it starts, and makes every
    * model call through it, as a harness in its box does, with the placeholder key: the lane, not
@@ -425,6 +444,7 @@ export async function crossProcessHarness(
     shortPaths?: boolean;
     /** `.factory/` files in place of (or beside) the default ones, by path under `.factory/`. */
     files?: Record<string, string>;
+    interceptForge?: ForgeInterceptor;
   } = {},
 ) {
   // The tailnet's private sync socket is made under the state directory (packages/sync), and a
@@ -437,7 +457,7 @@ export async function crossProcessHarness(
     files: { "README.md": "# widget\n", "src/math.js": "export const add = (a, b) => a + b;\n" },
   });
   forge.grant(OWNER, "write");
-  const github = await forgeServer(forge);
+  const github = await forgeServer(forge, options.interceptForge);
   const http = await forgeHttp(forge.bare);
   const fake = await startFakeGitProxy(forge.bare);
   const proxy: LapsingProxy = lapsingProxy(fake);

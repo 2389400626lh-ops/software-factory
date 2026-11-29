@@ -40,6 +40,7 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   script: "push" | "wait" | "hang";
   control: string;
   lane?: boolean;
+  reviewReply?: string;
   /** Over the tailnet: factory-net's socket, the coordinator's host and port, and the relay. */
   tailnet?: { socket: string; host: string; port: number; relay: string };
   /** Offer MCP (P2-F48): the hello says so, and this host's MCP front opens. */
@@ -167,10 +168,20 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
         if (config.script === "hang") await until(() => false, hooks.signal);
         if (config.script === "wait")
           await until(() => existsSync(join(config.control, `go-${runId}`)), hooks.signal);
-        if (hooks.signal.aborted) return { kind: "canceled", usage };
+        if (hooks.signal.aborted) {
+          emit({ event: "aborted", runId });
+          return { kind: "canceled", usage };
+        }
         const ref = request.pushRef as string;
         await git(work, ["clone", "-q", session.remoteUrl, "repo"]);
         const repo = join(work, "repo");
+        const review = config.reviewReply
+          ? request.outputs.find((output) => output.type === "text/review_response")
+          : undefined;
+        if (review) {
+          await git(repo, ["fetch", "-q", "origin", ref]);
+          await git(repo, ["checkout", "-q", "--detach", "FETCH_HEAD"]);
+        }
         await writeFile(join(repo, `change-${runId}.txt`), `${runId} ${stage.attempt}\n`);
         await git(repo, ["add", "-A"]);
         await git(repo, [
@@ -208,6 +219,15 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
           kind: "submitted",
           artifacts: [
             { name: "change", type: "git/change", hash: gitChangeHash(change), git: change },
+            ...(review && config.reviewReply
+              ? [
+                  {
+                    ...review,
+                    hash: await ctx.blobs.put(config.reviewReply, "text/markdown"),
+                    sizeBytes: Buffer.byteLength(config.reviewReply),
+                  },
+                ]
+              : []),
           ],
           usage,
           summary: `Changed ${runId}.`,
