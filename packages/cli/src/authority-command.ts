@@ -2,10 +2,20 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import type { EventEnvelope, Sha256 } from "@agentrail/contracts";
-import { engine, sameTip, storedRole, verifyJournal } from "@agentrail/core";
+import { approvalPolicies } from "@agentrail/approvals";
+import { budgetPolicy } from "@agentrail/budgets";
+import type { EventEnvelope, Principal, Sha256 } from "@agentrail/contracts";
+import {
+  engine,
+  type Json,
+  missingBlobHolds,
+  type Successor,
+  sameTip,
+  storedRole,
+  verifyJournal,
+} from "@agentrail/core";
 import { createNetClient } from "@agentrail/net";
-import { openSqlite, type SqliteOpen } from "@agentrail/store";
+import { type EventStore, openSqlite, type SqliteOpen } from "@agentrail/store";
 import {
   type Candidate,
   deviceKey,
@@ -24,19 +34,24 @@ import {
 } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
 import {
+  type BlobStore,
   blobLedger,
   foldBlobEvent,
   hashBytes,
   retentionExpiry,
   runBlobReferences,
+  runIdOfStream,
+  workflowEngine,
 } from "@agentrail/workflow";
 import { type BackupArgs, createBackup, restoreBackup } from "./backup.ts";
 import {
   assessHolderFence,
   type CoordinatorArgs,
   cancelHandoff,
+  exportOrphans,
   type HolderFenceEvidence,
   handoffCoordinator,
+  importOrphans,
   listOrphans,
   type PromotionOptions,
   promoteCoordinator,
@@ -45,7 +60,7 @@ import {
   resumeCoordinator,
 } from "./coordinator.ts";
 import { installationApart, installationDir, installationKey } from "./coordinator-identity.ts";
-import { replicaDomain } from "./replica.ts";
+import { replicaDomain, replicaRoutes } from "./replica.ts";
 import { defaultStateDir } from "./up.ts";
 import { parseCoordinator } from "./worker-args.ts";
 
@@ -187,7 +202,10 @@ export async function authorityCommand(
           references,
           withPins: (work) => work(),
         });
-      } else if (command.args.kind === "orphans") result = await listOrphans(store);
+      } else if (command.args.kind === "orphans")
+        result = command.args.exportPath
+          ? await exportOrphans(store, resolve(cwd, command.args.exportPath))
+          : await listOrphans(store);
       else {
         const args = command.args;
         const book = await readInventory(inventory);
@@ -202,13 +220,8 @@ export async function authorityCommand(
           if (!key.ok) throw Error(key.error);
           const target = book.candidates.find((c) => c.key === key.value.key);
           if (!target) throw Error("installation is not the appointed candidate");
-          if (args.kind === "resume") {
-            const core = engine(store, target.node, replicaDomain(), Date.now, {
-              identity: { coordinator: target.node, key: target.key },
-            });
-            await reconcileOrphans(store, core);
-            await resumeCoordinator(store, target, actor, []);
-            result = { node: target.node, resumed: true };
+          if (args.kind !== "handoff" && args.kind !== "recover") {
+            result = await recoveryCommand(args, store, blobs, target, actor, cwd);
           } else {
             const snapshot = () =>
               store.transaction((tx) => standbySnapshot(tx, runBlobReferences, new Map()));
@@ -318,5 +331,105 @@ export async function authorityCommand(
       stdout: "",
       stderr: "factory: " + (e instanceof Error ? e.message : String(e)) + "\n",
     };
+  }
+}
+
+type RecoveryCommand = Extract<
+  CoordinatorArgs,
+  { kind: "reconcile" | "resume" | "repair-blobs" | "import" | "pending" }
+>;
+
+async function recoveryCommand(
+  args: RecoveryCommand,
+  store: EventStore,
+  blobs: BlobStore,
+  target: Successor,
+  actor: Principal,
+  cwd: string,
+) {
+  const workflow = workflowEngine({
+    store,
+    blobs,
+    node: target.node,
+    core: { identity: { coordinator: target.node, key: target.key } },
+    approvals: approvalPolicies(),
+    budget: budgetPolicy(),
+    effectors: [],
+    restrictedArtifacts: true,
+    identity: { owner: actor, agent: { kind: "bot", id: "factory[bot]" } },
+    domains: replicaRoutes().filter((route) => route.prefix !== ""),
+  });
+  const { core } = workflow;
+  const review = async (
+    key: string,
+    action: "hold" | "retry" | "delivered",
+    note?: string,
+    result: Json = { ok: true, result: {} },
+  ) => {
+    if (action === "delivered") {
+      const row = (await core.pendingReview()).find((e) => e.key === key);
+      const runId = row && runIdOfStream(row.stream);
+      const run = runId && (await workflow.prepare(runId));
+      if (run && !workflow.config(run.configDigest))
+        throw Error("repair the run configuration before settling its effect");
+    }
+    await core.reconcileEffect(
+      key,
+      actor,
+      action === "delivered" ? { action, result } : { action },
+      note,
+    );
+  };
+  switch (args.kind) {
+    case "pending":
+      return {
+        effects: (await core.pendingReview()).filter((e) => e.held && !e.review),
+        missingBlobHolds: await store.transaction(missingBlobHolds),
+      };
+    case "reconcile":
+      await review(args.key, args.decision, args.note, args.result);
+      return { key: args.key, decision: args.decision };
+    case "repair-blobs": {
+      const source = args.from && directoryBlobStore(resolve(cwd, args.from));
+      return {
+        missingBlobHolds: await core.repairMissing(async (hash) => {
+          if (await blobs.get(hash)) return true;
+          const blob = source && (await source.get(hash));
+          return !!blob && (await blobs.put(blob.content, blob.mediaType)) === hash;
+        }),
+      };
+    }
+    case "import":
+      return importOrphans(
+        store,
+        target,
+        (tx) =>
+          engine(
+            { transaction: (work) => work(tx), close: async () => {} },
+            target.node,
+            replicaDomain(),
+            Date.now,
+            { identity: { coordinator: target.node, key: target.key } },
+          ),
+        resolve(cwd, args.path),
+      );
+    case "resume": {
+      const role = await core.authority();
+      if (role.state === "recovering") {
+        if (
+          !args.confirmed &&
+          !(await store.transaction((tx) =>
+            tx.get("authority", `peer-quarantine:${role.authority.epoch}`),
+          ))
+        )
+          throw Error(
+            "check peer quarantines and pass --confirm-orphans-checked or import peer quarantine records",
+          );
+        await reconcileOrphans(store, core);
+        for (const r of args.reviews) await review(r.key, r.decision);
+      }
+      await resumeCoordinator(store, target, actor);
+      return { node: target.node, resumed: true };
+    }
   }
 }

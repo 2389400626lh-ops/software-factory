@@ -39,6 +39,12 @@ export function filteredStore(db: FilteredDatabase, source: string, stream: stri
     const existing = all(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
+    const markFiltered = () => {
+      run(
+        "CREATE TABLE IF NOT EXISTS sf_state (bucket TEXT,key TEXT,value TEXT NOT NULL,PRIMARY KEY(bucket,key))",
+      );
+      run("INSERT OR REPLACE INTO sf_state VALUES (?,?,?)", "authority", "store-kind", VIEW);
+    };
     if (existing.length) {
       if (
         !existing.some((r) => r.name === "f_meta") ||
@@ -47,6 +53,7 @@ export function filteredStore(db: FilteredDatabase, source: string, stream: stri
         meta("stream") !== stream
       )
         throw new Error("filtered store identity mismatch");
+      markFiltered();
       return;
     }
     run("CREATE TABLE sf_version (version INTEGER PRIMARY KEY)");
@@ -57,6 +64,7 @@ export function filteredStore(db: FilteredDatabase, source: string, stream: stri
     run("CREATE TABLE f_chain (seq INTEGER PRIMARY KEY,chain TEXT NOT NULL)");
     run("CREATE TABLE f_expired (hash TEXT PRIMARY KEY,at TEXT NOT NULL)");
     run("CREATE TABLE f_cache (hash TEXT PRIMARY KEY,bytes BLOB NOT NULL)");
+    markFiltered();
     set("kind", VIEW);
     set("source", source);
     set("stream", stream);

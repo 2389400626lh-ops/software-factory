@@ -66,7 +66,13 @@ import {
   store as storeCommit,
 } from "./log.ts";
 import { projectionStore } from "./projections.ts";
-import { missingForStream, requireFullStore, tombstoneKey } from "./promotion.ts";
+import {
+  missingForStream,
+  pendingReview,
+  repairMissing,
+  requireFullStore,
+  tombstoneKey,
+} from "./promotion.ts";
 
 const component: Actor = { kind: "system", component: "coordinator" };
 /** The most due rows `dispatch` reads at a time while it passes held rows over. */
@@ -349,9 +355,18 @@ export function engine<C extends Json, S extends Views>(
     );
     return true;
   }
-  /** Why this engine may not write now, if it may not. */
-  async function gate(tx: StoreTransaction, now: number) {
-    if (!(await standing(tx, self)).writes) return "not-authority" as const;
+  async function draining(tx: StoreTransaction, operation: string) {
+    return (
+      (await standing(tx, self)).state.state === "handing_off" &&
+      (await tx.get("authority", "operation")) === operation
+    );
+  }
+  /** Refuse writes when authority or the local clock cannot admit them. */
+  async function gate(tx: StoreTransaction, now: number, operation?: string) {
+    if (
+      !(operation === undefined ? (await standing(tx, self)).writes : await draining(tx, operation))
+    )
+      return "not-authority" as const;
     // A clock that jumped forward and came back leaves the HLC ahead. Writing on would put every
     // later event further ahead than a replica accepts, so a coordinator that replicas follow
     // waits for its wall clock (ADR-0013). Solo mode has no replica to protect and writes on, as
@@ -460,6 +475,7 @@ export function engine<C extends Json, S extends Views>(
     worker: boolean,
     token?: Fence,
     request?: { digest: Sha256 },
+    operation?: string,
   ): Promise<Handled> {
     const cmd: Command<C> = JSON.parse(encode(command));
     const fence = token && { ...token };
@@ -470,7 +486,11 @@ export function engine<C extends Json, S extends Views>(
       return await run<Handled>(async (tx, draft) => {
         const { now } = draft;
         const state = (await standing(tx, self)).state.state;
-        if (state === "retired" || state === "recovering" || state === "handing_off")
+        if (
+          operation !== undefined
+            ? !(await draining(tx, operation))
+            : state === "retired" || state === "recovering" || state === "handing_off"
+        )
           return { ok: false, error: "not-authority" };
         if (worker && !fence) return { ok: false, error: "stale-fence" };
         // The lease that admits it: one on the command's own stream, or one the domain says may
@@ -503,7 +523,7 @@ export function engine<C extends Json, S extends Views>(
               : receipt.digest === digest;
           return same ? { ok: true, ids: receipt.events } : { ok: false, error: "key-conflict" };
         }
-        const refused = await gate(tx, now);
+        const refused = await gate(tx, now, operation);
         if (refused === "not-authority") return { ok: false, error: refused };
         if (worker && !(await live())) return { ok: false, error: "stale-fence" };
         if (worker && !domain.workerCommand?.(cmd))
@@ -636,6 +656,28 @@ export function engine<C extends Json, S extends Views>(
      */
     handle: (command: Command<C>, fence?: Fence, request?: { digest: Sha256 }) =>
       handle(command, fence !== undefined, fence, request),
+    /** Owner-only close operations. Every transaction rechecks the persisted handoff nonce. */
+    handoffDrain(operation: string) {
+      const { under, release, confirm } = leases(store, clock, async (tx) => ({
+        writes: await draining(tx, operation),
+        solo: false,
+      }));
+      return {
+        under,
+        release,
+        confirm,
+        recordRelease(command: Command<C>) {
+          const body = command.body as { type?: string; leaseId?: string };
+          if (
+            body?.type !== "lease_released" ||
+            !body.leaseId ||
+            command.key !== "release:" + body.leaseId
+          )
+            throw Error("expected lease release");
+          return handle(command, false, undefined, undefined, operation);
+        },
+      };
+    },
     handleWorker: (command: Command<C>, fence: Fence, request?: { digest: Sha256 }) =>
       handle(command, true, fence, request),
     /** The receipt of a decided command, on any node that holds its commit. */
@@ -889,10 +931,22 @@ export function engine<C extends Json, S extends Views>(
         const role = (await storedRole(tx))?.role;
         return { ...(role ? { role } : {}), empty: !(await populated(tx)) };
       }),
+    pendingReview: () => run(pendingReview, false),
+    repairMissing: (verify: (hash: Sha256) => Promise<boolean>) =>
+      run(async (tx) => {
+        const state = (await standing(tx, self)).state;
+        if (
+          (state.state !== "coordinator" && state.state !== "recovering") ||
+          state.authority.how !== "recovery"
+        )
+          throw Error("recovery authority required");
+        return repairMissing(tx, verify);
+      }, false),
     async reconcileEffect(
       key: string,
       by: import("@agentrail/contracts").Principal,
       decision: { action: "hold" | "retry" } | { action: "delivered"; result: Json },
+      note?: string,
     ) {
       return run(async (tx, { now }) => {
         const state = (await standing(tx, self)).state;
@@ -918,7 +972,7 @@ export function engine<C extends Json, S extends Views>(
             "effect-holds",
             JSON.stringify(holds.filter((k) => k !== key && k !== effect.effectKey)),
           );
-        await tx.put("authority", reviewKey, JSON.stringify({ by, decision, at: now }));
+        await tx.put("authority", reviewKey, JSON.stringify({ by, decision, note, at: now }));
       });
     },
     /** Owner-local retention sweep during recovery, including verified tombstones exported by peers. */
@@ -961,6 +1015,14 @@ export function engine<C extends Json, S extends Views>(
           if (dead.has(ref)) continue;
           if (versioned) {
             const reference = await tx.event(item.expiry.refEvent);
+            if (!reference) {
+              await tx.put(
+                "authority",
+                `tombstone:${state.authority.epoch}:${ref}`,
+                "not_applicable",
+              );
+              continue;
+            }
             const checked = reference && validate("Event", reference);
             const original = checked?.ok ? checked.value : undefined;
             const hashes =

@@ -107,7 +107,7 @@ export async function beginHandoff(
   await verifyJournal(tx);
   await transitionSchema(tx);
   await captureAcceptedPushes(tx, now);
-  await tx.put("authority", key, JSON.stringify(r));
+  await tx.put("authority", key, JSON.stringify({ ...r, startedAt: now }));
   await tx.put("authority", "operation", r.operation);
   await storeRole(tx, { ...stored, lifecycle: { state: "handing_off", successor: r.successor } });
 }
@@ -252,7 +252,7 @@ export async function resumeIn(
   tx: StoreTransaction,
   target: Successor,
   by: Principal,
-  reviewed: readonly string[],
+  reviewed: readonly string[] | undefined,
   now: number,
 ) {
   const stored = await storedRole(tx);
@@ -266,29 +266,45 @@ export async function resumeIn(
   if (!stored.lifecycle) return;
   if (stored.lifecycle.state !== "recovering") throw new Error("not_coordinator");
   const holds: string[] = JSON.parse((await tx.get("authority", "effect-holds")) ?? "[]");
+  const verified = new Set(reviewed);
+  const prefix = `review:${stored.authority.epoch}:`;
+  for (const { key } of (await tx.entries?.("authority")) ?? [])
+    if (key.startsWith(prefix)) verified.add(key.slice(prefix.length));
   for (const key of holds) {
     if (
-      !reviewed.includes(key) &&
+      !verified.has(key) &&
       !(await tx.get("authority", `review:${stored.authority.epoch}:${key}`))
     )
       throw new Error("pending effect review incomplete");
+    verified.add(key);
   }
-  await tx.put("authority", "reviewed", JSON.stringify({ by, reviewed, at: now }));
+  await tx.put("authority", "reviewed", JSON.stringify({ by, reviewed: [...verified], at: now }));
   const dead = new Set(
     (await tx.history()).filter((e) => e.type === "artifact.tombstoned").map(tombstoneKey),
   );
   for (const { value } of (await tx.entries?.("orphan")) ?? []) {
     const archive = JSON.parse(value) as { tombstones: EventEnvelope[] };
-    if (archive.tombstones.some((e) => !dead.has(tombstoneKey(e))))
-      throw new Error("quarantined tombstones require reconciliation");
+    for (const event of archive.tombstones) {
+      const ref = tombstoneKey(event);
+      if (
+        !dead.has(ref) &&
+        (await tx.get("authority", `tombstone:${stored.authority.epoch}:${ref}`)) !==
+          "not_applicable"
+      )
+        throw new Error("quarantined tombstones require reconciliation");
+    }
   }
   await metadata(tx, stored.authority.writer, { kind: "resume", by }, now);
   const { lifecycle: _, ...active } = stored;
   await storeRole(tx, active);
 }
 
+export async function missingBlobHolds(tx: StoreTransaction): Promise<MissingBlobHold[]> {
+  return JSON.parse((await tx.get("authority", "missing-blobs")) ?? "[]");
+}
+
 export async function missingForStream(tx: StoreTransaction, stream: string) {
-  const holds: MissingBlobHold[] = JSON.parse((await tx.get("authority", "missing-blobs")) ?? "[]");
+  const holds = await missingBlobHolds(tx);
   return holds.some(
     (h) =>
       h.runId === "*" || stream === "run:" + h.runId || stream.startsWith("run:" + h.runId + "/"),
@@ -298,7 +314,7 @@ export async function repairMissing(
   tx: StoreTransaction,
   verify: (hash: Sha256) => Promise<boolean>,
 ) {
-  const held: MissingBlobHold[] = JSON.parse((await tx.get("authority", "missing-blobs")) ?? "[]");
+  const held = await missingBlobHolds(tx);
   const remaining: MissingBlobHold[] = [];
   for (const hold of held) {
     const missing = [];
@@ -312,17 +328,25 @@ export async function repairMissing(
 export async function pendingReview(tx: StoreTransaction) {
   if (!tx.pending) throw new Error("pending queue is unavailable");
   const holds: string[] = JSON.parse((await tx.get("authority", "effect-holds")) ?? "[]");
+  const role = await storedRole(tx);
+  const epoch = role?.role === "coordinator" ? role.authority.epoch : undefined;
   return Promise.all(
     (await tx.pending())
-      .filter((r) => r.kind === "effect")
-      .map(async (row) => ({
-        key: row.key,
-        effectKey: JSON.parse(row.body).effectKey as string | undefined,
-        held: holds.includes(row.key) || holds.includes(JSON.parse(row.body).effectKey),
-        attempts: JSON.parse(
-          (await tx.get("attempt", row.key)) ?? "[]",
-        ) as import("./commit.ts").EffectAttempt[],
-      })),
+      .filter((row) => row.kind === "effect")
+      .map(async (row) => {
+        const { effectKey, stream } = JSON.parse(row.body) as import("./domain.ts").Effect;
+        const review = epoch && (await tx.get("authority", `review:${epoch}:${row.key}`));
+        return {
+          key: row.key,
+          effectKey,
+          stream,
+          held: holds.includes(row.key) || (!!effectKey && holds.includes(effectKey)),
+          ...(review && { review: JSON.parse(review) }),
+          attempts: JSON.parse(
+            (await tx.get("attempt", row.key)) ?? "[]",
+          ) as import("./commit.ts").EffectAttempt[],
+        };
+      }),
   );
 }
 

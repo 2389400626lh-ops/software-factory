@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { open, readFile, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { parseArgs as parseFlags } from "node:util";
-import type { Principal } from "@agentrail/contracts";
+import { type EventEnvelope, type Principal, validate } from "@agentrail/contracts";
 import {
   type CommitRef,
   cancelHandoff as cancelIn,
+  canonical,
   isReservedWriterId,
+  type Json,
   type MissingBlobHold,
   mintWriterId,
   type OperatorFence,
@@ -240,7 +242,7 @@ export const resumeCoordinator = (
   store: EventStore,
   target: Successor,
   by: Principal,
-  reviewed: readonly string[],
+  reviewed?: readonly string[],
   now = Date.now(),
 ) => store.transaction((tx) => resumeIn(tx, target, by, reviewed, now));
 export { listOrphans } from "@agentrail/sync";
@@ -298,7 +300,24 @@ export async function handoffCoordinator(
   });
   if (intent.done) return promoteCoordinator(o);
   if (intent.final) return promoteCoordinator({ ...o, expectedTip: intent.final });
-  const answer = await o.post(intent.req);
+  const req = intent.req;
+  const until = performance.now() + inventory.maxCapabilityLifetimeMs + 60_000;
+  let answer = await o.post(req);
+  // A drain can journal releases or settlements. Pin through the new tip before
+  // acknowledging it. A holder that has not answered can lapse during this wait.
+  while (!answer.ok && answer.error.code === "standby_not_ready" && performance.now() < until) {
+    const delay = Math.max(1, Math.min(1000, answer.error.retryAfterMs ?? 1000));
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const tip = await o.pull();
+    await o.store.transaction(async (tx) => {
+      if (
+        !sameTip((await verifyJournal(tx)).tip, tip) ||
+        !(await o.inspect(tx, tip)).readiness.ready
+      )
+        throw Error("standby_not_ready");
+    });
+    answer = await o.post({ ...req, checkpoint: tip });
+  }
   if (!answer.ok) {
     if (answer.error.canceledOperation === intent.req.operation)
       await o.store.transaction(async (tx) => {
@@ -313,12 +332,21 @@ export async function handoffCoordinator(
   return promoteCoordinator({ ...o, expectedTip: final });
 }
 
+type Decision = "delivered" | "retry" | "hold";
+const isDecision = (s: string | undefined): s is Decision =>
+  s === "delivered" || s === "retry" || s === "hold";
 export type CoordinatorArgs =
-  | { kind: "handoff" | "resume" | "orphans" }
+  | { kind: "handoff" }
+  | { kind: "pending" }
+  | { kind: "resume"; confirmed: boolean; reviews: { key: string; decision: Decision }[] }
+  | { kind: "orphans"; exportPath?: string }
+  | { kind: "import"; path: string }
+  | { kind: "reconcile"; key: string; decision: Decision; note?: string; result?: Json }
+  | { kind: "repair-blobs"; from?: string }
   | { kind: "cancel"; operation: string }
   | { kind: "recover"; confirmed: OperatorFence["confirmed"]; allowMissingBlobs: boolean };
 export const COORDINATOR_USAGE =
-  "factory coordinator promote [--recover --confirm <checks> [--allow-missing-blobs]] | handoff cancel <operation> | resume | orphans";
+  "factory coordinator promote [--recover --confirm <checks> [--allow-missing-blobs]] | handoff cancel <operation> | pending | reconcile <key> --decision delivered|retry|hold [--note <text>] [--result <json>] | repair-blobs [--from <dir>] | resume [--confirm-orphans-checked] [--review <key>=<decision>] | orphans [--export <path> | --import <path>]";
 export function fenceChecks(s: string | undefined): OperatorFence["confirmed"] | undefined {
   if (!s) return;
   const checks = s.split(",");
@@ -341,8 +369,60 @@ export function parseCoordinatorArgs(
   if (argv.includes("--help") || argv.includes("-h")) return { command: "help" };
   const [verb, ...rest] = argv;
   const bad = { command: "error", message: COORDINATOR_USAGE } as const;
-  if ((verb === "resume" || verb === "orphans") && !rest.length)
-    return { command: "coordinator", args: { kind: verb } };
+  const parsed = (args: CoordinatorArgs) => ({ command: "coordinator" as const, args });
+  try {
+    if (verb === "pending" && !rest.length) return parsed({ kind: verb });
+    if (verb === "orphans") {
+      if (!rest.length) return parsed({ kind: verb });
+      if (rest.length !== 2 || !rest[1]) return bad;
+      if (rest[0] === "--export") return parsed({ kind: verb, exportPath: rest[1] });
+      if (rest[0] === "--import") return parsed({ kind: "import", path: rest[1] });
+      return bad;
+    }
+    if (verb === "repair-blobs") {
+      const { values } = parseFlags({ args: rest, options: { from: { type: "string" } } });
+      return parsed({ kind: verb, ...(values.from && { from: values.from }) });
+    }
+    if (verb === "reconcile" && rest[0]) {
+      const { values } = parseFlags({
+        args: rest.slice(1),
+        options: {
+          decision: { type: "string" },
+          note: { type: "string" },
+          result: { type: "string" },
+        },
+      });
+      if (values.result !== undefined && values.decision !== "delivered") return bad;
+      return isDecision(values.decision)
+        ? parsed({
+            kind: verb,
+            key: rest[0],
+            decision: values.decision,
+            ...(values.note && { note: values.note }),
+            ...(values.result !== undefined && { result: JSON.parse(values.result) }),
+          })
+        : bad;
+    }
+    if (verb === "resume") {
+      const { values } = parseFlags({
+        args: rest,
+        options: {
+          review: { type: "string", multiple: true },
+          "confirm-orphans-checked": { type: "boolean" },
+        },
+      });
+      const reviews = [];
+      for (const review of values.review ?? []) {
+        const i = review.lastIndexOf("=");
+        const decision = review.slice(i + 1);
+        if (i < 1 || !isDecision(decision)) return bad;
+        reviews.push({ key: review.slice(0, i), decision });
+      }
+      return parsed({ kind: verb, reviews, confirmed: !!values["confirm-orphans-checked"] });
+    }
+  } catch {
+    return bad;
+  }
   if (verb === "handoff" && rest.length === 2 && rest[0] === "cancel" && rest[1])
     return { command: "coordinator", args: { kind: "cancel", operation: rest[1] } };
   if (verb !== "promote") return bad;
@@ -409,38 +489,76 @@ export function assessHolderFence(
   return { isolated: oldInstallationsIsolated, required: [...new Set(required)], closed };
 }
 
-/** Owner reconciliation uses trusted local quarantine records, with the original stream and reason. */
-export async function reconcileOrphans(
-  store: EventStore,
-  core: {
-    reconcileTombstones(
-      items: readonly (
-        | { stream: string; expiry: import("@agentrail/contracts").ArtifactTombstonedV2Payload }
-        | {
-            stream: string;
-            hash: string;
-            reason: "retention" | "manual" | "secret_detected";
-          }
-      )[],
-    ): Promise<void>;
-  },
-) {
+type TombstoneWriter = {
+  reconcileTombstones(items: readonly ReturnType<typeof tombstoneItem>[]): Promise<void>;
+};
+
+/** Each tombstone gets a bounded journal commit. Replaying a partial local sweep is idempotent. */
+export async function reconcileOrphans(store: EventStore, core: TombstoneWriter) {
   const archives = await listOrphans(store);
-  for (const archive of archives) {
-    for (const event of archive.tombstones) {
-      if (event.typeVersion === 2) {
-        await core.reconcileTombstones([
-          {
-            stream: event.stream,
-            expiry: event.payload as import("@agentrail/contracts").ArtifactTombstonedV2Payload,
-          },
-        ]);
-        continue;
-      }
-      const { hash, reason } =
-        event.payload as import("@agentrail/contracts").ArtifactTombstonedPayload;
-      await core.reconcileTombstones([{ stream: event.stream, hash, reason }]);
-    }
-  }
+  for (const archive of archives)
+    for (const event of archive.tombstones) await core.reconcileTombstones([tombstoneItem(event)]);
   return archives;
+}
+
+function tombstoneItem(event: EventEnvelope) {
+  const checked = validate("Event", event);
+  if (!checked.ok || checked.value.type !== "artifact.tombstoned")
+    throw Error("invalid quarantined tombstone");
+  const e = checked.value;
+  return e.typeVersion === 2
+    ? { stream: e.stream, expiry: e.payload }
+    : { stream: e.stream, ...e.payload };
+}
+
+const manifestDigest = (value: unknown) =>
+  createHash("sha256").update(canonical(value)).digest("hex");
+
+export async function exportOrphans(store: EventStore, path: string) {
+  const archives = (await listOrphans(store)).map(({ id, adopted, end, tombstones }) => ({
+    id,
+    adopted,
+    end,
+    tombstones,
+  }));
+  const manifest = { format: "factory-quarantine/v1", archives };
+  const checksum = manifestDigest(manifest);
+  await writeFile(path, JSON.stringify({ manifest, checksum }) + "\n", { flag: "wx", mode: 0o600 });
+  return { archives: archives.length, checksum };
+}
+
+export async function importOrphans(
+  store: EventStore,
+  target: Successor,
+  writer: (tx: StoreTransaction) => TombstoneWriter,
+  path: string,
+) {
+  const { manifest, checksum } = JSON.parse(await readFile(path, "utf8"));
+  if (
+    manifest?.format !== "factory-quarantine/v1" ||
+    !Array.isArray(manifest.archives) ||
+    checksum !== manifestDigest(manifest)
+  )
+    throw Error("invalid quarantine manifest or checksum");
+  return store.transaction(async (tx) => {
+    const role = await storedRole(tx);
+    if (
+      role?.role !== "coordinator" ||
+      role.lifecycle?.state !== "recovering" ||
+      role.authority.how !== "recovery" ||
+      role.authority.key !== target.key ||
+      role.authority.coordinator !== target.node
+    )
+      throw Error("recovering coordinator required");
+    const { adopted, epoch } = role.authority;
+    const archives = (manifest.archives as Awaited<ReturnType<typeof listOrphans>>).filter((a) =>
+      sameTip(a.adopted, adopted),
+    );
+    if (!archives.length) throw Error("no peer quarantine records for adopted checkpoint");
+    const items = archives.flatMap((a) => a.tombstones.map(tombstoneItem));
+    const core = writer(tx);
+    for (const item of items) await core.reconcileTombstones([item]);
+    await tx.put("authority", `peer-quarantine:${epoch}`, checksum);
+    return { archives: archives.length, tombstones: items.length, checksum };
+  });
 }

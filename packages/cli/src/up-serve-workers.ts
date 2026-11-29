@@ -43,12 +43,12 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { approvalPolicies } from "@agentrail/approvals";
 import type { EventEnvelope, NodeId, NodeSummary, Principal } from "@agentrail/contracts";
-import { enableStandby, PromotedStore, storedRole } from "@agentrail/core";
+import { enableStandby, missingBlobHolds, PromotedStore, storedRole } from "@agentrail/core";
 import {
   DirectoryCommandError,
   type DirectorySnapshot,
@@ -275,7 +275,12 @@ export async function checkAuthority(
       );
     throw error;
   }
-  if (state.state === "coordinator") return;
+  if (
+    state.state === "coordinator" ||
+    (identity &&
+      (state.state === "retired" || state.state === "handing_off" || state.state === "recovering"))
+  )
+    return;
   if (state.following)
     return fail(
       `this store is a replica's copy of ${state.following.coordinator}'s log, and a replica never writes. Start factory up on its own state directory.`,
@@ -796,9 +801,7 @@ export function teamOptions(input: {
     async authorityView() {
       const state = await engine.core.authority();
       if (state.state === "replica") throw Error("coordinator binding unavailable");
-      const missingBlobHolds = await engine.options.store.transaction(async (tx) =>
-        JSON.parse((await tx.get("authority", "missing-blobs")) ?? "[]"),
-      );
+      const missing = await engine.options.store.transaction(missingBlobHolds);
       return {
         id: input.node,
         role: "coordinator",
@@ -807,7 +810,7 @@ export function teamOptions(input: {
         ...(state.state === "retired" || state.state === "handing_off"
           ? { successor: { node: state.successor.node } }
           : {}),
-        ...(missingBlobHolds.length && { missingBlobHolds }),
+        ...(missing.length && { missingBlobHolds: missing }),
       };
     },
     async directory() {
@@ -886,7 +889,7 @@ export async function startServeWorkers(input: {
   engine: WorkflowEngine;
   scheduler: Pick<Scheduler, "workers">;
   store: EventStore;
-  source: CoreSource;
+  source: Pick<CoreSource, "sync" | "referencesBlob">;
   blobs: BlobStore;
   owner: Principal;
   /** Every pool the factory's workflows name: what a worker on this machine may serve. */
@@ -919,43 +922,76 @@ export async function startServeWorkers(input: {
   };
   const inventoryFile = process.env.FACTORY_OPERATOR_INVENTORY;
   const inventory = inventoryFile ? await readInventory(inventoryFile) : undefined;
-  const standby = inventory?.candidates[0];
   const local = { node, key: plan.identity.key };
-  let transfer: ReturnType<typeof handoffHandler> | undefined;
-  if (standby && standby.key !== local.key && inventory) {
-    if (inventory.epochs.at(-1)?.key !== local.key)
-      throw Error("operator inventory belongs to a different coordinator");
-    const successor = { node: standby.node, key: standby.key };
-    await input.store.transaction(async (tx) => {
-      // A retired coordinator still serves its sealed log to the appointed successor.
+  const candidate = inventory?.candidates[0];
+  const standby =
+    candidate &&
+    inventory &&
+    (await input.store.transaction(async (tx) => {
       const role = await storedRole(tx);
-      if (role?.role !== "coordinator" || !role.lifecycle)
-        return enableStandby(tx, local, successor);
-      const old = JSON.parse((await tx.get("authority", "standby")) ?? "null");
-      if (old?.key !== successor.key || old.node !== successor.node)
-        throw Error("standby appointment changed");
-    });
-    transfer = handoffHandler(input.store, local, standby, async (operation) => {
-      const rows = await records.open();
-      for (const row of rows) {
-        await input.scheduler.workers.release(row.worker, row.fence, "shutdown");
+      const retired =
+        role?.role === "coordinator" && role.lifecycle?.state === "retired"
+          ? { epoch: role.authority.epoch, successor: role.lifecycle.successor }
+          : undefined;
+      const entry = retired
+        ? inventory.epochs.find((e) => e.epoch === retired.epoch)
+        : inventory.epochs.at(-1);
+      if (entry?.key !== local.key)
+        throw Error("operator inventory belongs to a different coordinator");
+      if (retired) {
+        // Later inventories may appoint another standby. Serve the sealed log, and
+        // grant the transfer route only when its peer still matches this retirement.
+        const { successor } = retired;
+        return successor.key === candidate.key && successor.node === candidate.node
+          ? candidate
+          : undefined;
       }
-      // Fencing the journal stops new installs. Independent remote holders must
-      // explicitly acknowledge revocation for this operation and inventory revision.
-      const pending = await records.open();
-      if (pending.length) return { revoked: false, inFlight: [] };
-      if (!inventory.holders.length) return { revoked: true, inFlight: [] };
-      const path = process.env.FACTORY_HANDOFF_ACKS;
-      if (!path) return { revoked: false, inFlight: [] };
-      const proof = JSON.parse(await readFile(path, "utf8"));
-      const revoked =
-        proof.operation === operation &&
-        proof.revision === inventory.revision &&
-        proof.coordinatorKey === local.key &&
-        Array.isArray(proof.revoked) &&
-        inventory.holders.every((id) => proof.revoked.includes(id));
-      return { revoked, inFlight: [] };
-    });
+      if (candidate.key === local.key) return;
+      const successor = { node: candidate.node, key: candidate.key };
+      if (role?.role !== "coordinator" || !role.lifecycle)
+        await enableStandby(tx, local, successor);
+      else {
+        const old = JSON.parse((await tx.get("authority", "standby")) ?? "null");
+        if (old?.key !== successor.key || old.node !== successor.node)
+          throw Error("standby appointment changed");
+      }
+      return candidate;
+    }));
+  let transfer: ReturnType<typeof handoffHandler> | undefined;
+  if (standby && inventory) {
+    transfer = handoffHandler(
+      input.store,
+      local,
+      standby,
+      async (operation) => {
+        const deadline = await input.store.transaction(async (tx) => {
+          const key = "handoff:" + operation;
+          const record = JSON.parse((await tx.get("authority", key)) ?? "null");
+          if (!record || record.canceled) throw Error("handoff_canceled");
+          // Handoffs begun by an older binary start their full waiting interval here.
+          if (record.startedAt === undefined) {
+            record.startedAt = engine.clock();
+            await tx.put("authority", key, JSON.stringify(record));
+          }
+          return record.startedAt + inventory.maxCapabilityLifetimeMs;
+        });
+        if (!(await input.scheduler.workers.drainForHandoff(operation, deadline)))
+          return { revoked: false, inFlight: [] };
+        if (!inventory.holders.length || engine.clock() >= deadline)
+          return { revoked: true, inFlight: [] };
+        const path = process.env.FACTORY_HANDOFF_ACKS;
+        if (!path || !existsSync(path)) return { revoked: false, inFlight: [] };
+        const proof = JSON.parse(await readFile(path, "utf8"));
+        const revoked =
+          proof.operation === operation &&
+          proof.revision === inventory.revision &&
+          proof.coordinatorKey === local.key &&
+          Array.isArray(proof.revoked) &&
+          inventory.holders.every((id) => proof.revoked.includes(id));
+        return { revoked, inFlight: [] };
+      },
+      engine.clock,
+    );
   }
   const log = promotionSourceLog(engine.core as unknown as CoreLog, node, {}, transfer);
   const filtered = coordinatorFiltered(engine, node, input.owner);
