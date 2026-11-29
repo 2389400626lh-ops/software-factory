@@ -7,7 +7,12 @@ import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { createSessionEventRing, createWorkerSession } from "@agentrail/workflow";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { canary, matches, spellings } from "../../redteam/test/exit-credentials-canary.ts";
+import {
+  canary,
+  guardSpellings,
+  matches,
+  spellings,
+} from "../../redteam/test/exit-credentials-canary.ts";
 import { sessionFromRing } from "../../server/src/session-ring.ts";
 import { teamApp } from "../../server/test/team-app.ts";
 import {
@@ -56,8 +61,7 @@ async function attempt() {
   );
   const stdout = join(dir, "events.jsonl");
   await writeFile(stdout, fixture.replaceAll(FAKE_TOKEN, JSON.stringify(credential).slice(1, -1)));
-  // Three serializers writing the same logical task body. Only the raw control character is
-  // illegal inside a JSON string; the known credential has four spellings outside JSON.
+  // Each JSON spelling decodes to the same synthetic credential.
   const forms = spellings(credential);
   const tasks =
     '{"tasks":[' +
@@ -111,7 +115,7 @@ async function attempt() {
 
 it("refuses a known forge credential in context pack text and briefing text before sending a turn", async () => {
   const { executor, request, fake } = await attempt();
-  const forms = spellings(credential);
+  const forms = guardSpellings(credential);
   expect(forms).toHaveLength(4);
   for (const value of forms) {
     for (const context of [
@@ -148,7 +152,7 @@ it("redacts the stored task list, transcript, retained session and viewer SSE af
     expect(proxy.tokens.includes(credential)).toBe(true);
     const stored = text(blobs, result.artifacts[0]?.hash ?? "");
     expect(JSON.parse(stored).tasks.map((t: { body: string }) => t.body)).toEqual(
-      Array(3).fill("[redacted]"),
+      Array(spellings(credential).length - 1).fill("[redacted]"),
     );
     await worker.finish();
     const held = ring.subscribe(
