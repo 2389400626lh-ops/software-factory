@@ -23,7 +23,13 @@ export const TOOLS = [
   "blackboard.append",
 ] as const;
 export type Scope = (typeof TOOLS)[number];
-export type SessionGrant = { runId: string; scopes: readonly Scope[]; expiresAt: number };
+export type SessionPeer = { transport: "https" | "tailnet"; key: string };
+export type SessionGrant = {
+  peer?: SessionPeer;
+  runId: string;
+  scopes: readonly Scope[];
+  expiresAt: number;
+};
 export type Session = SessionGrant & { worker: string; holdsRun?: true };
 const bucket = "authority";
 const registryKey = "factory-mcp:sessions";
@@ -92,6 +98,7 @@ export function factorySessions(
     options: { parentToken?: string; holdsRun?: true } = {},
   ) {
     const session: Entry = {
+      ...(grant.peer && { peer: grant.peer }),
       runId: grant.runId,
       scopes: [...new Set(grant.scopes)],
       expiresAt: grant.expiresAt,
@@ -118,6 +125,12 @@ export function factorySessions(
         session.scopes.some((scope) => !parent.scopes.includes(scope))
       )
         throw new RangeError("Child grant exceeds parent session");
+      if (
+        session.peer &&
+        (session.peer.key !== parent.peer?.key || session.peer.transport !== parent.peer.transport)
+      )
+        throw new RangeError("Child peer exceeds parent session");
+      if (parent.peer) session.peer = parent.peer;
       session.ancestors = [...(parent.ancestors ?? []), key];
     }
     const token = randomBytes(32).toString("base64url");
@@ -130,6 +143,37 @@ export function factorySessions(
     if (!worker) return;
     const run = await runView(tx, runId);
     if (run && !isTerminal(run) && !(await mismatch?.(run))) return worker;
+  }
+  async function forWorker(worker: string, tx: StoreTransaction) {
+    const entry = Object.values(await registry(tx)).find(
+      (s) => s.worker === worker && s.expiresAt > now(),
+    );
+    if (entry && !isTerminal(await runView(tx, entry.runId))) return entry;
+  }
+  async function revoke(
+    token: string,
+    onRemoved?: (sessions: readonly Session[]) => Promise<void>,
+  ) {
+    if (!bearer.test(token)) return false;
+    const removed = await store.transaction(async (tx) => {
+      const key = digest(token),
+        entries = await registry(tx);
+      const root = entries[key] ?? (await legacy(tx, key));
+      if (!root) return;
+      const removed: Session[] = [root];
+      if (!entries[key]) await tx.put(bucket, legacyPrefix + key, "");
+      delete entries[key];
+      for (const [id, s] of Object.entries(entries))
+        if (s.ancestors?.includes(key)) {
+          removed.push(s);
+          delete entries[id];
+        }
+      await tx.put(bucket, registryKey, JSON.stringify(entries));
+      return removed;
+    });
+    if (!removed) return false;
+    await onRemoved?.(removed);
+    return true;
   }
   return {
     issue: (grant: SessionGrant) =>
@@ -177,22 +221,16 @@ export function factorySessions(
         if (removed) await tx.put(bucket, registryKey, JSON.stringify(entries));
         return removed;
       }),
-    async revoke(token: string) {
-      if (!bearer.test(token)) return false;
-      return store.transaction(async (tx) => {
-        const key = digest(token);
+    revoke,
+    forWorker: (worker: string, tx?: StoreTransaction) =>
+      tx ? forWorker(worker, tx) : store.transaction((reader) => forWorker(worker, reader)),
+    invalidateRemote: () =>
+      store.transaction(async (tx) => {
         const entries = await registry(tx);
-        if (!entries[key]) {
-          if (!(await legacy(tx, key))) return false;
-          // Retire a pre-registry row without retaining its grant.
-          await tx.put(bucket, `${legacyPrefix}${key}`, "");
-        }
-        delete entries[key];
-        for (const [id, entry] of Object.entries(entries))
-          if (entry.ancestors?.includes(key)) delete entries[id];
+        const removed = Object.values(entries).filter((s) => s.peer);
+        for (const [id, s] of Object.entries(entries)) if (s.peer) delete entries[id];
         await tx.put(bucket, registryKey, JSON.stringify(entries));
-        return true;
-      });
-    },
+        return removed;
+      }),
   };
 }

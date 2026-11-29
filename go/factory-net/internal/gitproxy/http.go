@@ -265,3 +265,21 @@ func (p *Proxy) forwardPack(r *http.Request, s *session, svc service, reader io.
 		u.reject("upstream_error")
 	}
 }
+
+// AllowsRelay validates the scoped git capability before opening the loopback hop.
+func (p *Proxy) AllowsRelay(r *http.Request) bool {
+	path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/git/")
+	if !ok {
+		return false
+	}
+	parts := strings.SplitN(path, "/", 3)
+	if len(parts) != 3 {
+		return false
+	}
+	svc, ok := route(r, parts[2])
+	if !ok {
+		return false
+	}
+	s := p.authenticate(parts[0], parts[1], false)
+	return s != nil && (svc.name != "git-receive-pack" || len(s.refs) > 0)
+}

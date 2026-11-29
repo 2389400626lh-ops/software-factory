@@ -15,12 +15,14 @@ import (
 )
 
 type dataGrantRequest struct {
-	ID           string `json:"id"`
-	PeerID       string `json:"peerId"`
-	ExpiresAt    int64  `json:"expiresAt"`
-	MaxExpiresAt int64  `json:"maxExpiresAt,omitempty"`
-	GitSessionID string `json:"gitSessionId,omitempty"`
-	ModelToken   string `json:"modelToken,omitempty"`
+	MCPClient    bool    `json:"mcpClient,omitempty"`
+	Device       *Device `json:"device,omitempty"`
+	ID           string  `json:"id"`
+	PeerID       string  `json:"peerId"`
+	ExpiresAt    int64   `json:"expiresAt"`
+	MaxExpiresAt int64   `json:"maxExpiresAt,omitempty"`
+	GitSessionID string  `json:"gitSessionId,omitempty"`
+	ModelToken   string  `json:"modelToken,omitempty"`
 	// McpToken is the lease's MCP run token (P2-F48): the bearer the worker host adds to /mcp
 	// outside the sandbox. The grant forwards /mcp only with exactly this bearer.
 	McpToken string `json:"mcpToken,omitempty"`
@@ -33,6 +35,10 @@ type dataGrantKey struct {
 }
 
 type dataGrant struct {
+	pending      bool
+	mcpClient    bool
+	device       *Device
+	streams      int
 	id           string
 	keys         []dataGrantKey
 	expiresAt    int64
@@ -59,6 +65,12 @@ func bearerValue(token string) bool {
 }
 
 func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
+	if q.MCPClient && (q.GitSessionID == "" || q.ModelToken != "" || q.McpToken != "") {
+		return nil, false
+	}
+	if q.Device != nil && (!nodeName.MatchString(q.Device.Node) || !fingerprint.MatchString(q.Device.Key) || q.PeerID != q.Device.Key) {
+		return nil, false
+	}
 	if !validGrantID(q.ID) || !grantID.MatchString(q.PeerID) ||
 		(q.ModelToken == "" && q.GitSessionID == "" && q.McpToken == "") {
 		return nil, false
@@ -102,6 +114,10 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data plane is not active")
 		return
 	}
+	if (q.Device != nil) != (s.dataPlane.https != nil) {
+		writeError(w, 400, CodeBadRequest, "grant transport mismatch")
+		return
+	}
 	if s.revocationLoadErr != nil {
 		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable")
 		return
@@ -139,12 +155,29 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	g := &dataGrant{id: q.ID, keys: keys, expiresAt: q.ExpiresAt, maxExpiresAt: q.MaxExpiresAt, deadline: now.Add(delay), ctx: ctx, cancel: cancel}
+	g := &dataGrant{pending: q.Device != nil, mcpClient: q.MCPClient, device: q.Device, id: q.ID, keys: keys, expiresAt: q.ExpiresAt, maxExpiresAt: q.MaxExpiresAt, deadline: now.Add(delay), ctx: ctx, cancel: cancel}
 	s.grants[q.ID] = g
 	for _, k := range keys {
 		s.grantKeys[k] = g
 	}
 	g.timer = time.AfterFunc(time.Until(g.deadline), func() { s.expireDataGrant(g) })
+	if g.pending {
+		s.mu.Unlock()
+		err := s.saveGrantRevocations()
+		s.mu.Lock()
+		if err != nil {
+			if s.grants[g.id] == g {
+				s.removeDataGrant(g)
+			}
+			writeError(w, 503, CodeUnavailable, "could not persist HTTPS grant cap")
+			return
+		}
+		g.pending = false
+		if s.grants[g.id] != g || !g.live(time.Now()) {
+			writeError(w, 409, CodeConflict, "grant expired or revoked during install")
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -219,7 +252,10 @@ func (s *Server) revokeDataGrant(id string, requestedCap int64) *apiError {
 		return nil
 	}
 	now := time.Now()
-	cap := min(requestedCap, now.Add(maxUnknownRevocationTTL).UnixMilli())
+	cap := requestedCap
+	if s.tn != nil || s.gitProxy == nil {
+		cap = min(cap, now.Add(maxUnknownRevocationTTL).UnixMilli())
+	}
 	if requestedCap == 0 {
 		// A bodyless retry of an existing revoke must leave its deadline alone.
 		if s.revokedGrants[id] != nil {
@@ -264,13 +300,21 @@ func (s *Server) dataGrantFor(r *http.Request) context.Context {
 	if value == "" {
 		return nil
 	}
-	peer := s.workerPeerID(r)
-	if peer == "" {
+	who := s.tailnetPeer(r)
+	if who == nil {
 		return nil
 	}
 	s.mu.Lock()
-	g := s.grantKeys[dataKey(peer, kind, value)]
-	if g == nil || s.closing {
+	g := s.grantKeys[dataKey(string(who.Node.StableID), kind, value)]
+	if g == nil || g.device != nil || s.closing {
+		s.mu.Unlock()
+		return nil
+	}
+	role := "worker"
+	if g.mcpClient {
+		role = "mcp_client"
+	}
+	if !hasRole(who, role) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -284,7 +328,7 @@ func (s *Server) dataGrantFor(r *http.Request) context.Context {
 }
 
 func (g *dataGrant) live(now time.Time) bool {
-	return now.UnixMilli() < g.expiresAt && now.Before(g.deadline)
+	return !g.pending && now.UnixMilli() < g.expiresAt && now.Before(g.deadline)
 }
 
 func requestCapability(r *http.Request) (string, string) {

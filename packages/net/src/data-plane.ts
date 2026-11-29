@@ -4,6 +4,13 @@ import type { Result } from "./types.ts";
 export interface DataPlaneRequest {
   /** A dedicated tailnet TCP port on the coordinator. */
   port: number;
+  https?: {
+    membershipSocket: string;
+    origin: string;
+    bindIp: string;
+    certFile: string;
+    keyFile: string;
+  };
   /** A literal loopback HTTP origin or an absolute unix: socket for the model proxy. */
   modelTarget: string;
   /** Stable coordinator and store identity, required again when reclaiming the plane. */
@@ -20,6 +27,9 @@ export interface DataPlaneRequest {
 export interface DataPlaneGrant {
   id: string;
   peerId: string;
+  /** External Factory MCP peers may receive a git-only grant. */
+  mcpClient?: true;
+  device?: { node: string; key: string };
   /** Absolute Unix time in milliseconds on the coordinator's clock. */
   expiresAt: number;
   /** Immutable renewal cap in Unix milliseconds. Defaults to expiresAt. */
@@ -42,12 +52,93 @@ export function createDataPlaneClient(options: { socketPath: string; timeoutMs?:
     const result = await api.call(method, path, body);
     return result.ok ? { ok: true, value: undefined } : result;
   }
+  async function remaining(id: string, device: NonNullable<DataPlaneGrant["device"]>) {
+    const r = await api.json(
+      "GET",
+      grantPath(id),
+      (v): v is typeof device & { remainingMs: number } =>
+        !!v &&
+        typeof v === "object" &&
+        "key" in v &&
+        v.key === device.key &&
+        "node" in v &&
+        v.node === device.node &&
+        "remainingMs" in v &&
+        typeof v.remainingMs === "number" &&
+        Number.isSafeInteger(v.remainingMs),
+    );
+    return r.ok ? Math.max(0, r.value.remainingMs) : 0;
+  }
   return {
     start(request: DataPlaneRequest): Promise<Result<DataPlaneRequest>> {
-      return api.json("POST", "/data-plane", isDataPlane, JSON.stringify(request));
+      return api.json(
+        "POST",
+        "/data-plane",
+        (v): v is DataPlaneRequest =>
+          isDataPlane(v) &&
+          (!request.https ||
+            (v.https?.origin === request.https.origin &&
+              v.https.membershipSocket === request.https.membershipSocket &&
+              v.https.bindIp === request.https.bindIp &&
+              v.https.certFile === request.https.certFile &&
+              v.https.keyFile === request.https.keyFile)),
+        JSON.stringify(request),
+      );
     },
-    stop(): Promise<Result<void>> {
-      return mutate("DELETE", "/data-plane");
+    async httpsReady(expected: NonNullable<DataPlaneRequest["https"]>) {
+      const r = await api.json(
+        "GET",
+        "/data-plane",
+        (v): v is typeof expected =>
+          !!v &&
+          typeof v === "object" &&
+          Object.entries(expected).every(([k, value]) => Reflect.get(v, k) === value),
+      );
+      return r.ok;
+    },
+    async tailnetReady(port: number) {
+      return (
+        await api.json(
+          "GET",
+          "/data-plane",
+          (v): v is { transport: "tailnet"; port: number } =>
+            !!v &&
+            typeof v === "object" &&
+            "transport" in v &&
+            v.transport === "tailnet" &&
+            "port" in v &&
+            v.port === port,
+        )
+      ).ok;
+    },
+    async confirmsTailnetGit(id: string, key: string) {
+      return (
+        await api.json(
+          "GET",
+          grantPath(id),
+          (v): v is { peerId: string; mcpClient: true } =>
+            !!v &&
+            typeof v === "object" &&
+            "peerId" in v &&
+            v.peerId === key &&
+            "mcpClient" in v &&
+            v.mcpClient === true,
+        )
+      ).ok;
+    },
+    remaining,
+    async confirms(id: string, device: NonNullable<DataPlaneGrant["device"]>) {
+      return (await remaining(id, device)) > 0;
+    },
+    revokeDevice(key: string) {
+      return mutate("DELETE", `/data-plane/devices/${encodeURIComponent(key)}`);
+    },
+    stop(membershipSocket?: string): Promise<Result<void>> {
+      return mutate(
+        "DELETE",
+        "/data-plane",
+        membershipSocket ? JSON.stringify({ membershipSocket }) : undefined,
+      );
     },
     installGrant(grant: DataPlaneGrant): Promise<Result<void>> {
       return mutate("POST", "/data-plane/grants", JSON.stringify(grant));

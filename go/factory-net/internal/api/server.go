@@ -69,6 +69,7 @@ type Server struct {
 	grantKeys         map[dataGrantKey]*dataGrant
 	revokedGrants     map[string]*grantRevocation
 	revocationLoadErr error
+	relayNonces       nonceCache
 	closing           bool
 
 	revocationPath        string
@@ -118,11 +119,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/git/", GitHandler(s.gitProxy))
 	}
 	mux.HandleFunc("GET /status", s.handleStatus)
-	mux.HandleFunc("POST /data-plane", s.handleDataPlane)
-	mux.HandleFunc("DELETE /data-plane", s.handleStopDataPlane)
-	mux.HandleFunc("POST /data-plane/grants", s.handleInstallDataGrant)
-	mux.HandleFunc("PUT /data-plane/grants/{id}", s.handleRenewDataGrant)
-	mux.HandleFunc("DELETE /data-plane/grants/{id}", s.handleRevokeDataGrant)
+	s.mountPlane(mux)
 	mux.HandleFunc("GET /whois", s.handleWhoIs)
 	mux.HandleFunc("GET /expose", s.handleListExposed)
 	mux.HandleFunc("POST /expose", s.handleExpose)
@@ -220,4 +217,22 @@ func stripOwnHeaders(h http.Header) {
 			delete(h, k)
 		}
 	}
+}
+
+// StandaloneHandler exposes only git and relay control operations on the owner's socket.
+func (s *Server) StandaloneHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/git/", GitHandler(s.gitProxy))
+	s.mountPlane(mux)
+	return mux
+}
+func (s *Server) mountPlane(mux *http.ServeMux) {
+	mux.HandleFunc("DELETE /data-plane/devices/{key}", s.revokeDevice)
+	mux.HandleFunc("GET /data-plane", s.planeStatus)
+	mux.HandleFunc("GET /data-plane/grants/{id}", s.planeStatus)
+	mux.HandleFunc("POST /data-plane", s.handleDataPlane)
+	mux.HandleFunc("DELETE /data-plane", s.handleStopDataPlane)
+	mux.HandleFunc("POST /data-plane/grants", s.handleInstallDataGrant)
+	mux.HandleFunc("PUT /data-plane/grants/{id}", s.handleRenewDataGrant)
+	mux.HandleFunc("DELETE /data-plane/grants/{id}", s.handleRevokeDataGrant)
 }

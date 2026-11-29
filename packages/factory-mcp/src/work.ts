@@ -14,7 +14,7 @@ import {
 } from "@agentrail/workflow";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { z } from "zod";
-import type { Session } from "./sessions.ts";
+import type { Session, SessionPeer } from "./sessions.ts";
 
 /**
  * `Dispatcher.claimRun`: candidates cut to the run before admission, retries bound to the same
@@ -59,12 +59,18 @@ export function sessionMismatch(d: Dispatcher, view: RunView) {
   return d.ineligibleFor(view, SESSION_GRANT, SESSION_HELLO);
 }
 
+export type SessionRelay = {
+  ready: (peer: SessionPeer) => Promise<boolean>;
+  confirms: (grantId: string, peer: SessionPeer) => Promise<boolean>;
+};
 export function sessionWork(
   d: Dispatcher,
   claimRun: ClaimRun,
   s: Session,
   engine: WorkflowEngine,
   bearer: string,
+  active: () => Promise<boolean>,
+  relay?: SessionRelay,
 ) {
   async function owned(id: string) {
     const rec = await d.lease(id);
@@ -75,10 +81,16 @@ export function sessionWork(
   const refused = (e: WorkerRefusal) => ({ ok: false, error: e.code, message: e.message }) as const;
   return {
     async claim(key: string, signal: AbortSignal) {
-      const grant = { ...SESSION_GRANT, key: s.worker };
+      const peer = s.peer;
+      if (peer && (!relay || !(await relay.ready(peer))))
+        return { ok: false, error: "relay_unavailable" };
+      const grant = { ...SESSION_GRANT, key: peer?.key ?? s.worker, relay: !!peer };
       d.admit(s.worker, grant, {
         proof: s.expiresAt,
-        ask: async (expiry) => (engine.clock() < expiry ? grant : undefined),
+        ask: async (expiry) =>
+          engine.clock() < expiry && (!peer || ((await active()) && (await relay?.ready(peer))))
+            ? grant
+            : undefined,
       });
       const welcome = await d.hello(s.worker, SESSION_HELLO);
       if (!welcome.ok) return refused(welcome.error);
@@ -97,6 +109,15 @@ export function sessionWork(
         engine.clock() >= s.expiresAt
       )
         return lost;
+      if (
+        peer &&
+        (!(await active()) ||
+          !(await relay?.ready(peer)) ||
+          (access.git && !(await relay?.confirms(`dp:${lease.leaseId}`, peer))))
+      ) {
+        await d.release(s.worker, lease.fence, "shutdown");
+        return { ok: false, error: "relay_unavailable" };
+      }
       return {
         ok: true,
         claim: {

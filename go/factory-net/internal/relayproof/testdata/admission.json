@@ -1,0 +1,18 @@
+{
+  "origin": "https://data.example.test",
+  "method": "POST",
+  "path": "/model/anthropic/v1/messages?a=1&b=2",
+  "headers": {
+    "content-type": "application/json",
+    "authorization": "Bearer test-token-model",
+    "x-api-key": "test-token-model",
+    "x-factory-node": "test-worker",
+    "x-device-time": "1796000000000",
+    "x-device-nonce": "RERERERERERERERERERERERERERERERE",
+    "x-factory-grant": "dp:test-lease",
+    "x-device-public": "MCowBQYDK2VwAyEAIVL40Zt5HSRFMkLhXy6rbLfP-ntqXtMAl5YOBpiB2xI",
+    "x-device-signature": "tAg8vhr_G0Q0yEcvvuMWp-6Sl4p_LPFT7X41fwEGo3ZBuQrP_4Wz2Q3f5MS_8mXyn2RKFJqAX9zG8vtpIpBmAA"
+  },
+  "key": "sha256:9a82517f9af19416d98fdbcf193726b3a95c0b6fec1d51884bf3e1b739ba2ef4",
+  "exporter": "iIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIg"
+}
