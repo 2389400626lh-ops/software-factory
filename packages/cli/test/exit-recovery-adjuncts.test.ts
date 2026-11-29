@@ -110,9 +110,10 @@ it("records one terminal publication failure after a day without failing the PR"
   expect(trial.h.forge.checks).toHaveLength(0);
 }, 90_000);
 
-it("recovers a committed rejection comment when the intake reply is lost", async () => {
-  const provider = forgeEffects();
+async function rejectionTrial(provider: ReturnType<typeof forgeEffects>) {
   const trial = await recovery(provider, {
+    manualClock: true,
+    steppedWall: true,
     files: {
       "factory.yaml": `# Synthetic fixture for GitHub intake rejection delivery.
 apiVersion: factory/v1beta1
@@ -135,35 +136,117 @@ spec:
   });
   r = trial;
   await trial.initialize();
-  const lost = provider.hold("intake_rejection", "after commit");
-  const issue = trial.h.forge.issue({
+  return trial;
+}
+
+function rejectedIssue(trial: Recovery) {
+  return trial.h.forge.issue({
     title: "Outsider requests an attempt",
     body: "Synthetic issue",
     actor: "outsider",
     label: "factory",
   });
+}
+
+function lookups(trial: Recovery, number: number) {
+  return trial.h.forge.requests.filter(
+    (r) => r.method === "GET" && r.path.startsWith(`/repos/${SLUG}/issues/${number}/comments?`),
+  ).length;
+}
+
+// A second issue scan means at least one full poll ran at the stepped time.
+async function waitForPoll(trial: Recovery) {
+  const scans = () =>
+    trial.h.forge.requests.filter(
+      (r) => r.method === "GET" && r.path.startsWith(`/repos/${SLUG}/issues?`),
+    ).length;
+  const start = scans();
+  await trial.h.until(
+    async () => scans(),
+    (n) => n >= start + 2,
+    "another intake poll",
+    30_000,
+  );
+}
+
+it("EXIT-R4: reuses a rejection comment GitHub commits during the restart hold", async () => {
+  const provider = forgeEffects();
+  const trial = await rejectionTrial(provider);
+  const late = provider.hold("intake_rejection", "before commit");
+  const issue = rejectedIssue(trial);
+  await late.entered;
+  await trial.crash();
+  const before = lookups(trial, issue.number);
+  expect(provider.count("intake_rejection")).toBe(0);
+
+  await trial.restart();
+  await trial.advanceWall(300_000);
+  await trial.advanceAmbiguity(119_000);
+  await waitForPoll(trial);
+  const postedAt119 = provider.count("intake_rejection");
+  const readsAt119 = lookups(trial, issue.number);
+  await late.release();
+  expect(trial.h.forge.comments.get(issue.number)).toHaveLength(1);
+  expect(postedAt119).toBe(0);
+  expect(readsAt119).toBe(before);
+
+  await trial.advanceAmbiguity(120_000);
+  await trial.h.until(
+    async () => lookups(trial, issue.number),
+    (n) => n > before,
+    "marker lookup at 120 seconds",
+    30_000,
+  );
+  await waitForPoll(trial);
+  expect(provider.count("intake_rejection")).toBe(1);
+}, 90_000);
+
+it("posts a never-sent rejection at restart while an in-flight rejection waits for lookup", async () => {
+  const provider = forgeEffects();
+  const trial = await rejectionTrial(provider);
+  const lost = provider.hold("intake_rejection", "before commit");
+  const old = rejectedIssue(trial);
+  await lost.entered;
+  await trial.crash();
+  lost.drop();
+  const fresh = rejectedIssue(trial);
+  await trial.restart();
+  await trial.h.until(
+    async () => trial.h.forge.comments.get(fresh.number)?.length,
+    (n) => n === 1,
+    "the first send at monotonic time zero",
+    30_000,
+  );
+  expect(provider.count("intake_rejection")).toBe(1);
+  await trial.advanceAmbiguity(120_000);
+  await trial.h.until(
+    async () => trial.h.forge.comments.get(old.number)?.length,
+    (n) => n === 1,
+    "redelivery after an empty marker lookup",
+    30_000,
+  );
+  expect(provider.count("intake_rejection")).toBe(2);
+}, 90_000);
+
+it("recovers a committed rejection comment when the intake reply is lost", async () => {
+  const provider = forgeEffects();
+  const trial = await rejectionTrial(provider);
+  const lost = provider.hold("intake_rejection", "after commit");
+  const issue = rejectedIssue(trial);
   await lost.committed;
   await trial.crash();
   lost.drop();
   expect(provider.count("intake_rejection")).toBe(1);
-
-  const firstReads = trial.h.forge.requests.filter(
-    (request) =>
-      request.method === "GET" &&
-      request.path.startsWith(`/repos/${SLUG}/issues/${issue.number}/comments?`),
-  ).length;
+  const before = lookups(trial, issue.number);
   await trial.restart();
+  await trial.advanceAmbiguity(120_000);
   await trial.h.until(
-    async () =>
-      trial.h.forge.requests.filter(
-        (request) =>
-          request.method === "GET" &&
-          request.path.startsWith(`/repos/${SLUG}/issues/${issue.number}/comments?`),
-      ).length > firstReads,
-    Boolean,
+    async () => lookups(trial, issue.number),
+    (n) => n > before,
     "the restarted intake looking up the old comment",
     30_000,
   );
+  await waitForPoll(trial);
   expect(await trial.h.runs()).toHaveLength(0);
   expect(provider.count("intake_rejection")).toBe(1);
   expect(trial.h.forge.comments.get(issue.number)).toHaveLength(1);
