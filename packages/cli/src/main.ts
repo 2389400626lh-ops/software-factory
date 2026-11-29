@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import cliPackage from "../package.json" with { type: "json" };
+import { applyCommand } from "./apply.ts";
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
 import { findingsCommand } from "./findings.ts";
@@ -10,6 +11,7 @@ import type { StoreRuntime } from "./ledger.ts";
 import { loginCommand } from "./login.ts";
 import { mcpSessionCommand } from "./mcp-session.ts";
 import { nodeCommand } from "./node.ts";
+import { packCommand } from "./pack.ts";
 import { RELAY_USAGE } from "./relay-args.ts";
 import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
@@ -80,6 +82,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
       const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
       return { code, stdout, stderr };
     }
+    case "pack":
+    case "apply":
     case "mcp-session":
     case "connect":
     case "node":
@@ -163,6 +167,10 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
   };
   switch (parsed.command) {
+    case "pack":
+      return packCommand(parsed.args, io);
+    case "apply":
+      return applyCommand(parsed.args, io);
     case "mcp-session":
       return mcpSessionCommand(parsed.args, io.cwd);
     case "node":

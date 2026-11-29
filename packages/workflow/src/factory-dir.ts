@@ -3,7 +3,7 @@
  * not read here: they come through the `loadAgent` dependency (P1-19 writes the loader).
  * `.factory/resources/` isn't configuration either: it is the default home of the git catalog of
  * task profiles' resources (P2-36, `RESOURCE_CATALOG_DIR`), whose bundle manifests are YAML no
- * document kind describes, read by the resource resolver.
+ * document kind describes, read by the resource resolver. Pack skills may also include their own YAML assets.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -24,7 +24,11 @@ export function readFactoryDir(
       const abs = join(dir, name);
       if (statSync(abs).isDirectory()) {
         const topLevel = dir === root;
-        if (name !== "agents" && name !== "rubrics" && !(topLevel && name === RESOURCE_CATALOG_DIR))
+        if (
+          name !== "agents" &&
+          name !== "rubrics" &&
+          !(topLevel && (name === RESOURCE_CATALOG_DIR || name === "skills"))
+        )
           walk(abs);
         continue;
       }
