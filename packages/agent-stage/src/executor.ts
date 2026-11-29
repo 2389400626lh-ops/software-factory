@@ -1615,9 +1615,26 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
   async collect(): Promise<Step<Collected>> {
     const problems: string[] = [];
     const contents: Collected["contents"] = [];
-    // JSON escapes can hide credentials from the raw-text pass until keys and values are decoded.
-    const parseRedacted = (text: string): unknown =>
-      redactDeep(JSON.parse(text), this.guard.redact);
+    const credentialProblem = "contains a credential. Remove the credential and rewrite the file";
+    const parseStructured = (
+      text: string,
+    ): { ok: true; value: unknown } | { ok: false; problem: string } => {
+      if (this.guard.redact(text) !== text) return { ok: false, problem: credentialProblem };
+      try {
+        const value: unknown = JSON.parse(text);
+        // JSON escapes can hide credentials until keys and values are decoded. Reject instead of
+        // silently changing the meaning of fields such as duplicateOf or task params.
+        let changed = false;
+        redactDeep(value, (part) => {
+          const redacted = this.guard.redact(part);
+          changed ||= redacted !== part;
+          return redacted;
+        });
+        return changed ? { ok: false, problem: credentialProblem } : { ok: true, value };
+      } catch (error) {
+        return { ok: false, problem: `is not valid JSON (${this.guard.redact(messageOf(error))})` };
+      }
+    };
     // Precedence: question.json > no-op.md > stage outputs.
     const questionBytes = await this.readOutput(QUESTION_FILE);
     if (questionBytes !== undefined) {
@@ -1630,7 +1647,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       }
       let text: string;
       try {
-        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(questionBytes));
+        text = new TextDecoder("utf-8", { fatal: true }).decode(questionBytes);
       } catch {
         return ok({
           problems: [],
@@ -1638,17 +1655,15 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           questionProblems: [`\`${QUESTION_FILE}\` is not UTF-8 text.`],
         });
       }
-      let parsed: unknown;
-      try {
-        parsed = parseRedacted(text);
-      } catch (error) {
+      const parsed = parseStructured(text);
+      if (!parsed.ok) {
         return ok({
           problems: [],
           contents: [],
-          questionProblems: [`\`${QUESTION_FILE}\` is not valid JSON (${messageOf(error)}).`],
+          questionProblems: [`\`${QUESTION_FILE}\` ${parsed.problem}.`],
         });
       }
-      const checked = checkQuestion(parsed);
+      const checked = checkQuestion(parsed.value);
       if (!checked.ok) {
         return ok({
           problems: [],
@@ -1706,36 +1721,36 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       }
       let text: string;
       try {
-        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         problems.push(`\`${output.name}\`: \`${file}\` is not UTF-8 text.`);
         continue;
       }
-      if (output.kind === "triage") {
-        let parsed: unknown;
-        try {
-          parsed = parseRedacted(text);
-        } catch (error) {
-          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
+      if (output.kind !== "triage" && output.format !== "tasks") {
+        const redacted = this.guard.redact(text);
+        if (redacted.trim() === "") {
+          problems.push(`\`${output.name}\`: \`${file}\` is empty.`);
           continue;
         }
-        const checked = checkTriage(parsed);
+        contents.push({ output, content: redacted });
+        continue;
+      }
+      const parsed = parseStructured(text);
+      if (!parsed.ok) {
+        problems.push(`\`${output.name}\`: \`${file}\` ${parsed.problem}.`);
+        continue;
+      }
+      if (output.kind === "triage") {
+        const checked = checkTriage(parsed.value);
         if (!checked.ok) {
           problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
           continue;
         }
         contents.push({ output, content: triageJson(checked.value) });
-      } else if (output.format === "tasks") {
+      } else {
         // A spawn stage's task list (P2-40b, P2-49): checked whole before it is submitted, so a
         // list the coordinator would refuse is fixed in the follow-up turn instead.
-        let parsed: unknown;
-        try {
-          parsed = parseRedacted(text);
-        } catch (error) {
-          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
-          continue;
-        }
-        const checked = checkTasks(parsed);
+        const checked = checkTasks(parsed.value);
         if (!checked.ok) {
           problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
           continue;
@@ -1749,12 +1764,6 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
           continue;
         }
         contents.push({ output, content: stored.value });
-      } else {
-        if (text.trim() === "") {
-          problems.push(`\`${output.name}\`: \`${file}\` is empty.`);
-          continue;
-        }
-        contents.push({ output, content: text });
       }
     }
     return ok({ problems, contents });

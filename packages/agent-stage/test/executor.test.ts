@@ -490,7 +490,7 @@ describe("triage", () => {
   });
 });
 
-describe("structured output redaction (P2-F84)", () => {
+describe("structured output credentials (P2-F84, P2-F93)", () => {
   // Synthetic credential and two legal JSON spellings of its slash.
   const token = "test-token-structured/output";
   const escapedSlash = String.raw`test-token-structured\/output`;
@@ -509,6 +509,7 @@ describe("structured output redaction (P2-F84)", () => {
     const fake = await fakeHarness({ dir, sessionId: CLAUDE_SIMPLE, turns });
     const executor = createAgentStageExecutor(
       deps(fake.factory, {
+        maxFollowUps: 1,
         gitCredential: async () => ({
           ok: true,
           value: { token, expiresAt: Date.now() + 3_600_000 },
@@ -528,17 +529,22 @@ describe("structured output redaction (P2-F84)", () => {
     return bytes;
   }
 
-  test("redacts decoded triage values before storing the artifact", async () => {
-    const { outcome } = await run("triage.json", [
-      `{"class":"bugfix","risk":"low","summary":"${escapedSlash}","duplicateOf":"${escapedUnicode}"}`,
-    ]);
-    expect(JSON.parse(storedArtifact(outcome))).toEqual({
-      class: "bugfix",
-      risk: "low",
-      summary: "[redacted]",
-      duplicateOf: "[redacted]",
+  for (const [spelling, value] of [
+    ["literal", token],
+    ["JSON-escaped", escapedUnicode],
+  ] as const) {
+    test(`asks for a correction and stores no triage artifact with a ${spelling} credential in duplicateOf`, async () => {
+      const triage = `{"class":"bugfix","risk":"low","summary":"Example","duplicateOf":"${value}"}`;
+      const { outcome, recorded } = await run("triage.json", [triage, triage]);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[1]?.prompt).toContain("Remove the credential");
+      expect(recorded[1]?.prompt).not.toContain(token);
+      expect(kind(outcome, "failed").error.code).toBe("output_invalid");
+      expect([...blobs.stored.values()].some((blob) => blob.mediaType === "application/json")).toBe(
+        false,
+      );
     });
-  });
+  }
 
   for (const { file, field, initial, corrected, expected } of [
     {
@@ -556,51 +562,32 @@ describe("structured output redaction (P2-F84)", () => {
       expected: "question",
     },
   ] as const) {
-    test(`redacts decoded ${field} keys in correction feedback`, async () => {
+    test(`asks for a correction without exposing a credential in a decoded ${field} key`, async () => {
       const { outcome, recorded } = await run(file, [
         JSON.stringify(initial).replace(token, escapedUnicode),
         JSON.stringify(corrected),
       ]);
       expect(outcome.kind).toBe(expected);
       expect(recorded).toHaveLength(2);
-      expect(recorded[1]?.prompt).toContain(`"[redacted]" is not a ${field} field`);
+      expect(recorded[1]?.prompt).toContain("Remove the credential");
       expect(recorded[1]?.prompt).not.toContain(token);
     });
   }
 
   const tasksRequest = () => triageRequest({ outputs: [{ name: "tasks", type: "factory/tasks" }] });
 
-  test("redacts decoded task keys and values before storing the artifact", async () => {
-    const { outcome } = await run(
-      "tasks.json",
-      [
-        `{"tasks":[{"id":"example","title":"${escapedSlash}","params":{"nested":{"${escapedUnicode}":["${escapedUnicode}"]}}}]}`,
-      ],
-      tasksRequest(),
-    );
-    expect(JSON.parse(storedArtifact(outcome))).toEqual({
-      tasks: [
-        {
-          id: "example",
-          title: "[redacted]",
-          params: { nested: { "[redacted]": ["[redacted]"] } },
-        },
-      ],
-    });
-  });
-
-  test("asks for a correction when redaction makes a task list invalid", async () => {
+  test("stores the corrected task list after asking the agent to remove decoded credentials", async () => {
     const corrected = { tasks: [{ id: "example", title: "Example" }] };
     const { outcome, recorded } = await run(
       "tasks.json",
       [
-        `{"tasks":[{"id":"example","title":"Example","labels":["${escapedSlash}","[redacted]"]}]}`,
+        `{"tasks":[{"id":"example","title":"${escapedSlash}","params":{"nested":{"${escapedUnicode}":["${escapedUnicode}"]}}}]}`,
         JSON.stringify(corrected),
       ],
       tasksRequest(),
     );
     expect(recorded).toHaveLength(2);
-    expect(recorded[1]?.prompt).toContain("/tasks/0/labels");
+    expect(recorded[1]?.prompt).toContain("Remove the credential");
     expect(JSON.parse(storedArtifact(outcome))).toEqual(corrected);
   });
 });
