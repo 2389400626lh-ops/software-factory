@@ -18,10 +18,14 @@ export type LinearEffect = "linear.comment" | "linear.agent_activity";
 export async function linearReceiver() {
   let available = false;
   let createdAt: string | undefined;
+  function commentGate() {
+    return { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+  }
+  let heldComment: ReturnType<typeof commentGate> | undefined;
   const comments = new Map<string, { id: string; url: string; issue: { id: string } }>();
   const activities = new Map<string, { id: string; agentSession: { id: string } }>();
   const identity = { viewer: { id: appUserId, app: true }, organization: { id: organizationId } };
-  const sink = await receiver(({ path, body }) => {
+  const sink = await receiver(async ({ path, body }) => {
     expect(path).toBe("/graphql");
     const { query, variables } = JSON.parse(body.toString());
     const data = (fields: object) => Response.json({ data: { ...identity, ...fields } });
@@ -44,6 +48,12 @@ export async function linearReceiver() {
     if (query.includes("mutation CreateComment")) {
       const { id, issueId } = variables.input;
       expect(issueId).toBe(graphqlSession.issue.id);
+      if (heldComment) {
+        const gate = heldComment;
+        heldComment = undefined;
+        gate.entered.resolve();
+        await gate.release.promise;
+      }
       const comment = {
         id,
         url: "https://linear.app/example/issue/EX-1#comment",
@@ -69,6 +79,11 @@ export async function linearReceiver() {
   });
   return {
     ...sink,
+    holdCommentBeforeCommit() {
+      const gate = commentGate();
+      heldComment = gate;
+      return { entered: gate.entered.promise, release: () => gate.release.resolve() };
+    },
     publish() {
       createdAt = new Date().toISOString();
       available = true;

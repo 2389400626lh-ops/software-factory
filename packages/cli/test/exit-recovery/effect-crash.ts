@@ -6,6 +6,34 @@ export const crashPoints = ["before call", "in flight", "before receipt", "after
 type CrashPoint = (typeof crashPoints)[number];
 type Receiver = { count(): number; loseReply(): { committed: Promise<void>; drop(): void } };
 
+/** Recover a write that reaches its provider before the restarted dispatcher's hold ends. */
+export async function redeliverLate(
+  trial: Recovery,
+  run: Run,
+  target: string,
+  late: { entered: Promise<void>; release(): void | Promise<void> },
+  count: () => number,
+) {
+  await late.entered;
+  await trial.crash();
+  const first = await trial.journal(run, target);
+  expect(first.attempts).toHaveLength(1);
+  expect(first.finishes).toBe(0);
+
+  await trial.restart({ observe: target });
+  await trial.advanceAmbiguity(119_000);
+  expect(await trial.waitForDue(target, 119_000)).toMatchObject({ attempted: false });
+  expect(count()).toBe(0);
+  await late.release();
+  await trial.h.until(
+    async () => count(),
+    (writes) => writes === 1,
+    "the original call to commit",
+    30_000,
+  );
+  await trial.advanceAmbiguity(120_000);
+}
+
 /** The same durable cut is asserted for each adapter driven by the core workflow outbox. */
 export function armEffectCrash(target: string, point: CrashPoint, receiver: Receiver) {
   const lost = point === "in flight" ? receiver.loseReply() : undefined;

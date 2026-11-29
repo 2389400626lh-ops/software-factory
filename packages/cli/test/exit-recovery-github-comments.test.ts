@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { armEffectCrash, crashPoints } from "./exit-recovery/effect-crash.ts";
+import { armEffectCrash, crashPoints, redeliverLate } from "./exit-recovery/effect-crash.ts";
 import { type ForgeEffect, forgeEffects } from "./exit-recovery/forge.ts";
 import { type IssueRun, type Recovery, recovery, WORKFLOW } from "./exit-recovery/scenario.ts";
 
@@ -128,6 +128,21 @@ describe("GitHub status comments, review responses and reverts", () => {
       expect(provider.count("merge_pull_request")).toBe(1);
     }, 90_000);
   }
+
+  it("recovers github.revert committed during the restart ambiguity window", async () => {
+    const provider = forgeEffects();
+    const trial = await recovery(provider, { manualClock: true });
+    r = trial;
+    const run = await trial.start();
+    await trial.finish(run);
+    const late = provider.hold("revert", "before commit");
+    await requestRevert(trial, run);
+    await redeliverLate(trial, run, "github.revert", late, () => provider.count("revert"));
+    await waitForRevert(trial, run);
+    expect(provider.revertPulls).toHaveLength(1);
+    await trial.crash();
+    expect((await trial.journal(run, "github.revert")).attempts).toHaveLength(2);
+  }, 90_000);
 
   for (const fault of ["killed", "cut off"] as const) {
     it(`posts the status and review response and opens the revert after a worker is ${fault}`, async () => {

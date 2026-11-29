@@ -1,6 +1,9 @@
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { armEffectCrash, crashPoints } from "./exit-recovery/effect-crash.ts";
+import { armEffectCrash, crashPoints, redeliverLate } from "./exit-recovery/effect-crash.ts";
 import { type ForgeEffect, forgeEffects } from "./exit-recovery/forge.ts";
+import { workerLink } from "./exit-recovery/partition.ts";
+import { replacementWorker } from "./exit-recovery/replacement-worker.ts";
 import { type Recovery, recovery, WORKFLOW } from "./exit-recovery/scenario.ts";
 
 let r: Recovery | undefined;
@@ -48,20 +51,7 @@ describe("GitHub effect recovery", () => {
       const target = `github.${effect}` as const;
       const late = provider.hold(effect, "before commit");
       const run = await r.start();
-      await late.entered;
-      await r.crash();
-      expect(provider.count(effect)).toBe(0);
-      const first = await r.journal(run, target);
-      expect(first.attempts).toHaveLength(1);
-      expect(first.finishes).toBe(0);
-
-      await r.restart({ observe: target });
-      await r.advanceAmbiguity(119_000);
-      expect(await r.waitForDue(target, 119_000)).toMatchObject({ attempted: false });
-      expect(provider.count(effect)).toBe(0);
-      await late.release();
-      expect(provider.count(effect)).toBe(1);
-      await r.advanceAmbiguity(120_000);
+      await redeliverLate(r, run, target, late, () => provider.count(effect));
       await r.finish(run);
       await r.assertGitHub(run);
       await r.crash();
@@ -177,6 +167,52 @@ describe("GitHub effect recovery", () => {
     ).toMatchObject({
       result: { number: original.number },
     });
+  }, 90_000);
+
+  it("opens one PR at the replacement head after a worker dies between push and report", async () => {
+    const provider = forgeEffects();
+    const trial = await recovery(provider);
+    r = trial;
+    await trial.initialize();
+    const socket = join(trial.h.dir, "report.sock");
+    const link = await workerLink(socket, trial.h.socket, { holdReports: true });
+    let replacement: Awaited<ReturnType<typeof replacementWorker>> | undefined;
+    try {
+      const a = await trial.h.worker("a", "push", { socket });
+      const issue = trial.h.issue("Recover after pushing the change");
+      const id = await trial.h.runOf(issue.number);
+      const pushed = await a.waitFor(
+        (line) => line.event === "pushed" && line.runId === id,
+        "worker A's accepted push",
+        30_000,
+      );
+      await link.heldReport;
+      const firstHead = String(pushed.head);
+      expect(trial.h.forge.refSha(`refs/heads/factory/${id}/implement`)).toBe(firstHead);
+      expect(trial.h.pullsOf(id)).toHaveLength(0);
+      await a.kill();
+
+      replacement = await replacementWorker(trial, firstHead);
+      const run = { id, issue: issue.number };
+      const done = await trial.finish(run);
+      trial.assertWorkerRecovery(run, done, "killed");
+      await trial.assertGitHub(run);
+      expect(replacement.failures).toEqual([]);
+      const head = replacement.head();
+      expect(head).toMatch(/^[a-f0-9]{40}$/);
+      expect(head).not.toBe(firstHead);
+      expect(trial.h.pullsOf(id)).toEqual([expect.objectContaining({ mergeSha: head })]);
+      expect(
+        done.events.find(
+          (event) =>
+            event.type === "effect.succeeded" &&
+            event.payload.effect === "github.open_pull_request",
+        )?.payload,
+      ).toMatchObject({ result: { headSha: head } });
+    } finally {
+      await replacement?.close();
+      await link.close();
+    }
   }, 90_000);
 
   for (const fault of ["killed", "cut off"] as const) {

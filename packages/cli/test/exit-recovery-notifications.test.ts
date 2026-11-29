@@ -54,13 +54,12 @@ async function settled(
   r: Recovery,
   receiver: Awaited<ReturnType<typeof notificationReceiver>>,
   channel: Channel,
-  timeout = 30_000,
 ) {
   await r.h.until(
     async () => receiver.count(channel) > 0 && (await pending(r, channel)).length === 0,
     Boolean,
     `${channel} delivery checkpointed`,
-    timeout,
+    30_000,
   );
 }
 
@@ -143,11 +142,31 @@ describe("notification recovery", () => {
           }
 
           await trial.restart();
-          if (slack) expect(sink.count("slack_lookup")).toBe(0);
-          if (reconcile) await trial.advanceAmbiguity(120_000);
-          await Promise.all(
-            channels.map((channel) => settled(trial, sink, channel, reconcile ? 150_000 : 30_000)),
-          );
+          if (reconcile) {
+            await trial.advanceAmbiguity(119_000);
+            // The run's terminal webhook is new on this incarnation. Delivering it proves
+            // the outbox passed over the reserved Slack row at the stepped time.
+            expect(sink.count("webhook_succeeded")).toBe(0);
+            await trial.finish(run);
+            await trial.h.until(
+              async () => sink.count("webhook_succeeded"),
+              (count) => count > 0,
+              "the restarted outbox's terminal webhook at 119 seconds",
+              30_000,
+            );
+            expect(sink.count("slack_lookup"), "Slack history requests at 119 seconds").toBe(0);
+            // Reservation is persisted before sending. This also detects an early lookup
+            // whose HTTP request hasn't reached the fake yet.
+            expect((await pending(trial, "slack")).map(({ attempt }) => attempt)).toEqual([1]);
+            await trial.advanceAmbiguity(120_000);
+            await trial.h.until(
+              async () => sink.count("slack_lookup"),
+              (count) => count > 0,
+              "Slack metadata lookup at 120 seconds on the coordinator's clock",
+              30_000,
+            );
+          }
+          await Promise.all(channels.map((channel) => settled(trial, sink, channel)));
           await trial.finish(run);
           await trial.assertGitHub(run);
           if (slack)
@@ -162,7 +181,7 @@ describe("notification recovery", () => {
             if (channel === "webhook") sink.assertIdenticalWebhookRetries();
           }
         },
-        reconcile ? 180_000 : 90_000,
+        reconcile ? 120_000 : 90_000,
       );
     }
   }

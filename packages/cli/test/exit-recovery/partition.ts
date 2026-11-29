@@ -2,13 +2,23 @@ import { type ClientRequest, createServer, request } from "node:http";
 import { WORKER_ROUTES } from "@agentrail/sync";
 
 /** A worker-only Unix link. A cut drops open requests and refuses new ones until restored. */
-export async function workerLink(socket: string, coordinator: string) {
+export async function workerLink(
+  socket: string,
+  coordinator: string,
+  options: { holdReports?: boolean } = {},
+) {
   let online = true;
+  const heldReport = Promise.withResolvers<void>();
   const requests = new Set<ClientRequest>();
   const reportRefusals: string[] = [];
   const server = createServer((client, answer) => {
     if (!online) {
       client.destroy();
+      return;
+    }
+    if (options.holdReports && client.url === WORKER_ROUTES.report) {
+      client.resume();
+      heldReport.resolve();
       return;
     }
     const upstream = request(
@@ -49,6 +59,7 @@ export async function workerLink(socket: string, coordinator: string) {
   }
   return {
     cut,
+    heldReport: heldReport.promise,
     reportRefusals,
     restore: () => {
       online = true;
