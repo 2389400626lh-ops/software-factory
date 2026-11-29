@@ -88,10 +88,12 @@ Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
 dedicated jobs. Vitest and Bun have separate red-team matrix jobs so each gets
 its own Docker daemon and 25-minute limit.
 
+The sandbox job runs SSH preview conformance on both Vitest and Bun. Run it
+locally with `bash scripts/ci/sandbox-suite.sh`, which enables
+`SF_P2_41_SSH_PREVIEW=1` through the SSH fixture launcher.
+
 The lead runs these opt-in suites separately:
 
-- `SF_P2_41_SSH_PREVIEW=1 bash scripts/ci/sandbox-suite.sh` enables the SSH
-  preview case. Its existing 60-second timeout fired in local validation.
 - `MCP_GATEWAY_SUITE=1 bun packages/mcp-gateway/test/docker-suite.ts` runs the
   standalone MCP gateway stack with its cached fixture images.
 - `REDTEAM_FINDINGS=1` is reserved for reproducing recorded findings when a

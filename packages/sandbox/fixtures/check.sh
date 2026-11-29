@@ -84,6 +84,7 @@ bun() {
 
 export SANDBOX_REFERENCE_TESTS=1
 export MCP_UP_SUITE=1
+export SF_P2_41_SSH_PREVIEW=1
 tests=()
 while IFS= read -r file || [[ -n "$file" ]]; do
   [[ -z "$file" ]] || tests+=("./$file")
