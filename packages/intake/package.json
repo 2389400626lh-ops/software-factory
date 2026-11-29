@@ -6,6 +6,7 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
+    "@agentrail/forges": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/github": "workspace:*",
     "@agentrail/server": "workspace:*",
