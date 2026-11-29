@@ -2,7 +2,6 @@ import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { AccessRefused, RefusalGate } from "@/components/team/AccessRefused";
-import { createFixtureClient } from "@/data/fixture-client";
 import { type FetchLike, stillCopying } from "@/data/http-client";
 import { FactoryProvider, NodeProvider } from "@/data/react";
 import { fixtureMode, selectClient } from "@/data/select";
@@ -35,7 +34,7 @@ selectClient({
     typeof window.EventSource === "function"
       ? (window.EventSource as unknown as EventSourceFactory)
       : undefined,
-}).then((selection) => {
+}).then(async (selection) => {
   let tree: React.ReactNode;
   if (selection.source === "api") {
     // A session lost while the app is open swaps the whole app for the refused page
@@ -63,6 +62,7 @@ selectClient({
       />
     );
   } else {
+    const { createFixtureClient } = await import("./data/fixture-client.ts");
     const client = createFixtureClient({
       now: Date.now(),
       latency: 120,

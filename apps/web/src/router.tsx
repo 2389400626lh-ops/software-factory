@@ -1,25 +1,71 @@
-import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
-import { BudgetsScreen } from "@/screens/BudgetsScreen";
-import { ConnectionsRoute } from "@/screens/ConnectionsScreen";
-import { ContextRecordScreen } from "@/screens/ContextRecordScreen";
-import { ContextScreen } from "@/screens/ContextScreen";
-import { FindingsReportScreen } from "@/screens/FindingsReportScreen";
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  type RouteComponent,
+} from "@tanstack/react-router";
+import { lazy } from "react";
+import { Loading, Skeleton } from "@/components/ui/skeleton";
 import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
-import { InsightsScreen } from "@/screens/InsightsScreen";
-import { NewWorkItemScreen } from "@/screens/NewWorkItemScreen";
-import { NodesScreen } from "@/screens/NodesScreen";
-import { NotificationsScreen } from "@/screens/NotificationsScreen";
-import { PlanReviewScreen } from "@/screens/PlanReviewScreen";
-import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
-import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
-import { RunsScreen } from "@/screens/RunsScreen";
-import { RunnersScreen } from "@/screens/SettingsScreens";
-import { TeamPolicyScreen } from "@/screens/TeamPolicyScreen";
-import { TeamScreen } from "@/screens/TeamScreen";
-import { WorkflowsScreen } from "@/screens/WorkflowsScreen";
-import { WorkItemsScreen } from "@/screens/WorkItemsScreen";
+import { RUN_TABS, type RunTab } from "@/screens/run/tabs.ts";
 import { Shell } from "@/shell/Shell";
+
+// Keep the Inbox eager and load other screens only when their route renders.
+const BudgetsScreen = lazy(() =>
+  import("./screens/BudgetsScreen.tsx").then((m) => ({ default: m.BudgetsScreen })),
+);
+const ConnectionsRoute = lazy(() =>
+  import("./screens/ConnectionsScreen.tsx").then((m) => ({ default: m.ConnectionsRoute })),
+);
+const ContextRecordScreen = lazy(() =>
+  import("./screens/ContextRecordScreen.tsx").then((m) => ({ default: m.ContextRecordScreen })),
+);
+const ContextScreen = lazy(() =>
+  import("./screens/ContextScreen.tsx").then((m) => ({ default: m.ContextScreen })),
+);
+const FindingsReportScreen = lazy(() =>
+  import("./screens/FindingsReportScreen.tsx").then((m) => ({ default: m.FindingsReportScreen })),
+);
+const InsightsScreen = lazy(() =>
+  import("./screens/InsightsScreen.tsx").then((m) => ({ default: m.InsightsScreen })),
+);
+const NewWorkItemScreen = lazy(() =>
+  import("./screens/NewWorkItemScreen.tsx").then((m) => ({ default: m.NewWorkItemScreen })),
+);
+const NodesScreen = lazy(() =>
+  import("./screens/NodesScreen.tsx").then((m) => ({ default: m.NodesScreen })),
+);
+const NotificationsScreen = lazy(() =>
+  import("./screens/NotificationsScreen.tsx").then((m) => ({ default: m.NotificationsScreen })),
+);
+const PlanReviewScreen = lazy(() =>
+  import("./screens/PlanReviewScreen.tsx").then((m) => ({ default: m.PlanReviewScreen })),
+);
+const ReviewQueueScreen = lazy(() =>
+  import("./screens/ReviewQueueScreen.tsx").then((m) => ({ default: m.ReviewQueueScreen })),
+);
+const RunDetailScreen = lazy(() =>
+  import("./screens/RunDetailScreen.tsx").then((m) => ({ default: m.RunDetailScreen })),
+);
+const RunnersScreen = lazy(() =>
+  import("./screens/SettingsScreens.tsx").then((m) => ({ default: m.RunnersScreen })),
+);
+const RunsScreen = lazy(() =>
+  import("./screens/RunsScreen.tsx").then((m) => ({ default: m.RunsScreen })),
+);
+const TeamPolicyScreen = lazy(() =>
+  import("./screens/TeamPolicyScreen.tsx").then((m) => ({ default: m.TeamPolicyScreen })),
+);
+const TeamScreen = lazy(() =>
+  import("./screens/TeamScreen.tsx").then((m) => ({ default: m.TeamScreen })),
+);
+const WorkItemsScreen = lazy(() =>
+  import("./screens/WorkItemsScreen.tsx").then((m) => ({ default: m.WorkItemsScreen })),
+);
+const WorkflowsScreen = lazy(() =>
+  import("./screens/WorkflowsScreen.tsx").then((m) => ({ default: m.WorkflowsScreen })),
+);
 
 const rootRoute = createRootRoute({ component: Shell });
 
@@ -77,7 +123,7 @@ const connectionsRoute = createRoute({
   },
 });
 
-const page = <P extends string>(path: P, component: () => React.ReactNode) =>
+const page = <P extends string>(path: P, component: RouteComponent) =>
   createRoute({ getParentRoute: () => rootRoute, path, component });
 
 const routeTree = rootRoute.addChildren([
@@ -104,7 +150,20 @@ const routeTree = rootRoute.addChildren([
   page("/findings/$reportId", FindingsReportScreen),
 ]);
 
-export const router = createRouter({ routeTree, defaultPreload: false });
+function PageLoading() {
+  return (
+    <Loading className="sf-page" label="Loading page">
+      <Skeleton height={28} width="40%" />
+      <Skeleton height={200} />
+    </Loading>
+  );
+}
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: false,
+  defaultPendingComponent: PageLoading,
+});
 
 declare module "@tanstack/react-router" {
   interface Register {

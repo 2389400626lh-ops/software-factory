@@ -57,7 +57,7 @@ import {
 import { runningAttempts } from "@/model/session";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
-import type { RunTab } from "../RunDetailScreen";
+import type { RunTab } from "./tabs.ts";
 
 type Ask = {
   kind: "guide" | "cancel" | "revert";

@@ -26,7 +26,7 @@ import {
 } from "@/model/approval";
 import { short } from "@/model/events";
 import type { Decision, RunDetail } from "@/model/types";
-import type { RunTab } from "../RunDetailScreen";
+import type { RunTab } from "./tabs.ts";
 
 const DECIDED: Record<Decision, string> = {
   approve: "approved",

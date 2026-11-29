@@ -5,12 +5,13 @@
  * gates, no agent, no approval) open on Gates, and the tabs that don't apply say so.
  */
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { lazy, Suspense } from "react";
 import { RunPhaseNote } from "@/components/agent/RunPhase";
 import { RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
-import { Skeleton } from "@/components/ui/skeleton";
+import { Loading, Skeleton } from "@/components/ui/skeleton";
 import { useCaps, useMe, useNow, usePeople, useRun } from "@/data/react";
 import { minutes, money, relative } from "@/lib/format";
 import { currentEvidence, quorumStatus } from "@/model/approval";
@@ -18,27 +19,27 @@ import { approvalAvailability, openApprovalOf, quorumOf } from "@/model/decision
 import { limitsLine } from "@/model/limits";
 import { phaseOf } from "@/model/phase";
 import type { RunDetail } from "@/model/types";
-import { AgentDecisionTab } from "./run/AgentDecisionTab";
-import { ApprovalsTab } from "./run/ApprovalsTab";
-import { ArtifactTab } from "./run/ArtifactTab";
-import { DecisionTab } from "./run/DecisionTab";
-import { FanoutTab } from "./run/FanoutTab";
-import { GatesTab } from "./run/GatesTab";
-import { SandboxTab } from "./run/SandboxTab";
-import { TimelineTab } from "./run/TimelineTab";
-import { TraceTab } from "./run/TraceTab";
+import { AgentDecisionTab } from "./run/AgentDecisionTab.tsx";
+import { DecisionTab } from "./run/DecisionTab.tsx";
+import { GatesTab } from "./run/GatesTab.tsx";
+import { RUN_TABS, type RunTab } from "./run/tabs.ts";
 
-export const RUN_TABS = [
-  "decision",
-  "fanout",
-  "artifact",
-  "gates",
-  "approvals",
-  "timeline",
-  "trace",
-  "sandbox",
-] as const;
-export type RunTab = (typeof RUN_TABS)[number];
+export { RUN_TABS, type RunTab } from "./run/tabs.ts";
+
+const ApprovalsTab = lazy(() =>
+  import("./run/ApprovalsTab.tsx").then((m) => ({ default: m.ApprovalsTab })),
+);
+const ArtifactTab = lazy(() =>
+  import("./run/ArtifactTab.tsx").then((m) => ({ default: m.ArtifactTab })),
+);
+const FanoutTab = lazy(() => import("./run/FanoutTab.tsx").then((m) => ({ default: m.FanoutTab })));
+const SandboxTab = lazy(() =>
+  import("./run/SandboxTab.tsx").then((m) => ({ default: m.SandboxTab })),
+);
+const TimelineTab = lazy(() =>
+  import("./run/TimelineTab.tsx").then((m) => ({ default: m.TimelineTab })),
+);
+const TraceTab = lazy(() => import("./run/TraceTab.tsx").then((m) => ({ default: m.TraceTab })));
 
 /** Verify-only runs: what applies first, then the tabs that don't apply. */
 const VERIFY_ONLY_TABS: readonly RunTab[] = [
@@ -214,7 +215,15 @@ export function RunDetailScreen() {
         options={options}
       />
       <div id={`tab-${tab}`} role="tabpanel" className="sf-run__panel">
-        <TabBody tab={tab} run={run} onTab={setTab} />
+        <Suspense
+          fallback={
+            <Loading label={`Loading ${tab} tab`}>
+              <Skeleton height={200} />
+            </Loading>
+          }
+        >
+          <TabBody tab={tab} run={run} onTab={setTab} />
+        </Suspense>
       </div>
     </div>
   );

@@ -15,6 +15,22 @@ const devOrigins = new Set([`http://127.0.0.1:${DEV_PORT}`, `http://localhost:${
 export default defineConfig({
   plugins: [react()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              // Keep the shared runtime cacheable across app releases. Leave route dependencies
+              // to automatic splitting so a vendor group cannot make secondary screens eager.
+              name: "react-router",
+              test: /\/node_modules\/(?:react|react-dom|scheduler|@tanstack\/(?:react-router|react-store|router-core|store))\//,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: DEV_PORT,

@@ -3,7 +3,7 @@
  * a verify-only server; the review queue, runners and connections everywhere for now) say so
  * plainly instead of showing demo data as if it were real.
  */
-import { Link } from "@tanstack/react-router";
+import { Link, type RouteComponent } from "@tanstack/react-router";
 import { EmptyState } from "@/components/ui/empty-state";
 import type { Capabilities } from "@/data/client";
 import { useFactory } from "@/data/react";
@@ -34,7 +34,7 @@ const WHY: Record<Need, string> = {
     "This factory server only verifies pull requests: no agent writes a plan, so there is nothing to review here.",
 };
 
-export function gated(Screen: () => React.ReactNode, need: Need, title: string) {
+export function gated(Screen: RouteComponent, need: Need, title: string) {
   return function GatedScreen() {
     const { client } = useFactory();
     if (!client.capabilities[need]) return <NotAvailableYet title={title} text={WHY[need]} />;
