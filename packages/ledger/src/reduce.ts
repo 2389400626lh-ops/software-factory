@@ -23,6 +23,7 @@ import {
   type StageVersions,
   type WorkItemFacts,
 } from "./state.ts";
+import { lookup, writeFact } from "./tables.ts";
 
 /** The final run statuses (common.schema.json RunStatus, "the last seven are final"). */
 export const FINAL_STATUSES: ReadonlySet<string> = new Set([
@@ -56,6 +57,7 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "approval.satisfied",
   "approval.carried_over",
   "approval.expired",
+  "approval.invalidated",
   "effect.requested",
   "effect.succeeded",
   "change.resolved",
@@ -129,6 +131,15 @@ function withFanout(
 }
 
 export function reduceLedger(state: LedgerState, envelope: EventEnvelope): LedgerState {
+  return applyLedger(state, envelope, false);
+}
+
+/** The incremental index exclusively owns its tables and can write a single key in place. */
+export function applyLedger(
+  state: LedgerState,
+  envelope: EventEnvelope,
+  owned: boolean,
+): LedgerState {
   if (!appliesToLedger(envelope)) {
     return state;
   }
@@ -137,7 +148,7 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
   switch (event.type) {
     case "work_item.created": {
       const item = event.payload.workItem;
-      const prev = own(state.workItems, item.id);
+      const prev = lookup(state, "workItems", item.id);
       const next: WorkItemFacts = {
         title: item.title,
         labels: [...(item.labels ?? [])],
@@ -154,22 +165,22 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
             ? {}
             : { class: item.class }),
       };
-      return { ...state, workItems: { ...state.workItems, [item.id]: next } };
+      return writeFact(state, "workItems", item.id, next, owned);
     }
     case "work_item.classified": {
       const { workItemId, class: cls } = event.payload;
-      const prev = own(state.workItems, workItemId);
+      const prev = lookup(state, "workItems", workItemId);
       const next: WorkItemFacts = {
         ...(prev ?? { labels: [] }),
         events: (prev?.events ?? 0) + 1,
         updatedMs: Math.max(prev?.updatedMs ?? 0, ms),
         ...(cls === undefined ? {} : { class: cls }),
       };
-      return { ...state, workItems: { ...state.workItems, [workItemId]: next } };
+      return writeFact(state, "workItems", workItemId, next, owned);
     }
     case "run.created": {
       const p = event.payload;
-      if (own(state.runs, p.runId)) {
+      if (lookup(state, "runs", p.runId)) {
         return state;
       }
       const run: RunFacts = {
@@ -196,7 +207,22 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
         approval: { human: false, auto: false, edits: 0 },
         effectHashes: {},
       };
-      return { ...state, runs: { ...state.runs, [p.runId]: run } };
+      return writeFact(state, "runs", p.runId, run, owned);
+    }
+    case "approval.invalidated": {
+      // Revocation changes only a pending measurement. Keep historical entry versions stable.
+      const { runId, approvalId } = event.payload;
+      const run = lookup(state, "runs", runId);
+      if (!run || own(run.approval.windows ?? {}, approvalId) === undefined) return state;
+      const windows = { ...run.approval.windows };
+      delete windows[approvalId];
+      return writeFact(
+        state,
+        "runs",
+        runId,
+        { ...run, approval: { ...run.approval, windows } },
+        owned,
+      );
     }
     case "ledger.entry_imported": {
       const entry = event.payload.entry;
@@ -204,11 +230,9 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
       if (entry.id !== entryIdFor(entry.runId)) {
         return state;
       }
-      const prev = own(state.imported, entry.id);
+      const prev = lookup(state, "imported", entry.id);
       const next: LedgerEntry = prev ? pickEntry(prev, entry) : entry;
-      return next === prev
-        ? state
-        : { ...state, imported: { ...state.imported, [entry.id]: next } };
+      return next === prev ? state : writeFact(state, "imported", entry.id, next, owned);
     }
     default: {
       // artifact.recorded names its run inside the manifest; every other run event at the top.
@@ -216,7 +240,7 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
         event.type === "artifact.recorded"
           ? event.payload.manifest.producedBy.runId
           : (event.payload as { runId?: unknown }).runId;
-      const prev = typeof runId === "string" ? own(state.runs, runId) : undefined;
+      const prev = typeof runId === "string" ? lookup(state, "runs", runId) : undefined;
       if (!prev) {
         // A run whose run.created this log never saw (a partial log): nothing to attach to.
         return state;
@@ -227,7 +251,7 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
         updatedMs: Math.max(prev.updatedMs, ms),
       };
       const next = reduceRun(base, event, ms);
-      return { ...state, runs: { ...state.runs, [prev.runId]: next } };
+      return writeFact(state, "runs", prev.runId, next, owned);
     }
   }
 }
@@ -431,37 +455,53 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       const result = event.type === "gate.waived" ? "waived" : event.payload.resolution;
       return { ...run, gates: { ...run.gates, [p.gate]: { ...prev, result } } };
     }
-    case "approval.requested":
-      return run.approval.requestedMs === undefined
-        ? { ...run, approval: { ...run.approval, requestedMs: ms } }
-        : run;
+    case "approval.requested": {
+      const { approvalId } = event.payload;
+      return {
+        ...run,
+        approval: {
+          ...run.approval,
+          requestedMs: run.approval.requestedMs ?? ms,
+          windows: { ...run.approval.windows, [approvalId]: ms },
+        },
+      };
+    }
     case "approval.decided": {
-      const { decision } = event.payload;
-      if (decision === "approve") {
-        return { ...run, approval: { ...run.approval, human: true } };
+      if (event.actor.kind !== "user") return run;
+      const { decision, approvalId } = event.payload;
+      const since = own(run.approval.windows ?? {}, approvalId);
+      const approval = { ...run.approval };
+      if (since !== undefined) {
+        // Advance the cursor for quorum votes: count the wait up to each vote only once.
+        approval.humanReviewMs = (approval.humanReviewMs ?? 0) + Math.max(0, ms - since);
+        approval.windows = { ...approval.windows, [approvalId]: Math.max(ms, since) };
+        if (decision === "request_changes" || decision === "reject")
+          delete approval.windows[approvalId];
       }
-      if (decision === "edit") {
-        return {
-          ...run,
-          approval: { ...run.approval, human: true, edits: run.approval.edits + 1 },
-        };
-      }
+      if (decision === "approve" || decision === "edit" || decision === "reject")
+        approval.human = true;
+      if (decision === "edit") approval.edits++;
       if (decision === "reject") {
-        return {
-          ...run,
-          approval: { ...run.approval, human: true, decidedMs: ms, rejected: mark },
-        };
+        approval.decidedMs = ms;
+        approval.rejected = mark;
       }
-      return run;
+      return { ...run, approval };
     }
     case "approval.auto_approved":
-      return { ...run, approval: { ...run.approval, auto: true, decidedMs: ms } };
     case "approval.satisfied":
-      return { ...run, approval: { ...run.approval, decidedMs: ms } };
-    case "approval.expired":
-      return event.payload.outcome === "rejected"
-        ? { ...run, approval: { ...run.approval, decidedMs: ms, rejected: mark } }
-        : run;
+    case "approval.expired": {
+      const approval = { ...run.approval };
+      if (approval.windows) {
+        approval.windows = { ...approval.windows };
+        delete approval.windows[event.payload.approvalId];
+      }
+      if (event.type === "approval.auto_approved") approval.auto = true;
+      if (event.type !== "approval.expired" || event.payload.outcome === "rejected")
+        approval.decidedMs = ms;
+      if (event.type === "approval.expired" && event.payload.outcome === "rejected")
+        approval.rejected = mark;
+      return { ...run, approval };
+    }
     case "approval.carried_over": {
       const { from, to } = event.payload;
       return from.hash === to.hash

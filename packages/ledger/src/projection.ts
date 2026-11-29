@@ -1,13 +1,6 @@
 /**
- * The ledger as a packages/core projection.
- *
- * It is one global row, not per stream: an entry joins a run's stream with its work item's stream
- * (task kind, labels, requester), and imported entries arrive on a stream of their own. Core's
- * per-stream projections only ever see one stream. The row holds facts, not entries; entries are
- * derived on read with `entriesOf`, so the row is the same whichever way streams interleave.
- *
- * Plug it into a Domain as `projections: { ledger: ledgerProjection }`, then read it with
- * `entriesOf((await engine.projections(anyStream)).ledger)`. `engine.replay()` rebuilds it.
+ * The original single-row projection. Existing domains can continue to read this row
+ * with entriesOf. New domains can register ledgerStreamProjection and join rows on read.
  */
 
 import type { EventEnvelope, LedgerEntry } from "@agentrail/contracts";
@@ -15,12 +8,17 @@ import { entriesOf, type LedgerOptions } from "./entries.ts";
 import { appliesToLedger, reduceLedger } from "./reduce.ts";
 import { initialLedgerState, type LedgerState } from "./state.ts";
 
+export { ledgerStreamProjection } from "./incremental.ts";
+
 export const ledgerProjection = {
+  // A pre-timing global row needs a replay to recover the original approval windows.
+  version: 1,
   initial: initialLedgerState(),
   appliesTo: appliesToLedger,
   reduce: reduceLedger,
 } as const satisfies {
   perStream?: boolean;
+  version?: number;
   initial: LedgerState;
   appliesTo(event: EventEnvelope): boolean;
   reduce(state: LedgerState, event: EventEnvelope): LedgerState;
