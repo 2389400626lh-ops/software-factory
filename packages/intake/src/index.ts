@@ -424,3 +424,14 @@ export function createWorkIntake(options: WorkIntakePollOptions) {
   });
   return { poll: poller.poll, close: poller.close };
 }
+
+export { createBitbucketForge, createBitbucketWebhook } from "./bitbucket.ts";
+export {
+  createGitLabForge,
+  createGitLabWebhook,
+  type ForgeIntakeObservation,
+  type ForgeIntakeResult,
+  type ForgePollCursor,
+  type VerifiedDelivery as ForgeVerifiedDelivery,
+  type VerifyResult as ForgeVerifyResult,
+} from "./gitlab.ts";
