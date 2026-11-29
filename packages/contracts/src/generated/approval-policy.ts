@@ -32,7 +32,7 @@ export type Decision = "approve" | "request_changes" | "edit" | "reject" | "resp
 export type ApprovalChannel = "web" | "github_review" | "slack" | "teams" | "mobile_push";
 
 /** A party that may not approve, for separation of duties. */
-export type Exclusion = "requester" | "run_initiator" | "agent" | "last_pusher";
+export type Exclusion = "requester" | "run_initiator" | "agent" | "last_pusher" | "contributor";
 
 /**
  * Who may approve. Exactly one of: 'static' (a fixed list), 'resolver' (looked up at decision

@@ -23,7 +23,7 @@ import {
   LINEAR_SESSION_PROMPTED,
   type LinearClient,
   type LinearInstallation,
-  pollLinearSessions,
+  pollLinearSinceCursor,
 } from "@agentrail/linear";
 import { type RelayConnection, type RelayEndpoint, relayClient } from "@agentrail/relay/client";
 import type { Serve } from "@agentrail/server";
@@ -307,28 +307,30 @@ export function wireIntake(options: IntakeOptions) {
     if (linear?.poll) {
       const { client, sourceId, organizationId, appUserId } = linear;
       const cursor = intakeCursor(
-        join(stateDir, `linear-intake-${sourceId}-${organizationId}-${appUserId}.json`),
+        join(stateDir, `linear-server-cursor-${sourceId}-${organizationId}-${appUserId}.json`),
       );
       let retryAt = 0;
       async function run() {
-        const through = now();
-        if (through <= (cursor.value ?? 0) || through < retryAt) return;
-        const since = Math.max(
-          0,
-          cursor.value === undefined
-            ? through - linearInitialLookbackMs
-            : cursor.value - linearOverlapMs,
-        );
-        const result = await pollLinearSessions(
+        const time = now();
+        if (time < retryAt) return;
+        const result = await pollLinearSinceCursor(
           client,
-          { sourceId, organizationId, appUserId, since, through },
+          {
+            sourceId,
+            organizationId,
+            appUserId,
+            now: time,
+            initialLookbackMs: linearInitialLookbackMs,
+            overlapMs: linearOverlapMs,
+            ...(cursor.value === undefined ? {} : { serverCursor: cursor.value }),
+          },
           stop.signal,
         );
         if (!result.ok) {
           retryAt = result.error.retryAt ?? 0;
           throw Error("Linear polling failed");
         }
-        for (const observation of result.value) {
+        for (const observation of result.value.observations) {
           const admitted = await intake.recordAndSubmit(
             observation,
             await directory(),
@@ -337,7 +339,8 @@ export function wireIntake(options: IntakeOptions) {
           );
           if (!admitted.ok) throw Error("Linear admission failed");
         }
-        cursor.save(through);
+        if (result.value.serverCursor !== undefined && result.value.serverCursor !== cursor.value)
+          cursor.save(result.value.serverCursor);
       }
       polls.push({ sourceId, run });
     }

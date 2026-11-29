@@ -771,6 +771,9 @@
         },
         "openedAt": {
           "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "review": {
+          "$ref": "events.schema.json#/$defs/ReviewLink"
         }
       }
     }

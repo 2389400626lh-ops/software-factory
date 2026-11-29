@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Actor, FactoryEvent } from "@agentrail/contracts";
 import type { Command } from "@agentrail/core";
+import { isReservedWriterId } from "@agentrail/core";
 import type { AuthenticatedDirectoryCommand, DirectorySnapshot } from "./domain.ts";
 import type { DirectoryAuthentication } from "./identity.ts";
 import { directoryView } from "./view.ts";
@@ -8,7 +9,7 @@ import { directoryView } from "./view.ts";
 type Joined = Extract<FactoryEvent, { type: "node.joined" }>["payload"];
 type Retired = Extract<FactoryEvent, { type: "node.retired" }>["payload"];
 type Binding = Pick<Joined, "node" | "key">;
-export type DeviceGrant = Pick<Joined, "role" | "tags" | "pools">;
+export type DeviceGrant = Pick<Joined, "role" | "tags" | "pools" | "userId">;
 export type DeviceRegistration = Joined & { inactive?: Retired["reason"] };
 type NodeAdmin = {
   actor: Extract<Actor, { kind: "user" }>;
@@ -59,12 +60,19 @@ export function decideDevice(
   }
   if (now >= cmd.expires) throw new DeviceRefusal("expired join token");
   // A fresh invitation can recover an enrollment whose response was lost. Its grant must match.
+  if (isReservedWriterId(cmd.binding.node)) throw new DeviceRefusal("reserved writer id");
+  if (
+    cmd.binding.role === "filtered_replica" &&
+    !directory.users.some((u) => u.id === cmd.binding.userId && u.status === "active")
+  )
+    throw new DeviceRefusal("filtered replica needs an active directory user");
   const prior = nodes.find((n) => n.key === cmd.binding.key);
   if (
     prior &&
     !prior.inactive &&
     prior.node === cmd.binding.node &&
     prior.role === cmd.binding.role &&
+    prior.userId === cmd.binding.userId &&
     JSON.stringify(prior.pools) === JSON.stringify(cmd.binding.pools) &&
     JSON.stringify(prior.tags) === JSON.stringify(cmd.binding.tags)
   )

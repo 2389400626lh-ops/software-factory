@@ -389,9 +389,9 @@ describe("questions, budgets and cancel", () => {
         ?.payload.resume,
     ).toBe(asked?.resume);
     expect(
-      ofType(await t.events(runId), "artifact.recorded").some(
-        (e) => e.payload.manifest.type === "harness/resume",
-      ),
+      ofType(await t.events(runId), "artifact.recorded")
+        .filter((e) => e.typeVersion === 1)
+        .some((e) => e.payload.manifest.type === "harness/resume"),
     ).toBe(false);
     expect((await t.view(runId)).current).toMatchObject({
       kind: "approval",

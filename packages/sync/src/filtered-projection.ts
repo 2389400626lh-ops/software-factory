@@ -325,7 +325,7 @@ export async function publishFilteredTransaction(
   const log = journal(tx),
     body = await log.body(position);
   if (!body) throw new Error("missing authoritative commit");
-  const full: LogCommit = JSON.parse(body);
+  const full: Omit<LogCommit, "events"> & { events: EventEnvelope["id"][] } = JSON.parse(body);
   const cut = await log.find(bootstrap.cut.writer, bootstrap.cut.seq);
   if (!cut || cut.chain !== bootstrap.cut.chain) throw new Error("filtered bootstrap cut mismatch");
   if (prior?.sourcePosition === position && prior.sourceChain === full.chain) return prior.head;
@@ -334,7 +334,14 @@ export async function publishFilteredTransaction(
     (prior && JSON.parse((await log.body(position - 1)) ?? "null")?.chain !== prior.sourceChain)
   )
     throw new Error("filtered source discontinuity");
-  const input = await fold(full.events, bootstrap);
+  const events = await Promise.all(
+    full.events.map(async (id) => {
+      const event = await tx.event(id);
+      if (!event) throw Error("missing authoritative event");
+      return event;
+    }),
+  );
+  const input = await fold(events, bootstrap);
   const rows = new Map(prior?.rows),
     expired = new Map(prior?.expired);
   const head = prior?.head ?? genesis(bootstrap.stream);

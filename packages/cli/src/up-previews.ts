@@ -3,7 +3,7 @@ import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Integrations } from "@agentrail/contracts";
 import type { NetClient } from "@agentrail/net";
-import { previewOwnerFile, previewProcessStart } from "@agentrail/sandbox/preview";
+import { previewOwnerFile, previewOwnerPid, previewProcessStart } from "@agentrail/sandbox/preview";
 import { createPreviewPublisher, type PreviewPublisher } from "@agentrail/workflow";
 
 type PreviewNet = Pick<NetClient, "whois" | "expose" | "unexpose" | "status">;
@@ -22,8 +22,6 @@ function exited(pid: number) {
   }
 }
 
-const previewDirectory = /^sf-pv-([1-9]\d{0,9})-(v2-)?[A-Za-z0-9]{6}$/;
-
 async function orphaned(path: string, pid: number) {
   if (exited(pid)) return true;
   const start = await readFile(join(path, previewOwnerFile), "utf8").catch(() => "");
@@ -39,9 +37,8 @@ async function ownedDirectory(path: string) {
 
 async function sweepDirectories(exposed = new Set<string>()) {
   for (const name of await readdir("/tmp")) {
-    const match = previewDirectory.exec(name);
-    const pid = Number(match?.[1]);
-    if (!match || pid > 2_147_483_647) continue;
+    const pid = previewOwnerPid(name);
+    if (pid === undefined) continue;
     const path = join("/tmp", name);
     if (!exposed.has(path) && (await ownedDirectory(path)) && (await orphaned(path, pid)))
       await rm(path, { recursive: true, force: true });
@@ -139,14 +136,16 @@ export function wirePreviews(input: {
         const path = target?.[1];
         if (!path) continue;
         const name = basename(path);
-        const match = previewDirectory.exec(name);
-        const pid = Number(match?.[1]);
-        if (!match || pid > 2_147_483_647) continue;
+        const pid = previewOwnerPid(name);
+        if (pid === undefined) continue;
         exposed.add(path);
         const owned = await ownedDirectory(path);
         if (!(owned ? await orphaned(path, pid) : exited(pid))) continue;
         // New owners include the directory's unique suffix, even if the pid has been reused.
-        const removed = await net.unexpose(exposure.port, ownerFor(match[2] ? name : pid));
+        const removed = await net.unexpose(
+          exposure.port,
+          ownerFor(/-v[23]-/.test(name) ? name : pid),
+        );
         if (owned && (removed.ok || removed.error.code === "not_found"))
           await rm(path, { recursive: true, force: true });
       }

@@ -38,6 +38,12 @@ export interface LedgerQuery {
 }
 
 export interface ReadModelSource {
+  restrictedEvent?(event: FactoryEvent): boolean;
+  blobAvailability?(
+    hash: string,
+    restricted: boolean,
+    ref?: EventId,
+  ): Promise<import("@agentrail/workflow").BlobRead | undefined>;
   /** Enable Slack in default approval channels once the coordinator wires its app. */
   enableSlack?(): void;
   /** Owner-socket diagnostics for findings and replay, read in one store transaction. */
@@ -170,6 +176,11 @@ export function projectionSource(
     },
     listWorkItems: async () => projection.listWorkItems(),
     findingsReports: async () => projection.findingsReports(),
+    blobAvailability: async (hash, restricted, ref) => {
+      await loadHistory();
+      return projection.blobAvailability(hash, restricted, ref);
+    },
+    restrictedEvent: projection.restrictedEvent,
     restrictedBlob: async (hash) => projection.restrictedBlob(hash),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
     ledger: async (query) => projection.ledgerEntries(query),

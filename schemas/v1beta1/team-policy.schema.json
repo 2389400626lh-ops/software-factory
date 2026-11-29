@@ -36,6 +36,9 @@
         },
         "budgets": {
           "$ref": "#/$defs/TeamBudgets"
+        },
+        "retention": {
+          "$ref": "common.schema.json#/$defs/RetentionPolicy"
         }
       }
     },

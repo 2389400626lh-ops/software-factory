@@ -9,6 +9,8 @@ export interface UpArgs {
   maxAgents?: number;
   /** Allow the local sandbox provider: agents run on this machine without isolation. */
   devUnsafeLocalSandbox?: boolean;
+  sandbox?: "e2b";
+  backfill?: boolean;
   /** Path to a JSON price table (USD per million tokens by model id or vendor/prefix*). */
   prices?: string;
   /** The owner's GitHub login: their web-app actions, labels and reviews are one person. */
@@ -53,6 +55,9 @@ export interface UpArgs {
   tlsCert?: string;
   tlsKey?: string;
   httpsOrigin?: string;
+  httpsDataOrigin?: string;
+  factoryMcpOrigin?: string;
+  httpsDataSocket?: string;
   /**
    * Listen for the intake sources' webhooks (Sentry, PagerDuty, Linear) on this port of 127.0.0.1
    * (`--hooks-port`, P2-39): only `/hooks/v1/<source>`, each delivery checked against its signing
@@ -105,6 +110,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         if (inline !== undefined) return { ok: false, message: "--verify takes no value" };
         args.verify = true;
         break;
+      case "--backfill":
+        if (inline !== undefined) return { ok: false, message: "--backfill takes no value" };
+        args.backfill = true;
+        break;
       case "--agents":
         if (inline !== undefined) return { ok: false, message: "--agents takes no value" };
         args.agents = true;
@@ -116,6 +125,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         args.maxAgents = Number(v);
         break;
       }
+      case "--sandbox":
+        if (value() !== "e2b") return { ok: false, message: "--sandbox expects e2b" };
+        args.sandbox = "e2b";
+        break;
       case "--dev-unsafe-local-sandbox":
         if (inline !== undefined)
           return { ok: false, message: "--dev-unsafe-local-sandbox takes no value" };
@@ -247,6 +260,15 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         args.hooksPort = Number(v);
         break;
       }
+      case "--https-data-socket": {
+        const path = value();
+        if (!path || path.startsWith("-"))
+          return { ok: false, message: "--https-data-socket needs a factory-net socket" };
+        args.httpsDataSocket = path;
+        break;
+      }
+      case "--factory-mcp-origin":
+      case "--https-data-origin":
       case "--https-host":
       case "--tls-cert":
       case "--tls-key":
@@ -256,8 +278,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         if (flag === "--https-host") args.httpsHost = v;
         else if (flag === "--tls-cert") args.tlsCert = v;
         else if (flag === "--tls-key") args.tlsKey = v;
-        else if (!/^https:\/\/[^/?#@]+\/?$/.test(v))
+        else if (!URL.canParse(v) || !/^https:\/\/[^/?#@]+\/?$/.test(v))
           return { ok: false, message: "--https-origin needs an https:// origin" };
+        else if (flag === "--factory-mcp-origin") args.factoryMcpOrigin = v.replace(/\/$/, "");
+        else if (flag === "--https-data-origin") args.httpsDataOrigin = v.replace(/\/$/, "");
         else args.httpsOrigin = v.replace(/\/$/, "");
         break;
       }
@@ -282,6 +306,37 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
     return { ok: false, message: "--hooks-port must differ from --port" };
   if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
   if (args.demo && args.agents) return { ok: false, message: "Choose --demo or --agents" };
+  if (
+    (args.httpsDataOrigin || args.httpsDataSocket) &&
+    !(args.httpsPort && args.httpsDataOrigin && args.httpsDataSocket)
+  )
+    return {
+      ok: false,
+      message: "HTTPS workers require --https-port, --https-data-origin and --https-data-socket",
+    };
+  if (args.factoryMcpOrigin) {
+    if (!args.serveWorkers || (!args.httpsDataOrigin && !args.tailnetSocket))
+      return {
+        ok: false,
+        message: "--factory-mcp-origin requires a team HTTPS worker or tailnet data plane",
+      };
+    const mcp = new URL(args.factoryMcpOrigin);
+    const ports = args.httpsDataOrigin
+      ? [args.httpsPort, Number(new URL(args.httpsDataOrigin).port || 443)]
+      : [
+          args.syncPort ?? DEFAULT_SYNC_PORT,
+          args.dataPlanePort ?? DEFAULT_DATA_PLANE_PORT,
+          args.webPort,
+        ];
+    if (
+      mcp.origin !== args.factoryMcpOrigin ||
+      mcp.protocol !== "https:" ||
+      ports.includes(Number(mcp.port || 443))
+    )
+      return { ok: false, message: "Factory MCP needs a distinct HTTPS origin and listener port" };
+  }
+  if (args.httpsDataSocket && args.httpsDataSocket === args.tailnetSocket)
+    return { ok: false, message: "Use a dedicated factory-net socket for the HTTPS worker plane" };
   if (args.serveWorkers && !args.agents)
     return { ok: false, message: "--serve-workers requires --agents" };
   if (args.serveWorkers && args.devUnsafeLocalSandbox)
@@ -387,6 +442,9 @@ up options:
                      Also serve replicas (and their node joins) over HTTPS with device keys, for
                      a team without a tailnet (factory node token, factory node join).
   --https-host <addr>  The address the HTTPS listener binds (default 127.0.0.1).
+  --factory-mcp-origin <url>  Dedicated HTTPS origin for enrolled Factory MCP clients.
+  --https-data-origin <url>  Public origin of the HTTPS worker relay.
+  --https-data-socket <path>  Private factory-net management socket for this relay.
   --https-origin <url> The origin peers use, when it isn't https://<host>:<port>.
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is

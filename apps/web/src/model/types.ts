@@ -488,6 +488,8 @@ export type RunDetail = RunSummary & {
     citations: string[];
   }[];
   sandbox?: {
+    commandControl?: true;
+    control?: import("@agentrail/contracts").ControlView;
     runner: string;
     pool: string;
     lease: string;

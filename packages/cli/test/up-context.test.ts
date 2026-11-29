@@ -3,6 +3,7 @@
 // commands, per ADR-0015 and schemas/v1beta1/events.schema.json.
 import type { Actor, ContextRecordContent, EventEnvelope, Role } from "@agentrail/contracts";
 import { composeDomains, type Domain, engine, type Json, type Views } from "@agentrail/core";
+import { FILTERED_BOOTSTRAP_STREAM, filteredBootstrapDomain, SYNC_PREFIX } from "@agentrail/sync";
 import {
   memoryBlobStore,
   memoryStore,
@@ -14,13 +15,14 @@ import {
 import { describe, expect, it } from "vitest";
 import { replicaDomain, replicaRoutes } from "../src/replica.ts";
 import { replicaContext, wireContext } from "../src/up-context.ts";
-import { teamDirectory } from "../src/up-serve-workers.ts";
+import { coordinatorFiltered } from "../src/up-filtered.ts";
+import { directoryNow, teamDirectory } from "../src/up-serve-workers.ts";
 
 const NOW = Date.parse("2026-11-27T09:00:00.000Z");
 const OWNER = "sam.owner";
 const ALICE = "alice.chen";
 const aliceTailnet = { kind: "tailnet", id: "2", login: "alice" } as const;
-const owner: Actor = { kind: "user", id: OWNER };
+const owner = { kind: "user", id: OWNER } as const;
 const alice: Actor = { kind: "user", id: ALICE };
 const agent: Actor = { kind: "agent", runId: "r_run1", harness: "claude-code" };
 const content = (
@@ -38,17 +40,33 @@ const AUTHORITY = { epoch: 1, ...MINI, writer: "workflow", how: "initial" } as c
 
 function factory(team: boolean, core?: { identity: typeof MINI }) {
   const store = memoryStore();
-  const context = wireContext({ store, clock: () => NOW });
+  const blobs = memoryBlobStore();
+  const context = wireContext({
+    store,
+    clock: () => NOW,
+    ...(team && {
+      restricted: {
+        blobs,
+        directory: directoryNow(store, owner),
+        credentials: () => ["test-token-context-probe"],
+      },
+    }),
+  });
   const workflow = workflowEngine({
     store,
     node: "workflow",
-    blobs: memoryBlobStore(),
+    blobs,
     approvals: simpleApprovalPolicies(),
     budget: simpleBudgetPolicy(),
     effectors: [],
     identity: { owner: SIMULATED.owner, agent: SIMULATED.agent },
     clock: () => NOW,
-    domains: context.domains,
+    domains: [
+      ...context.domains,
+      ...(team
+        ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: filteredBootstrapDomain(() => false) }]
+        : []),
+    ],
     ...(team ? { directory: teamDirectory } : {}),
     ...(core ? { core } : {}),
   });
@@ -85,6 +103,85 @@ function factory(team: boolean, core?: { identity: typeof MINI }) {
 }
 
 describe("wireContext", () => {
+  it("journals only an opaque revision for a restricted note, and resolves bytes for its authorized reader", async () => {
+    const f = factory(true);
+    await f.initialize("maintainer");
+    const by = { key: f.key(), actor: alice, authenticatedBy: aliceTailnet };
+    const secret = await f.service.create(by, {
+      kind: "note",
+      sensitivity: "restricted",
+      content: content("test-token-context-probe"),
+    });
+    expect(secret).toMatchObject({ ok: false, error: "invalid_record" });
+    const result = await f.service.create(
+      { ...by, key: f.key() },
+      { kind: "note", sensitivity: "restricted", content: content("Private release notes") },
+    );
+    expect(result.ok).toBe(true);
+    const journal = await f.store.transaction((tx) => tx.history());
+    expect(journal.at(-1)).toMatchObject({ type: "context.record_created", typeVersion: 2 });
+    expect(JSON.stringify(journal)).not.toContain("Private release notes");
+    expect(JSON.stringify((await f.service.view(async () => false)).records())).not.toContain(
+      "Private release notes",
+    );
+    expect(JSON.stringify((await f.service.view(async () => true)).records())).toContain(
+      "Private release notes",
+    );
+    await f.setRole("viewer");
+    expect(
+      await f.service.create(
+        { ...by, key: f.key() },
+        { kind: "note", sensitivity: "restricted", content: content("Revoked") },
+      ),
+    ).toMatchObject({ ok: false, error: "not_allowed" });
+  });
+  it("bootstraps a fixed-view peer at a journal cut and rechecks its directory grant on the next page", async () => {
+    const f = factory(true, { identity: MINI });
+    await f.initialize("viewer");
+    const peer = {
+      transport: "https",
+      node: "reader",
+      key: "sha256:" + "a".repeat(64),
+      roles: ["filtered_replica"],
+    } as const;
+    await f.directory({
+      kind: "join_node",
+      expires: NOW + 10000,
+      binding: {
+        node: peer.node,
+        key: peer.key,
+        role: "filtered_replica",
+        pools: [],
+        tags: [],
+        userId: ALICE,
+      },
+    });
+    const routes = coordinatorFiltered(f.workflow, MINI.coordinator, owner);
+    const req = {
+      method: "POST",
+      path: SYNC_PREFIX + "/hello",
+      headers: {},
+      signal: new AbortController().signal,
+      body: Buffer.from(
+        JSON.stringify({
+          roles: ["filtered_replica"],
+          protocol: 1,
+          version: "1",
+          clock: Date.now(),
+        }),
+      ),
+    };
+    const hello = () => routes({ ...peer, roles: [...peer.roles] }, req);
+    const r = await hello();
+    expect(r.status).toBe(200);
+    expect(JSON.parse(new TextDecoder().decode(r.body)).value).toMatchObject({
+      node: MINI.coordinator,
+      granted: ["filtered_replica"],
+      filteredHead: { seq: expect.any(Number) },
+    });
+    await f.directory({ kind: "deactivate_user", id: ALICE, reason: "removed from team" });
+    expect((await hello()).status).toBe(403);
+  });
   it("attaches one service over one reader", () => {
     const f = factory(false);
     expect(f.context.attach(f.workflow.core.handle)).toBe(f.service);

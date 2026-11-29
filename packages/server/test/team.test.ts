@@ -1,5 +1,6 @@
 // Synthetic directory and catalog events follow ADR-0015 and schemas/v1beta1/user.schema.json.
 // Tailnet replies are the factory-net WhoIs wire goldens, shared with the sync authenticator.
+
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -11,6 +12,7 @@ import {
   type RunActionRequest,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import { hashBytes } from "@agentrail/workflow";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DirectorySnapshot } from "../../directory/src/index.ts";
 import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "../../net/src/index.ts";
@@ -511,9 +513,10 @@ describe("event disclosure", () => {
   }
   it("protects restricted content even when a normal manifest also names the same hash", async () => {
     const h = await setup();
-    const fact = demoEvents().find((e) => e.type === "artifact.recorded");
-    if (fact?.type !== "artifact.recorded") throw new Error("missing demo artifact");
-    const { manifest } = fact.payload;
+    const fact = demoEvents().find((e) => e.type === "artifact.recorded" && e.typeVersion === 1);
+    if (fact?.type !== "artifact.recorded" || fact.typeVersion !== 1)
+      throw new Error("missing demo artifact");
+    const manifest = { ...fact.payload.manifest, hash: hashBytes("fixture") };
     h.source.append(
       toEvents(
         ["restricted", "normal"].map((sensitivity) => ({
@@ -809,4 +812,6 @@ it("allows node administration only for admins and keeps the token response unca
   const admin = { actor: { kind: "user", id: alice }, authenticatedBy: identity };
   expect(mint.mock.calls).toEqual([[admin, grant]]);
   expect(forget.mock.calls).toEqual([[admin, "laptop"]]);
+  h.team.nodeAdmin.workerReady = async () => true;
+  expect((await h.peer(tokens, "POST", { ...grant, role: "worker" })).status).toBe(200);
 });

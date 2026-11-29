@@ -1,6 +1,8 @@
 import { parseArgs as parseOptions } from "node:util";
 import type { ApplyArgs } from "./apply.ts";
+import { BACKUP_USAGE, type BackupArgs, parseBackupArgs } from "./backup.ts";
 import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
+import { COORDINATOR_USAGE, type CoordinatorArgs, parseCoordinatorArgs } from "./coordinator.ts";
 import {
   EXPLAIN_USAGE,
   EXPLAIN_USAGE_LINE,
@@ -89,6 +91,8 @@ export type Parsed =
   | { command: "pack"; args: PackArgs }
   | { command: "mcp-session"; args: McpSessionArgs }
   | { command: "connect"; args: ConnectArgs }
+  | { command: "backup"; args: BackupArgs }
+  | { command: "coordinator"; args: CoordinatorArgs }
   | { command: "node"; args: NodeArgs }
   | { command: "github-app"; argv: string[] }
   | {
@@ -171,6 +175,8 @@ export function parseArgs(argv: readonly string[]): Parsed {
   if (command === "apply" || command === "pack") return configCommand(command, args);
   if (command === "mcp") return parseMcpSession(args);
   if (command === "connect") return parseConnect(args);
+  if (command === "coordinator") return parseCoordinatorArgs(args);
+  if (command === "backup") return parseBackupArgs(args);
   if (command === "node") return parseNodeArgs(args);
   if (command === "github-app")
     return args.includes("--help") ? { command: "help" } : { command, argv: args };
@@ -337,6 +343,8 @@ Usage:
   factory apply <file-or-dir> [--dir <repo>] [--dry-run] [--json]
   factory validate [dir] [--json] [--team-policy <file|->]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${COORDINATOR_USAGE}
+  ${BACKUP_USAGE}
   ${NODE_USAGE}
   ${INIT_USAGE_LINE}
   ${PLAN_USAGE_LINE}

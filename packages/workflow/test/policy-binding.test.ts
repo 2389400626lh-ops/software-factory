@@ -62,7 +62,7 @@ function patched(
 
 const artifactHash = (events: FactoryEvent[], name: string) =>
   events.flatMap((e) =>
-    e.type === "artifact.recorded" && e.payload.manifest.name === name
+    e.type === "artifact.recorded" && e.typeVersion === 1 && e.payload.manifest.name === name
       ? [e.payload.manifest.hash]
       : [],
   );

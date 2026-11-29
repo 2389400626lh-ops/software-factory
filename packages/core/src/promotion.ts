@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Principal, Sha256 } from "@agentrail/contracts";
+import type {
+  ArtifactTombstonedV2Payload,
+  EventEnvelope,
+  Principal,
+  Sha256,
+} from "@agentrail/contracts";
 import { journal, type StoreTransaction } from "@agentrail/store";
 import { storedRole, storeRole } from "./authority.ts";
 import {
@@ -236,6 +241,13 @@ export async function promoteIn(
   });
   return authority;
 }
+/** Legacy expirations cover a digest globally. Version two expires a single journal reference. */
+export function tombstoneKey(event: Pick<EventEnvelope, "stream" | "typeVersion" | "payload">) {
+  if (event.typeVersion === 1) return JSON.stringify([1, (event.payload as { hash: Sha256 }).hash]);
+  if (event.typeVersion !== 2) throw Error("unknown tombstone version");
+  const p = event.payload as ArtifactTombstonedV2Payload;
+  return JSON.stringify([2, event.stream, p.refEvent, p.sha256]);
+}
 export async function resumeIn(
   tx: StoreTransaction,
   target: Successor,
@@ -263,13 +275,11 @@ export async function resumeIn(
   }
   await tx.put("authority", "reviewed", JSON.stringify({ by, reviewed, at: now }));
   const dead = new Set(
-    (await tx.history())
-      .filter((e) => e.type === "artifact.tombstoned")
-      .map((e) => (e.payload as { hash: string }).hash),
+    (await tx.history()).filter((e) => e.type === "artifact.tombstoned").map(tombstoneKey),
   );
   for (const { value } of (await tx.entries?.("orphan")) ?? []) {
-    const archive = JSON.parse(value) as { tombstones: { payload: { hash: string } }[] };
-    if (archive.tombstones.some((e) => !dead.has(e.payload.hash)))
+    const archive = JSON.parse(value) as { tombstones: EventEnvelope[] };
+    if (archive.tombstones.some((e) => !dead.has(tombstoneKey(e))))
       throw new Error("quarantined tombstones require reconciliation");
   }
   await metadata(tx, stored.authority.writer, { kind: "resume", by }, now);

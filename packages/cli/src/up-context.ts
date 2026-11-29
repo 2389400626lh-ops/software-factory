@@ -11,9 +11,12 @@
  * Call `wireContext` before the engine is built, pass `domains` to `workflowEngine`, then
  * `attach(engine.core.handle)` once it exists, and give the server `{ service }`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createSecretGuard } from "@agentrail/agent-stage";
 import {
   accessFor,
   CONTEXT_PREFIX,
+  type ContextBlobs,
   type ContextCommand,
   type ContextDomainOptions,
   type ContextReader,
@@ -22,6 +25,9 @@ import {
   contextReader,
   contextService,
   defaultMayWrite,
+  prepareRestricted,
+  type RestrictedRevision,
+  type Write,
 } from "@agentrail/context";
 import type { Command, Domain, Handled } from "@agentrail/core";
 import {
@@ -30,6 +36,7 @@ import {
   directoryView,
 } from "@agentrail/directory";
 import type { EventStore } from "@agentrail/store";
+import type { DirectoryView } from "@agentrail/workflow";
 
 type MayWrite = NonNullable<ContextDomainOptions["mayWrite"]>;
 
@@ -86,16 +93,88 @@ export function wireContext(input: {
   clock?: () => number;
   /** Default `teamMayWrite`, which falls back to the domain's own rules without a directory. */
   mayWrite?: MayWrite;
+  restricted?: {
+    blobs: ContextBlobs;
+    directory: () => Promise<DirectoryView>;
+    credentials: () => Iterable<string>;
+  };
 }): ContextWiring {
   const clock = input.clock ?? Date.now;
   const reader = contextReader(input.store);
-  const domain = contextDomain({ mayWrite: input.mayWrite ?? teamMayWrite });
+  const staged = new AsyncLocalStorage<RestrictedRevision>();
+  const restricted = input.restricted;
+  function authorized(by: Write, directory: DirectoryView) {
+    return (
+      by.actor.kind === "user" &&
+      directory.mode === "team" &&
+      !!by.authenticatedBy &&
+      !!directory.canActAs?.(
+        by.authenticatedBy as DirectoryAuthentication,
+        { kind: "user", id: by.actor.id },
+        "read_restricted",
+      )
+    );
+  }
+  const domain = contextDomain({
+    mayWrite: input.mayWrite ?? teamMayWrite,
+    authorizeRestricted(command, actor, state) {
+      const snapshot = state.directory as DirectorySnapshot | null;
+      if (
+        !restricted ||
+        !snapshot ||
+        !authorized(
+          {
+            key: "",
+            actor,
+            ...(command.authenticatedBy && { authenticatedBy: command.authenticatedBy }),
+          },
+          directoryView(snapshot),
+        )
+      )
+        return false;
+      if (command.kind === "retire") return true;
+      if (command.kind !== "create" && command.kind !== "revise") return false;
+      const revision = staged.getStore();
+      const kind = command.kind === "create" ? command.recordKind : state.contextRecord?.kind;
+      if (!revision || !kind) return false;
+      const expected = prepareRestricted(
+        command.recordId,
+        kind,
+        (state.contextRecord?.revision ?? 0) + 1,
+        command.content,
+      ).handle;
+      return (
+        expected.recordId === revision.recordId &&
+        expected.revision === revision.revision &&
+        expected.digest === revision.digest &&
+        expected.blob.sha256 === revision.blob.sha256
+      );
+    },
+  });
   let service: ContextService | undefined;
   return {
     domains: [{ prefix: CONTEXT_PREFIX, domain }],
     reader,
     attach(handle) {
-      service ??= contextService({ handle, reader, clock });
+      service ??= contextService({
+        handle,
+        reader,
+        clock,
+        ...(restricted && {
+          restricted: {
+            blobs: restricted.blobs,
+            async stage(by, handle, bytes, publish) {
+              if (!authorized(by, await restricted.directory()))
+                return { ok: false, error: "not_allowed" };
+              const guard = createSecretGuard();
+              for (const value of restricted.credentials()) guard.addCredential(value);
+              if (guard.leaks(new TextDecoder().decode(bytes)))
+                return { ok: false, error: "invalid_record" };
+              return staged.run(handle, publish);
+            },
+          },
+        }),
+      });
       return service;
     },
   };
@@ -110,7 +189,13 @@ export function replicaContextDomain(): DomainRoute {
 }
 
 /** A replica's context reads, over its own copy of the log. Every write is refused. */
-export function replicaContext(store: EventStore): ContextService {
+export function replicaContext(store: EventStore, blobs?: ContextBlobs): ContextService {
   const refuse = async (): Promise<Handled> => ({ ok: false, error: "not-authority" });
-  return contextService({ handle: refuse, reader: contextReader(store) });
+  return contextService({
+    handle: refuse,
+    reader: contextReader(store),
+    ...(blobs && {
+      restricted: { blobs, stage: async () => ({ ok: false, error: "not_allowed" }) },
+    }),
+  });
 }

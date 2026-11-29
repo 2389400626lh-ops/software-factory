@@ -38,6 +38,7 @@ export function submitRun(
     workItemId: body.workItem.id,
     template: body.template,
     configDigest: body.configDigest,
+    ...(config.retention && { retention: config.retention }),
     ...(body.params && Object.keys(body.params).length > 0 ? { params: body.params } : {}),
     ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
     initiator: body.initiator,

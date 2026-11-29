@@ -86,6 +86,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "apply":
     case "mcp-session":
     case "connect":
+    case "coordinator":
+    case "backup":
     case "node":
     case "gate":
     case "gate-resolve":
@@ -173,6 +175,14 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
       return applyCommand(parsed.args, io);
     case "mcp-session":
       return mcpSessionCommand(parsed.args, io.cwd);
+    case "coordinator":
+    case "backup": {
+      const { authorityCommand } = await import("./authority-command.ts");
+      const driver = process.versions.bun
+        ? await import("@agentrail/store/sqlite-bun")
+        : await import("@agentrail/store/sqlite-node");
+      return authorityCommand(parsed, io.cwd, driver.open);
+    }
     case "node":
       return nodeCommand(parsed.args, io);
     case "validate": {

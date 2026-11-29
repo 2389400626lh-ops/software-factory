@@ -34,7 +34,7 @@ export type OperatorInventory = {
     adopted?: CommitRef;
     status: "active" | "retired" | "burned";
   }[];
-  candidates: Candidate[];
+  candidates: (Candidate & { transportKey?: string })[];
   holders: string[];
 };
 export async function readInventory(path: string): Promise<OperatorInventory> {
@@ -60,6 +60,8 @@ export async function readInventory(path: string): Promise<OperatorInventory> {
     i.candidates.length !== 1 ||
     !i.candidates[0]?.key ||
     !i.candidates[0]?.node ||
+    (i.candidates[0].transportKey !== undefined &&
+      (typeof i.candidates[0].transportKey !== "string" || !i.candidates[0].transportKey)) ||
     isReservedWriterId(i.candidates[0].node)
   )
     throw new Error("invalid operator inventory");
@@ -412,17 +414,29 @@ export async function reconcileOrphans(
   store: EventStore,
   core: {
     reconcileTombstones(
-      items: readonly {
-        stream: string;
-        hash: string;
-        reason: "retention" | "manual" | "secret_detected";
-      }[],
+      items: readonly (
+        | { stream: string; expiry: import("@agentrail/contracts").ArtifactTombstonedV2Payload }
+        | {
+            stream: string;
+            hash: string;
+            reason: "retention" | "manual" | "secret_detected";
+          }
+      )[],
     ): Promise<void>;
   },
 ) {
   const archives = await listOrphans(store);
   for (const archive of archives) {
     for (const event of archive.tombstones) {
+      if (event.typeVersion === 2) {
+        await core.reconcileTombstones([
+          {
+            stream: event.stream,
+            expiry: event.payload as import("@agentrail/contracts").ArtifactTombstonedV2Payload,
+          },
+        ]);
+        continue;
+      }
       const { hash, reason } =
         event.payload as import("@agentrail/contracts").ArtifactTombstonedPayload;
       await core.reconcileTombstones([{ stream: event.stream, hash, reason }]);

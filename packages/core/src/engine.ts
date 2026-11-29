@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   type Actor,
+  type ArtifactTombstonedV2Payload,
   type EventEnvelope,
   type EventId,
   formatEventId,
   type NodeId,
   type Sha256,
+  validate,
 } from "@agentrail/contracts";
 import { type EventStore, journal, type Pending, type StoreTransaction } from "@agentrail/store";
 import {
@@ -64,13 +66,23 @@ import {
   store as storeCommit,
 } from "./log.ts";
 import { projectionStore } from "./projections.ts";
-import { missingForStream, requireFullStore } from "./promotion.ts";
+import { missingForStream, requireFullStore, tombstoneKey } from "./promotion.ts";
 
 const component: Actor = { kind: "system", component: "coordinator" };
 /** The most due rows `dispatch` reads at a time while it passes held rows over. */
 const DUE_PAGE = 4096;
 
 export type EngineOptions = {
+  /** Resolve opaque execution inputs inside the decision transaction. */
+  prepareRunView?(tx: StoreTransaction, run: Json, now: number): Promise<Json>;
+  /** Stage immutable content before the event is validated, projected, or journaled. */
+  prepareFact?(
+    tx: StoreTransaction,
+    fact: Fact,
+    command: Readonly<Command<Json>>,
+    views: Readonly<Views>,
+    now: number,
+  ): Promise<Fact>;
   /** Phase 1's `ingest`: the one origin that may relay user-attributed events. */
   coordinatorNode?: string;
   maxPeerSkewMs?: number;
@@ -144,6 +156,8 @@ export function engine<C extends Json, S extends Views>(
   domain: Domain<C, S>,
   clock = Date.now,
   {
+    prepareFact,
+    prepareRunView,
     coordinatorNode = node,
     maxPeerSkewMs = 300_000,
     role = "coordinator",
@@ -521,7 +535,9 @@ export function engine<C extends Json, S extends Views>(
     cause?: EventId,
   ) {
     const ids: EventId[] = [];
-    const views = await state(tx, cmd.stream);
+    const rows = await state(tx, cmd.stream);
+    const views =
+      prepareRunView && rows.run ? { ...rows, run: await prepareRunView(tx, rows.run, now) } : rows;
     // The leases the decision reads (P2-R1 M7): their rows as this transaction holds them.
     const keys = domain.leasesRead?.(cmd, views) ?? [];
     const held: Record<string, Lease> = {};
@@ -533,7 +549,15 @@ export function engine<C extends Json, S extends Views>(
       ids.push(
         await emit(
           tx,
-          await makeEvent(tx, fact, cmd.stream, cmd.actor, cmd.correlationId, cause, now),
+          await makeEvent(
+            tx,
+            prepareFact ? await prepareFact(tx, fact, cmd, views, now) : fact,
+            cmd.stream,
+            cmd.actor,
+            cmd.correlationId,
+            cause,
+            now,
+          ),
         ),
       );
     return ids;
@@ -899,36 +923,96 @@ export function engine<C extends Json, S extends Views>(
     },
     /** Owner-local retention sweep during recovery, including verified tombstones exported by peers. */
     async reconcileTombstones(
-      items: readonly {
-        stream: string;
-        hash: Sha256;
-        reason: "retention" | "manual" | "secret_detected";
-      }[],
+      items: readonly (
+        | { stream: string; expiry: ArtifactTombstonedV2Payload }
+        | {
+            stream: string;
+            hash: Sha256;
+            reason: "retention" | "manual" | "secret_detected";
+          }
+      )[],
     ) {
       return run(async (tx, { now }) => {
         const state = (await standing(tx, self)).state;
         if (state.state !== "recovering") throw new Error("recovering coordinator required");
         const dead = new Set(
-          (await tx.history())
-            .filter((e) => e.type === "artifact.tombstoned")
-            .map((e) => (e.payload as { hash: string }).hash),
+          (await tx.history()).filter((e) => e.type === "artifact.tombstoned").map(tombstoneKey),
         );
-        for (const { stream, hash, reason } of items) {
-          if (dead.has(hash)) continue;
-          if (!validDigest(hash) || !["retention", "manual", "secret_detected"].includes(reason))
-            throw new Error("invalid tombstone");
+        for (const item of items) {
+          const versioned = "expiry" in item;
+          const fact: Fact = {
+            type: "artifact.tombstoned",
+            typeVersion: versioned ? 2 : 1,
+            payload: versioned
+              ? { ...item.expiry, tombstonedAt: new Date(now).toISOString() }
+              : { hash: item.hash, reason: item.reason },
+          };
           const event = await makeEvent(
             tx,
-            { type: "artifact.tombstoned", typeVersion: 1, payload: { hash, reason } },
-            stream,
-            component,
+            fact,
+            item.stream,
+            versioned ? { kind: "system", component: "retention" } : component,
             undefined,
             undefined,
             now,
           );
+          if (!validate("Event", event).ok) throw Error("invalid tombstone");
+          const ref = tombstoneKey(event);
+          if (dead.has(ref)) continue;
+          if (versioned) {
+            const reference = await tx.event(item.expiry.refEvent);
+            const checked = reference && validate("Event", reference);
+            const original = checked?.ok ? checked.value : undefined;
+            const hashes =
+              original?.type === "artifact.recorded"
+                ? original.typeVersion === 1
+                  ? [original.payload.manifest.hash]
+                  : [original.payload.blob.sha256, original.payload.manifestBlob.sha256]
+                : original?.typeVersion === 2 &&
+                    (original.type === "context.record_created" ||
+                      original.type === "context.record_revised")
+                  ? [original.payload.blob.sha256]
+                  : [];
+            if (original?.stream !== item.stream || !hashes.includes(item.expiry.sha256))
+              throw Error("quarantined retention reference is outside the adopted prefix");
+          }
           await append(tx, event, false);
-          dead.add(hash);
+          if (versioned)
+            await tx.put(
+              "checkpoint",
+              "retention-collection/" + item.expiry.sha256,
+              JSON.stringify({ hash: item.expiry.sha256 }),
+            );
+          dead.add(ref);
         }
+      });
+    },
+    /** Local reference maintenance uses the same authority, clock and commit fence as commands. */
+    async retentionTransaction<T>(
+      work: (
+        tx: StoreTransaction,
+        now: number,
+        append: (stream: string, fact: Fact) => Promise<void>,
+      ) => Promise<T>,
+    ) {
+      return run(async (tx, { now }) => {
+        if (await gate(tx, now)) throw Error("not_coordinator");
+        return work(tx, now, async (stream, fact) => {
+          if (fact.type !== "artifact.tombstoned" || fact.typeVersion !== 2)
+            throw Error("expected reference tombstone");
+          await emit(
+            tx,
+            await makeEvent(
+              tx,
+              fact,
+              stream,
+              { kind: "system", component: "retention" },
+              undefined,
+              undefined,
+              now,
+            ),
+          );
+        });
       });
     },
     /** The last commit in the log. */

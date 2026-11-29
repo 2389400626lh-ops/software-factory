@@ -36,6 +36,7 @@ import {
   type WorkflowEngine,
 } from "@agentrail/workflow";
 import metadata from "../package.json" with { type: "json" };
+import { credentialRequest } from "./credential-lane.ts";
 import { type CoordinatorTools, coordinatorMcpHandler } from "./up-factory-mcp-tools.ts";
 import { startHttpsLeaseRelay } from "./up-https-relay.ts";
 
@@ -60,6 +61,7 @@ export function wireFactoryMcp(opts: {
   origin: string;
   publicOrigin?: string;
   allowedOrigins?: readonly string[];
+  teamControl?: boolean;
   extraTools?: readonly ExtraTool[];
   sessionRelay?: SessionRelay;
   engine: WorkflowEngine;
@@ -83,9 +85,33 @@ export function wireFactoryMcp(opts: {
   }
   function handler(peer?: SessionPeer) {
     const settings = { ...opts, sessions, verifiedPeer: () => peer };
-    return opts.coordinator
+    const run = opts.coordinator
       ? coordinatorMcpHandler({ ...settings, version: metadata.version }, opts.coordinator)
       : factoryMcpHandler(settings);
+    if (!opts.teamControl) return run;
+    return async (request: Request) => {
+      const token = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(
+        request.headers.get("authorization") ?? "",
+      )?.[1];
+      const session = token && (await sessions.authenticate(token));
+      if (!session) return run(request);
+      const leases = (await leaseRecords(engine.options.store).open()).filter(
+        (r) => r.worker === session.worker && r.runId === session.runId,
+      );
+      let forward = run;
+      for (const lease of leases) {
+        const next = forward;
+        forward = (req) =>
+          credentialRequest(
+            req,
+            opts.dispatcher.control.enterCredentialLane,
+            lease.leaseId,
+            "factory_mcp",
+            next,
+          );
+      }
+      return forward(request);
+    };
   }
   return {
     sessions,

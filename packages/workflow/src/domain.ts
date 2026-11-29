@@ -86,7 +86,13 @@ import {
   type RecheckJob,
   type SpawnJob,
 } from "./spawn.ts";
-import { agentAttempts, foldRun, type RunView, TERMINAL } from "./state.ts";
+import {
+  agentAttempts,
+  foldConfiguredRun,
+  type RunView,
+  resolveRestrictedOutputs,
+  TERMINAL,
+} from "./state.ts";
 
 export type RunViews = {
   controlLosses: Json;
@@ -162,7 +168,14 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         perStream: true,
         appliesTo: (e) => e.stream.startsWith("run:"),
         initial: null,
-        reduce: (view, e) => foldRun(view as RunView | null, e) as unknown as Json,
+        reduce: (view, e) => {
+          const run = view as RunView | null;
+          return foldConfiguredRun(
+            run,
+            e,
+            run ? deps.configs.get(run.configDigest) : undefined,
+          ) as unknown as Json;
+        },
       },
       active: {
         appliesTo: (e) => e.type === "run.created" || e.type === "run.status_changed",
@@ -236,9 +249,11 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
     decide(command, views, now, leases) {
       const read = views as Readonly<Record<string, unknown>>;
       const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
+      const projected = views.run as unknown as RunView | null;
+      const pinned = projected && deps.configs.get(projected.configDigest);
       const decision = decideRun(
         command.body as unknown as RunCommand,
-        views.run as unknown as RunView | null,
+        projected && pinned ? resolveRestrictedOutputs(projected, pinned) : projected,
         command.stream,
         command.actor,
         now,

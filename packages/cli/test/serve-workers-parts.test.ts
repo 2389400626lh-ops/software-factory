@@ -188,10 +188,10 @@ describe("factory worker and factory replica on the command line", () => {
     }
   }
 
-  it("refuses HTTPS worker tokens on the command line", () => {
+  it("routes HTTPS worker token requests to the coordinator for admission", () => {
     expect(parseArgs(["node", "token", "worker", "laptop"])).toMatchObject({
-      command: "error",
-      message: expect.stringContaining("HTTPS serves replicas only"),
+      command: "node",
+      args: { kind: "token", role: "worker", pools: ["laptop"] },
     });
   });
 

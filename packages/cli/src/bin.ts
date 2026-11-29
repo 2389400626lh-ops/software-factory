@@ -145,6 +145,8 @@ if (parsed.command === "connect") {
     agents: { gateway: dockerGatewaySandboxes() },
   });
 } else if (
+  parsed.command === "coordinator" ||
+  parsed.command === "backup" ||
   parsed.command === "node" ||
   parsed.command === "pack" ||
   parsed.command === "apply" ||

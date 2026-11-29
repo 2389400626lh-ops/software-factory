@@ -3,6 +3,7 @@ import type { RejectionNotice, reader } from "@agentrail/intake";
 import { blobPolicies, type TeamOptions } from "@agentrail/server";
 import type { WebSocketLike } from "@agentrail/slack";
 import {
+  agentAttempts,
   type BlobStore,
   contextReservations,
   type createScheduler,
@@ -25,7 +26,11 @@ import {
 import type { AgentsInput, AgentsRuntime, AgentsStarted } from "./up-agents-types.ts";
 import type { wireContext } from "./up-context.ts";
 import type { wireContextPrompt } from "./up-context-prompt.ts";
-import { wireFactoryMcp } from "./up-factory-mcp.ts";
+import {
+  factoryTailnetGitRelay,
+  listenRemoteFactoryMcp,
+  wireFactoryMcp,
+} from "./up-factory-mcp.ts";
 import type { CoordinatorTools } from "./up-factory-mcp-tools.ts";
 import { wireFindings } from "./up-findings.ts";
 import { githubCommentCoordinator } from "./up-intake-github.ts";
@@ -87,6 +92,7 @@ export async function startAgentsRuntime(
     effectors: ReturnType<typeof wireAgentEffectors>;
   },
 ): Promise<AgentsStarted> {
+  let factoryMcp: ReturnType<typeof wireFactoryMcp> | undefined;
   const { args, rt, source, owner, warn } = input;
   const {
     factory,
@@ -218,6 +224,12 @@ export async function startAgentsRuntime(
   let serving: ServingWorkers | undefined;
   if (plan) {
     try {
+      if (rt.reviews) scheduler.workers.reviews.configure(rt.reviews);
+      if (rt.control) {
+        scheduler.workers.control.configure(rt.control);
+        modelProxy.useCredentialLane?.(scheduler.workers.control.enterCredentialLane);
+        mcp?.useCredentialLane(scheduler.workers.control.enterCredentialLane);
+      }
       serving = await startServeWorkers({
         plan,
         stateDir: input.stateDir,
@@ -227,6 +239,9 @@ export async function startAgentsRuntime(
         source,
         blobs,
         owner,
+        ...(args.factoryMcpOrigin && {
+          remoteLeaseExpiry: async (id, peer) => factoryMcp?.remoteLeaseExpiry(id, peer),
+        }),
         pools: [...pools.keys()],
         modelProxyUrl: modelProxy.url,
         heartbeatMs: Math.max(1000, rt.heartbeatMs ?? Math.floor((rt.leaseTtlMs ?? 60_000) / 3)),
@@ -310,6 +325,7 @@ export async function startAgentsRuntime(
     if (integrations.slack || integrations.webPush || integrations.webhooks?.length) {
       const slack = integrations.slack;
       people = await wirePeople({
+        ...(args.backfill && { backfill: true }),
         stateDir: input.stateDir,
         webhooks: integrations.webhooks ?? [],
         owner,
@@ -375,7 +391,7 @@ export async function startAgentsRuntime(
   }
 
   // The factory MCP (P2-32), at `/mcp` once the server's origin is known.
-  let factoryMcp: ReturnType<typeof wireFactoryMcp> | undefined;
+  let remoteMcp: Awaited<ReturnType<typeof listenRemoteFactoryMcp>> | undefined;
 
   // 12. Loops.
   const stop = new AbortController();
@@ -467,7 +483,33 @@ export async function startAgentsRuntime(
     server: {
       context: { service: gated(gate, contextService) },
       wave4: {
-        policy: gated(gate, policyService),
+        reviews: gated(gate, scheduler.workers.reviews),
+        ...(plan && {
+          control: gated(gate, scheduler.workers.control),
+          sandbox: gated(gate, scheduler.workers.control).sandbox,
+          async sessionRestricted(id) {
+            const view = await engine.view(id);
+            if (!view || !(await engine.loadConfig(view.configDigest))) return true;
+            const spec = engine.config(view.configDigest)?.definition.spec;
+            if (!spec) return true;
+            return agentAttempts(view).some((attempt) => {
+              const stage = spec.stages.find((s) => s.id === attempt.stage.id);
+              if (stage?.kind !== "agent") return true;
+              return [...stage.outputs, ...(stage.inputs ?? [])].some((ref) => {
+                const name = ref.split(".").at(-1) ?? ref;
+                return spec.artifacts?.[name]?.sensitivity === "restricted";
+              });
+            });
+          },
+        }),
+        policy: gated(gate, {
+          ...policyService,
+          async set(put, actor, proof) {
+            const result = await policyService.set(put, actor, proof);
+            if ("version" in result) await serving?.retentionChanged?.();
+            return result;
+          },
+        }),
         policyImpact: gated(gate, { policyImpact }).policyImpact,
         // The budget book and the configured limits now (ADR-0019 §6), for `TEAM_API_ROUTES.budgets`.
         budgets: () =>
@@ -537,11 +579,25 @@ export async function startAgentsRuntime(
     contextPrompt,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
     factoryMcp: () => factoryMcp,
-    start(url) {
+    async start(url) {
       setBaseUrl(url);
       // A session claims its own run's attempt through the dispatcher (`claimRun`, P2-32b).
+      if (args.factoryMcpOrigin && plan?.tailnet && !plan.httpsData) {
+        plan.tailnetMcp = factoryTailnetGitRelay({
+          socketPath: plan.tailnet.socketPath,
+          port: plan.tailnet.dataPlanePort,
+          leaseExpiry: async (id, peer) => factoryMcp?.remoteLeaseExpiry(id, peer),
+        });
+      }
+      const remoteRelay = plan?.devicePlane?.sessionRelay ?? plan?.tailnetMcp?.sessionRelay;
       factoryMcp = wireFactoryMcp({
+        teamControl: !!plan,
         origin: url,
+        ...(args.factoryMcpOrigin &&
+          remoteRelay && {
+            publicOrigin: args.factoryMcpOrigin,
+            sessionRelay: remoteRelay,
+          }),
         engine,
         context: contextService,
         coordinator: runtime.mcpTools,
@@ -550,6 +606,39 @@ export async function startAgentsRuntime(
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
+      if (args.factoryMcpOrigin && plan?.httpsData && plan.https) {
+        await factoryMcp.invalidateRemote();
+        remoteMcp = await listenRemoteFactoryMcp({
+          origin: args.factoryMcpOrigin,
+          transport: "https",
+          wire: factoryMcp,
+          host: plan.https.host,
+          port: Number(new URL(args.factoryMcpOrigin).port || 443),
+          cert: plan.https.cert,
+          key: plan.https.key,
+          async roleFor(d) {
+            const snapshot = (
+              (await engine.core.projections("directory")) as unknown as {
+                directory?: import("@agentrail/directory").DirectorySnapshot;
+              }
+            ).directory;
+            return snapshot?.nodes?.find((n) => n.node === d.node && n.key === d.key && !n.inactive)
+              ?.role;
+          },
+        });
+      }
+      if (args.factoryMcpOrigin && plan?.tailnetMcp && plan.tailnet && factoryMcp) {
+        await factoryMcp.invalidateRemote();
+        remoteMcp = await listenRemoteFactoryMcp({
+          origin: args.factoryMcpOrigin,
+          wire: factoryMcp,
+          transport: "tailnet",
+          net: plan.tailnet.net,
+          stateDir: input.stateDir,
+          port: Number(new URL(args.factoryMcpOrigin).port || 443),
+          owner: plan.tailnet.owner,
+        });
+      }
       checks.start(rt.pollMs ?? 1000);
       // Its failures are warnings, and the next tick retries the window.
       void findings.start();
@@ -568,6 +657,8 @@ export async function startAgentsRuntime(
         // has finished, before anything it may use is closed (P2-R3a M7).
         await stopInput();
         // No worker claims anything more once the coordinator is stopping.
+        await remoteMcp?.close();
+        await factoryMcp?.invalidateRemote();
         await serving?.close();
         // Then nothing more comes in: Slack, the webhook listener and the relay.
         await people?.stop().catch(() => undefined);

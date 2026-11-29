@@ -7,7 +7,7 @@ import {
   validateRef,
   type WorkItemCreatedPayload,
 } from "@agentrail/contracts";
-import { createLinearClient } from "@agentrail/linear";
+import { createLinearClient, LINEAR_POLL_CLOCK_ALLOWANCE_MS } from "@agentrail/linear";
 import { createRelayApp, memoryRelayStore, registerEndpoint } from "@agentrail/relay";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
@@ -385,9 +385,9 @@ describe("factory push intake", () => {
       runtime = await wiring().start(deps);
       await runtime.poll();
       expect(windows).toEqual([
-        new Date(time + 100_000 - 300_000).toISOString(),
-        new Date(time + 100_001 - 300_000).toISOString(),
-        new Date(time + 100_001 - 300_000).toISOString(),
+        new Date(time + 100_000 - 300_000 - LINEAR_POLL_CLOCK_ALLOWANCE_MS).toISOString(),
+        new Date(time + 100_001 - 300_000 - LINEAR_POLL_CLOCK_ALLOWANCE_MS).toISOString(),
+        new Date(Date.parse(graphqlPrompt.createdAt) - 300_000).toISOString(),
       ]);
       expect(db.work.size).toBe(2);
     } finally {

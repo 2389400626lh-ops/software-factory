@@ -33,7 +33,7 @@
     "Exclusion": {
       "description": "A party that may not approve, for separation of duties.",
       "type": "string",
-      "enum": ["requester", "run_initiator", "agent", "last_pusher"]
+      "enum": ["requester", "run_initiator", "agent", "last_pusher", "contributor"]
     },
     "Approvers": {
       "description": "Who may approve. Exactly one of: 'static' (a fixed list), 'resolver' (looked up at decision time) or 'policy' (a CEL expression).",

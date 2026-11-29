@@ -278,6 +278,7 @@ export type RunCommand =
     };
 
 export type DomainDeps = {
+  restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
   configs: { get(digest: string): CompiledWorkflow | undefined };
   /** JSON content of artifacts by hash (triage results), and change stats by change hash. */

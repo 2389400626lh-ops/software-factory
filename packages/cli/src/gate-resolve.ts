@@ -73,7 +73,12 @@ async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<str
               event.node === entry.provenance.node && event.occurredAt === entry.createdAt;
           if (!sameVerification || event.type !== "artifact.recorded") continue;
           const checked = validate("Event", event);
-          if (!checked.ok || checked.value.type !== "artifact.recorded") continue;
+          if (
+            !checked.ok ||
+            checked.value.type !== "artifact.recorded" ||
+            checked.value.typeVersion !== 1
+          )
+            continue;
           const { manifest } = checked.value.payload;
           if (manifest.type === "git/pull_request" && manifest.git) head = manifest.git.commit;
         }

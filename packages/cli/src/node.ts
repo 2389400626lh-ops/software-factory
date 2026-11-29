@@ -87,7 +87,12 @@ export async function nodeCommand(
           redirect: "error",
           signal: AbortSignal.timeout(10_000),
           ...(args.kind === "token" && {
-            body: JSON.stringify({ role: args.role, pools: args.pools, tags: args.tags ?? [] }),
+            body: JSON.stringify({
+              role: args.role,
+              ...(args.userId && { userId: args.userId }),
+              pools: args.pools,
+              tags: args.tags ?? [],
+            }),
           }),
         });
         if (!res.ok) return fail(`coordinator refused ${args.kind} (HTTP ${res.status})`);
@@ -103,7 +108,12 @@ export async function nodeCommand(
       const payload =
         args.kind === "forget"
           ? { node: args.node }
-          : { role: args.role, pools: args.pools, tags: args.tags ?? [] };
+          : {
+              role: args.role,
+              ...(args.userId && { userId: args.userId }),
+              pools: args.pools,
+              tags: args.tags ?? [],
+            };
       response = await requestOverUnix(join(dir, "node-admin.sock"), {
         timeoutMs: 10_000,
         path: `/nodes/${args.kind}`,

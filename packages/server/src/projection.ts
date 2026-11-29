@@ -7,6 +7,7 @@
  * log always gives the same recorded state. Views check approval expiry against the read clock.
  * Every getter returns fresh copies.
  */
+
 import { createHash } from "node:crypto";
 import type {
   ArtifactManifest,
@@ -28,13 +29,13 @@ import type {
   QuestionView,
   RunDetailResponse,
   RunSummary,
+  Sha256,
   StageKind,
   StageRailItem,
   WorkItem,
   WorkItemLink,
   WorkItemsResponse,
 } from "@agentrail/contracts";
-
 import { readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
 import {
   appliesToLedger,
@@ -44,6 +45,7 @@ import {
   type LedgerState,
   reduceLedger,
 } from "@agentrail/ledger";
+import { blobLedger, foldBlobEvent } from "@agentrail/workflow";
 import {
   type ApprovalState,
   approvalView,
@@ -161,7 +163,8 @@ export interface ProjectionOptions {
 
 /** Which run an event belongs to, if any. */
 export function runIdOf(event: FactoryEvent): string | undefined {
-  if (event.type === "artifact.recorded") return event.payload.manifest.producedBy.runId;
+  if (event.type === "artifact.recorded" && event.typeVersion === 1)
+    return event.payload.manifest.producedBy.runId;
   const payload = event.payload as { runId?: unknown };
   if (typeof payload === "object" && payload !== null && typeof payload.runId === "string")
     return payload.runId;
@@ -350,6 +353,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   const runs = new Map(saved?.runs.map(([id, run]) => [id, restoreRun(run)]));
   const workItems = new Map<string, WorkItem>(saved?.workItems);
   const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
+  let content = blobLedger();
+  let folded = 0;
   const restricted = new Set<string>(saved?.restricted);
   const blobReferences = new Set<string>(saved?.blobReferences);
   const tombstones = new Set<string>(saved?.tombstones);
@@ -410,6 +415,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     const s = run.summary;
     switch (e.type) {
       case "preview.opened": {
+        if (e.payload.review) break;
         const { previewId, stage, port, url } = e.payload;
         s.previews = [
           ...(s.previews ?? []).filter((p) => p.previewId !== previewId),
@@ -553,6 +559,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         break;
       }
       case "artifact.recorded": {
+        if (e.typeVersion !== 1) break;
         const m = e.payload.manifest;
         // A harness resume bundle (P1-18) is the engine's own bookkeeping, not a run artifact.
         if (m.type === RESUME_ARTIFACT_TYPE) break;
@@ -857,6 +864,26 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     touch(run, e.occurredAt);
   }
 
+  function classifiedContent() {
+    for (; folded < history.log.length; folded++)
+      foldBlobEvent(content, history.log[folded]!, undefined, true);
+    return content;
+  }
+  function restrictedEvent(event: FactoryEvent) {
+    const refs = classifiedContent();
+    if (event.type === "artifact.tombstoned")
+      return (
+        refs.classification(event.typeVersion === 2 ? event.payload.sha256 : event.payload.hash) ===
+        "restricted"
+      );
+    if (event.type === "artifact.recorded" && event.typeVersion === 1)
+      return [event.payload.manifest.hash, ...event.payload.manifest.derivedFrom].some(
+        (h) => refs.classification(h) === "restricted",
+      );
+    if (event.type === "stage.submitted")
+      return event.payload.artifacts.some((a) => refs.classification(a.hash) === "restricted");
+    return refs.citations(event.id).some((h) => refs.classification(h) === "restricted");
+  }
   function apply(event: FactoryEvent): boolean {
     if (history.positions.has(event.id)) return false;
     const position = size++;
@@ -866,9 +893,23 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       ledgerEntries = undefined;
     }
     history.add(event);
-    if (event.type === "artifact.recorded" && event.payload.manifest.sensitivity === "restricted")
+    if (
+      event.type === "artifact.recorded" &&
+      event.typeVersion === 1 &&
+      event.payload.manifest.sensitivity === "restricted"
+    )
       restricted.add(event.payload.manifest.hash);
 
+    if (
+      event.type === "artifact.recorded" &&
+      event.typeVersion === 2 &&
+      event.payload.kind !== RESUME_ARTIFACT_TYPE
+    ) {
+      for (const ref of [event.payload.blob, event.payload.manifestBlob]) {
+        restricted.add(ref.sha256);
+        blobReferences.add(ref.sha256);
+      }
+    }
     if (event.type === "work_item.created") {
       const item = event.payload.workItem;
       workItems.set(item.id, clone(item));
@@ -886,12 +927,14 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       }
     } else if (
       event.type === "artifact.recorded" &&
+      event.typeVersion === 1 &&
       event.payload.manifest.type === TRANSCRIPT_ARTIFACT_TYPE
     ) {
       // Served from `blob` for the Trace tab; not one of the artifacts a card binds to.
       blobReferences.add(event.payload.manifest.hash);
     } else if (
       event.type === "artifact.recorded" &&
+      event.typeVersion === 1 &&
       // Resume bundles carry an agent's session state: never listed, never served as blobs.
       event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
     ) {
@@ -911,7 +954,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       if (reports.length > 12) reports.pop();
       blobReferences.add(event.payload.markdown);
       blobReferences.add(event.payload.json);
-    } else if (event.type === "artifact.tombstoned") {
+    } else if (event.type === "artifact.tombstoned" && event.typeVersion === 1) {
       tombstones.add(event.payload.hash);
     }
 
@@ -1304,6 +1347,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       // Appends can continue while the prefix loads.
       for (const event of history.log) full.add(event);
       history = full;
+      content = blobLedger();
+      folded = 0;
     },
     ledgerEntries(query: { from?: string; to?: string } = {}) {
       ledgerEntries ??= entriesOf(ledger);
@@ -1409,7 +1454,17 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
         .map((workItem) => ({ workItem: clone(workItem), runIds: byItem.get(workItem.id) ?? [] }));
     },
-    restrictedBlob: (hash: string) => restricted.has(hash),
+    blobAvailability(hash: string, restricted: boolean, refEvent?: EventId) {
+      classifiedContent();
+      const key = hash as Sha256;
+      if (!content.classification(key)) return undefined;
+      // Only explicit download references are served. Operational blobs belong to the engine.
+      if (!refEvent && !blobReferences.has(key)) return { state: "missing" } as const;
+      return content.read(key, { restricted, now: now(), ...(refEvent && { refEvent }) });
+    },
+    restrictedEvent,
+    restrictedBlob: (hash: string) =>
+      restricted.has(hash) || classifiedContent().classification(hash) === "restricted",
     findingsReports: () => clone(reports),
     referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
     enableSlack() {

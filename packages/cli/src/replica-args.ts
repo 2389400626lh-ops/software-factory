@@ -1,5 +1,5 @@
 /** Command-line options of `factory replica` (ADR-0013). */
-import type { PeerAddress } from "@agentrail/sync";
+import { isNodeId, type PeerAddress } from "@agentrail/sync";
 import { commonFlag } from "./worker-args.ts";
 
 export interface ReplicaArgs {
@@ -16,6 +16,8 @@ export interface ReplicaArgs {
    * coordinator's log from the start. Blobs are kept.
    */
   rebuild: boolean;
+  standby?: boolean;
+  filteredSource?: string;
   /** Print one JSON line on stdout once the replica is copying. */
   readyJson?: boolean;
   /** The replica owner's directory user id (default: the OS user name). */
@@ -49,6 +51,17 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
       case "-h":
       case "--help":
         return "help";
+      case "--filtered": {
+        const node = value();
+        if (!node || !isNodeId(node))
+          return { ok: false, message: "--filtered needs the trusted coordinator node id" };
+        args.filteredSource = node;
+        break;
+      }
+      case "--standby":
+        if (inline !== undefined) return { ok: false, message: "--standby takes no value" };
+        args.standby = true;
+        break;
       case "--rebuild":
         if (inline !== undefined) return { ok: false, message: "--rebuild takes no value" };
         args.rebuild = true;
@@ -89,6 +102,15 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
   }
   if (!args.coordinator)
     return { ok: false, message: "name the coordinator: --coordinator unix:<socket> or <host>" };
+  if (
+    args.filteredSource &&
+    (args.standby || args.rebuild || args.coordinator.transport !== "https")
+  )
+    return {
+      ok: false,
+      message:
+        "Filtered replication requires a joined HTTPS device and a dedicated fixed-view store",
+    };
   const tailnet = args.coordinator.transport === "tailnet";
   if (tailnet && !args.tailnetSocket)
     return {
@@ -111,7 +133,7 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
 }
 
 export const REPLICA_USAGE_LINE =
-  "factory replica --coordinator <unix:<socket> | host[:port] | https://origin> [--rebuild] [--owner <id>] [--port <n>] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--web-dir <dir>] [--ready-json]";
+  "factory replica --coordinator <unix:<socket> | host[:port] | https://origin> [--rebuild] [--standby | --filtered <coordinator-id>] [--owner <id>] [--port <n>] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--web-dir <dir>] [--ready-json]";
 
 export const REPLICA_USAGE = `replica   Keep a read-only copy of a team coordinator's log on this machine, to browse it
           offline. Only a maintainer's or an admin's machine, or a tagged replica node, is
@@ -123,6 +145,7 @@ replica options:
   --coordinator <addr>  The coordinator: unix:<state dir>/sync.sock on the same machine, its
                      tailnet host name (with --tailnet-socket), or its https:// origin for a
                      device joined with factory node join (with the same --state-dir).
+  --standby          Pin the complete copy for the installation appointed in FACTORY_OPERATOR_INVENTORY.
   --rebuild          After the replica stopped on a fork (a coordinator restored from a copy):
                      export the local log for inspection, then copy the coordinator's log from
                      the start. Cached blobs are kept.

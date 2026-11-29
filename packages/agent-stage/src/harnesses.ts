@@ -5,7 +5,9 @@
 import {
   claudeCodeProtocol,
   codexProtocol,
+  createAcpDriver,
   createExecDriver,
+  createGeminiDriver,
   type ExecDriverOptions,
   type ExecProtocol,
   type HarnessDriver,
@@ -94,11 +96,22 @@ export function execHarness(
 }
 
 /** Claude Code, Codex, OpenCode and Pi through their exec drivers, by harness name. */
-export function defaultHarnesses(): Record<string, HarnessFactory> {
+export function defaultHarnesses(acpCommand = "acp"): Record<string, HarnessFactory> {
   return {
     "claude-code": execHarness(claudeCodeProtocol()),
     codex: execHarness(codexProtocol()),
     opencode: execHarness(opencodeProtocol()),
     pi: execHarness(piProtocol()),
+    gemini: resumableHarness(async ({ sandbox, root }) => ({
+      ok: true,
+      value: createGeminiDriver({ runner: sandboxProcessRunner(sandbox, { root }) }),
+    })),
+    acp: resumableHarness(async ({ sandbox, root }) => ({
+      ok: true,
+      value: createAcpDriver({
+        runner: sandboxProcessRunner(sandbox, { root }),
+        command: { path: acpCommand },
+      }),
+    })),
   };
 }

@@ -80,7 +80,7 @@ export type EvidenceCard = {
 
 export type EvidenceLink = {
   hash: Sha256;
-  kind: 
+  kind:
     | "log"
     | "junit"
     | "screenshot"
@@ -153,7 +153,7 @@ export type FileChange = {
 
 export type AttemptSummary = {
   attempt: number;
-  outcome: 
+  outcome:
     | "passed"
     | "gate_failed"
     | "changes_requested"
