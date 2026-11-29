@@ -24,6 +24,7 @@ import {
   type RunActionResponse,
   type RunDetailResponse,
   type RunsResponse,
+  type Sha256,
   TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
@@ -801,6 +802,20 @@ export function createApp(options: AppOptions) {
     ]);
     if (head) c.header(HEAD_HEADER, head);
     if (!blobs) return error(c, 501, "blobs are not available in this mode");
+    const respond = async (resolve: Parameters<typeof restrictedBlobResponse>[2]) => {
+      const res = await restrictedBlobResponse(
+        hash as Sha256,
+        c.req.method === "HEAD" ? "HEAD" : "GET",
+        resolve,
+        (key) => blobs.get(key),
+      );
+      res.headers.set("content-security-policy", "sandbox");
+      if (res.ok)
+        res.headers.set("content-type", blobMediaType(res.headers.get("content-type") ?? ""));
+      if (head) res.headers.set(HEAD_HEADER, head);
+      return res;
+    };
+    const missing = () => respond(async () => ({ state: "missing" }));
     const caller = c.get("caller");
     const availability = source.blobAvailability;
     if (availability && SHA256.exec(hash)?.[0] === hash) {
@@ -814,34 +829,22 @@ export function createApp(options: AppOptions) {
         return availability(hash, grant.restricted);
       };
       const state = await resolve();
-      if (state && (state.state !== "live" || referenced)) {
-        if (state.state === "missing" && referenced && (await source.restrictedBlob?.(hash)))
-          return denied(c, "restricted");
-        const res = await restrictedBlobResponse(
-          hash,
-          c.req.method === "HEAD" ? "HEAD" : "GET",
-          async () => (await resolve()) ?? { state: "missing" },
-          (key) => blobs.get(key),
-        );
-        res.headers.set("content-security-policy", "sandbox");
-        if (res.ok)
-          res.headers.set("content-type", blobMediaType(res.headers.get("content-type") ?? ""));
-        if (head) res.headers.set(HEAD_HEADER, head);
-        return res;
-      }
+      if (state && (state.state !== "live" || referenced))
+        return state.state === "missing"
+          ? missing()
+          : respond(async () => (await resolve()) ?? { state: "missing" });
     }
-    if (!referenced) return error(c, 404, "unknown blob");
+    if (!referenced) return missing();
     async function refusal() {
       if (!team) return;
       const rights = await viewerRights(team, caller);
       if (!rights) return denied(c, "unauthenticated");
-      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true))
-        return denied(c, "restricted");
+      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true)) return missing();
     }
     const before = await refusal();
     if (before) return before;
     const blob = await blobs.get(hash);
-    if (!blob || !(await source.referencesBlob(hash))) return error(c, 404, "unknown blob");
+    if (!blob || !(await source.referencesBlob(hash))) return missing();
     const after = await refusal();
     if (after) return after;
     const headers = new Headers({

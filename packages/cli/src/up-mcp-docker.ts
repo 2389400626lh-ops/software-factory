@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIP, isIPv4 } from "node:net";
@@ -26,7 +26,10 @@ export type McpGatewayRuntime = {
   close?(): Promise<void>;
 };
 
-async function docker(args: string[], options: { signal?: AbortSignal; sessionKey?: string } = {}) {
+async function runDocker(
+  args: string[],
+  options: { signal?: AbortSignal; sessionKey?: string } = {},
+) {
   const { signal, sessionKey } = options;
   try {
     const { stdout } = await exec("docker", args, {
@@ -44,6 +47,22 @@ export const MCP_GATEWAY_PREFIX = "agentrail-mcp";
 
 const COORDINATOR_LABEL = "agentrail.coordinator";
 const STATE_LABEL = "agentrail.mcp-state";
+
+function validCa(contents: string, target: string): boolean {
+  if (
+    !/^\/run\/sf\/mcp-ca-[a-z][a-z0-9-]{0,62}\.pem$/.test(target) ||
+    contents.length > 1024 * 1024
+  )
+    return false;
+  const pem = /-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----/g;
+  const certificates = contents.match(pem);
+  if (!certificates || contents.replace(pem, "").trim()) return false;
+  try {
+    return certificates.every((cert) => new X509Certificate(cert).ca);
+  } catch {
+    return false;
+  }
+}
 
 export type GatewayLookup = (hostname: string) => Promise<readonly { address: string }[]>;
 
@@ -86,6 +105,7 @@ export async function openMcpDockerRuntime(
   directory: string,
   prefix: string = MCP_GATEWAY_PREFIX,
   owner?: { coordinatorId: string; stateId: string },
+  docker = runDocker,
 ): Promise<McpGatewayRuntime> {
   if (!/^[a-z0-9][a-z0-9_.-]{0,40}$/.test(prefix)) throw new Error("Invalid MCP gateway prefix");
   const labels = owner
@@ -142,6 +162,13 @@ export async function openMcpDockerRuntime(
           try {
             const config = join(stage, "config.yaml");
             await writeFile(config, launch.config.contents, { mode: 0o600, flag: "wx" });
+            const caMounts: string[] = [];
+            for (const [index, { contents, target }] of (launch.caBundles ?? []).entries()) {
+              if (!validCa(contents, target)) throw new Error("Invalid MCP CA bundle");
+              const source = join(stage, `ca-${index}.pem`);
+              await writeFile(source, contents, { mode: 0o600, flag: "wx" });
+              caMounts.push("-v", `${source}:${target}:ro`);
+            }
             const { host, port, containerPort } = launch.publish;
             id = await docker(
               [
@@ -171,6 +198,7 @@ export async function openMcpDockerRuntime(
                 `type=bind,src=${config},dst=${launch.config.target},readonly`,
                 "--mount",
                 `type=bind,src=${launch.signingKey.source},dst=${launch.signingKey.target},readonly`,
+                ...caMounts,
                 launch.image,
                 ...launch.command,
               ],

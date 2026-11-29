@@ -66,7 +66,7 @@ import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { reader } from "@agentrail/intake";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import type { EventStore } from "@agentrail/store";
-import { FILTERED_BOOTSTRAP_STREAM, filteredBootstrapDomain } from "@agentrail/sync";
+import { FILTERED_BOOTSTRAP_STREAM } from "@agentrail/sync";
 import {
   buildEvaluators,
   createGatePassRunner,
@@ -101,6 +101,7 @@ import { wireContext } from "./up-context.ts";
 import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
+import { coordinatorFilteredDomain } from "./up-filtered.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import { repoResolver, resolverInputs } from "./up-github.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
@@ -330,7 +331,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
       ...context.domains,
       ...policy.domains,
       ...(plan
-        ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: filteredBootstrapDomain(() => false) }]
+        ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: coordinatorFilteredDomain(store) }]
         : []),
     ],
     // A team's policy (ADR-0019 §3), read from the policy domain's projection: a run's pin is

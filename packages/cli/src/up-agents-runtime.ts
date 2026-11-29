@@ -3,7 +3,6 @@ import type { RejectionNotice, reader } from "@agentrail/intake";
 import { blobPolicies, type TeamOptions } from "@agentrail/server";
 import type { WebSocketLike } from "@agentrail/slack";
 import {
-  agentAttempts,
   type BlobStore,
   contextReservations,
   type createScheduler,
@@ -56,6 +55,15 @@ import { wireWebTls } from "./up-web-tls.ts";
 const fail = (message: string): never => {
   throw new Error(message);
 };
+
+export function agentSessionOptions(sessions: Pick<LiveSessions, "session">, team: boolean) {
+  return {
+    session: sessions.session,
+    // All agent frames feed restricted transcripts, including buffered frames
+    // delivered while a run advances past its agent stage.
+    ...(team && { sessionRestricted: async () => true }),
+  };
+}
 
 const REJECTION: Record<string, string> = {
   requester_not_admitted:
@@ -487,20 +495,6 @@ export async function startAgentsRuntime(
         ...(plan && {
           control: gated(gate, scheduler.workers.control),
           sandbox: gated(gate, scheduler.workers.control).sandbox,
-          async sessionRestricted(id) {
-            const view = await engine.view(id);
-            if (!view || !(await engine.loadConfig(view.configDigest))) return true;
-            const spec = engine.config(view.configDigest)?.definition.spec;
-            if (!spec) return true;
-            return agentAttempts(view).some((attempt) => {
-              const stage = spec.stages.find((s) => s.id === attempt.stage.id);
-              if (stage?.kind !== "agent") return true;
-              return [...stage.outputs, ...(stage.inputs ?? [])].some((ref) => {
-                const name = ref.split(".").at(-1) ?? ref;
-                return spec.artifacts?.[name]?.sensitivity === "restricted";
-              });
-            });
-          },
         }),
         policy: gated(gate, {
           ...policyService,
@@ -523,7 +517,7 @@ export async function startAgentsRuntime(
               }),
             () => Promise.reject(new FactoryUnavailable()),
           ),
-        session: sessions.session,
+        ...agentSessionOptions(sessions, plan !== undefined),
         now,
       },
       ...(mcp

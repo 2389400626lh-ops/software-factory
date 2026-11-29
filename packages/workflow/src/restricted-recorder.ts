@@ -1,7 +1,7 @@
-import type { ArtifactManifest, EventEnvelope } from "@agentrail/contracts";
+import type { ArtifactManifest, EventEnvelope, EventId } from "@agentrail/contracts";
 import type { EngineOptions, Fact } from "@agentrail/core";
 import type { StoreTransaction } from "@agentrail/store";
-import { blobLedger, foldBlobEvent } from "./blob-ledger.ts";
+import { type BlobLedgerSnapshot, blobLedger, foldBlobEvent } from "./blob-ledger.ts";
 import { runBlobReferences } from "./blob-refs.ts";
 import type { CompiledWorkflow } from "./compile.ts";
 import type { BlobStore } from "./contract.ts";
@@ -12,10 +12,47 @@ import {
 } from "./decide/artifacts.ts";
 import { type RunView, resolveRestrictedOutputs, TRANSCRIPT_TYPE } from "./state.ts";
 
-/** Rebuild from the transaction's own cut, including earlier facts in this decision. */
-export async function referenceLedger(tx: StoreTransaction) {
-  const ledger = blobLedger();
-  for (const e of await tx.history()) foldBlobEvent(ledger, e, undefined, true);
+const LEDGER_KEY = "blob-references/v1";
+type LedgerCheckpoint = {
+  lastPosition: number | string;
+  lastEvent: EventId;
+  ledger: BlobLedgerSnapshot;
+};
+
+/** Event positions include earlier facts in the current decision, before journal sealing.
+ * The checkpoint rolls back with those facts and is discarded on replica reset. */
+export async function referenceLedger(
+  tx: StoreTransaction,
+  { inventory = false, readOnly = false } = {},
+) {
+  const raw = await tx.get("checkpoint", LEDGER_KEY);
+  const saved: LedgerCheckpoint | undefined = raw ? JSON.parse(raw) : undefined;
+  const ledger = blobLedger(saved?.ledger);
+  let position = saved?.lastPosition ?? 0;
+  let lastEvent = saved?.lastEvent;
+  const limit = 512;
+  for (;;) {
+    const page = await tx.historyPage(position, limit);
+    for (const row of page) foldBlobEvent(ledger, row.event, undefined, true);
+    const last = page.at(-1);
+    if (last) {
+      position = last.position;
+      lastEvent = last.event.id;
+    }
+    if (page.length < limit) break;
+  }
+  if (!readOnly && lastEvent && position !== saved?.lastPosition) {
+    await tx.put(
+      "checkpoint",
+      LEDGER_KEY,
+      JSON.stringify({
+        lastPosition: position,
+        lastEvent,
+        ledger: ledger.snapshot(),
+      } satisfies LedgerCheckpoint),
+    );
+  }
+  if (inventory) ledger.inventory(lastEvent);
   return ledger;
 }
 
@@ -78,10 +115,11 @@ export async function executionArtifacts(
   config: CompiledWorkflow,
   blobs: BlobStore,
   now: number,
+  readOnly = false,
 ) {
   const snapshot = resolveRestrictedOutputs(view, config);
   if (!snapshot.restrictedLinks?.length) return snapshot;
-  const ledger = await referenceLedger(tx);
+  const ledger = await referenceLedger(tx, { readOnly });
   const records = [
     ...snapshot.versions,
     ...Object.values(snapshot.artifacts),
