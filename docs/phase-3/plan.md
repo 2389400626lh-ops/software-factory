@@ -141,5 +141,18 @@ Builds on Waves 0–2 once single-tenant peer resilience, scaling projections, a
 ## Rules for Phase 3 tasks
 
 - `AGENTS.md` applies throughout (runtime-neutral TS 7, erasable syntax, `.ts` relative imports inside a package, **no cross-package `../../` imports**, dual Node 24 Vitest + Bun test runs, DCO sign-off `git commit -s`, Docker names `sf-p3-<task>-*`).
-- Confirm with the owner before starting Wave 1 whether the Wave 5 vendor split (`GPT-6.2 Sol/Astra` implement; `Claude/Neon` guide and review) remains in force.
+- **Vendor split (confirmed by owner 2026-11-29):** OpenAI models (`gpt-6.2-sol`, `gpt-6.2-astra`) implement all code and fixes; lead manages/coordinates/integrates; Claude (`claude-fable-5-2`, `claude-sonnet-5-5`) performs cross-vendor reviews.
 - Every Wave 2+ design change gets an ADR starting at `0021` (`docs/decisions/0000-template.md`), reviewed cross-vendor before implementation briefs go out.
+
+---
+
+## Integration notes (lead)
+
+### Wave 1 (integrated on `phase-3/wave-1`, 2026-11-29)
+
+All 13 Wave 1 build tasks (`P3-01`, `P3-02`, `P3-03`, `P3-04`, `P3-05a/b/c`, `P3-06`, `P3-07a/b`, `P3-08`, `P3-09`, `P3-10a/b`) and both cross-vendor review fix tasks (`P3-F1`, `P3-F2`) were written by OpenAI (`gpt-6.2-sol` and `gpt-6.2-astra`) and reviewed cross-vendor by Claude Fable 5.2 ([docs/reviews/p3-r1-wave-1.md](../reviews/p3-r1-wave-1.md)).
+
+- **Workspace & structural hygiene:** 102 cross-package relative `src/` imports eliminated, 22 `workspace:*` deps declared, acyclic across all 38 workspaces, `scripts/ci/workspace-imports-check.ts` enforced in `bun run check` and CI (`P3-06`). Monoliths decomposed: `decide.ts` 5,927 → 35 lines (26 modules), `dispatch.ts` 4,368 → 16 lines (20 modules), `executor.ts` 2,139 → 311 lines (10 modules), `up-agents.ts` 1,861 → 711 lines (5 modules) (`P3-07a`, `P3-07b`, `P3-05a`). Web bundle entry cut 1,372 kB → 332 kB (54% less initial live Inbox JS) (`P3-10b`).
+- **Missing wires & fixes delivered:** `factory relay serve` CLI with `--token-env`, `0600` SQLite DB, and wildcard-host guard (`P3-01`, `P3-F1`); Mac app solo/coordinator/replica/remote modes with owner-socket & login-code auth (`P3-02`, `P3-F1`); GitHub issue/PR comment commands webhook + polling + CLI wiring (`P3-03`, `P3-05a`, `P3-F2`); Factory MCP `ask`, `propose_action` (requiring `context.record`), `resources.request` (`requires_new_stage` for MCP), `tools.describe`/`call`, version `0.2.0`, `allowedOrigins` (`P3-04`, `P3-10a`, `P3-F1`); `factory gate resolve` SQLite + JSONL (`P3-05a`, `P3-F2`); `go/factory-net` `maxExpiresAt` revocation cap, lock-free revocation persistence, Go + TS WhoIs-before-body checks (`P3-05b`, `P3-05a`); persisted broker `connectedAt`, approval overlay `{ add, remove }`, `limits.max_tokens`, 1,024-entry git-credential registry `retryAfterMs`, cancelled auto-merge early fail, `PlanComment.path`, `API_ROUTES` unification (`P3-05c`, `P3-10a`, `P3-F1`, `P3-F2`).
+- **Scaling projections delivered:** `ledgerStreamProjection` + `createIncrementalLedger()` + `time.humanReviewMs` (`P3-08`); core `historyPage`/`subscribe`/`checkpoint`/`saveCheckpoint` + compact incremental server read-model checkpoints (`P3-09`, `P3-F1`).
+- **Carried transparently from Wave 1 into Wave 2:** off-host MCP listener wiring (`M3`, paired with `P3-22`), CLI one-shot per-stream ledger reader migration (`M5`), standalone Action JSONL verified-SHA export field (`M6` residual), test-file relative import cleanup (`M9`), and remaining Wave 1 secondary lows (`M7`: private-CA MCP trust anchor, Linear >5m skew, per-event 1 MiB batch drop, pid-namespace preview sweep, `backfill` CLI flag, local serial `gateway-stack` audit flake, per-stage `limits.max_tokens` override).
