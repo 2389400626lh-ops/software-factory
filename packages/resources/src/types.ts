@@ -113,6 +113,7 @@ export type SearchOptions = { namespaces: readonly string[]; limit: number };
  * way for every backend.
  */
 export interface ResourceBackend {
+  readonly privateCatalog?: true;
   readonly kind: "git" | "arr";
   bundle(pin: ArrBundle, signal: AbortSignal): Promise<Result<FetchedBundle>>;
   skill(id: ResourceId, version: string, signal: AbortSignal): Promise<Result<FetchedSkill>>;

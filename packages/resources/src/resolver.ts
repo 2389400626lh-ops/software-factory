@@ -75,7 +75,9 @@ function unavailable(what: string, error: unknown): { ok: false; error: Resource
 }
 
 export function createResourceResolver(options: ResolverOptions): ResourceResolver {
-  const { backend, mirror } = options;
+  const { backend } = options;
+  // The generic mirror has no tenant/catalog authorization boundary.
+  const mirror = backend?.privateCatalog ? undefined : options.mirror;
 
   async function fromMirror(key: MirrorKey): Promise<Result<MirrorEntry | undefined>> {
     if (!mirror) return ok(undefined);
