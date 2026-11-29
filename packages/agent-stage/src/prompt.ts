@@ -25,6 +25,8 @@ import {
   QUESTION_FILE,
 } from "./outputs.ts";
 
+import { createSecretGuard } from "./secrets.ts";
+
 /** An input artifact with its content, when it has text content. */
 export type PromptInput = { artifact: ProducedArtifact; text?: string; truncated?: boolean };
 
@@ -295,10 +297,15 @@ export function questionFollowUpPrompt(problems: readonly string[]): string {
 }
 
 /** A commit message from the agent's summary: a short subject, the summary, the run trailers. */
-export function commitMessage(request: AgentStageRequest, summary: string | undefined): string {
-  const text = summary?.trim() ?? "";
+export function commitMessage(
+  request: AgentStageRequest,
+  summary: string | undefined,
+  redact = createSecretGuard().redact,
+): string {
+  const text = redact(summary ?? "").trim();
   const firstSentence = text.split(/\n|(?<=[.!?])\s/)[0]?.trim() ?? "";
-  let subject = firstSentence || request.workItem.title.trim() || `factory: ${request.stage.id}`;
+  let subject =
+    firstSentence || redact(request.workItem.title).trim() || `factory: ${request.stage.id}`;
   if (subject.length > 72) {
     const cut = subject.slice(0, 71);
     subject = `${cut.slice(0, Math.max(cut.lastIndexOf(" "), 40))}…`;

@@ -1106,6 +1106,24 @@ describe("implement", () => {
     "mkdir -p .factory-out && echo scratch > .factory-out/notes.txt",
   ].join(" && ");
 
+  test("scrubs the fallback title before shortening the pushed commit subject (P2-F96)", async () => {
+    const recording = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"), "utf8");
+    const stdout = await hostFile(
+      "empty-summary.jsonl",
+      recording.replaceAll("fixture simple ok", ""),
+    );
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [{ prompt: HEADINGS.workItem, stdout: relative(FIXTURES_DIR, stdout), run: change }],
+    });
+    const request = implementRequest();
+    request.workItem.title = `Fix widget ghp_${"a".repeat(80)}`;
+    kind(await createAgentStageExecutor(deps(fake.factory)).run(request, hooks()), "submitted");
+    const subject = await git(forge.bare, ["log", "-1", "--format=%s", request.pushRef ?? ""]);
+    expect(subject === "Fix widget [redacted]").toBe(true);
+  });
+
   test("commits what the agent left, pushes it to the push ref and confirms it with the proxy", async () => {
     const fake = await fakeHarness({
       dir,
@@ -3114,6 +3132,26 @@ describe("attempt timeouts", () => {
 });
 
 describe("live guidance", () => {
+  test("renders typed prompt data when a registered secret spans JSON syntax (P2-F96)", async () => {
+    const secret = 'k":"v1234567';
+    const fake = await triageHarness();
+    const request = triageRequest();
+    request.workItem.params = { k: "v1234567", nested: { [`ghp_${"a".repeat(36)}`]: true } };
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        gitCredential: async () => ({
+          ok: true,
+          value: { token: secret, expiresAt: Date.now() + 60_000 },
+        }),
+      }),
+    );
+    expect((await executor.run(request, hooks())).kind).toBe("submitted");
+    const [turn] = await fake.recorded();
+    expect(turn?.prompt).toContain('"k": "v1234567"');
+    expect(turn?.prompt).toContain('"[redacted]": true');
+    expect(turn?.prompt.includes(secret)).toBe(false);
+  });
+
   test("scrubs credentials from a remote worker's issue, context, briefing and live turn", async () => {
     const values = `sk-ant-test-token-${"a".repeat(24)} ghp_${"b".repeat(36)}`;
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));

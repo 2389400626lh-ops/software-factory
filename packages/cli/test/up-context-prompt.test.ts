@@ -175,6 +175,72 @@ describe("wireContextPrompt (P2-42)", () => {
     expect(initialPrompt(promptContextFor(request, undefined))).toBe(baseline);
   });
 
+  it("preserves renderable context when a registered secret spans pack JSON syntax (P2-F96)", async () => {
+    const f = setup();
+    await f.addRecord("conv_demo", "convention", {
+      scope: { level: "team" },
+      title: "Demo",
+      body: "Follow the convention.",
+    });
+    await f.reserve({
+      id: "other",
+      repository: WEB,
+      paths: ["src/**"],
+      holder: { kind: "run", runId: "r_other" },
+    });
+    const secret = 'source":"record';
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      credentials: () => [secret],
+    });
+    const request = stageRequest();
+    const context = await load?.(request);
+    const prompt = initialPrompt(promptContextFor(request, context));
+    expect(prompt).toContain("run r_other");
+    expect(prompt.includes(secret)).toBe(false);
+    expect(JSON.stringify(context)?.includes(secret)).toBe(false);
+  });
+
+  it("registers the judge proxy credential (P2-F96)", () => {
+    const token = "test-token-judge-proxy";
+    const registry = wireCoordinatorCredentials({ FACTORY_JUDGE_PROXY_TOKEN: token });
+    expect([...registry.credentials()].includes(token)).toBe(true);
+  });
+
+  it("prunes expired Git tokens on insertion before the registry is read (P2-F96)", async () => {
+    let now = 10;
+    const registry = wireCoordinatorCredentials({}, () => now);
+    const get = registry.gitCredential(async (token) => ({
+      ok: true,
+      value: { token, expiresAt: now + 5 },
+    }));
+    const signal = new AbortController().signal;
+    await get("test-token-old", signal);
+    now = 20;
+    await get("test-token-new", signal);
+    // A wall-clock correction exposes whether insertion removed the old entry.
+    now = 12;
+    expect([...registry.credentials()]).toEqual(["test-token-new"]);
+  });
+
+  it("bounds the Git token registry while protecting issued live tokens (P2-F96)", async () => {
+    let now = 10;
+    const registry = wireCoordinatorCredentials({}, () => now);
+    const get = registry.gitCredential(async (token) => ({
+      ok: true,
+      value: { token, expiresAt: now + 5 },
+    }));
+    const signal = new AbortController().signal;
+    for (let i = 0; i < 1024; i++) expect((await get(`test-token-${i}`, signal)).ok).toBe(true);
+    expect((await get("test-token-new", signal)).ok).toBe(false);
+    expect((await get("test-token-0", signal)).ok).toBe(true);
+    expect([...registry.credentials()]).toHaveLength(1024);
+    now += 5;
+    expect((await get("test-token-new", signal)).ok).toBe(true);
+    expect([...registry.credentials()]).toEqual(["test-token-new"]);
+  });
+
   it("scrubs registered credentials and shapes before dispatching the pack and briefing", async () => {
     const f = setup();
     const opaque = `test-token-coordinator-${"opaque".repeat(120)}`;

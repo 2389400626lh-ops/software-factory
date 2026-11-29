@@ -458,7 +458,7 @@ export async function prepareAgents(input: {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
-  const textCredentials = wireCoordinatorCredentials(env, now);
+  const textCredentials = wireCoordinatorCredentials(env, now, warn);
   /** Closed until recovery is done, and again from the start of shutdown (P2-R3a M7). */
   const gate = inputGate();
 

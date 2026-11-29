@@ -489,16 +489,34 @@ it("scrubs blackboard notes before storage and sibling reads and deduplicates af
       expect(await again.call("blackboard.append", args)).toEqual(receipt);
       const relayedUrl = b.remoteUrl.replace("127.0.0.1:7070/", "[::1]:6060/git/");
       const ordinaryUrl = `http://127.0.0.1:7070/docs/${"x".repeat(43)}`;
+      const dockerHosts = ["host.docker.internal", "10.0.0.1", "172.17.0.1", "192.168.1.1"];
+      const dockerUrls = dockerHosts.map((host, i) => {
+        const token = String(i).repeat(43);
+        return `http://${host}:7070/gs:fixture/${token} ${token}`;
+      });
+      const unmatched = [
+        ordinaryUrl,
+        `http://localhost:7070/gs:fixture/${"y".repeat(44)}`,
+        `http://172.32.0.1:7070/gs:fixture/${"z".repeat(43)}`,
+      ].join(" ");
       const next = await again.call("blackboard.append", {
         leaseId: a.leaseId,
         previousDigest: receipt.digest,
-        text: `after restart ${b.remoteUrl} via ${relayedUrl} see ${ordinaryUrl}`,
+        text: [b.remoteUrl, relayedUrl, ...dockerUrls, unmatched].join(" "),
       });
       expect(next.ok).toBe(true);
       const board = await again.call("blackboard.read", { leaseId: a.leaseId });
-      expect(
-        board.notes[1].text === `after restart [redacted] via [redacted] see ${ordinaryUrl}`,
-      ).toBe(true);
+      const expected = [
+        "[redacted]",
+        "[redacted]",
+        ...dockerHosts.map(() => "[redacted] [redacted]"),
+        unmatched,
+      ].join(" ");
+      expect(board.notes[1].text === expected).toBe(true);
+      const events = (await f.t.events(f.runId)).filter(
+        (e) => e.type === "blackboard.note_appended",
+      );
+      expect(events[1]?.payload.text === expected).toBe(true);
     } finally {
       await again.close();
     }

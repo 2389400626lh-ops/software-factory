@@ -193,6 +193,7 @@
  *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
  *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
  */
+import { isIPv4 } from "node:net";
 import type { Identity, NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
 import type { HarnessEvent } from "@agentrail/harness";
@@ -4156,12 +4157,15 @@ export function createDispatcher(options: DispatcherOptions) {
       const guard = createSecretGuard();
       for (const value of access.credentials?.() ?? []) guard.addCredential(value);
       if (callerBearer) guard.addCredential(callerBearer);
-      // A surviving factory-net issues http://127.0.0.1:<port>/<gs:id>/<32 base64url bytes>.
-      // Its port is allocated dynamically. The worker relay adds /git to the same path.
-      for (const [url] of text.matchAll(
-        /http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/(?:git\/)?gs:[A-Za-z0-9._:-]{1,125}\/[A-Za-z0-9_-]{43}/g,
-      ))
-        guard.addRedaction(url);
+      // After restart, factory-net sessions still use a loopback or Docker-reachable host,
+      // a dispatcher-assigned id and a 32-byte base64url secret. Relays add /git.
+      for (const [url, ipv4] of text.matchAll(
+        /http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal|((?:\d{1,3}\.){3}\d{1,3})):\d{1,5}\/(?:git\/)?gs:[A-Za-z0-9._:-]{1,125}\/[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
+      )) {
+        if (ipv4 && !(isIPv4(ipv4) && /^(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\./.test(ipv4)))
+          continue;
+        for (const value of sessionUrlSecrets(url)) guard.addRedaction(value);
+      }
       for (const { git, model } of handedOut.values()) {
         if (git) for (const value of sessionUrlSecrets(git.remoteUrl)) guard.addRedaction(value);
         if (model) guard.addRedaction(model.token);
