@@ -328,6 +328,9 @@ export function entryFor(
     },
     ...(byStage.length === 0 ? {} : { byStage }),
     time: {
+      ...(run.approval.humanReviewMs === undefined
+        ? {}
+        : { humanReviewMs: run.approval.humanReviewMs }),
       ...(run.activeMs === undefined ? {} : { agentActiveMs: run.activeMs }),
       wallClockMs: Math.max(0, (finishedMs ?? updatedMs) - run.createdMs),
       ...(approvalLatencyMs === undefined
