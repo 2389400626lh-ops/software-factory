@@ -1,5 +1,5 @@
 // Synthetic run history for the coordinator's durable check publication queue.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FactoryEvent } from "@agentrail/contracts";
@@ -9,6 +9,7 @@ import { wireChecks } from "../src/up-checks.ts";
 
 it("keeps the original head and capped retry deadlines through restart and later gate passes", async () => {
   const directory = mkdtempSync(join(tmpdir(), "sf-p2-f91-checks-"));
+  const queuePath = join(directory, "check-publications.json");
   let now = 0;
   const runId = "r_check";
   const events: FactoryEvent[] = [];
@@ -40,11 +41,15 @@ it("keeps the original head and capped retry deadlines through restart and later
   function open() {
     return wireChecks({
       now: () => now,
-      path: join(directory, "checks.json"),
+      path: queuePath,
       runEvents: async () => events,
       changes: {
         stats: async () => undefined,
         read: async ({ git }) => {
+          if (heads.length === 0) {
+            const jobs = JSON.parse(readFileSync(queuePath, "utf8"));
+            expect(jobs).toMatchObject([{ passId: `${runId}:implement:1:pass1` }]);
+          }
           heads.push(git.headSha);
           return { ok: false, error: { code: "change_unreadable", message: "Synthetic outage" } };
         },
@@ -62,7 +67,7 @@ it("keeps the original head and capped retry deadlines through restart and later
 
   try {
     const first = open();
-    await first.publish(
+    const result = await first.publish(
       runId,
       {
         pull: { number: 1, url: "https://github.example/acme/demo/pull/1" },
@@ -77,6 +82,8 @@ it("keeps the original head and capped retry deadlines through restart and later
       },
       new AbortController().signal,
     );
+    // The publisher catches read errors, including assertion failures inside the fake.
+    expect(result).toMatchObject({ ok: false, error: { code: "change_unreadable" } });
     await first.close();
     pass(2);
     const restarted = open();
