@@ -12,7 +12,6 @@
 import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 import type { RunAction } from "../../data/client.ts";
 import { useCaps, useFactory } from "../../data/react.tsx";
-import type { StreamState } from "../../data/sse.ts";
 import { clock } from "../../lib/format.ts";
 import {
   addSessionEvent,
@@ -28,6 +27,7 @@ import {
   SESSION_STATE_TEXT,
   type SessionLine,
   type SessionLog,
+  type SessionState,
   sessionState,
 } from "../../model/session.ts";
 import type { RunDetail, StageRun } from "../../model/types.ts";
@@ -63,7 +63,7 @@ const LINE_STATE: Partial<Record<NonNullable<SessionLine["status"]>, string>> = 
 export function useLiveSession(runId: string, lease: string | undefined) {
   const { client } = useFactory();
   const [log, setLog] = useState<SessionLog>(emptySessionLog);
-  const [stream, setStream] = useState<StreamState>("connecting");
+  const [stream, setStream] = useState<SessionState>("connecting");
   useEffect(() => {
     if (!lease) return;
     setStream("connecting");

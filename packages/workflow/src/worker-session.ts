@@ -136,6 +136,30 @@ type Lease = Pick<SessionEvent, "runId" | "stage" | "leaseId">;
 const maxTailBytes = 16 * 1024 * 1024;
 const maxTailEvents = 1_000;
 
+/** Bounded FIFO shared by lease history and unread live-session streams. */
+export function sessionEventQueue() {
+  const items: { value: SessionEvent; bytes: number }[] = [];
+  let bytes = 0;
+  function shift() {
+    const item = items.shift();
+    if (item) bytes -= item.bytes;
+    return item?.value;
+  }
+  return {
+    push(value: SessionEvent) {
+      const size = Buffer.byteLength(JSON.stringify(value));
+      items.push({ value, bytes: size });
+      bytes += size;
+      while (bytes > maxTailBytes || items.length > maxTailEvents) shift();
+    },
+    shift,
+    get length() {
+      return items.length;
+    },
+    snapshot: () => items.map(({ value }) => value),
+  };
+}
+
 type Subscriber = { event(value: SessionEvent): void; end(): void };
 
 /** The coordinator's volatile live-stream store. Call end from every lease teardown path. */
@@ -143,8 +167,7 @@ export function createSessionEventRing(now = Date.now) {
   const leases = new Map<
     string,
     {
-      tail: { value: SessionEvent; bytes: number }[];
-      bytes: number;
+      tail: ReturnType<typeof sessionEventQueue>;
       seq: number;
       subscribers: Set<Subscriber>;
     }
@@ -153,7 +176,7 @@ export function createSessionEventRing(now = Date.now) {
   function entry(leaseId: string) {
     let held = leases.get(leaseId);
     if (!held) {
-      held = { tail: [], bytes: 0, seq: 0, subscribers: new Set() };
+      held = { tail: sessionEventQueue(), seq: 0, subscribers: new Set() };
       leases.set(leaseId, held);
     }
     return held;
@@ -165,14 +188,7 @@ export function createSessionEventRing(now = Date.now) {
       const held = entry(lease.leaseId);
       const at = new Date(now()).toISOString();
       const batch = events.map((event) => ({ ...lease, event, at, seq: ++held.seq }));
-      for (const value of batch) {
-        const bytes = Buffer.byteLength(JSON.stringify(value));
-        held.tail.push({ value, bytes });
-        held.bytes += bytes;
-        while (held.bytes > maxTailBytes || held.tail.length > maxTailEvents) {
-          held.bytes -= held.tail.shift()?.bytes ?? 0;
-        }
-      }
+      for (const value of batch) held.tail.push(value);
       for (const subscriber of [...held.subscribers]) {
         for (const value of batch) {
           if (!held.subscribers.has(subscriber)) break;
@@ -190,7 +206,7 @@ export function createSessionEventRing(now = Date.now) {
       const subscriber = { event, end };
       held.subscribers.add(subscriber);
       return {
-        tail: held.tail.map(({ value }) => value),
+        tail: held.tail.snapshot(),
         close: () => held.subscribers.delete(subscriber),
       };
     },

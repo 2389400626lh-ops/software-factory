@@ -357,6 +357,9 @@ export function wireContextPrompt(
             repository,
             ...(hasOwnPaths ? { ownPaths } : {}),
             entries,
+            // All active, in-scope holders expose coordination metadata. Only titles have
+            // separate visibility. Count after repository, self, overlap and holder grouping.
+            omitted: grouped.length - entries.length,
           };
         }
       }

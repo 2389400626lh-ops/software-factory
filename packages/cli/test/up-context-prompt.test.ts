@@ -346,12 +346,12 @@ describe("wireContextPrompt (P2-42)", () => {
   it("caps the briefing's entries and each entry's paths where it is built (P2-R2 L7)", async () => {
     const f = setup();
     const glob = (holder: number, n: number) => `h${holder}/p${n}/**`;
-    for (let h = 0; h < 15; h++) {
+    for (let h = 0; h < 14; h++) {
       // Two reservations of 32 paths each: 64 paths for one holder once grouped.
       for (const half of [0, 1]) {
         await f.reserve({
           id: `rsv_${h}_${half}`,
-          repository: WEB,
+          repository: h < 12 ? WEB : API,
           paths: Array.from({ length: 32 }, (_, n) => glob(h, half * 32 + n)),
           holder: { kind: "run", runId: `r_holder${h}` },
         });
@@ -367,6 +367,11 @@ describe("wireContextPrompt (P2-42)", () => {
       },
     });
     const loaded = await load?.(stageRequest());
+    expect(loaded?.briefing?.omitted).toBe(2);
+    const ctx = promptContextFor(stageRequest(), loaded);
+    for (const prompt of [initialPrompt(ctx), resumePrompt(ctx)]) {
+      expect(prompt).toContain("and 2 more holders not shown");
+    }
     const entries = loaded?.briefing?.entries ?? [];
     expect(entries).toHaveLength(BRIEFING_LIMITS.entries);
     for (const entry of entries) expect(entry.paths).toHaveLength(BRIEFING_LIMITS.pathsPerEntry);

@@ -253,8 +253,9 @@ export function renderIntentBriefingSection(
     const untilPart = entry.expiresAt ? ` until ${entry.expiresAt}` : "";
     return `- ${holderLabel(entry.holder)}${titlePart} touches ${paths}${untilPart}`;
   });
-  if (active.length > BRIEFING_LIMITS.entries) {
-    lines.push(`- and ${active.length - BRIEFING_LIMITS.entries} more`);
+  const omitted = (briefing.omitted ?? 0) + active.length - lines.length;
+  if (omitted > 0) {
+    lines.push(`- and ${omitted} more ${omitted === 1 ? "holder" : "holders"} not shown`);
   }
 
   const body = [header, ...lines].join("\n");

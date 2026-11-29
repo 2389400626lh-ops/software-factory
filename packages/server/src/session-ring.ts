@@ -1,4 +1,5 @@
 import type { SessionEvent } from "@agentrail/contracts";
+import { sessionEventQueue } from "../../workflow/src/worker-session.ts";
 
 type SessionSubscription = { tail: readonly SessionEvent[]; close(): void };
 export interface LiveSessionRing {
@@ -23,9 +24,6 @@ export interface LiveLeases {
   watch?(runId: string, opened: (leaseId: string) => void): () => void;
 }
 
-/** The ring keeps at most this many events per lease: what a new stream may get at once. */
-const TAIL_EVENTS = 1000;
-
 /**
  * The run's live session: every live lease's retained tail, oldest first, then their live events,
  * each naming its stage and branch. Leases are selected and subscribed in the same turn so an end
@@ -36,6 +34,9 @@ export function sessionFromRing(ring: LiveSessionRing, live: LiveLeases) {
     const ids = live.leases(runId);
     if (ids.length === 0 || signal.aborted) return undefined;
     let stop: (() => void) | undefined;
+    const pending = sessionEventQueue();
+    let reading = false;
+    let ended = false;
     return new ReadableStream<SessionEvent>(
       {
         start(controller) {
@@ -56,11 +57,12 @@ export function sessionFromRing(ring: LiveSessionRing, live: LiveLeases) {
           }
           function enqueue(event: SessionEvent) {
             if (done) return;
-            if ((controller.desiredSize ?? 0) <= 0) {
-              if (detach()) controller.error(new Error("live session reader fell behind"));
-              return;
+            if (reading) {
+              reading = false;
+              controller.enqueue(event);
+            } else {
+              pending.push(event);
             }
-            controller.enqueue(event);
           }
           const join = (leaseId: string): readonly SessionEvent[] => {
             if (done || subscriptions.has(leaseId)) return [];
@@ -68,7 +70,10 @@ export function sessionFromRing(ring: LiveSessionRing, live: LiveLeases) {
               subscriptions.get(leaseId)?.close();
               subscriptions.delete(leaseId);
               // Another branch still live keeps the run's stream open.
-              if (subscriptions.size === 0) close();
+              if (subscriptions.size === 0 && detach()) {
+                ended = true;
+                if (!pending.length) controller.close();
+              }
             });
             subscriptions.set(leaseId, subscription);
             return subscription.tail;
@@ -83,12 +88,18 @@ export function sessionFromRing(ring: LiveSessionRing, live: LiveLeases) {
           if (ids.length > 1) tails.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
           for (const event of tails) enqueue(event);
         },
+        pull(controller) {
+          const event = pending.shift();
+          if (event) controller.enqueue(event);
+          else reading = true;
+          if (ended && !pending.length) controller.close();
+        },
         cancel() {
           stop?.();
         },
       },
-      // Every live lease's full tail, and a thousand live events behind it.
-      { highWaterMark: TAIL_EVENTS * (ids.length + 1) },
+      // Keep unread events in the droppable FIFO. A pull means a reader is waiting.
+      { highWaterMark: 0 },
     );
   };
 }
