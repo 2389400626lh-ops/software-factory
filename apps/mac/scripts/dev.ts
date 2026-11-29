@@ -10,5 +10,13 @@ if (!existsSync(join(repoDir, "apps", "web", "dist", "index.html"))) {
   console.log("dev: apps/web/dist is missing; building the web app first");
   run("bun", ["run", "web:build"]);
 }
-const demo = process.argv.includes("--demo");
-process.exit(electrobun(["dev"], hutchEnv(demo ? { AGENTRAIL_DEMO: "1" } : {})));
+const args = process.argv.slice(2);
+process.exit(
+  electrobun(
+    ["dev"],
+    hutchEnv({
+      ...(args.length ? { AGENTRAIL_MAC_ARGS: JSON.stringify(args) } : {}),
+      AGENTRAIL_MAC_CWD: process.cwd(),
+    }),
+  ),
+);

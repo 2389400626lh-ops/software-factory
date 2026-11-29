@@ -10,15 +10,16 @@
  * - Posts a notification for each new item; clicking it opens that run.
  * - Opens `agentrail://runs/<id>` links.
  * - Demo data (`factory up --demo`): the menu's "Use demo data" (saved in settings.json), or
- *   AGENTRAIL_DEMO=1 in the environment (`bun run dev -- --demo` sets it). Electrobun's launcher
- *   doesn't pass command-line arguments to this process, so there is no `--demo` flag.
+ *   AGENTRAIL_DEMO=1 in the environment. The dev launcher forwards its mode flags via the environment.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { InboxItem } from "@agentrail/contracts";
+import type { InboxItem, NodeView } from "@agentrail/contracts";
 import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Tray, Utils } from "electrobun/main";
+import { ownerLoginUrl, ownerTransport } from "../../../src/auth.ts";
+import { connectionConfig } from "../../../src/config.ts";
 import {
   type EngineStatus,
   engineLine,
@@ -33,8 +34,10 @@ import {
   reconcileLoginItem,
   superviseEngine,
   URL_SCHEME,
+  type WatchState,
   watchInbox,
 } from "../../../src/index.ts";
+import { connectionLine } from "../../../src/present.ts";
 import { loginItem } from "./login-item.ts";
 import { clearDeliveredNotifications, installNotificationClick } from "./notification-click.ts";
 
@@ -66,7 +69,7 @@ const settingsPath = join(support, "settings.json");
  * `demo`: serve demo data. `launchAtLogin`: register the app as a login item (SMAppService);
  * untested until the app is signed, so it has no menu item yet (login-item.ts).
  */
-type Settings = { demo?: boolean; launchAtLogin?: boolean };
+type Settings = { demo?: boolean; launchAtLogin?: boolean; connectionArgs?: string[] };
 function readSettings(): Settings {
   try {
     return JSON.parse(readFileSync(settingsPath, "utf8")) as Settings;
@@ -75,7 +78,14 @@ function readSettings(): Settings {
   }
 }
 const settings = readSettings();
-let demo = process.env.AGENTRAIL_DEMO === "1" || settings.demo === true;
+const args = process.env.AGENTRAIL_MAC_ARGS
+  ? JSON.parse(process.env.AGENTRAIL_MAC_ARGS)
+  : (settings.connectionArgs ?? []);
+const config = connectionConfig(args, join(support, "state"), process.env.AGENTRAIL_MAC_CWD);
+const socketFetch = config.ownerSocket ? ownerTransport(config.ownerSocket) : undefined;
+let demo =
+  config.mode === "solo" &&
+  (config.demo || process.env.AGENTRAIL_DEMO === "1" || settings.demo === true);
 
 // Launch at login: only touched when the setting exists, so an unsigned build (every build
 // until the Developer ID) never registers or removes a login item by accident.
@@ -147,10 +157,11 @@ function stopLeftover() {
   }
   rmSync(pidFile, { force: true });
 }
-stopLeftover();
+if (!config.origin) stopLeftover();
 
 function engineArgs() {
-  const args = demo ? ["--demo"] : ["--state-dir", join(support, "state")];
+  const args = demo ? ["--demo"] : ["--state-dir", config.stateDir];
+  if (config.mode === "coordinator") args.push(...config.coordinatorArgs);
   if (engine.webDir) args.push("--web-dir", engine.webDir);
   return args;
 }
@@ -158,12 +169,13 @@ function engineArgs() {
 let status: EngineStatus = { state: "idle", restarts: 0 };
 let supervisor = makeSupervisor();
 function makeSupervisor() {
-  const { AGENTRAIL_DEMO: _demo, ...env } = process.env;
+  const { AGENTRAIL_DEMO: _demo, AGENTRAIL_MAC_ARGS: _args, ...env } = process.env;
   return superviseEngine({
     command: engine.command,
     args: engineArgs(),
     env,
-    cwd: support,
+    ...(config.origin ? { attachUrl: config.origin } : {}),
+    cwd: config.projectDir ?? (config.mode === "coordinator" ? dirname(config.stateDir) : support),
     log: (line) => log.write(line),
     onStatus: onEngineStatus,
   });
@@ -174,6 +186,9 @@ function makeSupervisor() {
 let count: number | undefined;
 let mine: InboxItem[] = [];
 let watch: InboxWatch | undefined;
+let watchState: WatchState = "connecting";
+let healthNode: NodeView | undefined;
+let loginError = false;
 let watchedUrl: string | undefined;
 
 const tray = new Tray({ title: "◆ …" });
@@ -185,8 +200,15 @@ function onEngineStatus(next: EngineStatus) {
     if (next.url !== watchedUrl) {
       watch?.stop();
       watchedUrl = next.url;
+      const origin = next.url;
+      let needsReload = false;
       watch = watchInbox({
         baseUrl: next.url,
+        ...(socketFetch ? { transport: socketFetch } : {}),
+        onHealth: (node) => {
+          healthNode = node;
+          refreshTray();
+        },
         onUpdate: (u) => {
           count = u.count;
           mine = u.mine;
@@ -195,12 +217,35 @@ function onEngineStatus(next: EngineStatus) {
           greetDemo(u.mine);
           refreshTray();
         },
-        onState: (s, detail) => log.write(`[inbox] ${s}${detail ? `: ${detail}` : ""}`),
+        onState: (s) => {
+          if (s === "stopped") return;
+          if (s === "copying" || s === "auth-required" || s === "forbidden") needsReload = true;
+          if (s === "live" && win && (needsReload || loginError)) {
+            needsReload = false;
+            shownUrl = undefined;
+            void showEngine(origin);
+          }
+          watchState = s;
+          if (s !== "live") {
+            count = undefined;
+            mine = [];
+          }
+          refreshTray();
+        },
       });
     }
     showEngine(next.url);
   } else if (next.state !== "running") {
-    if (next.state === "stopped" || next.state === "restarting") rmSync(pidFile, { force: true });
+    watch?.stop();
+    watch = undefined;
+    watchedUrl = undefined;
+    shownUrl = undefined;
+    opening++;
+    healthNode = undefined;
+    watchState = "connecting";
+    mine = [];
+    if (!config.origin && (next.state === "stopped" || next.state === "restarting"))
+      rmSync(pidFile, { force: true });
     count = undefined;
   }
   refreshTray();
@@ -219,6 +264,8 @@ function writeStatus(title: string) {
           pid: process.pid,
           demo,
           engine: status,
+          mode: config.mode,
+          connection: watchState,
           menuBarTitle: title,
           needsYou: count ?? null,
           items: mine.map((i) => ({ id: i.id, kind: i.kind, runId: i.run.id, title: i.title })),
@@ -263,9 +310,26 @@ function refreshTray() {
     ...items,
     { type: "divider" },
     { type: "normal", label: "Open Factory", action: "open" },
-    { type: "normal", label: engineLine(status), enabled: false },
-    { type: "normal", label: "Use demo data", action: "toggle-demo", checked: demo },
-    { type: "normal", label: "Restart engine", action: "restart" },
+    { type: "normal", label: connectionLine(config.mode, watchState, healthNode), enabled: false },
+    ...(loginError
+      ? [
+          {
+            type: "normal" as const,
+            label:
+              "Owner sign-in failed. Check the state directory and URL, then open Factory again.",
+            enabled: false,
+          },
+        ]
+      : []),
+    { type: "normal", label: config.origin ?? engineLine(status), enabled: false },
+    {
+      type: "normal",
+      label: "Use demo data",
+      action: "toggle-demo",
+      enabled: config.mode === "solo",
+      checked: demo,
+    },
+    { type: "normal", label: config.origin ? "Reconnect" : "Restart engine", action: "restart" },
     { type: "normal", label: "Show engine log", action: "logs" },
     ...(mine.length > 0
       ? [{ type: "normal" as const, label: "Send a test notification", action: "test-notify" }]
@@ -280,6 +344,7 @@ tray.on("tray-clicked", (event: unknown) => {
     {}) as { action?: string; data?: { runId?: string } };
   switch (action) {
     case "open":
+      if (socketFetch) shownUrl = undefined;
       openPath("/");
       break;
     case "open-run":
@@ -388,6 +453,8 @@ function greetDemo(items: InboxItem[]) {
 let win: BrowserWindow | undefined;
 let pendingPath = "/";
 let shownUrl: string | undefined;
+let opening = 0;
+let awaitingLanding = false;
 
 const LOADING = `<!doctype html><meta charset="utf-8"><title>${APP_NAME}</title>
 <style>:root{color-scheme:light dark}body{font:15px -apple-system,system-ui;display:grid;
@@ -403,6 +470,12 @@ function ensureWindow(): BrowserWindow {
     html: LOADING,
     // The web UI talks to the engine over HTTP only: no RPC bridge into this process.
     sandbox: true,
+  });
+  w.webview.on("dom-ready", () => {
+    if (w === win && awaitingLanding && shownUrl) {
+      awaitingLanding = false;
+      if (pendingPath !== "/") w.webview.loadURL(shownUrl + pendingPath);
+    }
   });
   w.on("close", () => {
     if (win === w) {
@@ -424,12 +497,29 @@ function ensureWindow(): BrowserWindow {
 }
 
 /** Points the window at the engine (on its first start, or a new port after a restart). */
-function showEngine(url: string) {
+async function showEngine(url: string) {
   const w = ensureWindow();
   if (shownUrl === url) return;
-  shownUrl = url;
+  const attempt = ++opening;
+  awaitingLanding = false;
+  loginError = false;
   w.webview.setNavigationRules(["^*", `${url}/*`, "about:*"]);
-  w.webview.loadURL(`${url}${pendingPath}`);
+  let target = url + pendingPath;
+  if (socketFetch) {
+    try {
+      target = await ownerLoginUrl(url, socketFetch);
+    } catch {
+      if (attempt === opening && win === w) {
+        loginError = true;
+        refreshTray();
+      }
+      return;
+    }
+  }
+  if (attempt !== opening || win !== w) return;
+  shownUrl = url;
+  awaitingLanding = Boolean(socketFetch);
+  w.webview.loadURL(target);
 }
 
 function openPath(path: string) {
@@ -438,7 +528,7 @@ function openPath(path: string) {
   const w = ensureWindow();
   if (status.state === "running" && status.url) {
     if (shownUrl !== status.url) showEngine(status.url);
-    else w.webview.loadURL(`${status.url}${path}`);
+    else if (!awaitingLanding) w.webview.loadURL(`${status.url}${path}`);
   }
   w.show();
   w.focus();
@@ -448,7 +538,7 @@ function openPath(path: string) {
 
 Electrobun.events.on("open-url", (event: { data: { url: string } }) => {
   const link = parseDeepLink(event.data.url, SCHEME);
-  log.write(`[app] open-url ${event.data.url} → ${link?.path ?? "ignored"}`);
+  log.write(`[app] deep link → ${link?.path ?? "ignored"}`);
   if (link) openPath(link.path);
 });
 
@@ -498,7 +588,7 @@ function quit() {
   log.write("[app] quitting: stopping the engine");
   supervisor.stop().finally(() => {
     engineStopped = true;
-    rmSync(pidFile, { force: true });
+    if (!config.origin) rmSync(pidFile, { force: true });
     log.write("[app] engine stopped; bye");
     Utils.quit();
   });
