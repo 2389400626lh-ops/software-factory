@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createGitProxyClient } from "../../net/src/git-proxy.ts";
+import { createGitProxyClient } from "@agentrail/net";
 
 const moduleDir = fileURLToPath(new URL("../../../go/factory-net/", import.meta.url));
 const installed = process.env.FACTORY_NET_BIN ?? join(moduleDir, "bin", "factory-net");

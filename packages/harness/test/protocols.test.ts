@@ -1,9 +1,5 @@
+import { defaultAgentsFactoryDir, loadAgent, permissionPolicy } from "@agentrail/agent-stage";
 import { describe, expect, it } from "vitest";
-import {
-  defaultAgentsFactoryDir,
-  loadAgent,
-  permissionPolicy,
-} from "../../agent-stage/src/index.ts";
 import {
   CLAUDE_CODE_EXEC_CAPABILITIES,
   CODEX_EXEC_CAPABILITIES,

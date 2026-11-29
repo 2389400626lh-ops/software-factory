@@ -1,6 +1,13 @@
 // `wireContextPrompt` (P2-42): bridges `@agentrail/context`'s `ContextService` into
 // `@agentrail/agent-stage`'s prompts (`initialPrompt` / `resumePrompt`).
 import { HEADINGS, initialPrompt, planOutputs, resumePrompt } from "@agentrail/agent-stage";
+import {
+  AGENT_LINE_PREFIX,
+  agentRecordMarker,
+  BRIEFING_LIMITS,
+  estimateContextTokens,
+  MAX_CONTEXT_BUDGET_TOKENS,
+} from "@agentrail/agent-stage/context";
 import type { Actor, ContextRecordContent } from "@agentrail/contracts";
 import { workerClient, workerRoutes } from "@agentrail/sync";
 import {
@@ -14,13 +21,6 @@ import {
   workflowEngine,
 } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
-import {
-  AGENT_LINE_PREFIX,
-  agentRecordMarker,
-  BRIEFING_LIMITS,
-  estimateContextTokens,
-  MAX_CONTEXT_BUDGET_TOKENS,
-} from "../../agent-stage/src/context.ts";
 import type { PromptContext } from "../../agent-stage/src/prompt.ts";
 import { setup as workflowFixture } from "../../workflow/test/fixture.ts";
 import { wireContext } from "../src/up-context.ts";

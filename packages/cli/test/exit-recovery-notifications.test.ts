@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { encodeCardValue, slackWebApi } from "@agentrail/slack";
 import { afterEach, describe, expect, it } from "vitest";
-import { encodeCardValue, slackWebApi } from "../../slack/src/index.ts";
 import { fakeSocketModeServer } from "../../slack/test/fake-slack.ts";
 import { approveClick, DEV } from "../../slack/test/fixtures.ts";
 import { crashPoints } from "./exit-recovery/effect-crash.ts";

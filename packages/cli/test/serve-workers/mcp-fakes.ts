@@ -23,9 +23,9 @@ import {
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
   verifyRunToken,
-} from "../../../broker/src/index.ts";
-import type { SimulatedAuthorizationServer } from "../../../broker/src/testing/index.ts";
-import type { McpGateway } from "../../../sandbox/src/gateway.ts";
+} from "@agentrail/broker";
+import type { SimulatedAuthorizationServer } from "@agentrail/broker/testing";
+import type { McpGateway } from "@agentrail/sandbox/gateway";
 import type { McpGatewayRuntime } from "../../src/up-mcp-docker.ts";
 
 const RUN_ISSUER = "https://coordinator.factory.internal";

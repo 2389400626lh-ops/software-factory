@@ -1,6 +1,6 @@
+import { approvalPolicies } from "@agentrail/approvals";
 import type { ApprovalPolicySpec, Principal } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import { approvalPolicies } from "../../../approvals/src/index.ts";
 import { type FactoryDocument, simulate } from "../../src/index.ts";
 import { compileWith, reviewer, second, setup } from "../fixture.ts";
 

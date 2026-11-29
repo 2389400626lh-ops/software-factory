@@ -3,8 +3,8 @@
 // Synthetic directory, per ADR-0015 and schemas/v1beta1/user.schema.json.
 import { readFile } from "node:fs/promises";
 import type { Role } from "@agentrail/contracts";
-import type { DirectorySnapshot } from "../../directory/src/index.ts";
-import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "../../net/src/index.ts";
+import type { DirectorySnapshot } from "@agentrail/directory";
+import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
 import { type AppOptions, createApp, memorySource, type TeamOptions } from "../src/index.ts";
 import { demoEvents, OWNER, PORT } from "./helpers.ts";
 

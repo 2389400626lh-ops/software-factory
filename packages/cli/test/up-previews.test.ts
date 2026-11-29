@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import type { ExposeRequest, Status } from "@agentrail/net";
 import { expect, it } from "vitest";
-import type { ExposeRequest, Status } from "../../net/src/index.ts";
 import { wirePreviews } from "../src/up-previews.ts";
 
 it("publishes a private socket with configured HTTPS and unpublishes under the worker owner", async () => {

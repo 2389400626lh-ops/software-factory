@@ -15,9 +15,10 @@
  *   first, so the node that may write the store reconciles it; a late answer re-checks then.
  * - Medium 2: a release the log refuses stops the cleanup.
  */
+
+import { createRunRegistry } from "@agentrail/broker";
 import type { FactoryEvent } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import { createRunRegistry } from "../../broker/src/runs.ts";
 import { WORKER_ROUTES } from "../src/contract.ts";
 import {
   type Coordinator,

@@ -3,8 +3,8 @@
 import type { EventEnvelope, FactoryEvent } from "@agentrail/contracts";
 import { validate } from "@agentrail/contracts";
 import { projectLedger } from "@agentrail/ledger";
+import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
-import { createProjection } from "../../server/src/projection.ts";
 import { foldLog } from "../src/index.ts";
 import { owner, requester, reviewer, setup } from "./fixture.ts";
 

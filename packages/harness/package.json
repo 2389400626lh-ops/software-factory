@@ -17,6 +17,7 @@
     "@agentrail/sandbox": "workspace:*"
   },
   "devDependencies": {
+    "@agentrail/agent-stage": "workspace:*",
     "fast-check": "^4.3.0"
   }
 }

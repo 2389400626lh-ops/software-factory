@@ -12,12 +12,12 @@ import {
   type RunActionRequest,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import type { DirectorySnapshot } from "@agentrail/directory";
+import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
+import { replicaReads } from "@agentrail/sync";
+import type { Coordinator } from "@agentrail/workflow";
 import { hashBytes } from "@agentrail/workflow";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DirectorySnapshot } from "../../directory/src/index.ts";
-import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "../../net/src/index.ts";
-import { replicaReads } from "../../sync/src/reads.ts";
-import type { Coordinator } from "../../workflow/src/contract.ts";
 import {
   createApp,
   eventDisclosure,

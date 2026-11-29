@@ -11,5 +11,11 @@
   },
   "dependencies": {
     "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/notify": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/sync": "workspace:*"
   }
 }

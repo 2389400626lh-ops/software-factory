@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type FactoryMcpSessionResponse, TEAM_API_ROUTES } from "@agentrail/contracts";
 import { createApp, memorySource, startServer, type TeamOptions } from "@agentrail/server";
+import { serveNode } from "@agentrail/server/serve-node";
 import { type CompiledFactory, compileFactory, LOCAL_GRANT } from "@agentrail/workflow";
 import { expect, it } from "vitest";
 import { runAsync } from "../../cli/src/main.ts";
 import { wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
 import { harness } from "../../context/test/helpers.ts";
-import { serveNode } from "../../server/src/serve-node.ts";
 import {
   factoryYaml,
   loadAgent,

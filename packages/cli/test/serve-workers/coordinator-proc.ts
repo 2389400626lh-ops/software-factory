@@ -7,8 +7,8 @@
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { importSigningKey } from "@agentrail/broker";
 import { openSqlite } from "@agentrail/store";
-import { importSigningKey } from "../../../broker/src/index.ts";
 import { up } from "../../src/up.ts";
 import { superviseGitProxy } from "../../src/up-git-proxy.ts";
 import { memorySecretStore } from "../../src/up-secrets.ts";

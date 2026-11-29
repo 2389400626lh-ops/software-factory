@@ -5,8 +5,8 @@ import {
   TEAM_API_ROUTES as routes,
   type SessionEvent,
 } from "@agentrail/contracts";
+import { PolicyError } from "@agentrail/directory";
 import { expect, it } from "vitest";
-import { PolicyError } from "../../directory/src/policy.ts";
 import { memorySource, type PolicyRoutesOptions, toEvents } from "../src/index.ts";
 import { policyRoutePermissions } from "../src/policy-routes.ts";
 import { sessionFromRing } from "../src/session-ring.ts";
