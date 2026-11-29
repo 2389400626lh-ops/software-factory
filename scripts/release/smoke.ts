@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -71,14 +72,26 @@ function checkLinuxArm64(archive: string) {
   }
 }
 
-/** Only the asset hashes vary between builds of the web app. */
-function checkInventory(archive: string, root: string, host: ReturnType<typeof layout>) {
+/** Check the release layout against the web assets from the same build. */
+export function checkInventory(
+  archive: string,
+  root: string,
+  host: ReturnType<typeof layout>,
+  builtAssets = join(ROOT, "apps/web/dist/assets"),
+) {
+  const assets = readdirSync(builtAssets, { withFileTypes: true }).map((entry) => {
+    assert(
+      entry.isFile() && /^[A-Za-z0-9._-]+-[A-Za-z0-9_-]{6,}\.(js|css)$/.test(entry.name),
+      `unexpected built web asset: ${entry.name}`,
+    );
+    return `${host.web}/assets/${entry.name}`;
+  });
   const index = readFileSync(join(root, host.directory, host.web, "index.html"), "utf8");
-  const assets = ["js", "css"].map((extension) => {
+  for (const extension of ["js", "css"]) {
     const match = index.match(new RegExp(`"/(assets/index-[A-Za-z0-9_-]+\\.${extension})"`));
     assert(match?.[1], `missing ${extension} asset in index.html`);
-    return `${host.web}/${match[1]}`;
-  });
+    assert(assets.includes(`${host.web}/${match[1]}`), `missing built web asset: ${match[1]}`);
+  }
   const files = [
     "CHANGELOG.md",
     "LICENSE",
@@ -112,6 +125,12 @@ function checkInventory(archive: string, root: string, host: ReturnType<typeof l
     .split("\n")
     .map((entry) => entry.replace(/\/$/, ""));
   assert.deepEqual(actual.sort(), [...expected].sort());
+  for (const asset of assets) {
+    assert(
+      lstatSync(join(root, host.directory, asset)).isFile(),
+      `expected web asset file: ${asset}`,
+    );
+  }
 }
 
 function main(archive: string) {

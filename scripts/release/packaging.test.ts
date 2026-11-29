@@ -12,13 +12,75 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { copyGateway } from "./build.ts";
-import { archiveEntries, ROOT } from "./layout.ts";
+import { archiveEntries, layout, ROOT } from "./layout.ts";
+import { checkInventory } from "./smoke.ts";
 
 let dir: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "sf-p1-f12-test-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+function releaseInventoryFixture() {
+  const host = layout("linux-x64");
+  const prefix = join(dir, host.directory);
+  const web = join(prefix, host.web);
+  cpSync(join(ROOT, "apps/web/public"), web, { recursive: true });
+  copyGateway(join(ROOT, "go/factory-net"), join(prefix, host.gateway));
+  mkdirSync(join(prefix, "bin"));
+  for (const file of [
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD_PARTY.md",
+    host.factory,
+    host.factoryNet,
+  ]) {
+    writeFileSync(join(prefix, file), "");
+  }
+  writeFileSync(
+    join(web, "index.html"),
+    '<script src="/assets/index-AbCd1234.js"></script><link href="/assets/index-EfGh5678.css">',
+  );
+  const assets = join(web, "assets");
+  mkdirSync(assets);
+  for (const chunk of ["index-AbCd1234.js", "index-EfGh5678.css", "ApprovalsTab-PqRs_9-0.js"]) {
+    writeFileSync(join(assets, chunk), "");
+  }
+  const builtAssets = join(dir, "built-assets");
+  cpSync(assets, builtAssets, { recursive: true });
+  return {
+    assets,
+    check() {
+      const archive = join(dir, host.archive);
+      execFileSync("tar", ["-czf", archive, "-C", dir, host.directory]);
+      checkInventory(archive, dir, host, builtAssets);
+    },
+  };
+}
+
+it("accepts a release inventory with code-split web chunks", () => {
+  expect(() => releaseInventoryFixture().check()).not.toThrow();
+});
+
+it("rejects a release inventory missing a built web chunk", () => {
+  const { assets, check } = releaseInventoryFixture();
+  const file = "ApprovalsTab-PqRs_9-0.js";
+  rmSync(join(assets, file));
+  expect(check).toThrow(file);
+});
+
+it("rejects unexpected web assets, including hashed chunks absent from the build", () => {
+  const { assets, check } = releaseInventoryFixture();
+  for (const file of ["index-AbCd1234.js.map", "stray.txt", "Unused-AbCd1234.js"]) {
+    writeFileSync(join(assets, file), "");
+    expect(check).toThrow(file);
+    rmSync(join(assets, file));
+  }
+  mkdirSync(join(assets, "nested"));
+  expect(check).toThrow("nested");
+});
 
 it("stages only the gateway build inputs even with extra local files", () => {
   const src = join(dir, "source");
