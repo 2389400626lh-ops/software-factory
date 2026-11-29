@@ -52,6 +52,39 @@ describe("compileFactory", () => {
     ]);
   });
 
+  for (const producer of ["earlier", "consumer", "later"]) {
+    it(`checks the stage order for an input from ${producer}`, async () => {
+      const result = await compileFactory(
+        [
+          factoryYaml(),
+          runnerYaml,
+          wf(".factory/workflows/inputs.yaml", {
+            metadata: { name: "inputs", version: 1 },
+            spec: {
+              artifacts: { change: { type: "git/change" } },
+              stages: [
+                { id: "earlier", kind: "agent", outputs: ["change"] },
+                {
+                  id: "consumer",
+                  kind: "agent",
+                  inputs: [`${producer}.change`],
+                  outputs: ["change"],
+                },
+                { id: "later", kind: "agent", outputs: ["change"] },
+              ],
+            },
+          }),
+        ],
+        { loadAgent },
+      );
+      expect(result.ok).toBe(producer === "earlier");
+      if (!result.ok)
+        expect(result.error).toMatchObject([
+          { path: "/spec/stages/1/inputs/0", code: "input-order" },
+        ]);
+    });
+  }
+
   it("compiles the built-in dev.issue-to-pr with everything its stages use", async () => {
     const factory = await compileWith();
     const w = factory.get("dev.issue-to-pr");
