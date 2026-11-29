@@ -76,7 +76,6 @@ import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CredentialStore } from "@agentrail/github-app";
 import {
   type Connection,
-  createWorkIntake,
   type RejectionNotice,
   reader,
   repository,
@@ -153,6 +152,7 @@ import {
   resolverInputs,
 } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
+import { intakeWithReplies } from "./up-intake-replies.ts";
 import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
@@ -1186,10 +1186,12 @@ export async function prepareAgents(input: {
 
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
-  let intake: ReturnType<typeof createWorkIntake>;
+  let intake: ReturnType<typeof intakeWithReplies>;
   try {
-    intake = createWorkIntake({
+    intake = intakeWithReplies({
       ...connection,
+      repliesPath: join(input.stateDir, `intake-replies-${encodeURIComponent(host)}.json`),
+      monotonic: rt.coreMonotonic ?? (() => performance.now()),
       cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
       now,
       onError: warn,
