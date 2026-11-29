@@ -88,18 +88,26 @@ export interface MemorySourceOptions {
 
 export const LOCAL_OWNER: Principal = { kind: "user", id: "owner", displayName: "Local owner" };
 
+export interface SourceSnapshot {
+  projection: ReturnType<Projection["snapshot"]>;
+  ledgerState: ReturnType<typeof initialLedgerState>;
+}
+
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
-export function projectionSource(options: MemorySourceOptions = {}) {
+export function projectionSource(options: MemorySourceOptions = {}, saved?: SourceSnapshot) {
   let book = options.policies;
   const { policies: _policies, ...rest } = options;
-  const projection: Projection = createProjection({
-    ...rest,
-    owner: options.owner ?? LOCAL_OWNER,
-    policies: () => book,
-  });
+  const projection: Projection = createProjection(
+    {
+      ...rest,
+      owner: options.owner ?? LOCAL_OWNER,
+      policies: () => book,
+    },
+    saved?.projection,
+  );
   // The ledger folds the same events with @agentrail/ledger's reducer; entries are derived on
   // read and cached until the next event.
-  let ledgerState = initialLedgerState();
+  let ledgerState = saved?.ledgerState ?? initialLedgerState();
   let entries: LedgerEntry[] | undefined;
   const listeners = new Set<() => void>();
   const check = options.validateEvents ?? true;
@@ -187,7 +195,12 @@ export function projectionSource(options: MemorySourceOptions = {}) {
       return () => listeners.delete(onAppend);
     },
   };
-  return { source, append, size: () => projection.size() };
+  return {
+    source,
+    append,
+    size: () => projection.size(),
+    snapshot: (): SourceSnapshot => ({ projection: projection.snapshot(), ledgerState }),
+  };
 }
 
 /** An in-memory source built from a FactoryEvent sequence. `append` adds more, live. */

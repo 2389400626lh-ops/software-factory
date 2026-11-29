@@ -174,7 +174,11 @@ function operations(db: Kysely<Tables>): StoreTransaction {
   };
 }
 
-async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventStore> {
+async function initialize(
+  db: Kysely<Tables>,
+  postgres: boolean,
+  readOnly = false,
+): Promise<EventStore> {
   try {
     if (!postgres) {
       await sql`pragma locking_mode=exclusive`.execute(db);
@@ -186,6 +190,7 @@ async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventS
     }
     await migrate(db, postgres);
     return {
+      readOnly,
       transaction: (work) =>
         db.transaction().execute(async (tx) => {
           await lock(tx, postgres);
@@ -225,6 +230,7 @@ export async function openSqlite(
   return initialize(
     new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path, options) }) }),
     false,
+    options.readOnly,
   );
 }
 

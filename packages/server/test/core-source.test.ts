@@ -3,9 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { API_ROUTES, validate } from "@agentrail/contracts";
 import { engine } from "@agentrail/core";
-import { openSqlite } from "@agentrail/store";
+import { type EventStore, openSqlite } from "@agentrail/store";
+import { memoryStore } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type CatalogFact, coreSource, createApp, demoData, memorySource } from "../src/index.ts";
+import {
+  type CatalogFact,
+  coreSource,
+  createApp,
+  demoData,
+  memorySource,
+  toEvents,
+} from "../src/index.ts";
 import { NOW, OWNER, PORT, readFrames } from "./helpers.ts";
 
 // The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
@@ -103,7 +111,6 @@ describe("coreSource over a SQLite event log", () => {
     }
   });
 
-  // Reopening replays the whole file: allow seconds, not the default 5 s, on a loaded runner.
   it("rebuilds the read models from the file at reopen", async () => {
     const path = join(dir, "factory.sqlite");
     const { seed } = demo();
@@ -126,41 +133,48 @@ describe("coreSource over a SQLite event log", () => {
     }
   }, 30_000);
 
-  it("picks up events another writer appended to the same store, on sync and on poll", async () => {
-    const store = await openSqlite(sqliteOpen, ":memory:");
-    try {
-      const source = await coreSource(store, { owner: OWNER, pollMs: 20 });
-      const other = engine(
-        store,
-        "worker",
-        {
-          projections: {},
-          decide: (c: { body: { type: string; typeVersion: number; payload: never } }) => [c.body],
-          accepts: (e: unknown) => validate("Event", e).ok,
-        } as never,
-        () => NOW,
-      );
-      const [workItem, run] = demo().seed;
-      for (const [i, fact] of [workItem, run].entries()) {
-        const f = fact as NonNullable<typeof fact>;
-        const result = await other.handle({
-          key: `w:${i}`,
-          stream: f.stream,
-          actor: f.actor,
-          body: { type: f.type, typeVersion: 1, payload: f.payload },
-        } as never);
-        expect(result.ok).toBe(true);
+  for (const backend of ["sqlite", "memory", "separate handle"] as const) {
+    it(`observes committed events on ${backend}`, async () => {
+      const store = backend === "sqlite" ? await openSqlite(sqliteOpen, ":memory:") : memoryStore();
+      try {
+        const source = await coreSource(store, {
+          owner: OWNER,
+          pollMs: backend === "separate handle" ? 20 : 0,
+        });
+        const other = engine(
+          backend === "separate handle" ? { ...store } : store,
+          "worker",
+          {
+            projections: {},
+            decide: (c: { body: { type: string; typeVersion: number; payload: never } }) => [
+              c.body,
+            ],
+            accepts: (e: unknown) => validate("Event", e).ok,
+          } as never,
+          () => NOW,
+        );
+        const [workItem, run] = demo().seed;
+        for (const [i, fact] of [workItem, run].entries()) {
+          const f = fact as NonNullable<typeof fact>;
+          const result = await other.handle({
+            key: `w:${i}`,
+            stream: f.stream,
+            actor: f.actor,
+            body: { type: f.type, typeVersion: 1, payload: f.payload },
+          } as never);
+          expect(result.ok).toBe(true);
+        }
+        const deadline = Date.now() + 1000;
+        while ((await source.listRuns()).length === 0 && Date.now() < deadline)
+          await new Promise((r) => setTimeout(r, 10));
+        const created = (run as NonNullable<typeof run>).payload as { runId: string };
+        expect((await source.listRuns()).map((r) => r.id)).toEqual([created.runId]);
+        await source.close();
+      } finally {
+        await store.close();
       }
-      const deadline = Date.now() + 1000;
-      while ((await source.listRuns()).length === 0 && Date.now() < deadline)
-        await new Promise((r) => setTimeout(r, 10));
-      const created = (run as NonNullable<typeof run>).payload as { runId: string };
-      expect((await source.listRuns()).map((r) => r.id)).toEqual([created.runId]);
-      await source.close();
-    } finally {
-      await store.close();
-    }
-  });
+    });
+  }
 
   it("streams appends over SSE", async () => {
     const store = await openSqlite(sqliteOpen, ":memory:");
@@ -213,6 +227,132 @@ it("the server writer shares the workflow coordinator's bound core identity", as
     expect((await app.fetch(req)).status).toBe(404);
     expect(await (await app.fetchOn("owner_socket")(req)).json()).toEqual(await same.snapshot());
     expect((await same.snapshot()).events).toHaveLength(2);
+  } finally {
+    await store.close();
+  }
+});
+
+it("restores the durable checkpoint after an unclean close and folds only its tail", async () => {
+  const path = join(dir, "restart.sqlite");
+  const { seed, live } = demo();
+  const events = toEvents([...seed, ...live], "local");
+  const store = await openSqlite(sqliteOpen, path);
+  // Start the journal before loading the fixture as already committed envelopes.
+  await engine(store, "local", { projections: {}, accepts: () => false, decide: () => [] }).head();
+  await store.transaction(async (tx) => {
+    for (const event of events.slice(0, seed.length)) await tx.append(event);
+  });
+  await coreSource(store, { owner: OWNER });
+  await store.transaction(async (tx) => {
+    for (const event of events.slice(seed.length)) await tx.append(event);
+    const sample = events[0];
+    if (!sample) throw Error("empty demo");
+    const nonCatalog = {
+      ...sample,
+      node: "other",
+      id: "other:1" as const,
+      seq: 1,
+      payload: {},
+    };
+    await tx.append(nonCatalog);
+  });
+  // The source never gets to flush the tail. Open the file as a physically read-only consumer.
+  await store.close();
+  const reopened = await openSqlite(sqliteOpen, path, { readOnly: true });
+  const reads: (number | string)[] = [];
+  try {
+    const source = await coreSource(tracePages(reopened, reads), { owner: OWNER });
+    const full = memorySource(events, { owner: OWNER });
+    const views = async (source: Pick<typeof full, "listRuns" | "inbox" | "ledger" | "getRun">) => {
+      const runs = await source.listRuns();
+      return JSON.stringify([
+        runs,
+        await source.inbox(),
+        await source.ledger(),
+        await Promise.all(runs.map((run) => source.getRun(run.id))),
+      ]);
+    };
+    expect(await views(source)).toBe(await views(full));
+    expect(source.skipped()).toBe(1);
+    expect(reads[0]).toBe(seed.length);
+    await source.close();
+  } finally {
+    await reopened.close();
+  }
+});
+
+function tracePages(store: EventStore, reads: (number | string)[]): EventStore {
+  return {
+    ...store,
+    transaction: (work) =>
+      store.transaction((tx) =>
+        work({
+          ...tx,
+          historyPage(after, limit) {
+            reads.push(after);
+            return tx.historyPage(after, limit);
+          },
+        }),
+      ),
+  };
+}
+
+it("reads a replica without writing any state, including on close", async () => {
+  const store = memoryStore();
+  const seed = toEvents(demo().seed);
+  await store.transaction(async (tx) => {
+    await tx.put(
+      "authority",
+      "role",
+      JSON.stringify({ role: "replica", legacy: { events: 0, receipts: 0, rows: 0 } }),
+    );
+    for (const event of seed) await tx.append(event);
+  });
+  const reader: EventStore = {
+    ...store,
+    transaction: (work) =>
+      store.transaction((tx) =>
+        work({
+          ...tx,
+          async put() {
+            throw Error("replica read attempted a write");
+          },
+        }),
+      ),
+  };
+  const source = await coreSource(reader);
+  expect(await source.head()).toBe(seed.at(-1)?.id);
+  await source.close();
+  await store.close();
+});
+
+it("resumes 2,000 committed catalog events with a single tail read", async () => {
+  const store = await openSqlite(sqliteOpen, ":memory:");
+  try {
+    await engine(store, "local", {
+      projections: {},
+      accepts: () => false,
+      decide: () => [],
+    }).head();
+    const [fact] = demo().seed;
+    if (!fact) throw Error("empty demo");
+    const events = toEvents(Array<CatalogFact>(2000).fill(fact));
+    await store.transaction(async (tx) => {
+      for (const event of events) await tx.append(event);
+    });
+    const coldStart = performance.now();
+    const cold = await coreSource(store);
+    const coldMs = performance.now() - coldStart;
+    await cold.close();
+    const reads: (number | string)[] = [];
+    const start = performance.now();
+    const warm = await coreSource(tracePages(store, reads));
+    const ms = performance.now() - start;
+    expect(reads).toEqual([2000]);
+    expect(await warm.head()).toBe("demo:2000");
+    expect(ms).toBeLessThan(2000);
+    console.info(`2,000 events: cold ${coldMs.toFixed(1)} ms, checkpoint ${ms.toFixed(1)} ms`);
+    await warm.close();
   } finally {
     await store.close();
   }

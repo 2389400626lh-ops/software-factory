@@ -132,6 +132,9 @@ type Draft = {
   stored: boolean;
 };
 
+/** Shared by engines using the same store handle, including the workflow and API writers. */
+const commitListeners = new WeakMap<EventStore, Set<() => void>>();
+
 export function engine<C extends Json, S extends Views>(
   store: EventStore,
   node: string,
@@ -211,7 +214,8 @@ export function engine<C extends Json, S extends Views>(
   }
   /** Whether this engine has seen the store past its `start`. */
   let settled = false;
-  const waiters = new Set<() => void>();
+  const waiters = commitListeners.get(store) ?? new Set<() => void>();
+  commitListeners.set(store, waiters);
 
   /**
    * One store transaction. Recorded (the default): every event appended, receipt written and
@@ -239,7 +243,15 @@ export function engine<C extends Json, S extends Views>(
       throw error;
     }
     settled = true;
-    if (wrote) for (const wake of [...waiters]) wake();
+    if (wrote) {
+      for (const wake of [...waiters]) {
+        try {
+          void Promise.resolve(wake()).catch(() => undefined);
+        } catch {
+          // The commit is durable. One observer cannot fail the writer or other observers.
+        }
+      }
+    }
     return result;
   }
   /**
@@ -828,6 +840,39 @@ export function engine<C extends Json, S extends Views>(
     },
     /** An outbox row's delivery attempts, oldest first. */
     attempts: (key: string) => run((tx) => attemptsOf(tx, key), false),
+    /** Read strictly after a store position, without binding or migrating the store. */
+    historyPage(after: number | string = 0, limit = 256) {
+      if (
+        typeof after === "number" ? !Number.isSafeInteger(after) || after < 0 : !/^\d+$/.test(after)
+      )
+        throw new RangeError("invalid history position");
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("invalid page limit");
+      return store.transaction((tx) => tx.historyPage(after, limit));
+    },
+    /** Called after a commit lands on this store handle. Pull history from the reader's cursor. */
+    subscribe(listener: () => void) {
+      const wake = () => listener();
+      waiters.add(wake);
+      return () => {
+        waiters.delete(wake);
+      };
+    },
+    /** Local, disposable read-model state. Never part of journal replication or replay. */
+    checkpoint: (name: string) =>
+      store.transaction((tx) => tx.get("checkpoint", JSON.stringify(["snapshot", name]))),
+    /** Store a snapshot only while authorized and only if newer than the durable one. */
+    async saveCheckpoint(name: string, position: number | string, snapshot: () => string) {
+      if (store.readOnly) return;
+      await store.transaction(async (tx) => {
+        if ((await storedRole(tx))?.role !== "coordinator" || !(await standing(tx, self)).writes)
+          return;
+        const marker = JSON.stringify(["position", name]);
+        const previous = await tx.get("checkpoint", marker);
+        if (previous !== undefined && BigInt(previous) >= BigInt(position)) return;
+        await tx.put("checkpoint", JSON.stringify(["snapshot", name]), snapshot());
+        await tx.put("checkpoint", marker, String(position));
+      });
+    },
     history: () => store.transaction((tx) => tx.history()),
     projections: (stream: string) => transaction((tx) => state(tx, stream)),
     replay: () => transaction(projections.replay),

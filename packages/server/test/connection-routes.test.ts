@@ -89,6 +89,31 @@ describe("connection routes", () => {
     expect(await (await solo(TEAM_API_ROUTES.connections)).json()).toMatchObject({
       connections: [{ scope: "own" }, { scope: "team" }],
     });
+    // A restarted host can use a broker that retained metadata for this grant.
+    const created = "2026-01-01T00:00:00.000Z";
+    const restarted = soloApp({
+      connections: {
+        host: { ...f.rt, servers: new Map([["tracker", f.config]]) },
+        teamSubject: TEAM_BOT,
+        broker: {
+          preflight: f.broker.preflight,
+          async connectedAt(key) {
+            expect(key).toEqual({
+              issuer: f.config.issuer,
+              resource: f.config.resource,
+              subject: TEAM_BOT,
+            });
+            return created;
+          },
+        },
+      },
+    });
+    expect(await (await restarted(TEAM_API_ROUTES.connections)).json()).toMatchObject({
+      connections: [
+        { scope: "own", connectedAt: created },
+        { scope: "team", connectedAt: created },
+      ],
+    });
     const off = await teamApp();
     apps.push(off);
     expect((await off.peer(TEAM_API_ROUTES.connections)).status).toBe(404);
@@ -163,8 +188,17 @@ describe("connection routes", () => {
     ]);
     expect(h.changed).toEqual([`user:${ALICE}`]);
     const after = (await (await h.peer(TEAM_API_ROUTES.connections)).json()) as ConnectionsResponse;
+    expect(new Date(after.connections[0]?.connectedAt ?? "").toISOString()).toBe(
+      after.connections[0]?.connectedAt,
+    );
     expect(after.connections).toEqual([
-      { server: "tracker", resource: h.f.config.resource, scope: "own", scopes: ["read", "write"] },
+      {
+        server: "tracker",
+        resource: h.f.config.resource,
+        scope: "own",
+        scopes: ["read", "write"],
+        connectedAt: expect.any(String),
+      },
     ]);
     // Someone else's own connection is not theirs to see.
     const owners = (await (
@@ -223,6 +257,7 @@ describe("connection routes", () => {
         server: "tracker",
         resource: h.f.config.resource,
         scope: "team",
+        connectedAt: expect.any(String),
         scopes: ["read", "write"],
       },
     ]);
