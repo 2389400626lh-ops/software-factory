@@ -2,11 +2,10 @@ import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 
 type Call = { path: string; headers: IncomingHttpHeaders; body: Buffer };
+type Answer = { effect?: string | undefined; answer: Response };
 
 /** Each receiver's state outlives coordinator restarts, as a provider's own state would. */
-export async function receiver(
-  apply: (call: Call) => { effect?: string | undefined; answer: Response },
-) {
+export async function receiver(apply: (call: Call) => Answer | Promise<Answer>) {
   const held = new Map<string, ReturnType<typeof gate>>();
   const history = new Map<string, Call[]>();
   const unexpected: unknown[] = [];
@@ -22,7 +21,7 @@ export async function receiver(
         headers: req.headers,
         body: Buffer.concat(chunks),
       };
-      const { effect, answer } = apply(call);
+      const { effect, answer } = await apply(call);
       if (effect) {
         const commits = history.get(effect) ?? [];
         history.set(effect, [...commits, call]);
