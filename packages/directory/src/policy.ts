@@ -7,12 +7,12 @@ import {
   validate,
 } from "@agentrail/contracts";
 import type { Domain } from "@agentrail/core";
-import { parseGlobs } from "../../gates/src/glob.ts";
-import { digestOf } from "../../workflow/src/canonical.ts";
+import { parseGlobs } from "@agentrail/gates";
+import { digestOf } from "@agentrail/workflow";
 import type { DirectorySnapshot } from "./domain.ts";
 import { directoryView } from "./view.ts";
 
-export type { TeamPolicyView } from "../../workflow/src/contract.ts";
+export type { TeamPolicyView } from "@agentrail/workflow";
 
 export type PolicyCommand = TeamPolicyPut & {
   kind: "set_team_policy";

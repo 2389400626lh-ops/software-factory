@@ -55,10 +55,12 @@ import { join } from "node:path";
 import {
   type AgentStageDeps,
   createGitSkillFetcher,
+  gatewayMcpServers,
   type HarnessFactory,
   type SkillFetcher,
 } from "@agentrail/agent-stage";
 import { approvalPolicies } from "@agentrail/approvals";
+import { openEncryptedVault } from "@agentrail/broker";
 import { budgetPolicy, costEstimator } from "@agentrail/budgets";
 import { compile as compileCel, evaluate as evaluateCel, fromValue } from "@agentrail/cel";
 import type {
@@ -81,8 +83,11 @@ import {
   repository,
   type WorkSourceConfig,
 } from "@agentrail/intake";
+import { createLinearClient, LINEAR_EFFECTOR_SHAPES } from "@agentrail/linear";
 import type { Price, PriceInput } from "@agentrail/model-proxy";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
+import { type OutboundTransport, outboundTransport } from "@agentrail/net/outbound-transport";
+import type { RelayConnection } from "@agentrail/relay/client";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import {
   blobPolicies,
@@ -128,11 +133,6 @@ import {
   sameFence,
   workflowEngine,
 } from "@agentrail/workflow";
-import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
-import { openEncryptedVault } from "../../broker/src/index.ts";
-import { createLinearClient, LINEAR_EFFECTOR_SHAPES } from "../../linear/src/index.ts";
-import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
-import type { RelayConnection } from "../../relay/src/client.ts";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { wireAdmission } from "./up-admission.ts";

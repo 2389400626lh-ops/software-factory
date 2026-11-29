@@ -197,8 +197,8 @@ import { isIPv4 } from "node:net";
 import type { Identity, NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
 import type { HarnessEvent } from "@agentrail/harness";
+import { createSecretGuard, sessionUrlSecrets } from "@agentrail/harness/secrets";
 import type { StoreTransaction } from "@agentrail/store";
-import { createSecretGuard, sessionUrlSecrets } from "../../agent-stage/src/secrets.ts";
 import { canonical, gitChangeHash, hashBytes, sha256Hex } from "./canonical.ts";
 import type {
   AgentStageOutcome,

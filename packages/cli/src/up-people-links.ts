@@ -13,6 +13,7 @@ import {
   directoryDomain,
   directoryView,
 } from "@agentrail/directory";
+import { readLimited } from "@agentrail/server";
 import {
   generateLinkCode,
   LINK_CODE_TTL_MS,
@@ -20,7 +21,6 @@ import {
   type SlackLinkLabels,
 } from "@agentrail/slack";
 import type { DirectoryView } from "@agentrail/workflow";
-import { readLimited } from "../../server/src/app.ts";
 import { privateState } from "./up-people-state.ts";
 
 type LinkCommand = {

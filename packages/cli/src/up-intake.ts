@@ -8,7 +8,6 @@ import {
   type PushAdapter,
   type PushIntakeOptions,
 } from "@agentrail/intake";
-import type { Coordinator, DirectoryView } from "@agentrail/workflow";
 import {
   createLinearEffectors,
   createLinearSessionAdapter,
@@ -17,10 +16,11 @@ import {
   type LinearClient,
   type LinearInstallation,
   pollLinearSessions,
-} from "../../linear/src/index.ts";
-import { type RelayConnection, type RelayEndpoint, relayClient } from "../../relay/src/client.ts";
-import { serveHooks } from "../../server/src/hooks.ts";
-import type { Serve } from "../../server/src/serve.ts";
+} from "@agentrail/linear";
+import { type RelayConnection, type RelayEndpoint, relayClient } from "@agentrail/relay/client";
+import type { Serve } from "@agentrail/server";
+import { serveHooks } from "@agentrail/server";
+import type { Coordinator, DirectoryView } from "@agentrail/workflow";
 import { intakeCursor } from "./up-intake-cursor.ts";
 
 type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {

@@ -55,8 +55,10 @@ import {
   soloDirectory,
 } from "@agentrail/directory";
 import { createDataPlaneClient, createNetClient, type NetClient } from "@agentrail/net";
+import type { McpGateway } from "@agentrail/sandbox/gateway";
 import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import type { LeaseMcpAccess } from "@agentrail/sync";
 import {
   type CoreLog,
   errorResponse,
@@ -96,8 +98,6 @@ import {
   type WorkflowEngine,
   type WorkflowEngineOptions,
 } from "@agentrail/workflow";
-import type { McpGateway } from "../../sandbox/src/gateway.ts";
-import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
 import {
   type CoordinatorIdentity,
   coordinatorIdentity,

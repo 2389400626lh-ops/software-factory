@@ -14,6 +14,18 @@
  * injection is disabled), `wireContextPrompt` returns `undefined`, leaving prompts byte-identical
  * to before.
  */
+
+import { createSecretGuard, redactPromptStrings } from "@agentrail/agent-stage";
+import {
+  BRIEFING_LIMITS,
+  CONTEXT_SECTION_OVERHEAD_TOKENS,
+  type ContextPromptProvider,
+  MAX_CONTEXT_BUDGET_TOKENS,
+  type PromptAttemptContext,
+  type PromptBriefingEntry,
+  type PromptContextPack,
+  type PromptIntentBriefing,
+} from "@agentrail/agent-stage/context";
 import {
   assemblePack,
   type ContextRecord,
@@ -33,18 +45,6 @@ import type {
   ContextReservationHolder,
 } from "@agentrail/contracts";
 import type { AgentStageRequest, LeaseAccess } from "@agentrail/workflow";
-import {
-  BRIEFING_LIMITS,
-  CONTEXT_SECTION_OVERHEAD_TOKENS,
-  type ContextPromptProvider,
-  MAX_CONTEXT_BUDGET_TOKENS,
-  type PromptAttemptContext,
-  type PromptBriefingEntry,
-  type PromptContextPack,
-  type PromptIntentBriefing,
-} from "../../agent-stage/src/context.ts";
-import { redactPromptStrings } from "../../agent-stage/src/executor.ts";
-import { createSecretGuard } from "../../agent-stage/src/secrets.ts";
 import type { SecretStore } from "./up-secrets.ts";
 
 /** Enough for 1,024 simultaneous installation tokens, including overlaps during rotation. */

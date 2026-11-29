@@ -115,6 +115,10 @@ jobs:
         shell: bash
         run: bun run lint
 
+      - name: Check workspace import boundaries
+        shell: bash
+        run: bun run workspace-imports:check
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest

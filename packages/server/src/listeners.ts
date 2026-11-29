@@ -2,8 +2,8 @@ import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { dirname, isAbsolute } from "node:path";
+import { type ExposeRequest, listenPrivateUnix } from "@agentrail/net";
 import { getRequestListener } from "@hono/node-server";
-import { type ExposeRequest, listenPrivateUnix } from "../../net/src/index.ts";
 import type { TeamOptions } from "./team.ts";
 
 type Fetch = (request: Request) => Response | Promise<Response>;

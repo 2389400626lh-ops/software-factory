@@ -16,13 +16,13 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import type { ResolverOptions } from "@agentrail/resources";
 import type {
   AgentStageRequest,
   AttemptProfileResolution,
   BlobStore,
   CompiledFactory,
 } from "@agentrail/workflow";
-import type { ResolverOptions } from "../../resources/src/index.ts";
 import { wireResources } from "./up-resources.ts";
 
 /** The task profiles, across the factory's workflows, that name `resources`. */

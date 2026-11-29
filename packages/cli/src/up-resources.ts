@@ -1,13 +1,6 @@
 /** The coordinator's profile resolver over its reviewed git catalog and durable mirror. */
 import { Buffer } from "node:buffer";
-import {
-  type AttemptProfileResolution,
-  type BlobStore,
-  canonical,
-  type ProfileArchive,
-  type ProfileArchiveFile,
-} from "@agentrail/workflow";
-import { parseSkillRef } from "../../agent-stage/src/skills.ts";
+import { parseSkillRef } from "@agentrail/agent-stage";
 import {
   createFsMirror,
   createGitCatalog,
@@ -17,7 +10,14 @@ import {
   type ResolvedSkill,
   type ResolverOptions,
   type ResourceFile,
-} from "../../resources/src/index.ts";
+} from "@agentrail/resources";
+import {
+  type AttemptProfileResolution,
+  type BlobStore,
+  canonical,
+  type ProfileArchive,
+  type ProfileArchiveFile,
+} from "@agentrail/workflow";
 
 export type WireResourcesOptions = {
   catalog: GitCatalogOptions;

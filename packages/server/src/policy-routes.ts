@@ -8,9 +8,9 @@ import {
   type TeamPolicyResponse,
 } from "@agentrail/contracts";
 import type { Handled } from "@agentrail/core";
+import { PolicyError } from "@agentrail/directory";
 import { findingsReportItem } from "@agentrail/ledger";
 import type { Context, Hono } from "hono";
-import { PolicyError } from "../../directory/src/policy.ts";
 import type { error, jsonBody } from "./app.ts";
 import { type BudgetSnapshot, budgetWindows } from "./budget-windows.ts";
 import { isRecord } from "./requests.ts";

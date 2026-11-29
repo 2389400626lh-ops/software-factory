@@ -27,6 +27,7 @@ import {
 import type { CredentialStore } from "@agentrail/github-app";
 import { type CatalogEntry, createProxyJudgeModel } from "@agentrail/judge";
 import { exportJsonl, projectLedger } from "@agentrail/ledger";
+import { loopbackHttpOrigin } from "@agentrail/net";
 import {
   baseConfigLoader,
   createPullRequestVerifier,
@@ -38,7 +39,6 @@ import {
   type VerifyResult,
   verifyRunIdFor,
 } from "@agentrail/verify";
-import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import { GATE_EXIT, type GateRunArgs } from "./gate-args.ts";
 import { loadFactoryConfig } from "./gate-config.ts";
 import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";

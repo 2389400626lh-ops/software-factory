@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import type { Integrations } from "@agentrail/contracts";
-import type { NetClient } from "../../net/src/index.ts";
-import type { TailnetListenerOptions } from "../../server/src/listeners.ts";
+import type { NetClient } from "@agentrail/net";
+import type { TailnetListenerOptions } from "@agentrail/server";
 
 /** The listener and the public origin for browser links and notifications. */
 export async function wireWebTls(input: {

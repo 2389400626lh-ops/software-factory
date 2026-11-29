@@ -1,12 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { McpGrant, Principal } from "@agentrail/contracts";
-import type { Fence } from "@agentrail/core";
-import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
-import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
-import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
-import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
+import { type AgentStageDeps, bindMcpSandbox, gatewayMcpServers } from "@agentrail/agent-stage";
 import {
   type AllowedServer,
   type Broker,
@@ -25,23 +20,30 @@ import {
   type SigningKey,
   serve,
   type UpstreamResource,
-} from "../../broker/src/index.ts";
-import { type ConnectionHost, connectionHandler } from "../../broker/src/oauth-handler.ts";
+} from "@agentrail/broker";
+import { type ConnectionHost, connectionHandler } from "@agentrail/broker/connections";
+import type { McpGrant, Principal } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
 import {
   type GatewayDeployment,
   type GatewayHostPin,
   RetryableGatewayStartError,
   superviseGateway,
-} from "../../mcp-gateway/src/index.ts";
-import { allowedOutboundUrl } from "../../net/src/outbound.ts";
-import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
-import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
-import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
-import type { AgentStageRequest, LeaseGrant } from "../../workflow/src/contract.ts";
-import type { LeaseAccess } from "../../workflow/src/dispatch.ts";
-import { type AccessRecord, sameFence } from "../../workflow/src/dispatch-records.ts";
-import type { PreflightOptions } from "../../workflow/src/preflight.ts";
-import { sameStageInstance } from "../../workflow/src/state.ts";
+} from "@agentrail/mcp-gateway";
+import { allowedOutboundUrl } from "@agentrail/net/outbound";
+import { type OutboundTransport, outboundTransport } from "@agentrail/net/outbound-transport";
+import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import type { ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
+import type { LeaseMcpAccess } from "@agentrail/sync";
+import {
+  type AccessRecord,
+  type AgentStageRequest,
+  type LeaseAccess,
+  type LeaseGrant,
+  type PreflightOptions,
+  sameFence,
+  sameStageInstance,
+} from "@agentrail/workflow";
 import {
   type GatewayLookup,
   type McpGatewayRuntime,

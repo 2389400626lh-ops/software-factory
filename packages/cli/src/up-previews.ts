@@ -2,12 +2,9 @@
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Integrations } from "@agentrail/contracts";
-import type { NetClient } from "../../net/src/index.ts";
-import { previewOwnerFile, previewProcessStart } from "../../sandbox/src/preview.ts";
-import {
-  createPreviewPublisher,
-  type PreviewPublisher,
-} from "../../workflow/src/worker-preview.ts";
+import type { NetClient } from "@agentrail/net";
+import { previewOwnerFile, previewProcessStart } from "@agentrail/sandbox/preview";
+import { createPreviewPublisher, type PreviewPublisher } from "@agentrail/workflow";
 
 type PreviewNet = Pick<NetClient, "whois" | "expose" | "unexpose" | "status">;
 

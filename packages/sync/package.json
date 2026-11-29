@@ -8,6 +8,7 @@
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
+    "@agentrail/harness": "workspace:*",
     "@agentrail/net": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/workflow": "workspace:*"

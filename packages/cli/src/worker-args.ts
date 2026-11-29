@@ -1,6 +1,7 @@
 /** Command-line options of `factory worker` (ADR-0014). */
+
+import { loopbackHttpOrigin } from "@agentrail/net";
 import { httpsOrigin, type PeerAddress } from "@agentrail/sync";
-import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
 import {
   DEFAULT_PREVIEW_PORTS,
   DEFAULT_SYNC_PORT,

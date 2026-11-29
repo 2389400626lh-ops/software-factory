@@ -49,6 +49,6 @@ export {
   sameAccount,
   samePrincipal,
 } from "./principal.ts";
-export { assignSeats } from "./quorum.ts";
+export { assignSeats, currentSequentialGroup } from "./quorum.ts";
 export { type ApprovalEvent, type ReduceOptions, reduceApproval } from "./reduce.ts";
 export { resolveApprovers } from "./resolve.ts";

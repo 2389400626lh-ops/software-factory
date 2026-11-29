@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { RESOURCE_CATALOG_DIR } from "../../workflow/src/factory-dir.ts";
+import { RESOURCE_CATALOG_DIR } from "@agentrail/workflow";
 import type { Problem } from "./problems.ts";
 import { isRecordKind, KINDS, type Kind, type RecordKind } from "./seams.ts";
 import { locate, parseSource, parseSources, type SourceFile, typedData } from "./source.ts";

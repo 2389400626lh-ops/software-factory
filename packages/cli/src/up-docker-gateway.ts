@@ -20,10 +20,10 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { bindModelLane, modelLaneBindingName } from "@agentrail/agent-stage";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
-import { bindModelLane, modelLaneBindingName } from "../../agent-stage/src/sandbox-spec.ts";
-import { defaultPreviewGatewayImage } from "../../sandbox/src/preview.ts";
+import { defaultPreviewGatewayImage } from "@agentrail/sandbox/preview";
 import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
 import type { AgentSandboxes, SandboxMcp } from "./up-sandboxes.ts";
 

@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./testkit": "./src/testkit/index.ts",
-    "./testkit/support": "./src/testkit/support.ts"
+    "./testkit/support": "./src/testkit/support.ts",
+    "./secrets": "./src/secrets.ts"
   },
   "scripts": {
     "goldens": "bun scripts/update-goldens.ts"

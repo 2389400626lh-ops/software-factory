@@ -8,6 +8,8 @@
  * A snapshot may name several repositories: each gets its workflow and factory windows; the
  * groups' and the team's windows, which every repository shares, are listed once.
  */
+
+import { utcMonthWindow, budgetWindows as windowsOf } from "@agentrail/budgets";
 import type {
   Budgets,
   BudgetsResponse,
@@ -15,9 +17,7 @@ import type {
   Group,
   TeamBudgets,
 } from "@agentrail/contracts";
-import { utcMonthWindow } from "../../budgets/src/spend.ts";
-import { budgetWindows as windowsOf } from "../../budgets/src/windows.ts";
-import type { BudgetBook } from "../../workflow/src/contract.ts";
+import type { BudgetBook } from "@agentrail/workflow";
 
 /** A single consistent read of the book and the configured windows. */
 export type BudgetSnapshot = {
