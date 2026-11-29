@@ -420,6 +420,9 @@ export async function submitReport(
       return receipt.request === digest && by
         ? ok({ leaseId: rec.leaseId, duplicate: true })
         : refuse("invalid_report", "A different report was recorded for this lease.");
+    const hold = (await context.engine.view(rec.runId))?.control;
+    if (hold?.leaseId === rec.leaseId && hold.state !== "closed")
+      return refuse("not_allowed", "The human hold must close before reporting.");
     return record(context, rec, report, digest);
   })();
   reporting.set(rec.leaseId, run);

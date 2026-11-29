@@ -39,7 +39,7 @@ const previewPort = (port: unknown): port is number =>
  *
  * `origin`: the URL as recorded: scheme, host without a trailing dot, and port.
  */
-function previewUrl(
+export function previewUrl(
   context: DispatchContext,
   given: unknown,
   worker: NodeId,
@@ -95,7 +95,9 @@ function previewUrl(
  * `tagged-devices`, its names are tags), so it is never one, whatever role the directory would
  * give an identity it doesn't know.
  */
-function personOnTailnet(identity: unknown): identity is Extract<Identity, { kind: "tailnet" }> {
+export function personOnTailnet(
+  identity: unknown,
+): identity is Extract<Identity, { kind: "tailnet" }> {
   const i = identity as { kind?: unknown; login?: unknown; id?: unknown } | null;
   if (typeof i !== "object" || i === null || i.kind !== "tailnet") return false;
   if (typeof i.login !== "string" || i.login.trim() === "" || i.login.length > 320) return false;

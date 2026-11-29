@@ -8,15 +8,16 @@ import { LimitsView } from "../../components/agent/LimitsView.tsx";
 import { LiveSession } from "../../components/agent/LiveSession.tsx";
 import { Previews } from "../../components/agent/Previews.tsx";
 import { Section } from "../../components/bits.tsx";
-import { Button } from "../../components/ui/button.tsx";
-import { toast } from "../../components/ui/toaster.tsx";
-import { useCaps, useFactory, useNow, usePreviews } from "../../data/react.tsx";
+import { useCaps, useNow, usePreviews, useViewer } from "../../data/react.tsx";
 import { clock, minutes, money, relative } from "../../lib/format.ts";
 import { spendAgainst } from "../../model/estimate.ts";
 import { limitRows } from "../../model/limits.ts";
 import { runningAttempts } from "../../model/session.ts";
 import { attemptKey } from "../../model/transcript.ts";
 import type { RunDetail } from "../../model/types.ts";
+
+import { type ConsoleHold, ControlConsole } from "./ControlConsole.tsx";
+import { ReviewPreviewCard } from "./ReviewPreviewCard.tsx";
 
 const ISOLATION: Record<string, string> = {
   container: "container (Docker)",
@@ -32,7 +33,13 @@ const ISOLATION: Record<string, string> = {
  */
 function AgentSandbox({ run }: { run: RunDetail }) {
   const now = useNow(30_000);
-  const sb = run.sandbox;
+  const sb = run.sandbox as
+    | (NonNullable<RunDetail["sandbox"]> & { commandControl?: true; control?: ConsoleHold })
+    | undefined;
+  const viewer = useViewer();
+  const steerer = useCaps(run.requesterId).actions.has("guide");
+  const change = run.artifactViews?.findLast((a) => a.type === "git/change" && !a.supersededBy);
+
   const attempts = run.stageRuns ?? [];
   const spend = run.estimate ? spendAgainst(run.costUsd, run.estimate) : undefined;
   const budgetHit = run.blocked?.reason === "budget_exceeded";
@@ -41,8 +48,31 @@ function AgentSandbox({ run }: { run: RunDetail }) {
   return (
     <div className="sf-stack">
       <LiveSession run={run} />
+      {change?.git &&
+        (run.state === "awaiting_approval" ||
+          run.state === "approved" ||
+          (run.artifact?.pr?.headSha === change.git.headSha &&
+            !run.resolution &&
+            ["running", "waiting", "blocked"].includes(run.state))) && (
+          <ReviewPreviewCard
+            key={change.hash}
+            runId={run.id}
+            target={{ artifactHash: change.hash, headSha: change.git.headSha }}
+            actor={viewer.id}
+            steerer={steerer}
+          />
+        )}
+      {viewer.mode === "team" && steerer && running && sb?.commandControl && (
+        <ControlConsole
+          key={sb.lease}
+          runId={run.id}
+          leaseId={sb.lease}
+          actor={viewer.id}
+          {...(sb.control ? { initial: sb.control } : {})}
+        />
+      )}
       <Previews
-        previews={previews.data?.previews ?? []}
+        previews={previews.data?.previews.filter((p) => !("review" in p)) ?? []}
         running={running}
         now={now}
         error={previews.data ? undefined : previews.error}
@@ -178,19 +208,13 @@ function AgentSandbox({ run }: { run: RunDetail }) {
 }
 
 export function SandboxTab({ run }: { run: RunDetail }) {
-  const { client } = useFactory();
+  const viewer = useViewer();
   const can = useCaps(run.requesterId).actions;
-  const sb = run.sandbox;
+  const sb = run.sandbox as
+    | (NonNullable<RunDetail["sandbox"]> & { commandControl?: true; control?: ConsoleHold })
+    | undefined;
   if (run.stageRuns) return <AgentSandbox run={run} />;
   if (!sb) return <p className="sf-muted">No sandbox has been leased for this run.</p>;
-  const act = async (kind: "take_over" | "resume") => {
-    const r = await client.act(run.id, { kind });
-    if (r.ok)
-      toast.success(
-        kind === "take_over" ? "You hold the sandbox and the branch" : "Released back to the agent",
-      );
-    else toast.error(r.error);
-  };
   return (
     <Section title="Sandbox">
       <dl className="sf-kv">
@@ -203,26 +227,18 @@ export function SandboxTab({ run }: { run: RunDetail }) {
         <dt>Held by</dt>
         <dd>{run.state === "paused" ? "you" : sb.heldBy}</dd>
       </dl>
-      <p className="sf-muted">
-        Sandboxes hold no credentials. Your pushes from a taken-over sandbox go through the same
-        gates.
-      </p>
-      <div className="sf-row-actions">
-        <Button
-          variant="secondary"
-          onClick={() => act("take_over")}
-          disabled={!can.has("take_over") || run.state === "applying" || run.state === "paused"}
-        >
-          Take control
-        </Button>
-        <Button
-          variant="ghost"
-          onClick={() => act("resume")}
-          disabled={!can.has("resume") || run.state !== "paused"}
-        >
-          Release
-        </Button>
-      </div>
+      {viewer.mode === "team" &&
+        can.has("guide") &&
+        sb.commandControl &&
+        run.state === "running" && (
+          <ControlConsole
+            key={sb.lease}
+            runId={run.id}
+            leaseId={sb.lease}
+            actor={viewer.id}
+            {...(sb.control ? { initial: sb.control } : {})}
+          />
+        )}
     </Section>
   );
 }

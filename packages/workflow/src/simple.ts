@@ -4,6 +4,7 @@
  * owner (P1-22 writes the real resolvers), and a `BudgetPolicy` that adds up cost and wall time
  * (P1-24 writes the real one). Wave 7 passes the real ones.
  */
+
 import type { Limits, Principal, Usage } from "@agentrail/contracts";
 import { hashBytes } from "./canonical.ts";
 import type {
@@ -16,6 +17,7 @@ import type {
   BudgetPolicy,
   BudgetStatus,
 } from "./contract.ts";
+import { sameAccount } from "./decide/context.ts";
 
 export function memoryBlobStore(): BlobStore & { size(): number } {
   const blobs = new Map<string, { content: Uint8Array; mediaType: string }>();
@@ -76,13 +78,14 @@ export function simpleApprovalPolicies(
       };
       if (excludeNames.includes("requester")) add(input.parties.requester);
       if (excludeNames.includes("run_initiator")) add(input.parties.initiator);
-      if (excludeNames.includes("agent")) add(input.parties.agent);
+      add(input.parties.agent);
+      for (const c of input.parties.contributors ?? []) add(c);
       if (excludeNames.includes("last_pusher")) add(input.parties.lastPusher);
       let candidates: Principal[];
       if (p.approvers?.static) candidates = p.approvers.static.map(principalOf);
       else if (p.approvers?.resolver === "requester") candidates = [input.parties.requester];
       else candidates = options.approvers ?? [input.resolverInputs.owner];
-      const eligible = candidates.filter((c) => !excluded.some((e) => same(e, c)));
+      const eligible = candidates.filter((c) => !excluded.some((e) => sameAccount(e, c)));
       const timers: ApprovalOpened["timers"] = [];
       const remind = durationMs(p.timeout?.remind_every);
       const escalate = durationMs(p.timeout?.escalate_after);
@@ -97,7 +100,9 @@ export function simpleApprovalPolicies(
           excluded,
           ...(expire ? { expiresAt: input.now + expire } : {}),
           timers,
-          ...(options.autoApprove ? { autoApprove: true } : {}),
+          ...(options.autoApprove && !input.parties.contributors?.length
+            ? { autoApprove: true }
+            : {}),
         },
       };
     },
@@ -109,7 +114,8 @@ export function simpleApprovalPolicies(
       if (
         !withdrawing &&
         (state.opened.excluded.some((e) => same(e, decision.actor)) ||
-          same(decision.actor, parties.agent))
+          sameAccount(decision.actor, parties.agent) ||
+          parties.contributors?.some((c) => sameAccount(c, decision.actor)))
       )
         return { accepted: false, code: "excluded", message: "excluded for separation of duties" };
       const group = state.opened.quorum[0];
@@ -143,7 +149,10 @@ export function simpleApprovalPolicies(
         };
       if (decision.decision === "reject")
         return { accepted: true, state: { ...next, status: "rejected" }, closed: "rejected" };
-      const approvals = next.decisions.filter((d) => d.decision === "approve").length;
+      const approvals = next.decisions.filter(
+        (d) =>
+          d.decision === "approve" && !parties.contributors?.some((c) => sameAccount(c, d.actor)),
+      ).length;
       if (group && approvals >= group.required)
         return { accepted: true, state: { ...next, status: "satisfied" }, closed: "satisfied" };
       return { accepted: true, state: next };
@@ -192,3 +201,5 @@ export function simpleBudgetPolicy(): BudgetPolicy {
     },
   };
 }
+
+export { restrictedControlAudit } from "./dispatch/control.ts";

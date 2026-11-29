@@ -29,10 +29,14 @@ import type {
   Usage,
   WorkItem,
 } from "@agentrail/contracts";
+import { type ControlHold, foldControl } from "./decide/control.ts";
+import { foldReview, type ReviewRecord } from "./decide/review-previews.ts";
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
 import { parseConflictTimer } from "./reservations.ts";
 import { parseSpawnTimer } from "./spawn.ts";
+
+export { type Assignment, assignSeats, type QuorumGroupState } from "./decide/quorum.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -397,6 +401,12 @@ export type Current =
   | { kind: "none" };
 
 export type RunView = {
+  approvalRecheck?: { approvalStage: string; effectStage: string };
+  closedReviewHead?: string;
+  contributors?: Principal[];
+  control?: ControlHold;
+  reviews?: Record<string, ReviewRecord>;
+  reviewKeys?: Record<string, string>;
   runId: string;
   lastEventId: string;
   issueStatusRevision?: number;
@@ -681,6 +691,42 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
   if (view === null) return null;
   const s: RunView = structuredClone(view);
   s.lastEventId = e.id;
+  if (envelope.type === "approval.independence_lost") {
+    const p = envelope.payload as { approvalId: string; effectStage: string };
+    const a = s.approvals[p.approvalId];
+    if (a) {
+      a.status = "invalidated";
+      for (const fx of Object.values(s.effects)) {
+        if (
+          fx.approvalId === a.approvalId &&
+          (fx.status === "requested" || fx.status === "started")
+        )
+          fx.status = "failed";
+      }
+      s.approvalRecheck = { approvalStage: a.stage.id, effectStage: p.effectStage };
+    }
+    return s;
+  }
+  if (
+    envelope.type === "artifact.recorded" &&
+    envelope.typeVersion === 2 &&
+    (envelope.payload as { slot?: unknown }).slot === "control_transcript"
+  )
+    return s;
+  if (
+    envelope.type.startsWith("review.") ||
+    (envelope.type.startsWith("preview.") && (envelope.payload as { review?: unknown }).review)
+  ) {
+    foldReview(s, envelope);
+    return s;
+  }
+  if (
+    envelope.type.startsWith("session.control_") ||
+    envelope.type.startsWith("session.command_")
+  ) {
+    foldControl(s, envelope);
+    return s;
+  }
   switch (e.type) {
     case "run.status_changed": {
       const p = e.payload;
@@ -795,6 +841,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     case "change.resolved": {
       const p = e.payload;
+      s.closedReviewHead = p.headSha;
       if (p.resolution === "merged" && p.mergeSha !== undefined)
         s.merged = {
           sha: p.mergeSha,
@@ -819,6 +866,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     case "stage.started": {
       const p = e.payload;
+      if (s.approvalRecheck?.effectStage === p.stage.id) delete s.approvalRecheck;
       // A fanout branch's attempt is the branch's, never the run's position.
       if (p.stage.branch !== undefined) {
         const b = branchOf(s, p.stage);

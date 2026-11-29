@@ -73,6 +73,7 @@ import {
   type RunCommand,
 } from "./commands.ts";
 import { type DecisionContext, emit, iso, Refused, sameStage, stageDef } from "./context.ts";
+import { activeControl, decideControl } from "./control.ts";
 import { effectResult, effectStarted } from "./effects.ts";
 import { branchLeaseGranted, onBranchOutcome, onBranchPass } from "./fanout.ts";
 import { branchIn } from "./fanout-state.ts";
@@ -82,6 +83,14 @@ import { onIntegrated } from "./integration.ts";
 import { onLiveResult, onObserved, onRevertWatch } from "./live-effects.ts";
 import { onReservationConflict } from "./path-reservations.ts";
 import {
+  activeReview,
+  decideReview,
+  endReview,
+  type ReviewRecord,
+  reviewTarget,
+} from "./review-previews.ts";
+import {
+  endSession,
   expireLease,
   onGuidanceDelivered,
   onPreviewClosed,
@@ -130,6 +139,7 @@ export function decideRun(
    * has one) and the budget book.
    */
   extra: {
+    reviews?: ReviewRecord[];
     teamPolicy?: TeamPolicyView;
     book?: BudgetBook;
     /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
@@ -190,6 +200,14 @@ export function decideRun(
   };
   try {
     switch (body.type) {
+      case "review":
+        if (!m.s) return { refusal: { code: "not_applicable", message: "Unknown run." } };
+        decideReview(m, body, extra.reviews ?? []);
+        break;
+      case "control":
+        if (!m.s) return { refusal: { code: "not_applicable", message: "Unknown run." } };
+        decideControl(m, body);
+        break;
       case "submit": {
         const refusal = submitRun(m, view, body);
         if (refusal) return refusal;
@@ -281,6 +299,10 @@ export function decideRun(
         break;
       }
       case "agent_outcome":
+        if (m.s && activeControl(m.s, body.leaseId))
+          return {
+            refusal: { code: LEASE_LAPSED, message: "The attempt is under human control." },
+          };
         // A branch's report is recorded only while its branch holds the lease, whatever the run
         // did meanwhile: one for a run that ended (a cancel) is refused, with nothing recorded and
         // no receipt (P2-R3d H3).
@@ -411,6 +433,29 @@ export function decideRun(
   } catch (error) {
     if (error instanceof Refused) return { refusal: error.refusal };
     throw error;
+  }
+  if (
+    m.s?.control &&
+    TERMINAL.has(m.s.status) &&
+    m.s.control.state !== "closed" &&
+    m.s.control.reason !== "lease_lost"
+  )
+    endSession(m, m.s.control.leaseId, "lease_lost");
+  if (m.s?.reviews && m.facts.length) {
+    const target = reviewTarget(m.s);
+    for (const r of Object.values(m.s.reviews))
+      if (
+        activeReview(r) &&
+        (!target ||
+          target.artifactHash !== r.artifactHash ||
+          target.headSha !== r.headSha ||
+          r.expiresAt <= now)
+      )
+        endReview(
+          m,
+          r,
+          r.expiresAt <= now ? "expired" : m.s.status === "applying" ? "applied" : "superseded",
+        );
   }
   if (m.s && /^github\.issue(?:[._]|$)/.test(m.s.workItem.source.type)) {
     for (const fact of [...m.facts]) {

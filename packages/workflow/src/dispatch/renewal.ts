@@ -81,8 +81,24 @@ export async function renew(
   }
   // Core's expiry, which its limit holds within the deadline the paths are confirmed for
   // (P2-F81): no grant is moved past them.
-  await extendAccess(context, rec, renewed.lease.expires);
-  const guidance = await guidanceFor(context, v, rec);
+  const hold = v?.control;
+  const suspended =
+    hold?.leaseId === rec.leaseId &&
+    (hold.state === "held" ||
+      hold.state === "closing" ||
+      (hold.state === "closed" &&
+        (!hold.restored ||
+          hold.disposition !== "resume" ||
+          hold.reason === "failed" ||
+          hold.reason === "lease_lost")));
+  if (suspended) {
+    if (rec.git)
+      await context.access.git?.proxy.extend?.(
+        rec.git.sessionId,
+        Math.min(rec.cap, renewed.lease.expires + ttl),
+      );
+  } else await extendAccess(context, rec, renewed.lease.expires);
+  const guidance = suspended ? [] : await guidanceFor(context, v, rec);
   const renewal: LeaseRenewal = {
     leaseId: rec.leaseId,
     // The lease's deadline: its reservation's when that is sooner (P2-F77, M2).

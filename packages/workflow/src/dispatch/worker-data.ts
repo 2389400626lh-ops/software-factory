@@ -15,6 +15,27 @@ import type { DispatchContext } from "./context.ts";
 import { confirmCapped, current, live, own, runIn } from "./lease.ts";
 import { ok, refuse, stale, unrecorded } from "./refusals.ts";
 
+export function workerSecretGuard(context: DispatchContext, text: string, callerBearer?: string) {
+  const { access, handedOut } = context;
+  const guard = createSecretGuard();
+  for (const value of access.credentials?.() ?? []) guard.addCredential(value);
+  if (callerBearer) guard.addCredential(callerBearer);
+  // After restart, factory-net sessions still use a loopback or Docker-reachable host,
+  // a dispatcher-assigned id and a 32-byte base64url secret. Relays add /git.
+  for (const [url, ipv4] of text.matchAll(
+    /http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal|((?:\d{1,3}\.){3}\d{1,3})):\d{1,5}\/(?:git\/)?gs:[A-Za-z0-9._:-]{1,125}\/[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
+  )) {
+    if (ipv4 && !(isIPv4(ipv4) && /^(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\./.test(ipv4)))
+      continue;
+    for (const value of sessionUrlSecrets(url)) guard.addRedaction(value);
+  }
+  for (const { git, model } of handedOut.values()) {
+    if (git) for (const value of sessionUrlSecrets(git.remoteUrl)) guard.addRedaction(value);
+    if (model) guard.addRedaction(model.token);
+  }
+  return guard;
+}
+
 async function leaseFor(context: DispatchContext, worker: NodeId, fence: Fence) {
   const owned = await own(context, worker, fence);
   if (!owned.ok) return owned;
@@ -83,7 +104,7 @@ export function leaseBlobs(context: DispatchContext) {
  * an identical retry of a note that was recorded gets its first answer before any lease check.
  */
 export function leaseBlackboard(context: DispatchContext) {
-  const { engine, core, store, access, handedOut } = context;
+  const { engine, core, store } = context;
   return {
     /**
      * At most `page.limit` notes (`BLACKBOARD_PAGE` by default, at most `BLACKBOARD_PAGE_MAX`),
@@ -163,22 +184,7 @@ export function leaseBlackboard(context: DispatchContext) {
       // Not a stale lease: the decider says `not_applicable` for it, and this one is final.
       if ((await engine.view(runId))?.fanout?.share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
-      const guard = createSecretGuard();
-      for (const value of access.credentials?.() ?? []) guard.addCredential(value);
-      if (callerBearer) guard.addCredential(callerBearer);
-      // After restart, factory-net sessions still use a loopback or Docker-reachable host,
-      // a dispatcher-assigned id and a 32-byte base64url secret. Relays add /git.
-      for (const [url, ipv4] of text.matchAll(
-        /http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal|((?:\d{1,3}\.){3}\d{1,3})):\d{1,5}\/(?:git\/)?gs:[A-Za-z0-9._:-]{1,125}\/[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
-      )) {
-        if (ipv4 && !(isIPv4(ipv4) && /^(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\./.test(ipv4)))
-          continue;
-        for (const value of sessionUrlSecrets(url)) guard.addRedaction(value);
-      }
-      for (const { git, model } of handedOut.values()) {
-        if (git) for (const value of sessionUrlSecrets(git.remoteUrl)) guard.addRedaction(value);
-        if (model) guard.addRedaction(model.token);
-      }
+      const guard = workerSecretGuard(context, text, callerBearer);
       const body = {
         type: "blackboard_append",
         stage,

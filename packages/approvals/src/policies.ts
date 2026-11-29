@@ -6,7 +6,7 @@ import type {
   Binding,
   Decision,
   ErrorInfo,
-  Exclusion,
+  Exclusion as PolicyExclusion,
   Principal,
   QuorumGroup,
   RiskTier,
@@ -36,12 +36,15 @@ import {
 import { assignSeats, currentSequentialGroup, type QuorumGroupState } from "./quorum.ts";
 import { celBindings, expandRef, isResolveError, resolveApprovers } from "./resolve.ts";
 
+type Exclusion = PolicyExclusion | "contributor";
+
 /** Every exclusion, the default when a policy names none. */
 export const ALL_EXCLUSIONS: readonly Exclusion[] = [
   "requester",
   "run_initiator",
   "agent",
   "last_pusher",
+  "contributor",
 ];
 /** The decisions offered when a policy names none. */
 export const DEFAULT_DECISIONS: readonly Decision[] = ["approve", "request_changes", "reject"];
@@ -82,7 +85,10 @@ export type AutonomyInput = {
   work?: { risk?: RiskTier; class?: string };
 };
 
-export type ApprovalOpenRequest = ApprovalOpenInput & { autonomy?: AutonomyInput };
+export type ApprovalOpenRequest = ApprovalOpenInput & {
+  autonomy?: AutonomyInput;
+  parties: ApprovalParties;
+};
 
 export type AuthenticatedDecisionInput = ApprovalDecisionInput & {
   /** Attached by the authenticated edge. Team decisions re-resolve this inside the transaction. */
@@ -98,7 +104,10 @@ export type ApprovalPoliciesOptions = {
   directory?: ApprovalDirectory;
 };
 
-const EXCLUSION_ROLE: Record<Exclusion, keyof ApprovalParties> = {
+const EXCLUSION_ROLE: Record<
+  Exclude<Exclusion, "contributor">,
+  Exclude<keyof ApprovalParties, "contributors">
+> = {
   requester: "requester",
   run_initiator: "initiator",
   agent: "agent",
@@ -115,7 +124,7 @@ function fail(code: string, message: string): { ok: false; error: ErrorInfo } {
  */
 export function effectiveExclusions(rules: readonly Exclusion[] | undefined): Exclusion[] {
   const list = [...(rules ?? ALL_EXCLUSIONS)];
-  return list.includes("agent") ? list : [...list, "agent"];
+  return [...new Set<Exclusion>([...list, "agent", "contributor"])];
 }
 
 /**
@@ -129,15 +138,18 @@ export function excludedParties(
 ): Map<string, { principal: Principal; why: Exclusion[] }> {
   const out = new Map<string, { principal: Principal; why: Exclusion[] }>();
   for (const rule of effectiveExclusions(rules)) {
-    const principal = parties[EXCLUSION_ROLE[rule]];
-    if (!principal) continue;
-    const key =
-      directory?.mode === "team" && principal.id.includes("/")
-        ? showPrincipal(principal)
-        : accountKey(principal);
-    const entry = out.get(key) ?? { principal, why: [] };
-    if (!entry.why.includes(rule)) entry.why.push(rule);
-    out.set(key, entry);
+    const group =
+      rule === "contributor" ? (parties.contributors ?? []) : [parties[EXCLUSION_ROLE[rule]]];
+    for (const principal of group) {
+      if (!principal) continue;
+      const key =
+        directory?.mode === "team" && principal.id.includes("/")
+          ? showPrincipal(principal)
+          : accountKey(principal);
+      const entry = out.get(key) ?? { principal, why: [] };
+      if (!entry.why.includes(rule)) entry.why.push(rule);
+      out.set(key, entry);
+    }
   }
   return out;
 }
@@ -355,7 +367,7 @@ function open(
   const timing = approvalTimers(policy.timeout, input.now);
   if (!timing.ok) return timing;
 
-  const allowed = autonomyAllows(input.autonomy);
+  const allowed = !input.parties.contributors?.length && autonomyAllows(input.autonomy);
   const opened: DetailedApprovalOpened = {
     quorum,
     excluded: [...excluded.values()].map((e) => e.principal),
@@ -467,6 +479,15 @@ function decide(
   parties: ApprovalParties,
   directory?: ApprovalDirectory,
 ): ApprovalVerdict {
+  if (parties.contributors?.length) {
+    state = {
+      ...state,
+      opened: {
+        ...state.opened,
+        excluded: uniquePrincipals([...state.opened.excluded, ...parties.contributors]),
+      },
+    };
+  }
   const detail = state.opened as DetailedApprovalOpened;
   const { actor, decision } = input;
   if (state.status !== "open") return refuse("not_open", `the approval is ${state.status}`);

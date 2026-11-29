@@ -83,6 +83,8 @@ export type EffectResultBody =
   | { ok: false; error: ErrorInfo; retryable: boolean };
 
 export type RunCommand =
+  | import("./review-previews.ts").ReviewBody
+  | import("./control.ts").ControlBody
   | {
       type: "submit";
       runId: string;

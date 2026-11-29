@@ -32,6 +32,7 @@ function mismatch(
   grant: MatchingGrant,
   said: { hello: WorkerHello; pools: readonly string[] },
   pool: ReturnType<typeof agentPool>,
+  kind: "review" | "agent" = "agent",
 ): string | undefined {
   const pools = said.pools;
   if (!pools.includes("*") && !pools.includes(pool.name))
@@ -48,7 +49,7 @@ function mismatch(
   )
     return `Pool ${pool.name} needs a provider in common with the worker (${providers.join(", ")}).`;
   const harnesses = said.hello.harnesses;
-  if (!harnesses.includes("*") && !harnesses.includes(pool.harness))
+  if (kind === "agent" && !harnesses.includes("*") && !harnesses.includes(pool.harness))
     return `Worker does not offer harness ${pool.harness}.`;
   if (!pool.mcp) return;
   // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
@@ -63,8 +64,9 @@ export function fits(
   grant: WorkerGrant,
   said: { hello: WorkerHello; pools: readonly string[] },
   pool: ReturnType<typeof agentPool>,
+  kind: "review" | "agent" = "agent",
 ) {
-  return mismatch(grant, said, pool) === undefined;
+  return mismatch(grant, said, pool, kind) === undefined;
 }
 
 /** Check the current attempts (including a pinned pool), or the next agent stage while
@@ -104,32 +106,52 @@ export async function ineligibleFor(
   }
 }
 
-/** Leases open per pool, with the grants in progress that have no record yet. */
-async function openPerPool(context: DispatchContext) {
-  const { records, granting } = context;
-  const counts = new Map<string, number>();
-  const open = await records.open();
-  const recorded = new Set(open.map((r) => slotOf(r.runId, r.stage)));
-  for (const r of open) counts.set(r.pool, (counts.get(r.pool) ?? 0) + 1);
-  for (const [slot, { pool }] of granting)
-    if (!recorded.has(slot)) counts.set(pool, (counts.get(pool) ?? 0) + 1);
-  return counts;
-}
-
+/** Serialized admission is shared by attempts and review sandboxes. Durable review slots
+ * count after a coordinator restart until the sweep confirms their destruction. */
 export function reserve(
   context: DispatchContext,
   key: string,
   pool: ReturnType<typeof agentPool>,
+  worker: string,
+  exclusive = false,
+  priorityAvailable?: () => Promise<boolean>,
 ): Promise<(() => void) | undefined> {
   const { granting } = context;
   const run = context.admitting.then(async () => {
-    if (granting.has(key)) return undefined;
+    if (granting.has(key) || (priorityAvailable && !(await priorityAvailable()))) return;
+    const slots = new Map<string, { pool: string; worker?: string; exclusive?: boolean }>(granting);
+    for (const r of await context.records.open())
+      slots.set(slotOf(r.runId, r.stage), {
+        pool: r.pool,
+        worker: r.worker,
+        exclusive: !!r.request.runner.spec.exclusive,
+      });
+    const reviews = (await context.core.projections(""))
+      .reviewQueue as unknown as import("../decide/review-previews.ts").ReviewRecord[];
+    for (const r of reviews)
+      if (r.pool && r.fence)
+        slots.set(`review:${r.reviewId}`, {
+          pool: r.pool,
+          worker: r.fence.holder,
+          exclusive: !!r.exclusive,
+        });
+    const occupied = [...slots.values()];
     if (
       pool.limit !== undefined &&
-      ((await openPerPool(context)).get(pool.name) ?? 0) >= pool.limit
+      occupied.filter((x) => x.pool === pool.name).length >= pool.limit
     )
-      return undefined;
-    const slot = { pool: pool.name };
+      return;
+    const onWorker = occupied.filter((x) => x.worker === worker);
+    const mixed =
+      key.startsWith("review:") || [...slots.keys()].some((k) => k.startsWith("review:"));
+    if (
+      (key.startsWith("review:") && slots.has(key)) ||
+      onWorker.some((x) => x.exclusive) ||
+      (exclusive && onWorker.length) ||
+      (mixed && onWorker.length >= (context.welcomed.get(worker)?.hello.capacity.agents ?? 0))
+    )
+      return;
+    const slot = { pool: pool.name, worker, exclusive };
     granting.set(key, slot);
     // Released once, by this reservation only: a later one for the attempt is never dropped.
     return () => {

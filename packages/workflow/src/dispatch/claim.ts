@@ -66,7 +66,7 @@ async function grantOne(
         grant = now.value;
       }
       if (!fits(grant, said, pool)) continue;
-      const free = await reserve(context, slot, pool);
+      const free = await reserve(context, slot, pool, worker);
       if (!free) continue;
       try {
         const granted = await grantAttempt(
