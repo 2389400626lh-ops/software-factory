@@ -23,7 +23,7 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). `bun run 
 | `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | hook | `scripts/ci/cel-wasm-test.sh` |
 | `sandbox-suite` | Docker and SSH sandbox conformance on Node and Bun, plus Linux cross-UID preview | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
 | `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
-| `redteam` | The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy, model proxy and gates, on Docker | always | `REDTEAM_SUITE=1 bun run test packages/redteam`, after building `factory-net` |
+| `redteam` | Docker red-team suites on Vitest and Bun, in parallel matrix jobs | always | `REDTEAM_SUITE=1 bun run test packages/redteam` and `REDTEAM_SUITE=1 bun test packages/redteam`, after building `factory-net` |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
@@ -47,12 +47,13 @@ sets and verifies that every file belongs to its intended job.
 indices to both the workflow and the coverage check. To resize a matrix, update
 its shard count and list every index from 1 through that count.
 
-Each shard installs Go from `go/factory-net/go.mod` and restores the Go cache
-keyed on `go/factory-net/go.sum`. The warm-up builds `./cmd/factory-net` with
-output directed to `/dev/null`, so dependency compilation happens before timed
-hooks in suites such as `serve-workers` and the red-team policy tests. Keep
-`go/factory-net/bin/factory-net` absent and `FACTORY_NET_BIN` unset in these
-jobs. The hooks must exercise building their own binary in a temporary directory.
+Each shard and the sandbox job install Go from `go/factory-net/go.mod` and
+restore the cache keyed on `go/factory-net/go.sum`. The warm-up builds
+`./cmd/factory-net` with output directed to `/dev/null`, so dependency
+compilation happens before timed hooks in `serve-workers`, the red-team policy
+tests, and the sandbox job's Docker worker route tests. Keep
+`go/factory-net/bin/factory-net` absent and `FACTORY_NET_BIN` unset in these jobs.
+The hooks must exercise building their own binary in a temporary directory.
 
 For tests that need the Docker daemon or SSH fixture, also add the repo-relative
 path to [`scripts/ci/sandbox-test-files.txt`](../scripts/ci/sandbox-test-files.txt).
@@ -60,9 +61,17 @@ The sandbox job starts the SSH fixture, exports `SANDBOX_REFERENCE_TESTS=1` and
 the `SANDBOX_SSH_*` settings, and runs that file list serially under both
 runners. The Docker and SSH files run together in this job to avoid duplicate
 daemon work and CPU contention on the two-CPU runners. The shard jobs retain
-access to Docker. The coverage check verifies both sandbox invocations and
-scans each test and its direct relative imports for fixture use. The Linux
-cross-UID preview runs separately after the sandbox runner image has been built.
+access to Docker. The checker runs the sandbox launcher in report-only mode and
+compares the reported paths from both runner invocations with the manifest. It
+scans each test and follows relative imports up to three levels for fixture
+gates and Docker or SSH calls. The Linux cross-UID preview runs separately
+after the sandbox runner image has been built.
+
+The sandbox job pulls the pinned MCP gateway image before launching the fixture.
+The fixture sets `MCP_UP_SUITE=1` for both CLI MCP test files. For a local run,
+cache the image identified by `PINNED_GATEWAY_IMAGE` in
+[`packages/mcp-gateway/src/supervisor.ts`](../packages/mcp-gateway/src/supervisor.ts)
+before running the sandbox suite.
 
 When a test imports an unrelated utility from a helper that also contains
 Docker or SSH setup, record the reviewed exception in
@@ -71,10 +80,26 @@ Docker or SSH setup, record the reviewed exception in
 Docker stub and imports the red-team tree scanner. Its exemption applies
 only to commands inferred from imported helpers. The checker still looks
 for fixture gates and direct Docker or SSH calls, and verifies the test's
-assignment to one shard on each runner.
+assignment to one shard on each runner. To exempt one-argument calls that
+construct fixture data, insert the helper name between the path and `# reason`.
+Re-review an exemption whenever the exempt file's imports change.
 
 Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
-dedicated jobs.
+dedicated jobs. Vitest and Bun have separate red-team matrix jobs so each gets
+its own Docker daemon and 25-minute limit.
+
+The lead runs these opt-in suites separately:
+
+- `SF_P2_41_SSH_PREVIEW=1 bash scripts/ci/sandbox-suite.sh` enables the SSH
+  preview case. Its existing 60-second timeout fired in local validation.
+- `MCP_GATEWAY_SUITE=1 bun packages/mcp-gateway/test/docker-suite.ts` runs the
+  standalone MCP gateway stack with its cached fixture images.
+- `REDTEAM_FINDINGS=1` is reserved for reproducing recorded findings when a
+  review supplies a case.
+
+When adding a test-suite gate, register it in
+[`scripts/ci/sandbox-coverage.ts`](../scripts/ci/sandbox-coverage.ts) and record
+which job or lead-run command enables it.
 
 ## Hooks
 
