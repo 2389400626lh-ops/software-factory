@@ -1,5 +1,14 @@
 export type { AgentError, AgentErrorCode, AgentProblem } from "./agent.ts";
 export { agentPath, loadAgent, parseAgent } from "./agent.ts";
+export {
+  auditOutput,
+  type ControlDriver,
+  commandControlCapability,
+  controlReceipts,
+  controlWorker,
+  runControlPolls,
+  sandboxControlDriver,
+} from "./control.ts";
 export { DEFAULT_AGENT_FILES } from "./default-agents.gen.ts";
 export { DEFAULT_AGENTS, defaultAgentsFactoryDir } from "./defaults.ts";
 export type { AgentStageDeps, HarnessFactory, HarnessFactoryContext } from "./executor.ts";
@@ -44,6 +53,12 @@ export {
   resumePrompt,
 } from "./prompt.ts";
 export { STATE_MEDIA_TYPE } from "./resume-state.ts";
+export {
+  fetchDetachedReview,
+  type ReviewSandbox,
+  runReviewLease,
+  runReviewPreview,
+} from "./review-preview.ts";
 export type { ChosenProvider, EgressInput, SandboxEntry } from "./sandbox-spec.ts";
 export {
   bindMcpSandbox,

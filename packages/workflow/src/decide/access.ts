@@ -6,7 +6,7 @@ import type {
   RunActionRequest,
 } from "@agentrail/contracts";
 import type { ApprovalParties } from "../contract.ts";
-import { currentChange } from "../state.ts";
+import { currentChange, type RunView } from "../state.ts";
 import { type DecisionContext, refuse, sameAccount, samePrincipal } from "./context.ts";
 
 /**
@@ -48,9 +48,14 @@ function lastPusher(m: DecisionContext): Principal | undefined {
   return currentChange(m.s) ? m.deps.identity.agent : undefined;
 }
 
-export function parties(m: DecisionContext): ApprovalParties {
+export function contributorsOf(view: RunView): Principal[] {
+  return view.contributors ?? [];
+}
+
+export function parties(m: DecisionContext): ApprovalParties & { contributors: Principal[] } {
   const pusher = lastPusher(m);
   return {
+    contributors: contributorsOf(m.s),
     requester: m.s.workItem.requester,
     initiator: m.s.initiator,
     agent: m.deps.identity.agent,
@@ -91,10 +96,14 @@ export function requireSteerer(m: DecisionContext, actor: Principal) {
  */
 export function requireOverride(m: DecisionContext, actor: Principal) {
   const p = parties(m);
-  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => sameParty(m, x, actor)))
+  if (
+    [p.requester, p.initiator, p.agent, p.lastPusher, ...p.contributors].some((x) =>
+      sameParty(m, x, actor),
+    )
+  )
     refuse(
       "separation_of_duties",
-      "Separation of duties: the requester, the initiator, the agent and the last pusher can't override a gate.",
+      "Separation of duties: a contributor, requester, initiator, agent or last pusher can't override a gate.",
     );
   if (m.directory) {
     if (!m.directory.can(actor, "gates.operate"))

@@ -9,7 +9,7 @@ import {
   revertKeyOf,
   TERMINAL,
 } from "../state.ts";
-import { satisfiedFor } from "./approvals.ts";
+import { independentApproval, reopenForIndependence, satisfiedFor } from "./approvals.ts";
 import { stageCompleted } from "./artifacts.ts";
 import type { DomainDeps, EffectResultBody, RunCommand } from "./commands.ts";
 import { DAY, type DecisionContext, emit, refuse, scope } from "./context.ts";
@@ -51,6 +51,23 @@ export function startEffect(
   // The pinned team policy wants a person's approval before this effector (ADR-0019 §4): one a
   // person gave, bound to exactly what it applies; earned autonomy's doesn't count (P2-R1 H2).
   const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
+  if (
+    (guarded || requires) &&
+    artifact &&
+    m.s.contributors?.length &&
+    !satisfiedFor(m, inputName, artifact.hash, guarded)
+  ) {
+    const lost = Object.values(m.s.approvals).findLast(
+      (a) =>
+        a.status === "satisfied" &&
+        a.bindsTo.some((b) => b.name === inputName && b.hash === artifact.hash) &&
+        !independentApproval(m, a),
+    );
+    if (lost) {
+      reopenForIndependence(m, lost, stage.id);
+      return "started";
+    }
+  }
   if (guarded) {
     const approved = artifact ? satisfiedFor(m, inputName, artifact.hash, true) : undefined;
     if (!approved || !artifact) {
@@ -62,7 +79,7 @@ export function startEffect(
       );
       return "blocked";
     }
-    if (requires) approval = approved;
+    approval = approved;
   }
   if (requires && approval === undefined) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
@@ -110,6 +127,11 @@ export function effectStarted(m: DecisionContext, key: string) {
     (m.actor.kind !== "effector" || m.actor.approvalId !== fx.approvalId)
   )
     return;
+  const approval = fx.approvalId ? m.s.approvals[fx.approvalId] : undefined;
+  if (approval && !independentApproval(m, approval)) {
+    if (approval.status === "satisfied") reopenForIndependence(m, approval, fx.stage.id);
+    return;
+  }
   emit(m, "effect.started", {
     runId: m.s.runId,
     idempotencyKey: key,

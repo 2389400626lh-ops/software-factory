@@ -592,6 +592,7 @@ export interface GatePassRunner {
 
 /** The parties separation of duties is about, for one approval. */
 export type ApprovalParties = {
+  contributors?: Principal[];
   requester: Principal;
   initiator: Principal;
   /** The bot identity the agent acted as. */
@@ -1009,6 +1010,8 @@ export type LeaseId = `${string}:${string}:${number}:g${number}e${number}`;
 
 /** What a worker says about itself when it connects. */
 export type WorkerHello = {
+  commandControl?: true;
+  reviewPreview?: true;
   epochSeen?: number;
   coordinatorKeySeen?: string;
   /** The worker protocol version it speaks. */
@@ -1237,6 +1240,23 @@ export type WorkerRefusal = {
  *   recovered by retrying the claim with its `claimId`; otherwise the lease expires.
  */
 export interface WorkerService {
+  reviewClaim?(
+    worker: NodeId,
+    claim: WorkClaim,
+    signal: AbortSignal,
+  ): Promise<Result<ReviewAssignment | null, WorkerRefusal>>;
+  controlPoll?(
+    worker: NodeId,
+    fence: Fence,
+    after: number,
+    waitMs: number,
+    signal: AbortSignal,
+  ): Promise<Result<ControlPoll, WorkerRefusal>>;
+  controlReply?(
+    worker: NodeId,
+    fence: Fence,
+    reply: ControlReply,
+  ): Promise<Result<{ accepted: true }, WorkerRefusal>>;
   hello(worker: NodeId, hello: WorkerHello): Promise<Result<WorkerWelcome, WorkerRefusal>>;
   /** Long-polls for one attempt. `null`: nothing was ready within `waitMs`. */
   claim(
@@ -1838,4 +1858,67 @@ export type SpawnOrigin = {
   dependsOn: string[];
   /** The parent's spawn depth plus one (a run started by intake is depth 0). */
   depth: number;
+};
+
+/** ADR-0022. A review has its own fetch-only lease. */
+export type ReviewTarget = { artifactHash: string; headSha: string };
+export type StartReview = ReviewTarget & { key: string };
+export type ReviewLink = ReviewTarget & { reviewId: string };
+export type ReviewView = ReviewLink & {
+  stage: StageInstance;
+  requestedBy: Principal;
+  state: "queued" | "starting" | "open" | "closed" | "failed";
+  expiresAt: number;
+  previewId?: string;
+  url?: string;
+  reason?: string;
+};
+export type ReviewRunner = RunnerSpec & {
+  preview: NonNullable<RunnerSpec["preview"]> & { command: string; db_branch?: { hook: string } };
+};
+export type ReviewAssignment = {
+  claimId: string;
+  reviewId: string;
+  runId: string;
+  stage: StageInstance;
+  lease: LeaseGrant;
+  target: ReviewTarget;
+  repo: string;
+  runner: ReviewRunner;
+  fetch: GitSession;
+};
+export interface ReviewDatabase {
+  ensure(input: {
+    reviewId: string;
+    headSha: string;
+    expiresAt: number;
+  }): Promise<{ branchId: string; binding: Uint8Array }>;
+  drop(input: { reviewId: string }): Promise<void>;
+}
+export type Take = { leaseId: string; key: string };
+export type ControlRef = { leaseId: string; controlId: string };
+export type ControlView = ControlRef & {
+  holder: Principal;
+  state: "pausing" | "held" | "closing";
+  expiresAt: number;
+  maxExpiresAt: number;
+};
+export type ControlCommand = ControlRef & { key: string; command: string };
+export type EndControl = ControlRef & { key: string; disposition: "resume" | "submit" };
+export type ControlDirective = ControlRef &
+  (
+    | { op: "pause" | "quiesce" | "resume" | "submit" }
+    | { op: "exec"; seq: number; command: string }
+  );
+export type ControlReply = ControlRef &
+  (
+    | { op: "paused" | "quiesced" | "failed" }
+    | { op: "output"; seq: number; chunk: number; text: string }
+    | { op: "done"; seq: number; exitCode: number }
+  );
+export type ControlPoll = {
+  cursor: number;
+  directive: ControlDirective | null;
+  expiresAt?: number;
+  maxExpiresAt?: number;
 };

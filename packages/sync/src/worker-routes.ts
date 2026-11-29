@@ -23,6 +23,7 @@ import type { Fence } from "@agentrail/core";
 import type { HarnessEvent } from "@agentrail/harness";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type {
+  ControlReply,
   Dispatcher,
   GrantCheck,
   Result,
@@ -70,6 +71,8 @@ const syncError = (status: number, code: SyncErrorCode, message: string): PeerRe
 /** The HTTP status each refusal travels with. */
 export const REFUSAL_STATUS: Record<WorkerRefusal["code"], number> = {
   stale_fence: 409,
+  stale_epoch: 409,
+  epoch_conflict: 409,
   not_coordinator: 409,
   not_allowed: 403,
   blob_missing: 409,
@@ -202,6 +205,42 @@ function isFence(v: unknown): v is Fence {
   );
 }
 
+const fields = (o: Record<string, unknown>, keys: readonly string[]) =>
+  Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+const id = (x: unknown): x is string =>
+  typeof x === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(x);
+const count = (x: unknown): x is number =>
+  typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+function controlReply(x: unknown): x is ControlReply {
+  if (!isRecord(x) || !id(x.leaseId) || !id(x.controlId)) return false;
+  const base = ["leaseId", "controlId", "op"];
+  switch (x.op) {
+    case "paused":
+    case "quiesced":
+    case "failed":
+      return fields(x, base);
+    case "output":
+      return (
+        fields(x, [...base, "seq", "chunk", "text"]) &&
+        count(x.seq) &&
+        x.seq > 0 &&
+        count(x.chunk) &&
+        x.chunk > 0 &&
+        typeof x.text === "string" &&
+        Buffer.byteLength(x.text) <= 16384
+      );
+    case "done":
+      return (
+        fields(x, [...base, "seq", "exitCode"]) &&
+        count(x.seq) &&
+        x.seq > 0 &&
+        Number.isSafeInteger(x.exitCode)
+      );
+    default:
+      return false;
+  }
+}
+
 const BLOBS = WORKER_ROUTES.blob.replace(":hash", "");
 const HASH = /^sha256:[0-9a-f]{64}$/;
 
@@ -277,6 +316,70 @@ export function workerRoutes(
         return syncError(400, "invalid", "The body must be a JSON object.");
       }
       switch (path) {
+        case `${SYNC_ROUTES.worker}control/poll`:
+        case `${SYNC_ROUTES.worker}control/reply`: {
+          const f = body.fence;
+          if (
+            !isFence(f) ||
+            !isRecord(f) ||
+            !fields(f, ["stream", "holder", "epoch", "generation"]) ||
+            f.stream.length > 512 ||
+            f.holder !== worker
+          )
+            return syncError(400, "invalid", "Invalid control fence.");
+          if (path.endsWith("/poll")) {
+            if (
+              !fields(body, ["fence", "after", "waitMs"]) ||
+              !count(body.after) ||
+              !count(body.waitMs) ||
+              body.waitMs > SYNC_LIMITS.waitMs
+            )
+              return syncError(400, "invalid", "Invalid poll.");
+            if (service.controlPoll)
+              return answer(
+                await service.controlPoll(worker, f, body.after, body.waitMs, request.signal),
+              );
+          } else {
+            if (!fields(body, ["fence", "reply"]) || !controlReply(body.reply))
+              return syncError(400, "invalid", "Invalid control reply.");
+            if (service.controlReply)
+              return answer(await service.controlReply(worker, f, body.reply));
+          }
+          return syncError(404, "not_found", "Control unavailable.");
+        }
+        case `${SYNC_ROUTES.worker}reviews/claim`: {
+          const c = body.claim;
+          if (
+            !fields(body, ["claim"]) ||
+            !isRecord(c) ||
+            !fields(c, [
+              "claimId",
+              "free",
+              "waitMs",
+              ...(c.pools === undefined ? [] : ["pools"]),
+            ]) ||
+            !id(c.claimId) ||
+            !count(c.free) ||
+            !count(c.waitMs) ||
+            c.waitMs > SYNC_LIMITS.waitMs ||
+            (c.pools !== undefined && !(Array.isArray(c.pools) && c.pools.every(id)))
+          )
+            return syncError(400, "invalid", "Invalid review claim.");
+          if (!service.reviewClaim)
+            return syncError(404, "not_found", "Review previews unavailable.");
+          return answer(
+            await service.reviewClaim(
+              worker,
+              {
+                claimId: c.claimId,
+                free: c.free,
+                waitMs: c.waitMs,
+                ...(Array.isArray(c.pools) ? { pools: c.pools } : {}),
+              },
+              request.signal,
+            ),
+          );
+        }
         case WORKER_ROUTES.hello:
           if (!isRecord(body.hello)) return syncError(400, "invalid", "hello is missing.");
           return answer(

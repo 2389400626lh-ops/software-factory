@@ -88,7 +88,13 @@ import {
 } from "./spawn.ts";
 import { agentAttempts, foldRun, type RunView, TERMINAL } from "./state.ts";
 
-export type RunViews = { run: Json; active: Json; budget: Json };
+export type RunViews = {
+  controlLosses: Json;
+  reviewQueue: Json;
+  run: Json;
+  active: Json;
+  budget: Json;
+};
 
 export const SYSTEM = {
   intake: { kind: "system", component: "intake" },
@@ -172,6 +178,40 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             : active;
         },
       },
+      controlLosses: {
+        initial: [],
+        appliesTo: (e) =>
+          e.type === "session.control_lost" || e.type === "session.control_released",
+        reduce: (state, e) => {
+          const p = e.payload as { runId: string; controlId: string; leaseId: string };
+          const pending = (state as (typeof p)[]).filter((x) => x.controlId !== p.controlId);
+          if (e.type === "session.control_lost")
+            pending.push({ runId: p.runId, controlId: p.controlId, leaseId: p.leaseId });
+          return pending;
+        },
+      },
+      reviewQueue: {
+        initial: [],
+        appliesTo: (e) =>
+          ["review.queued", "review.ended", "review.cleaned", "review.claimed"].includes(e.type),
+        reduce: (state, e) => {
+          const rows = state as unknown as import("./decide/review-previews.ts").ReviewRecord[];
+          const p = e.payload as import("./decide/review-previews.ts").ReviewRecord;
+          if (e.type === "review.queued")
+            return [...rows, { ...p, state: "queued" }] as unknown as Json;
+          if (e.type === "review.cleaned")
+            return rows.filter((x) => x.reviewId !== p.reviewId) as unknown as Json;
+          return rows.flatMap((x) =>
+            x.reviewId !== p.reviewId
+              ? [x]
+              : e.type === "review.claimed"
+                ? [{ ...x, ...p, state: "starting" as const }]
+                : x.fence
+                  ? [{ ...x, state: "closed" as const, cleanup: true }]
+                  : [],
+          ) as unknown as Json;
+        },
+      },
       [BUDGET_BOOK]: budgetBookProjection,
     },
     // A live `guide` goes only to attempts whose lease is live in core's table (P2-R1 M7): the
@@ -179,6 +219,14 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
     leasesRead(command, views) {
       const body = command.body as { type?: unknown; action?: { kind?: unknown; live?: unknown } };
       const run = views.run as unknown as RunView | null;
+      if (body.type === "review") {
+        const review = command.body as unknown as import("./decide/review-previews.ts").ReviewBody;
+        if (review.op === "claim" || review.op === "publish") return [`review:${review.reviewId}`];
+      }
+      if (run && body.type === "control")
+        return agentAttempts(run)
+          .filter((a) => a.phase === "leased")
+          .map((a) => leaseStreamOf(run.runId, a.stage));
       if (!run || body.type !== "action" || body.action?.kind !== "guide") return [];
       if (body.action.live === undefined) return [];
       return agentAttempts(run)
@@ -199,6 +247,8 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         {
           ...(policy ? { teamPolicy: policy } : {}),
           book: bookIn(read),
+          reviews:
+            views.reviewQueue as unknown as import("./decide/review-previews.ts").ReviewRecord[],
           key: command.key,
           ...(leases ? { leases: { get: (key: string) => leases[key] } } : {}),
         },

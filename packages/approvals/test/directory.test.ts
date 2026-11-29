@@ -259,3 +259,32 @@ it("lets the exact authenticated unbound GitHub requester withdraw", () => {
     ).toBe(login === "alice");
   }
 });
+
+it("excludes a controller across a historical Slack rebind and an independent GitHub login", () => {
+  const slack: Identity = { kind: "slack", team: "TACME", user: "UMOVED" };
+  let s = apply(team(), { kind: "bind_identity", id: "priya.dev", identity: slack });
+  s = apply(s, { kind: "unbind_identity", id: "priya.dev", identity: slack });
+  s = apply(s, { kind: "bind_identity", id: "sam.ops", identity: slack });
+  const policies = approvalPolicies({ directory: directoryView(s) });
+  const req = input(
+    { exclude: [], approvers: { static: ["role:approver"] } },
+    { resolverInputs: { owner } },
+  );
+  const opened = policies.open(req);
+  if (!opened.ok) throw Error(opened.error.message);
+  const people = { ...req.parties, contributors: [user("priya.dev")] };
+  const state = openedState(req.approvalId, req.bindsTo, opened.value);
+  const github = { kind: "github", login: "sam", id: 21 } as const;
+  for (const [channel, proof] of [
+    ["web", github],
+    ["slack", slack],
+    ["github_review", github],
+  ] as const)
+    expect(
+      policies.decide(
+        state,
+        { ...decision("sam.ops", { channel }), authenticatedBy: proof },
+        people,
+      ),
+    ).toMatchObject({ accepted: false, code: "excluded" });
+});
