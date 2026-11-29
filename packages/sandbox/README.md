@@ -9,6 +9,13 @@
 | `@agentrail/sandbox/local` | Host subprocesses in a temporary directory, with **no isolation**. Trusted local development only |
 | `@agentrail/sandbox/docker` | A disposable container per sandbox. CPU and memory limits, network isolation and a per-run host proxy gateway |
 | `@agentrail/sandbox/ssh` | Workspaces on a pre-provisioned OpenSSH host with strict host-key checking. Use a dedicated trusted host or account. An SSH directory provides no per-run isolation |
+| `@agentrail/sandbox/e2b` | E2B cloud microVMs with a server-enforced lease, network policy and HTTPS port URLs |
+
+## E2B
+
+Construct `new E2BSandboxProvider({ apiKey, template })` or supply the worker's `E2B_API_KEY`. The template needs Python 3.12+, writable `/tmp`, and envd with `CloseStdin` support. `SandboxSpec.image` selects an E2B template. The adapter uses the sandbox control API and Connect JSON over HTTPS for envd. Workspace-relative file and tar operations use the same in-box helpers as Docker and SSH. A filesystem snapshot can initialize a fresh microVM with the same workspace at `/home/user/agentrail-workspace`.
+
+Omitting a network policy disables internet egress. Allowlist entries use E2B destination syntax (IP addresses, CIDRs or domain names). Requesting ports enables E2B public traffic for the sandbox. E2B applies that setting sandbox-wide. The adapter returns URLs only for declared ports. Stop releases the cloud allocation immediately and retains a stopped handle until destroy or expiry.
 
 ## Contract
 

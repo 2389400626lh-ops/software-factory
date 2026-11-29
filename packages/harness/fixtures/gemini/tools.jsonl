@@ -1,0 +1,8 @@
+{"type":"init","session_id":"session-fixture","model":"gemini-fixture"}
+{"type":"message","role":"user","content":"prompt"}
+{"type":"tool_use","tool_id":"edit","tool_name":"write_file","parameters":{"file_path":"hello.txt","content":"hello"}}
+{"type":"tool_result","tool_id":"edit","status":"success","output":"File written"}
+{"type":"tool_use","tool_id":"shell","tool_name":"run_shell_command","parameters":{"command":"cat hello.txt"}}
+{"type":"tool_result","tool_id":"shell","status":"success","output":"hello"}
+{"type":"message","role":"assistant","content":"hello","delta":true}
+{"type":"result","status":"success","stats":{"input_tokens":15,"output_tokens":3,"cached":2,"input":13,"total_tokens":18}}

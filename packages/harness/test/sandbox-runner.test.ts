@@ -35,3 +35,28 @@ it("uses sandbox-relative cwd, closed stdin and the complete spawn environment",
     await sandbox.destroy();
   }
 });
+
+it("exchanges multiple stdin frames inside a sandbox and can still signal the command", async () => {
+  const box = await createLocalProvider().create({ ttlMs: 10000 });
+  try {
+    const spawned = await sandboxProcessRunner(box).spawn({
+      command: "python3",
+      args: ["-u", "-c", "import sys\nfor line in sys.stdin: print(line.rstrip())"],
+      cwd: ".",
+      env: { PATH: process.env.PATH ?? "" },
+      interactiveStdin: true,
+    });
+    if (!spawned.ok || !spawned.process.writeStdin)
+      throw new Error("Missing duplex sandbox transport");
+    const proc = spawned.process;
+    const output = proc.stdout[Symbol.asyncIterator]();
+    for (const line of ["first", "second ☃"]) {
+      await spawned.process.writeStdin(line + "\n");
+      expect(Buffer.from((await output.next()).value).toString()).toBe(line + "\n");
+    }
+    proc.kill("SIGTERM");
+    expect((await proc.exit).code).toBeNull();
+  } finally {
+    await box.destroy();
+  }
+});

@@ -1,3 +1,4 @@
+export { acpCapabilities, createAcpDriver } from "./acp.ts";
 export type { Fidelity, HarnessCapabilities } from "./capabilities.ts";
 export { capabilityMatrixMarkdown, capabilityRows } from "./capabilities.ts";
 export type {
@@ -40,6 +41,7 @@ export type {
 export { addCost, addUsage, harnessError, UNKNOWN_COST, ZERO_USAGE } from "./events.ts";
 export type { ExecDriverOptions } from "./exec-driver.ts";
 export { createExecDriver } from "./exec-driver.ts";
+export { createGeminiDriver, createGeminiMapper, geminiCapabilities } from "./gemini.ts";
 export type { IsolatedLayout, IsolatedLayoutInput } from "./isolation.ts";
 export { isolatedLayout } from "./isolation.ts";
 export type { LineSplitter, ParsedLine } from "./jsonl.ts";
@@ -85,6 +87,7 @@ export {
   PI_EXEC_CAPABILITIES,
   piProtocol,
 } from "./protocols.ts";
+export { harnessDriverFactories } from "./registry.ts";
 export type { SandboxRunnerOptions } from "./sandbox-runner.ts";
 export { sandboxProcessRunner } from "./sandbox-runner.ts";
 export type {
