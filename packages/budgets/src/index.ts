@@ -19,6 +19,7 @@ export {
   type StageAssumption,
   UNKNOWN_STAGE_ASSUMPTION,
 } from "./assumptions.ts";
+export * from "./billing-sink.ts";
 export {
   type CostEstimatorOptions,
   costEstimator,
@@ -26,7 +27,9 @@ export {
   type LedgerEntryWithStages,
   type StageUsageRecord,
 } from "./estimate.ts";
+export * from "./metering.ts";
 export { budgetPolicy, resolveLimitMs, resolveLimitUsd } from "./policy.ts";
+export * from "./reconciliation.ts";
 export {
   ledgerSpendDeltas,
   nonNegUsd,
