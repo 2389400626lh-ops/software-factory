@@ -30,13 +30,15 @@ export const previewNamespace = (() => {
   }
 })();
 
-export function previewOwnerPid(name: string, namespace = previewNamespace): number | undefined {
-  const pattern =
-    namespace === undefined
-      ? /^sf-pv-([1-9]\d{0,9})-(?:v2-)?[a-zA-Z0-9]{6}$/
-      : /^sf-pv-([1-9]\d{0,9})-v3-([a-f0-9]{16})-[a-zA-Z0-9]{6}$/;
-  const match = pattern.exec(name);
-  if (!match || (namespace !== undefined && namespace !== match[2])) return undefined;
+export function previewOwnerPid(
+  name: string,
+  namespace = previewNamespace,
+  { allowLegacy = namespace === undefined } = {},
+): number | undefined {
+  const match = /^sf-pv-([1-9]\d{0,9})-(?:(?:v2|v3-([a-f0-9]{16}))-)?[a-zA-Z0-9]{6}$/.exec(name);
+  if (!match) return undefined;
+  const tag = match[2];
+  if (tag === undefined ? !allowLegacy : tag !== namespace) return undefined;
   const pid = Number(match[1]);
   return pid <= 2147483647 ? pid : undefined;
 }

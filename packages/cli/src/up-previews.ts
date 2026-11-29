@@ -35,9 +35,12 @@ async function ownedDirectory(path: string) {
   return info?.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o777) === 0o700;
 }
 
-async function sweepDirectories(exposed = new Set<string>()) {
+async function sweepDirectories(
+  ownerPid: (name: string) => number | undefined,
+  exposed = new Set<string>(),
+) {
   for (const name of await readdir("/tmp")) {
-    const pid = previewOwnerPid(name);
+    const pid = ownerPid(name);
     if (pid === undefined) continue;
     const path = join("/tmp", name);
     if (!exposed.has(path) && (await ownedDirectory(path)) && (await orphaned(path, pid)))
@@ -52,6 +55,8 @@ export function wirePreviews(input: {
   net?: PreviewNet;
   /** Stable across restarts of this worker. */
   node: string;
+  /** Boot and PID namespace tag, defaulting to the current worker's. */
+  previewNamespace?: string;
   https?: NonNullable<Integrations["web"]>["https"];
   configDir: string;
 }): PreviewWiring | undefined {
@@ -61,10 +66,12 @@ export function wirePreviews(input: {
   if (!range || first < 1024 || last > 65535 || last < first)
     throw new Error("--preview-ports must be an inclusive range from 1024 to 65535");
   const ports = Array.from({ length: last - first + 1 }, (_, offset) => first + offset);
+  const ownerPid = (name: string) =>
+    previewOwnerPid(name, input.previewNamespace, { allowLegacy: true });
   if (input.mode === "solo")
     return {
       publish: createPreviewPublisher({ ports, mode: { kind: "solo" } }),
-      reapOrphans: () => sweepDirectories(),
+      reapOrphans: () => sweepDirectories(ownerPid),
     };
   const { net, https } = input;
   if (input.mode !== "tailnet" || !net) return undefined;
@@ -136,7 +143,7 @@ export function wirePreviews(input: {
         const path = target?.[1];
         if (!path) continue;
         const name = basename(path);
-        const pid = previewOwnerPid(name);
+        const pid = ownerPid(name);
         if (pid === undefined) continue;
         exposed.add(path);
         const owned = await ownedDirectory(path);
@@ -149,7 +156,7 @@ export function wirePreviews(input: {
         if (owned && (removed.ok || removed.error.code === "not_found"))
           await rm(path, { recursive: true, force: true });
       }
-      await sweepDirectories(exposed);
+      await sweepDirectories(ownerPid, exposed);
     },
   };
 }
