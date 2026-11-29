@@ -10,8 +10,8 @@ import {
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import type { NodeId, TailnetIdentity } from "@agentrail/contracts";
-import { isLocalPreviewTarget } from "../../sandbox/src/local.ts";
-import { makePreviewDirectory } from "../../sandbox/src/preview.ts";
+import { isLocalPreviewTarget } from "@agentrail/sandbox/local";
+import { makePreviewDirectory } from "@agentrail/sandbox/preview";
 import type { LeaseGrant, Result, WorkerService } from "./contract.ts";
 
 const remoteAddrHeader = "factory-net-remote-addr";

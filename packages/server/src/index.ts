@@ -7,6 +7,7 @@ export {
   isTimestamp,
   OWNER_SNAPSHOT_ROUTE,
   parseAction,
+  readLimited,
   SECURITY_HEADERS,
 } from "./app.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
@@ -40,6 +41,8 @@ export {
   simulatePass,
   toEvents,
 } from "./demo.ts";
+export { serveHooks } from "./hooks.ts";
+export type { TailnetListenerOptions } from "./listeners.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
 export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
 export {

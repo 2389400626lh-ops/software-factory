@@ -4,7 +4,7 @@ import type {
   GitSession,
   GitSessionRequest,
   Result,
-} from "../../workflow/src/contract.ts";
+} from "@agentrail/workflow";
 import type { NetClientOptions } from "./client.ts";
 import { socketAPI } from "./socket-api.ts";
 

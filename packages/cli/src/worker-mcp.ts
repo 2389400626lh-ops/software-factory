@@ -41,15 +41,14 @@ import {
 import { createServer, request as httpsRequest } from "node:https";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { AgentStageDeps } from "@agentrail/agent-stage";
+import { bindMcpSandbox, gatewayMcpServers } from "@agentrail/agent-stage";
 import type { Fence } from "@agentrail/core";
+import { loopbackHttpOrigin } from "@agentrail/net";
 import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import type { McpGateway, ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
+import { DATA_PLANE, type LeaseMcpAccess } from "@agentrail/sync";
 import { type Instant, instant, type LeaseDeadline, type WorkerClocks } from "@agentrail/workflow";
-import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
-import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
-import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
-import { loopbackHttpOrigin } from "../../net/src/data-plane.ts";
-import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
-import { DATA_PLANE, type LeaseMcpAccess } from "../../sync/src/contract.ts";
 
 const HOST = "127.0.0.1";
 /** The name the sandbox's harness and the egress gateway know the MCP gateway by. */

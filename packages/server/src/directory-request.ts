@@ -1,5 +1,5 @@
 import { validateRef } from "@agentrail/contracts";
-import type { TeamCommand } from "../../directory/src/index.ts";
+import type { TeamCommand } from "@agentrail/directory";
 import { isRecord } from "./requests.ts";
 
 /** The wire command contains only the public fields. Validate reusable values against the

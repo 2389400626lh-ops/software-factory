@@ -1,3 +1,10 @@
+import {
+  accountKey,
+  assignSeats,
+  currentSequentialGroup,
+  sameAccount,
+  samePrincipal,
+} from "@agentrail/approvals";
 import type {
   ApprovalChannel,
   ApprovalView,
@@ -8,8 +15,6 @@ import type {
   Principal,
   QuorumProgress,
 } from "@agentrail/contracts";
-import { accountKey, sameAccount, samePrincipal } from "../../approvals/src/principal.ts";
-import { assignSeats, currentSequentialGroup } from "../../approvals/src/quorum.ts";
 import { isRecord } from "./requests.ts";
 
 export type ApprovalState = {
@@ -71,7 +76,7 @@ export function viewRules(rules: PolicyRules): NonNullable<ApprovalView["rules"]
   };
 }
 
-export { samePrincipal } from "../../approvals/src/principal.ts";
+export { samePrincipal } from "@agentrail/approvals";
 
 function eligibleIn(approval: ApprovalState, group: string, person: Principal) {
   return (

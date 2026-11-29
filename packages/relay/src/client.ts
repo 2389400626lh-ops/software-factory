@@ -1,5 +1,5 @@
 import type { InboundDelivery } from "@agentrail/intake";
-import { readBytes } from "./body.ts";
+import { readBytes } from "@agentrail/server/body";
 import { generateRelayKeys, signedHeaders } from "./signing.ts";
 import { type MissingRange, pageSize } from "./storage.ts";
 

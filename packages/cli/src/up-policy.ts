@@ -1,8 +1,8 @@
 import type { TeamPolicyResponse } from "@agentrail/contracts";
 import type { Command, Handled, Views } from "@agentrail/core";
+import { type PolicyCommand, policyDomain } from "@agentrail/directory";
 import type { PolicyService } from "@agentrail/server";
-import { type PolicyCommand, policyDomain } from "../../directory/src/policy.ts";
-import { digestOf } from "../../workflow/src/canonical.ts";
+import { digestOf } from "@agentrail/workflow";
 
 export function wirePolicy() {
   return {

@@ -18,16 +18,16 @@
  * A missing secret stops the start, with every missing one named and how to store it.
  */
 import { randomBytes, type webcrypto } from "node:crypto";
-import type { Integrations, McpGrant } from "@agentrail/contracts";
-import type { SourceSecrets, WorkSourceConfig } from "@agentrail/intake";
-import type { CompiledFactory } from "@agentrail/workflow";
 import {
   exportPrivateJwk,
   generateSigningKey,
   importSigningKey,
   type SigningKey,
-} from "../../broker/src/index.ts";
-import { LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED } from "../../linear/src/index.ts";
+} from "@agentrail/broker";
+import type { Integrations, McpGrant } from "@agentrail/contracts";
+import type { SourceSecrets, WorkSourceConfig } from "@agentrail/intake";
+import { LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED } from "@agentrail/linear";
+import type { CompiledFactory } from "@agentrail/workflow";
 import type { McpUpstream } from "./up-mcp.ts";
 import type { SecretStore } from "./up-secrets.ts";
 

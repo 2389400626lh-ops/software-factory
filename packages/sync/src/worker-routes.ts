@@ -20,6 +20,7 @@
 import { createHash } from "node:crypto";
 import type { NodeId, TailnetIdentity } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
+import type { HarnessEvent } from "@agentrail/harness";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type {
   Dispatcher,
@@ -29,7 +30,6 @@ import type {
   WorkerRefusal,
   WorkerService,
 } from "@agentrail/workflow";
-import type { HarnessEvent } from "../../harness/src/index.ts";
 import {
   type InboundPeerRequest,
   LEASE_HEADER,

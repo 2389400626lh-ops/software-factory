@@ -1,4 +1,4 @@
-import { allowedOutboundUrl } from "../../net/src/outbound.ts";
+import { allowedOutboundUrl } from "@agentrail/net/outbound";
 import { assertPublicOnly, publicJwks, type SigningKey } from "./keys.ts";
 
 import { parseScope } from "./oauth.ts";

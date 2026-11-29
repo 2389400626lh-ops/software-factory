@@ -9,9 +9,9 @@ import {
   type GatewayDockerRunner,
   type GatewayHostPin,
   RetryableGatewayStartError,
-} from "../../mcp-gateway/src/index.ts";
-import { allowedOutboundUrl } from "../../net/src/outbound.ts";
-import { emptyProxyEnvironment } from "../../sandbox/src/gateway.ts";
+} from "@agentrail/mcp-gateway";
+import { allowedOutboundUrl } from "@agentrail/net/outbound";
+import { emptyProxyEnvironment } from "@agentrail/sandbox/gateway";
 
 const exec = promisify(execFile);
 

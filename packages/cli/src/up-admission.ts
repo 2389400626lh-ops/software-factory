@@ -29,6 +29,7 @@
  * ```
  */
 import { defaultHarnessModel } from "@agentrail/agent-stage";
+import { LINEAR_EFFECTOR_SHAPES } from "@agentrail/linear";
 import {
   type CompiledFactory,
   type CompileError,
@@ -41,7 +42,6 @@ import {
   type Result,
   type TeamPolicyView,
 } from "@agentrail/workflow";
-import { LINEAR_EFFECTOR_SHAPES } from "../../linear/src/index.ts";
 import { EFFECTOR_SHAPES } from "./up-agents.ts";
 
 export type AdmissionWiring = Required<Pick<CoordinatorOptions, "compile">>;

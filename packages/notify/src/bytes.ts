@@ -1,4 +1,4 @@
-import { allowedOutboundUrl } from "../../net/src/outbound.ts";
+import { allowedOutboundUrl } from "@agentrail/net/outbound";
 
 export const utf8 = new TextEncoder();
 

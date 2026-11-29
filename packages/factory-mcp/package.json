@@ -8,6 +8,7 @@
   "dependencies": {
     "@agentrail/context": "workspace:*",
     "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.2",
     "zod": "4.6.7"

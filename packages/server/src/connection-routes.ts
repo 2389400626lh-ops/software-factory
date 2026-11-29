@@ -15,6 +15,13 @@
  * callbacks listen on the coordinator's loopback, so tailnet callers use the device flow.
  * A replica never mounts a working connection service.
  */
+
+import type { Broker, GrantKey, UpstreamResource } from "@agentrail/broker";
+import {
+  type ConnectionHost,
+  connectionHandler,
+  type Provider,
+} from "@agentrail/broker/connections";
 import {
   type AccessAction,
   type AccessError,
@@ -23,11 +30,6 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
-import type { Broker } from "../../broker/src/broker.ts";
-import type { Provider } from "../../broker/src/oauth-discovery.ts";
-import { type ConnectionHost, connectionHandler } from "../../broker/src/oauth-handler.ts";
-import type { UpstreamResource } from "../../broker/src/upstream.ts";
-import type { GrantKey } from "../../broker/src/vault.ts";
 import { type Caller, denied, type ServerEnv } from "./team.ts";
 
 export interface ConnectionsOptions {

@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { McpGateway } from "../../sandbox/src/gateway.ts";
+import type { McpGateway } from "@agentrail/sandbox/gateway";
 
 const HOST = "127.0.0.1";
 const SERVER_NAME = "gateway.factory.internal";

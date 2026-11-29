@@ -34,7 +34,7 @@ import type {
   WorkItemsResponse,
 } from "@agentrail/contracts";
 
-import { readinessOf, summaryOfRows } from "../../verify/src/card.ts";
+import { readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
 import {
   type ApprovalState,
   approvalView,

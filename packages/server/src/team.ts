@@ -17,18 +17,18 @@ import {
   type RunActionRequest,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
-import type { Context } from "hono";
 import {
   type AuthenticatedDirectoryCommand,
   type DirectorySnapshot,
   directoryView,
   permissionTable,
   soloDirectory,
-} from "../../directory/src/index.ts";
-import { type NetClient, REMOTE_ADDR_HEADER } from "../../net/src/index.ts";
-import type { ReplicaBlobs } from "../../sync/src/contract.ts";
-import { discloseEvent, type ReplicaReads } from "../../sync/src/reads.ts";
-import type { DirectoryView } from "../../workflow/src/contract.ts";
+} from "@agentrail/directory";
+import { type NetClient, REMOTE_ADDR_HEADER } from "@agentrail/net";
+import type { ReplicaBlobs } from "@agentrail/sync";
+import { discloseEvent, type ReplicaReads } from "@agentrail/sync";
+import type { DirectoryView } from "@agentrail/workflow";
+import type { Context } from "hono";
 
 export const eventDisclosure = [
   { type: "team_policy.set", withoutRestricted: "as_stored" },

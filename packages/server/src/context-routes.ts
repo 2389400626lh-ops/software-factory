@@ -16,6 +16,19 @@
  */
 import { createHash } from "node:crypto";
 import {
+  accessFor,
+  type ContextCommand,
+  type ContextRecord,
+  type ContextService,
+  RECORD_KINDS,
+  type RecordSummary,
+  SEARCH_LIMITS,
+  type SearchQuery,
+  validId,
+  type WriteResult,
+  type Written,
+} from "@agentrail/context";
+import {
   type AccessAction,
   type Actor,
   type ContextRecordChange,
@@ -31,19 +44,6 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
-import {
-  accessFor,
-  type ContextCommand,
-  type ContextRecord,
-  type ContextService,
-  RECORD_KINDS,
-  type RecordSummary,
-  SEARCH_LIMITS,
-  type SearchQuery,
-  validId,
-  type WriteResult,
-  type Written,
-} from "../../context/src/index.ts";
 import { isRecord } from "./requests.ts";
 import { type Caller, denied, type ServerEnv } from "./team.ts";
 

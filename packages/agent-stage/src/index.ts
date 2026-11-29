@@ -10,11 +10,17 @@ export {
   harnessModel,
   leasedExecutor,
   modelBaseUrl,
+  redactPromptStrings,
   runAgentAttempt,
 } from "./executor.ts";
 export { OUTPUT_DIR } from "./git.ts";
 export type { ExecHarnessOptions } from "./harnesses.ts";
-export { defaultHarnesses, defaultHarnessModel, execHarness } from "./harnesses.ts";
+export {
+  defaultHarnesses,
+  defaultHarnessModel,
+  execHarness,
+  gatewayMcpServers,
+} from "./harnesses.ts";
 export { gitChangeHash, questionIdFor } from "./hash.ts";
 export {
   checkQuestion,
@@ -40,10 +46,13 @@ export {
 export { STATE_MEDIA_TYPE } from "./resume-state.ts";
 export type { ChosenProvider, EgressInput, SandboxEntry } from "./sandbox-spec.ts";
 export {
+  bindMcpSandbox,
+  bindModelLane,
   defaultEgress,
   egressAllowlist,
   modelBindingName,
   modelBindings,
+  modelLaneBindingName,
   parseDuration,
   sandboxTtl,
 } from "./sandbox-spec.ts";

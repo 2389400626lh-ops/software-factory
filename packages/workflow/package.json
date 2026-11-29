@@ -11,6 +11,7 @@
     "@agentrail/core": "workspace:*",
     "@agentrail/gates": "workspace:*",
     "@agentrail/harness": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
     "@agentrail/store": "workspace:*",
     "yaml": "2.8.1"
   },
