@@ -205,7 +205,7 @@
     },
     "packages/factory-mcp": {
       "name": "@agentrail/factory-mcp",
-      "version": "0.0.0",
+      "version": "0.2.0",
       "dependencies": {
         "@agentrail/context": "workspace:*",
         "@agentrail/store": "workspace:*",
