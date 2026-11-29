@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const env = { ...process.env, DOCKER_HOST: "unix:///tmp/sf-no-docker.sock", NO_COLOR: "1" };
+const env = { ...process.env, DOCKER_HOST: "unix:///tmp/sf-no-docker.sock" };
 
 function read(file: string): string {
   return readFileSync(new URL(file, import.meta.url), "utf8");
@@ -24,24 +26,43 @@ function vitestFiles(shard?: string): string[] {
 }
 
 function bunFiles(shard?: string): string[] {
-  // Bun 1.4.5 has no list mode. It prints a header for every selected file
-  // even when the test name filter prevents all test bodies from running.
-  const args = ["run", "test:bun", "--test-name-pattern=(?!)"];
-  if (shard) args.push(`--shard=${shard}`);
-  const run = spawnSync("bun", args, { cwd: root, env, encoding: "utf8" });
-  const output = `${run.stdout}\n${run.stderr}`;
-  const files = Array.from(output.matchAll(/^(?:packages|apps|spikes)\/.+:$/gm), ([header]) =>
-    header.slice(0, -1),
-  );
-  const summary =
-    /^(?:Ran .* across|error: regex .* matched 0 tests\. Searched) ([\d,]+) files?\b/m;
-  const count = Number(summary.exec(output)?.[1]?.replaceAll(",", ""));
-  // Bun can exit 1 for a successful discovery if no tests matched.
-  const zeroMatches = run.status === 1 && /\nerror: regex .* matched 0 tests\./.test(output);
-  if ((!zeroMatches && run.status !== 0) || files.length === 0 || files.length !== count) {
-    throw new Error(`Bun discovery failed (${shard ?? "unsharded"}): ${output}`);
+  // The JUnit reporter includes files that produce no console output, even
+  // when the name filter prevents every test body from running.
+  const directory = mkdtempSync(join(tmpdir(), "sf-bun-discovery-"));
+  try {
+    const report = join(directory, "files.xml");
+    const args = [
+      "run",
+      "test:bun",
+      "--test-name-pattern=(?!)",
+      "--reporter=junit",
+      `--reporter-outfile=${report}`,
+    ];
+    if (shard) args.push(`--shard=${shard}`);
+    const run = spawnSync("bun", args, { cwd: root, env, encoding: "utf8" });
+    const output = stripVTControlCharacters(`${run.stdout}\n${run.stderr}`);
+    const noMatches = /^error: regex "\(\?!\)" matched 0 tests\. Searched ([\d,]+) files?\b/m;
+    const ran = /^Ran .* across ([\d,]+) files?\b/m;
+    const summary = run.status === 0 ? ran : noMatches;
+    const count = Number(summary.exec(output)?.[1]?.replaceAll(",", ""));
+    const failure = () => new Error(`Bun discovery failed (${shard ?? "unsharded"}): ${output}`);
+    if ((run.status !== 0 && run.status !== 1) || !count) throw failure();
+
+    // File-level suites use the path for both name and file. Nested suites
+    // also carry a source line and may have arbitrary describe names.
+    const fileSuite = /<testsuite name="((?:packages|apps|spikes)\/[^"]+)" file="\1"(?! line=)/g;
+    const entities: Record<string, string> = { amp: "&", apos: "'", gt: ">", lt: "<", quot: '"' };
+    const files = Array.from(readFileSync(report, "utf8").matchAll(fileSuite), ([, file = ""]) =>
+      file.replace(
+        /&(amp|apos|gt|lt|quot);/g,
+        (match, entity: string) => entities[entity] ?? match,
+      ),
+    );
+    if (files.length !== count) throw failure();
+    return files;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
-  return files;
 }
 
 function checkShards(
