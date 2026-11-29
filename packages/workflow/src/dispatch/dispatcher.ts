@@ -198,7 +198,7 @@ import type { NodeId } from "@agentrail/contracts";
 import type { PathReservations, WorkClaim, WorkerHello, WorkerService } from "../contract.ts";
 import type { RunView } from "../state.ts";
 import { claimFor, claimRun } from "./claim.ts";
-import { release } from "./close.ts";
+import { drainForHandoff, release } from "./close.ts";
 import { createDispatchContext, kick } from "./context.ts";
 import { controlService } from "./control.ts";
 import { ineligibleFor, type MatchingGrant, welcomeWorker } from "./matching.ts";
@@ -254,6 +254,8 @@ export function createDispatcher(options: DispatcherOptions) {
   };
   return {
     ...service,
+    drainForHandoff: (operation: string, deadline: number) =>
+      drainForHandoff(context, operation, deadline),
     reviews,
     reviewClaim: reviews.claim,
     control,
