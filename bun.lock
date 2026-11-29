@@ -225,6 +225,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/forges": "workspace:*",
         "@agentrail/github": "workspace:*",
         "@agentrail/workflow": "workspace:*",
       },
@@ -243,6 +244,13 @@
       "devDependencies": {
         "@agentrail/contracts": "workspace:*",
         "@agentrail/server": "workspace:*",
+      },
+    },
+    "packages/forges": {
+      "name": "@agentrail/forges",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/workflow": "workspace:*",
       },
     },
     "packages/gates": {
@@ -285,6 +293,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/forges": "workspace:*",
         "@agentrail/github": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/verify": "workspace:*",
@@ -634,6 +643,8 @@
     "@agentrail/effectors": ["@agentrail/effectors@workspace:packages/effectors"],
 
     "@agentrail/factory-mcp": ["@agentrail/factory-mcp@workspace:packages/factory-mcp"],
+
+    "@agentrail/forges": ["@agentrail/forges@workspace:packages/forges"],
 
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
 
