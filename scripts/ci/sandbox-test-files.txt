@@ -1,0 +1,11 @@
+packages/agent-stage/test/docker.test.ts
+packages/cli/test/review/p1-r1a-action.test.ts
+packages/cli/test/up-agents.test.ts
+packages/cli/test/worker-docker-routes.test.ts
+packages/harness/test/conformance.sandbox.test.ts
+packages/sandbox/test/docker.test.ts
+packages/sandbox/test/gateway.test.ts
+packages/sandbox/test/ssh-tunnel.test.ts
+packages/sandbox/test/ssh.test.ts
+packages/verifier/test/docker.test.ts
+packages/verify/test/docker.test.ts
