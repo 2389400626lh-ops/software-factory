@@ -1,0 +1,190 @@
+import type { Actor, EventEnvelope, Principal, Stage, StageInstance } from "@agentrail/contracts";
+import type { Fact, Json } from "@agentrail/core";
+import { type ChangeStats, NO_CHANGE, scopeOf, UNKNOWN_CHANGE } from "../cel.ts";
+import type { CompiledWorkflow } from "../compile.ts";
+import type { ApprovalPolicies, BudgetBook, DirectoryView, TeamPolicyView } from "../contract.ts";
+import {
+  currentChange,
+  foldRun,
+  type RunView,
+  recordedStats,
+  sameStageInstance,
+} from "../state.ts";
+import type { DomainDeps, LeaseRows, Refusal } from "./commands.ts";
+
+export type DecisionContext = {
+  s: RunView;
+  now: number;
+  iso: string;
+  stream: string;
+  actor: Actor;
+  config: CompiledWorkflow;
+  deps: DomainDeps;
+  /** The team's directory as this command's transaction read it. Undefined in solo mode. */
+  directory?: DirectoryView;
+  /** The approval policies for this command: over `directory` in team mode. */
+  approvals: ApprovalPolicies;
+  /**
+   * Wave 4: the team policy this command's transaction read, when the engine has one (team
+   * mode); version 0 before the first. Undefined: no policy to check a start against.
+   */
+  teamPolicy?: TeamPolicyView;
+  /** Wave 4: the budget book this command's transaction read. */
+  book?: BudgetBook;
+  /**
+   * A person's `retry` of a block (P2-R3d M1): a merge's statistics the log records as `unknown`
+   * are read again for this decision, from this process's description of the change made while
+   * preparing it. That is the person's ask to read them again; any other decision reads what the
+   * log records, never a process's cache.
+   */
+  reread?: boolean;
+  /** The key of the command being decided: what a live guidance's id is made from. */
+  key?: string;
+  /** Core's lease rows as this command's transaction read them (P2-F77): live guidance reads them. */
+  leases?: LeaseRows;
+  facts: Fact[];
+  /** Continues stage traversal after a command handler completes a stage. */
+  advance(context: DecisionContext, from: string): void;
+};
+
+export const DAY = 86_400_000;
+
+export class Refused extends Error {
+  readonly refusal: Refusal;
+  constructor(code: string, message: string) {
+    super(message);
+    this.refusal = { code, message };
+  }
+}
+
+export const refuse = (code: string, message: string): never => {
+  throw new Refused(code, message);
+};
+
+export function synthetic(m: DecisionContext, type: string, payload: unknown): EventEnvelope {
+  const seq = m.facts.length;
+  return {
+    id: `pending:${seq}`,
+    node: "pending",
+    seq,
+    hlc: "",
+    type,
+    typeVersion: 1,
+    stream: m.stream,
+    actor: m.actor,
+    occurredAt: m.iso,
+    payload,
+  };
+}
+
+export function emit(m: DecisionContext, type: string, payload: Record<string, unknown>) {
+  const clean = JSON.parse(JSON.stringify(payload)) as Json;
+  const first =
+    m.facts.length === 0 &&
+    /^[^:]+:\d+$/.test(m.s.lastEventId) &&
+    !m.s.lastEventId.startsWith("pending:");
+  m.facts.push({
+    type,
+    typeVersion: 1,
+    payload: clean,
+    ...(first ? { causationId: m.s.lastEventId as `${string}:${number}` } : {}),
+  });
+  m.s = foldRun(m.s, synthetic(m, type, clean)) as RunView;
+}
+
+export const iso = (ms: number) => new Date(ms).toISOString();
+
+export const samePrincipal = (a: Principal | undefined, b: Principal | undefined) =>
+  a !== undefined && b !== undefined && a.kind === b.kind && a.id === b.id;
+
+/**
+ * One forge account, for separation of duties: a person and a bot with the same login are the
+ * same account (the factory acting with a person's token is `bot:<login>`, and that account's
+ * reviews arrive as `user:<login>`), and logins compare without case.
+ */
+const accountOf = (p: Principal) =>
+  `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
+
+export const sameAccount = (a: Principal | undefined, b: Principal | undefined) =>
+  a !== undefined && b !== undefined && accountOf(a) === accountOf(b);
+
+/** The same execution: id, attempt and fanout branch. */
+export const sameStage = (a: StageInstance, b: StageInstance) => sameStageInstance(a, b);
+
+export function stages(m: DecisionContext): Stage[] {
+  return m.config.definition.spec.stages;
+}
+
+export function stageDef(m: DecisionContext, id: string): Stage | undefined {
+  return stages(m).find((s) => s.id === id);
+}
+
+export function waitMs(m: DecisionContext) {
+  return m.deps.waitMs ?? 7 * DAY;
+}
+
+/** The CEL scope of the run as it stands. */
+export function runScope(
+  view: RunView,
+  config: CompiledWorkflow,
+  deps: DomainDeps,
+  change?: ChangeStats | typeof UNKNOWN_CHANGE,
+) {
+  const decls = config.definition.spec.artifacts ?? {};
+  const artifacts: Record<
+    string,
+    { schema?: NonNullable<(typeof decls)[string]["schema"]>; content?: unknown }
+  > = {};
+  for (const [name, a] of Object.entries(view.artifacts)) {
+    const schema = decls[name]?.schema;
+    if (schema === undefined) continue;
+    const content = deps.contents.get(a.hash);
+    artifacts[name] = { schema, ...(content === undefined ? {} : { content }) };
+  }
+  return scopeOf({
+    workItem: view.workItem,
+    params: { ...(config.definition.spec.params ?? {}), ...view.params },
+    ...(view.risk ? { risk: view.risk.tier } : {}),
+    run: { id: view.runId, status: view.status, ...(view.reason ? { reason: view.reason } : {}) },
+    change: change ?? changeStatsOf(view, deps),
+    artifacts,
+  });
+}
+
+/**
+ * A change's paths and size as a decision reads them (P2-R3d M1): what the run's log records
+ * (a merge's, `fanout.integrated.stats`), else this process's description of it (an agent's
+ * change, whose statistics the log doesn't keep). Undefined: neither has them. `reread`: a
+ * person's retry, which reads a recorded `unknown` again.
+ */
+export function changeStats(
+  view: RunView,
+  deps: DomainDeps,
+  hash: string,
+  reread = false,
+): ChangeStats | typeof UNKNOWN_CHANGE | undefined {
+  const recorded = recordedStats(view, hash);
+  if (recorded !== undefined && !(reread && recorded === UNKNOWN_CHANGE)) return recorded;
+  return deps.contents.stats(hash) ?? recorded;
+}
+
+/**
+ * What CEL sees of the run's change (P2-R3a H8): its paths and size, an empty change when the run
+ * has none yet, and `unknown` when it has one whose statistics aren't known, which is never an
+ * empty change: an expression that reads it fails, and the risk rules fail closed. A merge's are
+ * the log's (P2-R3d M1).
+ */
+export function changeStatsOf(
+  view: RunView,
+  deps: DomainDeps,
+  reread = false,
+): ChangeStats | typeof UNKNOWN_CHANGE {
+  const head = currentChange(view);
+  if (!head) return NO_CHANGE;
+  return changeStats(view, deps, head.hash, reread) ?? UNKNOWN_CHANGE;
+}
+
+export const scope = (m: DecisionContext, change?: ChangeStats | typeof UNKNOWN_CHANGE) =>
+  runScope(m.s, m.config, m.deps, change ?? changeStatsOf(m.s, m.deps, m.reread));
+
+export const MIN_REASON = 10;
