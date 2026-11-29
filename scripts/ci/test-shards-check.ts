@@ -96,6 +96,21 @@ function checkShards(
 }
 
 function checkFixtureCoverage(discovered: Set<string>, covered: Set<string>): void {
+  const exemptFromImportedCommands = new Set<string>();
+  for (const line of read("sandbox-exempt.txt").split("\n")) {
+    if (!line.trim()) continue;
+    const file = /^(.+?) # \S/.exec(line.trim())?.[1];
+    if (
+      !file ||
+      !discovered.has(file) ||
+      covered.has(file) ||
+      exemptFromImportedCommands.has(file)
+    ) {
+      throw new Error(`Invalid or duplicate sandbox exemption: ${line}`);
+    }
+    exemptFromImportedCommands.add(file);
+  }
+
   const fixture =
     /\b(?:SANDBOX_REFERENCE_TESTS|SANDBOX_SSH_\w+|SF_P2_41_(?:SSH_PREVIEW|PREVIEW_IMAGE))\b|up-ssh-fixture\.ts/;
   const provider = /\bcreate(?:Docker|Ssh)Provider\s*\(/;
@@ -117,11 +132,12 @@ function checkFixtureCoverage(discovered: Set<string>, covered: Set<string>): vo
     // of production Docker APIs can be mocked, so scan those only for fixture gates.
     const redteam =
       file.startsWith("packages/redteam/test/") && source.includes("process.env.REDTEAM_SUITE");
+    const scanImportedCommands = !exemptFromImportedCommands.has(file);
     const needsFixture = sources.some(
       ({ path, source }) =>
         fixture.test(source) ||
         (!redteam &&
-          (path === file || path.includes("/test/")) &&
+          (path === file || (scanImportedCommands && path.includes("/test/"))) &&
           (provider.test(source) || command.test(source))),
     );
     if (needsFixture) {

@@ -64,6 +64,15 @@ access to Docker. The coverage check verifies both sandbox invocations and
 scans each test and its direct relative imports for fixture use. The Linux
 cross-UID preview runs separately after the sandbox runner image has been built.
 
+When a test imports an unrelated utility from a helper that also contains
+Docker or SSH setup, record the reviewed exception in
+[`scripts/ci/sandbox-exempt.txt`](../scripts/ci/sandbox-exempt.txt) as
+`path/to/test.ts # reason`. The gateway credentials test uses a private
+Docker stub and imports the red-team tree scanner. Its exemption applies
+only to commands inferred from imported helpers. The checker still looks
+for fixture gates and direct Docker or SSH calls, and verifies the test's
+assignment to one shard on each runner.
+
 Postgres, the gateway stack and the `REDTEAM_SUITE=1` Docker cases use their
 dedicated jobs.
 
