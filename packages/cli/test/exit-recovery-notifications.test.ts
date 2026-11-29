@@ -1,17 +1,17 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { encodeCardValue } from "../../slack/src/index.ts";
+import { encodeCardValue, slackWebApi } from "../../slack/src/index.ts";
 import { fakeSocketModeServer } from "../../slack/test/fake-slack.ts";
 import { approveClick, DEV } from "../../slack/test/fixtures.ts";
 import { crashPoints } from "./exit-recovery/effect-crash.ts";
-import { finding } from "./exit-recovery/finding.ts";
 import { forgeEffects } from "./exit-recovery/forge.ts";
 import {
   type Channel,
   configureNotifications,
   notificationReceiver,
   paths,
+  slackDm,
 } from "./exit-recovery/notifications.ts";
 import { type Recovery, recovery } from "./exit-recovery/scenario.ts";
 
@@ -27,16 +27,23 @@ afterEach(async () => {
   socketMode = undefined;
 });
 
-async function pending(r: Recovery, channel: Channel) {
+async function checkpointRows(r: Recovery) {
   const checkpoint = JSON.parse(
     await readFile(join(r.h.stateDir, "people-outbox.json"), "utf8"),
   ) as {
     pending: {
       attempt: number;
-      job: { channel?: string; delivery?: { body: string; id: string } };
+      key: string;
+      slackPost?: "unsent" | { channel: string; oldest: number };
+      voteRecorded?: true;
+      job: { kind: string; channel?: string; delivery?: { body: string; id: string } };
     }[];
   };
-  return checkpoint.pending.filter(({ job }) =>
+  return checkpoint.pending;
+}
+
+async function pending(r: Recovery, channel: Channel) {
+  return (await checkpointRows(r)).filter(({ job }) =>
     channel === "webhook"
       ? job.delivery && JSON.parse(job.delivery.body).type === "run.created"
       : job.channel === channel,
@@ -47,30 +54,56 @@ async function settled(
   r: Recovery,
   receiver: Awaited<ReturnType<typeof notificationReceiver>>,
   channel: Channel,
+  timeout = 30_000,
 ) {
   await r.h.until(
     async () => receiver.count(channel) > 0 && (await pending(r, channel)).length === 0,
     Boolean,
     `${channel} delivery checkpointed`,
-    30_000,
+    timeout,
   );
 }
 
 describe("notification recovery", () => {
+  it("the fake Slack provider returns committed message metadata to a new client", async () => {
+    const sink = await notificationReceiver();
+    receiver = sink;
+    const api = () =>
+      slackWebApi({
+        botToken: "test-token-slack-bot",
+        appToken: "test-token-slack-app",
+        baseUrl: `${sink.origin}/api/`,
+      });
+    const oldest = Date.now() - 5000;
+    const post = await api().postMessage({ channel: slackDm, text: "hello", deliveryKey: "known" });
+    expect(post.ok).toBe(true);
+    const found = await api().findMessage(slackDm, "known", oldest);
+    expect(found).toEqual(post);
+  });
+
   for (const point of crashPoints) {
     const transportCut = point === "before call" || point === "before receipt";
     for (const channels of [["webhook", "web_push"], ["slack"]] as const) {
-      const duplicate =
-        channels[0] === "slack" && (point === "in flight" || point === "before receipt");
-      (duplicate ? finding : it)(
-        `${duplicate ? "EXIT-R1: " : ""}recovers ${channels.join(" and ")} after a coordinator crash ${point}`,
+      const slack = channels[0] === "slack";
+      const reconcile = slack && (point === "in flight" || point === "before receipt");
+      it(
+        `recovers ${channels.join(" and ")} after a coordinator crash ${point}`,
         async () => {
           const sink = await notificationReceiver();
           receiver = sink;
           const configuration = configureNotifications(sink);
-          const trial = await recovery(forgeEffects(), configuration);
+          const trial = await recovery(forgeEffects(), {
+            ...configuration,
+            manualClock: reconcile,
+          });
           r = trial;
-          const pathsToPark = channels.map((channel) => paths[channel]);
+          // Cut Slack before the post's send marker, while its row is reserved and
+          // its target DM is still being resolved.
+          const pathsToPark = channels.map((channel) =>
+            channel === "slack" && point === "before call"
+              ? "/api/conversations.open"
+              : paths[channel],
+          );
           const held = point === "in flight" ? channels.map((channel) => sink.hold(channel)) : [];
           await trial.initialize(
             transportCut
@@ -97,86 +130,114 @@ describe("notification recovery", () => {
               point === "after receipt" ? [] : [1],
             );
             expect(sink.count(channel)).toBe(point === "before call" ? 0 : 1);
+            if (channel === "slack" && point === "before call")
+              expect(reserved[0]?.slackPost).toBe("unsent");
+            if (channel === "slack" && reconcile) {
+              const post = sink.commits("slack")[0];
+              if (!post) throw Error("Missing committed Slack post");
+              expect(reserved[0]).toMatchObject({
+                key: JSON.parse(post.body.toString()).metadata.event_payload.delivery_key,
+                slackPost: { channel: slackDm },
+              });
+            }
           }
 
           await trial.restart();
-          await Promise.all(channels.map((channel) => settled(trial, sink, channel)));
+          if (slack) expect(sink.count("slack_lookup")).toBe(0);
+          if (reconcile) await trial.advanceAmbiguity(120_000);
+          await Promise.all(
+            channels.map((channel) => settled(trial, sink, channel, reconcile ? 150_000 : 30_000)),
+          );
           await trial.finish(run);
           await trial.assertGitHub(run);
+          if (slack)
+            expect(sink.count("slack_lookup"), "Slack history requests").toBe(reconcile ? 1 : 0);
           for (const channel of channels) {
             if (channel === "slack" || point === "after receipt" || point === "before call")
-              expect(sink.count(channel)).toBe(1);
+              expect(
+                sink.count(channel),
+                `${channel} writes: ${channel === "slack" ? sink.deliveryKeys().join(", ") : ""}`,
+              ).toBe(1);
             else expect(sink.count(channel)).toBeGreaterThanOrEqual(1);
             if (channel === "webhook") sink.assertIdenticalWebhookRetries();
           }
         },
-        90_000,
+        reconcile ? 180_000 : 90_000,
       );
     }
   }
 
-  finding(
-    "EXIT-R2: resumes an acknowledged Slack vote's unsent card update",
-    async () => {
-      const socket = await fakeSocketModeServer();
-      socketMode = socket;
-      const sink = await notificationReceiver(socket.url);
-      receiver = sink;
-      const configuration = configureNotifications(sink);
-      const trial = await recovery(forgeEffects(), configuration);
-      r = trial;
-      await trial.initialize({
-        provider: {
-          ...configuration.provider,
-          checkpoint: { paths: ["/api/chat.update"], point: "before call" },
-        },
-      });
-      await configuration.register(trial);
-      const run = await trial.startIssue();
-      const approval = await trial.approval(run);
-      await settled(trial, sink, "slack");
-      const connection = await trial.h.until(
-        async () => socket.live()[0],
-        Boolean,
-        "the Slack Socket Mode connection",
-      );
-      if (!connection) throw Error("Missing Slack connection");
-      const click = approveClick(
-        DEV,
-        encodeCardValue({
-          v: 1,
-          run: run.id,
-          approval: approval.approvalId,
-          bindsTo: approval.bindsTo,
-        }),
-      );
-      connection.send(click);
-      await trial.waitForCheckpoint("/api/chat.update", "before call");
-      await trial.h.until(
-        async () => connection.received.some((row) => row.envelope_id === click.envelope_id),
-        Boolean,
-        "Slack to receive its acknowledgement",
-        30_000,
-      );
-      await trial.crash();
-      expect(sink.count("slack_update")).toBe(0);
+  it("resumes an acknowledged Slack vote's unsent card update", async () => {
+    const socket = await fakeSocketModeServer();
+    socketMode = socket;
+    const sink = await notificationReceiver(socket.url);
+    receiver = sink;
+    const configuration = configureNotifications(sink);
+    const trial = await recovery(forgeEffects(), configuration);
+    r = trial;
+    await trial.initialize({
+      provider: {
+        ...configuration.provider,
+        checkpoint: { paths: ["/api/chat.update"], point: "before call" },
+      },
+    });
+    await configuration.register(trial);
+    const run = await trial.startIssue();
+    const approval = await trial.approval(run);
+    await settled(trial, sink, "slack");
+    const connection = await trial.h.until(
+      async () => socket.live()[0],
+      Boolean,
+      "the Slack Socket Mode connection",
+    );
+    if (!connection) throw Error("Missing Slack connection");
+    const messageTs = sink.messageTs();
+    if (!messageTs) throw Error("Missing Slack card");
+    const click = approveClick(
+      DEV,
+      encodeCardValue({
+        v: 1,
+        run: run.id,
+        approval: approval.approvalId,
+        bindsTo: approval.bindsTo,
+      }),
+      { channel: slackDm, messageTs },
+    );
+    connection.send(click);
+    await trial.waitForCheckpoint("/api/chat.update", "before call");
+    await trial.h.until(
+      async () => connection.received.some((row) => row.envelope_id === click.envelope_id),
+      Boolean,
+      "Slack to receive its acknowledgement",
+      30_000,
+    );
+    await trial.crash();
+    expect(sink.count("slack_update")).toBe(0);
+    expect((await checkpointRows(trial)).filter(({ job }) => job.kind === "slack_vote")).toEqual([
+      expect.objectContaining({ key: expect.stringMatching(/^slack\./), voteRecorded: true }),
+    ]);
 
-      await trial.restart();
-      const done = await trial.finish(run);
-      expect(
-        done.events.filter((e) => e.type === "approval.decided" && e.payload.channel === "slack"),
-      ).toHaveLength(1);
-      await trial.assertGitHub(run);
-      await trial.h.until(
-        async () => socket.live().some((client) => client.id !== connection.id),
-        Boolean,
-        "the restarted Slack Socket Mode connection",
-        30_000,
-      );
-      expect(sink.count("slack_update")).toBe(1);
-    },
-    90_000,
-  );
+    await trial.restart();
+    const done = await trial.finish(run);
+    expect(
+      done.events.filter((e) => e.type === "approval.decided" && e.payload.channel === "slack"),
+    ).toHaveLength(1);
+    await trial.assertGitHub(run);
+    await trial.h.until(
+      async () => socket.live().some((client) => client.id !== connection.id),
+      Boolean,
+      "the restarted Slack Socket Mode connection",
+      30_000,
+    );
+    await trial.h.until(
+      async () =>
+        sink.count("slack_update") === 1 &&
+        (await checkpointRows(trial)).every(({ job }) => job.kind !== "slack_vote"),
+      Boolean,
+      "the checkpointed Slack card update",
+      30_000,
+    );
+  }, 90_000);
 
   for (const fault of ["killed", "cut off"] as const) {
     it(`delivers webhook, web push and Slack after a worker is ${fault}`, async () => {

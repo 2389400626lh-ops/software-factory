@@ -4,7 +4,7 @@
  *
  * Methods (https://docs.slack.dev/reference/methods/): `apps.connections.open` with the
  * app-level token (`xapp-…`) as a Bearer header; `chat.postMessage`, `chat.postEphemeral` and
- * `chat.update` with the bot token.
+ * `chat.update`, `conversations.open` and `conversations.history` with the bot token.
  */
 
 export type SlackApiResult<T> =
@@ -18,6 +18,13 @@ export type SlackApiResult<T> =
     };
 
 export type MessageRef = { channel: string; ts: string };
+const DELIVERY_EVENT = "agentrail_factory_delivery";
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
 
 export interface SlackWebApi {
   /** A fresh Socket Mode WebSocket URL. */
@@ -26,7 +33,15 @@ export interface SlackWebApi {
     channel: string;
     text: string;
     blocks?: unknown[];
+    deliveryKey?: string;
   }): Promise<SlackApiResult<MessageRef>>;
+  openDm(user: string): Promise<SlackApiResult<string>>;
+  /** Find a factory delivery in the channel, from `oldest` (Unix milliseconds) onward. */
+  findMessage(
+    channel: string,
+    deliveryKey: string,
+    oldest: number,
+  ): Promise<SlackApiResult<MessageRef | undefined>>;
   postEphemeral(message: {
     channel: string;
     user: string;
@@ -64,15 +79,18 @@ export function slackWebApi(options: SlackWebApiOptions): SlackWebApi {
   const call = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
 
-  async function post(
+  async function request(
     method: string,
     token: string,
-    body: Record<string, unknown> | undefined,
+    input: { body?: Record<string, unknown>; query?: Record<string, string> } = {},
   ): Promise<SlackApiResult<Record<string, unknown>>> {
+    const { body, query } = input;
+    const url = new URL(method, base);
+    if (query) url.search = new URLSearchParams(query).toString();
     let response: Response;
     try {
-      response = await call(new URL(method, base), {
-        method: "POST",
+      response = await call(url, {
+        method: query ? "GET" : "POST",
         headers: {
           authorization: `Bearer ${token}`,
           "content-type": body
@@ -95,18 +113,16 @@ export function slackWebApi(options: SlackWebApiOptions): SlackWebApi {
     } catch {
       json = undefined;
     }
-    const data =
-      json && typeof json === "object" && !Array.isArray(json)
-        ? (json as Record<string, unknown>)
-        : undefined;
+    const data = object(json);
     if (response.status === 429)
       return { ok: false, error: "ratelimited", ...(retryAfterMs ? { retryAfterMs } : {}) };
-    if (!response.ok || !data)
+    if (!response.ok)
       return {
         ok: false,
         error: `http_${response.status}`,
         ...(retryAfterMs ? { retryAfterMs } : {}),
       };
+    if (!data) return { ok: false, error: "invalid_response" };
     if (data.ok !== true)
       return {
         ok: false,
@@ -120,25 +136,81 @@ export function slackWebApi(options: SlackWebApiOptions): SlackWebApi {
 
   return {
     async openConnection() {
-      const result = await post("apps.connections.open", options.appToken, undefined);
+      const result = await request("apps.connections.open", options.appToken);
       if (!result.ok) return result;
       const url = result.value.url;
       return typeof url === "string" ? { ok: true, value: url } : { ok: false, error: "no_url" };
     },
-    async postMessage(message) {
-      const result = await post("chat.postMessage", options.botToken, message);
+    async postMessage({ deliveryKey = crypto.randomUUID(), ...message }) {
+      const result = await request("chat.postMessage", options.botToken, {
+        body: {
+          ...message,
+          metadata: { event_type: DELIVERY_EVENT, event_payload: { delivery_key: deliveryKey } },
+        },
+      });
       if (!result.ok) return result;
       const { channel, ts } = result.value;
       return typeof channel === "string" && typeof ts === "string"
         ? { ok: true, value: { channel, ts } }
         : { ok: false, error: "no_ts" };
     },
+    async openDm(user) {
+      const result = await request("conversations.open", options.botToken, {
+        body: { users: user },
+      });
+      if (!result.ok) return result;
+      const channel = object(result.value.channel)?.id;
+      return typeof channel === "string" && /^D[A-Z0-9]+$/.test(channel)
+        ? { ok: true, value: channel }
+        : { ok: false, error: "no_dm_channel" };
+    },
+    async findMessage(channel, deliveryKey, oldest) {
+      const query = {
+        channel,
+        oldest: (oldest / 1000).toFixed(3),
+        include_all_metadata: "true",
+      };
+      let boundary: { cursor?: string; latest?: string } = {};
+      // Never treat a partial history as proof of absence.
+      for (let page = 0; page < 100; page++) {
+        const result = await request("conversations.history", options.botToken, {
+          query: { ...query, ...boundary, inclusive: boundary.latest ? "false" : "true" },
+        });
+        if (!result.ok) return result;
+        const { messages, has_more } = result.value;
+        if (!Array.isArray(messages)) break;
+        let last: string | undefined;
+        for (const raw of messages) {
+          const message = object(raw);
+          const ts = message?.ts;
+          if (typeof ts !== "string" || !/^\d+(?:\.\d+)?$/.test(ts))
+            return { ok: false, error: "incomplete_history" };
+          last = ts;
+          const metadata = object(message?.metadata);
+          if (metadata?.event_type !== DELIVERY_EVENT) continue;
+          const key = object(metadata.event_payload)?.delivery_key;
+          if (key === deliveryKey) return { ok: true, value: { channel, ts } };
+          if (typeof key !== "string") return { ok: false, error: "incomplete_history" };
+        }
+        const cursor = object(result.value.response_metadata)?.next_cursor;
+        if (typeof cursor === "string" && cursor) {
+          if (cursor === boundary.cursor) break;
+          boundary = { ...boundary, cursor };
+        } else if (has_more === true) {
+          if (!last || (boundary.latest && Number(last) >= Number(boundary.latest))) break;
+          boundary = { latest: last };
+        } else {
+          return { ok: true, value: undefined };
+        }
+      }
+      return { ok: false, error: "incomplete_history" };
+    },
     async postEphemeral(message) {
-      const result = await post("chat.postEphemeral", options.botToken, message);
+      const result = await request("chat.postEphemeral", options.botToken, { body: message });
       return result.ok ? { ok: true, value: undefined } : result;
     },
     async update(message) {
-      const result = await post("chat.update", options.botToken, message);
+      const result = await request("chat.update", options.botToken, { body: message });
       return result.ok ? { ok: true, value: undefined } : result;
     },
   };

@@ -77,6 +77,7 @@ spec:
 `;
 
 /** Slack's Web API, faked: each call recorded, `apps.connections.open` naming the fake socket. */
+const devDm = "D0DEV";
 async function slackApi(socketUrl: () => string) {
   const calls: { method: string; body: string }[] = [];
   const server = createServer((req, res) => {
@@ -90,7 +91,9 @@ async function slackApi(socketUrl: () => string) {
         JSON.stringify(
           method === "apps.connections.open"
             ? { ok: true, url: socketUrl() }
-            : { ok: true, ts: `1795600000.00000${calls.length}`, channel: "D0DEV" },
+            : method === "conversations.open"
+              ? { ok: true, channel: { id: devDm } }
+              : { ok: true, ts: `1795600000.00000${calls.length}`, channel: devDm },
         ),
       );
     });
@@ -235,12 +238,12 @@ it.skipIf(!hasGit)(
       const approval = review.approvals?.find((a) => a.status === "open");
       if (!approval) throw new Error("no open approval");
       await until(
-        () => slack.calls.some((c) => c.method === "chat.postMessage" && c.body.includes(DEV)),
+        () => slack.calls.some((c) => c.method === "chat.postMessage" && c.body.includes(devDm)),
         "the approval card to the approver",
         30_000,
       );
       expect(
-        slack.calls.find((c) => c.method === "chat.postMessage" && c.body.includes(DEV))?.body,
+        slack.calls.find((c) => c.method === "chat.postMessage" && c.body.includes(devDm))?.body,
       ).toContain("factory.approve");
 
       // 5. The approver taps Approve in Slack; the factory merges.
@@ -252,6 +255,7 @@ it.skipIf(!hasGit)(
           approval: approval.approvalId,
           bindsTo: approval.bindsTo,
         }),
+        { channel: devDm },
       );
       connection.send(tap);
       await until(

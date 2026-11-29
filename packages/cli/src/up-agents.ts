@@ -1404,6 +1404,7 @@ export async function prepareAgents(input: {
             }
           : {}),
         now,
+        ...(rt.coreMonotonic && { monotonic: rt.coreMonotonic }),
         onWarning: (message) => warn(`people: ${message}`),
       });
     }

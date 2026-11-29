@@ -21,11 +21,13 @@ import {
   createSlackApp,
   createSocketModeClient,
   runUrl,
+  type SlackApprovalVote,
   slackWebApi,
+  submitSlackVote,
   systemClock,
   type WebSocketLike,
 } from "@agentrail/slack";
-import type { Coordinator, DirectoryView } from "@agentrail/workflow";
+import type { Coordinator, DirectoryView, Result } from "@agentrail/workflow";
 import { type LinkWriter, peopleLinks } from "./up-people-links.ts";
 import { peopleOutbox } from "./up-people-outbox.ts";
 
@@ -61,6 +63,7 @@ export type PeopleOptions = {
     | { endpoint: string }
   ))[];
   now?: () => number;
+  monotonic?: () => number;
   onWarning: (message: string) => void;
 };
 
@@ -114,6 +117,11 @@ export async function wirePeople(options: PeopleOptions) {
       admissions,
       directory: options.directory,
       coordinator: options.coordinator,
+      async recordVote(vote: SlackApprovalVote): Promise<Result<void>> {
+        const result = await outbox.recordVote(vote);
+        wake();
+        return result;
+      },
       links,
       web,
       webBaseUrl: options.webBaseUrl,
@@ -160,7 +168,6 @@ export async function wirePeople(options: PeopleOptions) {
     throw Error("Notification route uses an unconfigured channel");
   const outbox = await peopleOutbox({
     path: join(stateDir, "people-outbox.json"),
-    slackEnabled: !!channel,
     ...(options.backfill && { backfill: true }),
     source,
     owner: options.owner,
@@ -169,41 +176,45 @@ export async function wirePeople(options: PeopleOptions) {
     routes,
     webhooks,
     now,
+    ...(options.monotonic && { monotonic: options.monotonic }),
     warn: options.onWarning,
-    async notify({ channel: kind, notification, item }) {
+    async notify({ channel: kind, notification }) {
       const directory = await options.directory();
       const user = directory.user(notification.userId);
       if (directory.mode === "team" && user?.status !== "active") return { ok: true };
       if (kind === "web_push" && notifier) return notifier.deliver(notification);
-      if (kind === "slack" && channel && slack) {
-        const identity = user?.identities.find((i) => i.kind === "slack" && i.team === slack.team);
-        if (identity?.kind !== "slack") return { ok: true };
-        const result =
-          item.kind === "approval"
-            ? await channel.app.postApproval(identity.user, item)
-            : await channel.web.postMessage({
-                channel: identity.user,
-                text: `Your factory Inbox has a ${item.kind.replaceAll("_", " ")} item: ${runUrl(options.webBaseUrl, item.run.id)}`,
-              });
-        if (!result.ok)
-          return {
-            ok: false,
-            error: { code: result.error },
-            retryable:
-              [
-                "network",
-                "ratelimited",
-                "internal_error",
-                "fatal_error",
-                "service_unavailable",
-                "request_timeout",
-                "http_408",
-              ].includes(result.error) || /^http_5/.test(result.error),
-          };
-        return { ok: true };
-      }
       return { ok: false, error: { code: "channel_unconfigured" }, retryable: false };
     },
+    ...(channel &&
+      slack && {
+        slack: {
+          async resolve({ notification }) {
+            const directory = await options.directory();
+            const user = directory.user(notification.userId);
+            const identity = user?.identities.find(
+              (i) => i.kind === "slack" && i.team === slack.team,
+            );
+            if (
+              (directory.mode === "team" && user?.status !== "active") ||
+              identity?.kind !== "slack"
+            )
+              return { ok: true, value: undefined };
+            return channel.web.openDm(identity.user);
+          },
+          lookup: channel.web.findMessage,
+          post({ item }, conversation, key) {
+            return item.kind === "approval"
+              ? channel.app.postApproval(conversation, item, key)
+              : channel.web.postMessage({
+                  channel: conversation,
+                  deliveryKey: key,
+                  text: `Your factory Inbox has a ${item.kind.replaceAll("_", " ")} item: ${runUrl(options.webBaseUrl, item.run.id)}`,
+                });
+          },
+          recordVote: (vote) => submitSlackVote(options.coordinator, vote),
+          updateVote: channel.app.refreshApproval,
+        },
+      }),
   });
   if (channel) source.enableSlack?.();
   // Without the run configurations' approval policies the Inbox has no approval items to post
@@ -222,7 +233,7 @@ export async function wirePeople(options: PeopleOptions) {
     await channel?.resume();
     if (stopped) return;
     channel?.socket.start();
-    if (!routes.length && !webhooks.size) return;
+    if (!channel && !routes.length && !webhooks.size) return;
     unsubscribe = source.subscribe(wake);
     timer = setInterval(wake, 1000);
     timer.unref();

@@ -12,6 +12,7 @@ export const paths = {
   slack: "/api/chat.postMessage",
 };
 export type Channel = keyof typeof paths;
+export const slackDm = "D0FACTORY";
 
 export async function notificationReceiver(socketUrl?: () => string) {
   // Keep the synthetic application server identity through coordinator restarts.
@@ -26,7 +27,7 @@ export async function notificationReceiver(socketUrl?: () => string) {
   const privateKey = Buffer.from(
     JSON.stringify(await crypto.subtle.exportKey("jwk", vapid.privateKey)),
   ).toString("base64url");
-  let messages = 0;
+  const messages: { ts: string; metadata: unknown }[] = [];
   const sink = await receiver((request) => {
     switch (request.path) {
       case paths.webhook: {
@@ -47,16 +48,23 @@ export async function notificationReceiver(socketUrl?: () => string) {
         expect(request.body.byteLength).toBeGreaterThan(0);
         expect(request.headers.authorization?.endsWith(`, k=${publicKey}`)).toBe(true);
         return { effect: "web_push", answer: new Response(null, { status: 201 }) };
-      case paths.slack:
-        expect(JSON.parse(request.body.toString())).toMatchObject({ channel: DEV });
+      case "/api/conversations.open":
+        expect(JSON.parse(request.body.toString())).toEqual({ users: DEV });
+        return { answer: Response.json({ ok: true, channel: { id: slackDm } }) };
+      case paths.slack: {
+        const { channel, metadata } = JSON.parse(request.body.toString());
+        expect(channel).toBe(slackDm);
+        expect(metadata?.event_type).toBe("agentrail_factory_delivery");
+        expect(typeof metadata?.event_payload?.delivery_key).toBe("string");
+        const ts = `${Math.floor(Date.now() / 1000)}.${String(messages.length + 1).padStart(6, "0")}`;
+        messages.unshift({ ts, metadata });
         return {
           effect: "slack",
-          answer: Response.json({
-            ok: true,
-            ts: `1795600000.${String(++messages).padStart(6, "0")}`,
-            channel: DEV,
-          }),
+          answer: Response.json({ ok: true, ts, channel }),
         };
+      }
+      case "/api/conversations.history":
+        return { effect: "slack_lookup", answer: Response.json({ ok: true, messages }) };
       case "/api/apps.connections.open":
         return {
           answer: Response.json(
@@ -68,17 +76,31 @@ export async function notificationReceiver(socketUrl?: () => string) {
                 },
           ),
         };
-      case "/api/chat.update":
+      case "/api/chat.update": {
+        const { channel, ts, text } = JSON.parse(request.body.toString());
+        expect({ channel, ts, text }).toMatchObject({
+          channel: slackDm,
+          ts: messages[0]?.ts,
+          text: expect.stringContaining("Approved by"),
+        });
         return {
           effect: "slack_update",
-          answer: Response.json({ ok: true, ts: "1795600000.000001", channel: DEV }),
+          answer: Response.json({ ok: true, ts, channel }),
         };
+      }
       default:
         throw Error(`Unexpected notification request ${request.path}`);
     }
   });
   return {
     ...sink,
+    deliveryKeys: () =>
+      sink
+        .commits("slack")
+        .map(
+          ({ body }) => JSON.parse(body.toString()).metadata.event_payload.delivery_key as string,
+        ),
+    messageTs: () => messages[0]?.ts,
     vapidKey: privateKey,
     assertIdenticalWebhookRetries() {
       const calls = sink.commits("webhook");

@@ -60,6 +60,8 @@ function fakeSlack() {
       // Not JSON: nothing to keep.
     }
     calls.push({ method, body });
+    if (method === "conversations.open")
+      return Response.json({ ok: true, channel: { id: `D${body.users}` } });
     return Response.json({
       ok: true,
       ts: `1795600000.${String(++ts).padStart(6, "0")}`,
@@ -78,7 +80,7 @@ function fakeSlack() {
     /** The Approve button's value on the card posted to one person's DM. */
     cardFor(user: string): string | undefined {
       const card = calls.findLast(
-        (c) => c.method === "chat.postMessage" && c.body.channel === user,
+        (c) => c.method === "chat.postMessage" && c.body.channel === `D${user}`,
       );
       const value = JSON.stringify(card?.body.blocks ?? []).match(
         /"value":"((?:[^"\\]|\\.)*)"/,
@@ -274,9 +276,11 @@ function fakeSlack() {
       expect(decisions.map((e) => e.actor.id)).toEqual(["dev.rao"]);
       expect(decided.run.id).toBe(run);
       // The card that was decided says who approved; no update says anyone else did.
+      await people.poll();
       const updates = api.calls
         .filter((c) => c.method === "chat.update")
         .map((c) => String(c.body.text));
+      expect(updates).toHaveLength(1);
       expect(updates.join("\n")).not.toMatch(/priya|mallory|sam\.kim/i);
       // Nothing the app sent Slack carries its tokens.
       expect(JSON.stringify(api.calls)).not.toContain("test-token-xoxb-redteam");

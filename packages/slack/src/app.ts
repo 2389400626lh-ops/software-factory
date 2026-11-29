@@ -21,9 +21,8 @@
  *   button for the next approver; only once the approval no longer waits does it become the final
  *   card, which says how it closed as recorded (`outcomes`): "Approved by" only for a satisfied
  *   approval, the recorded outcome otherwise (a requester's withdrawal is a rejection), and neutral
- *   text when that can't be read (R2d N12). Card updates for one message go out in the order they
- *   were decided, and a final card is never followed by an open one, so a slower read of an
- *   earlier vote can't reopen it.
+ *   text when that can't be read (R2d N12). Updates to one card are serialized. A slower read
+ *   of an earlier vote can't reopen a final card.
  */
 import { createHash } from "node:crypto";
 import type { ApprovalInboxItem, Principal, SlackIdentity } from "@agentrail/contracts";
@@ -40,6 +39,7 @@ import {
   type ApprovalStatus,
   approvalCard,
   type Card,
+  type CardValue,
   cardMode,
   decidedCard,
   decodeCardValue,
@@ -79,6 +79,30 @@ export type ApprovalOutcomeLookup = (
   approvalId: string,
 ) => Promise<{ status: ApprovalStatus } | undefined>;
 
+export type SlackApprovalVote = {
+  key: string;
+  run: string;
+  approval: string;
+  bindsTo: CardValue["bindsTo"];
+  actor: Principal;
+  identity: SlackIdentity;
+  card: MessageRef & { title: string };
+};
+
+/** The same action and receipt key are used when replaying a prepared vote. */
+export function submitSlackVote(
+  coordinator: Pick<Coordinator, "act">,
+  vote: Omit<SlackApprovalVote, "card">,
+) {
+  return coordinator.act(
+    vote.run,
+    { kind: "decide", approvalId: vote.approval, decision: "approve", bindsTo: vote.bindsTo },
+    vote.actor,
+    vote.key,
+    { channel: "slack", authenticatedBy: vote.identity },
+  );
+}
+
 export type SlackAppOptions = {
   /** The Slack intake sources configured for Socket Mode. Every delivery is offered to each. */
   sources: readonly string[];
@@ -97,6 +121,8 @@ export type SlackAppOptions = {
   outcomes?: ApprovalOutcomeLookup;
   links: Pick<LinkCodes, "issue">;
   web: Pick<SlackWebApi, "postMessage" | "postEphemeral" | "update">;
+  /** Persist the card intent and record the vote before acknowledging the envelope. */
+  recordVote?: (vote: SlackApprovalVote) => Promise<Result<void>>;
   /** The factory's web UI, for links on cards and replies. */
   webBaseUrl: string;
   /** Where a person enters a link code. Default `<webBaseUrl>/link`. */
@@ -111,8 +137,14 @@ export interface SlackApp {
   /** For `createSocketModeClient`'s `handle`. */
   handle(envelope: Envelope, receivedAt: number): Promise<AckDecision>;
   /** Posts an approval card: buttons for low tier, a web link otherwise. */
-  postApproval(channel: string, item: ApprovalInboxItem): Promise<SlackApiResult<MessageRef>>;
-  /** Resolves when replies and card updates sent after acknowledgements have finished. */
+  postApproval(
+    channel: string,
+    item: ApprovalInboxItem,
+    deliveryKey?: string,
+  ): Promise<SlackApiResult<MessageRef>>;
+  /** Render from the current approval and refresh the card for a recorded vote. */
+  refreshApproval(vote: SlackApprovalVote): Promise<SlackApiResult<void>>;
+  /** Resolves when the app's own asynchronous replies and updates have finished. */
   idle(): Promise<void>;
 }
 
@@ -336,6 +368,23 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     }
   }
 
+  async function renderVote(vote: SlackApprovalVote) {
+    const { run, approval, identity, card } = vote;
+    const current = await options.approvals(run, approval);
+    const voted = { slackUser: identity.user };
+    if (current && current.run.id === run && current.approval.approvalId === approval)
+      return {
+        body: approvalCard(current, { webBaseUrl: options.webBaseUrl, voted }),
+        final: false,
+      };
+    // The Inbox says an approval no longer waits. Read its outcome to say how it closed.
+    const status = await outcomeOf(run, approval);
+    return {
+      body: decidedCard(card.title, { voted, status }, runUrl(options.webBaseUrl, run)),
+      final: true,
+    };
+  }
+
   async function interaction(envelope: Envelope): Promise<AckDecision> {
     const p = envelope.payload;
     if (p.type !== "block_actions") return { ack: true };
@@ -379,16 +428,25 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       say(`Decide this one on the web (${mode.why}): ${url}`);
       return { ack: true };
     }
-    const result = await options.coordinator.act(
-      value.run,
-      { kind: "decide", approvalId: value.approval, decision: "approve", bindsTo: value.bindsTo },
+    const actionVote = {
+      run: value.run,
+      approval: value.approval,
+      bindsTo: value.bindsTo,
       actor,
       key,
-      { channel: "slack", authenticatedBy: identity },
-    );
+      identity,
+    };
+    const vote =
+      channel && messageTs
+        ? { ...actionVote, card: { channel, ts: messageTs, title: item.title } }
+        : undefined;
+    const result =
+      vote && options.recordVote
+        ? await options.recordVote(vote)
+        : await submitSlackVote(options.coordinator, actionVote);
     // Not taken yet (factory up starting or stopping, P2-R3f M4): leave it unacknowledged and not
     // answered, so Slack's redelivery tries again. Every other answer is final.
-    if (!result.ok && result.error.code === "unavailable")
+    if (!result.ok && ["unavailable", "act_failed"].includes(result.error.code))
       return { ack: false, reason: `coordinator: ${result.error.code}` };
     answered.add(key);
     if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value as string);
@@ -396,29 +454,12 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       say(`The factory didn't accept your approval: ${result.error.message}`);
       return { ack: true };
     }
-    if (channel && messageTs) {
-      // The vote is in; whether the approval is decided is the approval's to say.
-      let current: ApprovalInboxItem | undefined;
+    if (vote && !options.recordVote) {
       try {
-        current = await options.approvals(value.run, value.approval);
+        const { body, final } = await renderVote(vote);
+        updateCard(vote.card.channel, vote.card.ts, body, final);
       } catch {
         report("Slack card update skipped: the approval couldn't be read after a vote");
-        return { ack: true };
-      }
-      const voted = { slackUser: identity.user };
-      if (current && current.run.id === value.run && current.approval.approvalId === value.approval)
-        updateCard(
-          channel,
-          messageTs,
-          approvalCard(current, { webBaseUrl: options.webBaseUrl, voted }),
-          false,
-        );
-      else {
-        // Gone from the Inbox says only that it no longer waits: it may have been satisfied, or
-        // rejected or withdrawn on another channel since this vote. The card says what was
-        // recorded, and nothing it can't read (R2d N12).
-        const status = await outcomeOf(value.run, value.approval);
-        updateCard(channel, messageTs, decidedCard(item.title, { voted, status }, url), true);
       }
     }
     return { ack: true };
@@ -443,9 +484,13 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
           return { ack: true };
       }
     },
-    postApproval(channel, item) {
+    postApproval(channel, item, deliveryKey) {
       const card = approvalCard(item, { webBaseUrl: options.webBaseUrl });
-      return options.web.postMessage({ channel, ...card });
+      return options.web.postMessage({ channel, ...card, ...(deliveryKey && { deliveryKey }) });
+    },
+    async refreshApproval(vote) {
+      const { body } = await renderVote(vote);
+      return options.web.update({ channel: vote.card.channel, ts: vote.card.ts, ...body });
     },
     async idle() {
       while (after.size) await Promise.allSettled([...after]);
