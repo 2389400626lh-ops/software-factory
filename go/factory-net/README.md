@@ -45,9 +45,12 @@ Plain HTTP on the Unix socket. Every error has the same shape and a `Factory-Net
 | `POST /expose` `{"port":80,"target":"http://127.0.0.1:8080","tls":"none"}` | Serve a loopback HTTP server or `unix:/path` socket on a tailnet port | `bad_request`, `conflict`, `not_running` |
 | `GET /expose` | List exposures | |
 | `DELETE /expose/{port}` | Stop one | `not_found` |
+| `DELETE /data-plane/grants/{id}` with optional `{"maxExpiresAt": <Unix milliseconds>}` | Revoke a worker grant. An unknown ID is held until the supplied deadline, capped at seven days from receipt. A first bodyless revoke for an unknown ID holds it for 6 hours and 10 minutes. | `bad_request`, `unavailable` |
 | `ANY /proxy/{http\|https}/{host[:port]}/{path}` | Call a tailnet peer through this node. `host` is a MagicDNS name, a short hostname or a tailnet IP | `forbidden` (not a tailnet address), `not_found` (no such peer), `dial_failed` (refused by policy, offline or not listening), `not_running` |
 
 The wire types are in [`internal/api/types.go`](internal/api/types.go). The golden files in [`internal/api/testdata/`](internal/api/testdata/) are the contract fixtures that `packages/net` (the TS client) also tests against.
+
+Tailnet exposures check the connection's WhoIs identity before forwarding. The data plane also requires a worker capability and a matching lease grant.
 
 ### Identity on exposed servers
 

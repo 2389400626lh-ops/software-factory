@@ -128,8 +128,9 @@ func (s *Server) expose(ctx context.Context, req ExposeRequest, owner string) (E
 		info: Exposure{Port: req.Port, Target: req.Target, TLS: req.TLS},
 		ln:   ln,
 		srv: &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 10 * time.Second,
+			Handler:                      s.requireTailnetPeer(handler),
+			DisableGeneralOptionsHandler: true,
+			ReadHeaderTimeout:            10 * time.Second,
 		},
 		plane:  handler,
 		target: destination,
@@ -144,6 +145,21 @@ func (s *Server) expose(ctx context.Context, req ExposeRequest, owner string) (E
 	}()
 	s.logf("expose: tailnet port %d -> %s (tls=%s)", req.Port, req.Target, req.TLS)
 	return e.info, true, nil
+}
+
+// Generic exposures authenticate the connection here. The downstream
+// application still decides which authenticated peers may use each route.
+func (s *Server) requireTailnetPeer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.tailnetPeer(r) == nil {
+			// Reply immediately instead of waiting for net/http to drain the upload.
+			w.Header().Set("Connection", "close")
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			writeError(w, http.StatusUnauthorized, CodeUnauthenticated, "tailnet peer identity required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Unexpose stops serving a tailnet port. It reports whether it was exposed.
@@ -174,16 +190,22 @@ func (s *Server) unexpose(ctx context.Context, port int, owner string) error {
 func (s *Server) Close(ctx context.Context) {
 	s.mu.Lock()
 	s.closing = true
-	for id, revoked := range s.revokedGrants {
+	// Keep the tombstones for the final snapshot and any save that is already in flight.
+	for _, revoked := range s.revokedGrants {
 		revoked.timer.Stop()
-		delete(s.revokedGrants, id)
 	}
+	saveRevocations := s.revocationLoadErr == nil && len(s.revokedGrants) != 0
 	ports := make([]int, 0, len(s.exposed))
 	for p := range s.exposed {
 		ports = append(ports, p)
 	}
 	s.mu.Unlock()
 	s.stopDataPlane()
+	if saveRevocations {
+		if err := s.saveGrantRevocations(); err != nil {
+			s.logf("save data-plane revocations on shutdown: %v", err)
+		}
+	}
 	for _, p := range ports {
 		s.Unexpose(ctx, p)
 	}

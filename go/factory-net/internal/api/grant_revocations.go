@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	// DELETE carries only an ID. Hold unknown IDs for the longest lease
-	// lifetime (six hours) plus the coordinator's ten-minute slack.
+	// Legacy DELETEs carry only an ID. Hold unknown IDs for the default lease
+	// cap (six hours) plus the coordinator's ten-minute slack.
 	unknownGrantRevocationTTL = 6*time.Hour + 10*time.Minute
+	maxUnknownRevocationTTL   = 7 * 24 * time.Hour
 	maxGrantRevocations       = 4096
 	maxGrantRevocationBytes   = maxGrantRevocations * 300
 )
@@ -27,6 +28,12 @@ func (s *Server) rememberRevokedGrant(id string, cap int64) bool {
 	delay := time.Until(time.UnixMilli(cap))
 	if delay <= 0 {
 		return false
+	}
+	if previous := s.revokedGrants[id]; previous != nil {
+		if previous.cap >= cap {
+			return false
+		}
+		previous.timer.Stop()
 	}
 	revoked := &grantRevocation{cap: cap}
 	s.revokedGrants[id] = revoked
@@ -70,12 +77,15 @@ func (s *Server) loadGrantRevocations(dir string) error {
 	return nil
 }
 
-// Caller holds s.mu. Commit an owner-only snapshot before acknowledging
-// a revoke. The file contains only IDs and caps, never credentials.
+// Take the persistence lock before copying the current state so a waiting
+// writer cannot replace a newer snapshot with an older one.
 func (s *Server) saveGrantRevocations() error {
 	if s.revocationPath == "" {
 		return nil
 	}
+	s.revocationWriteMu.Lock()
+	defer s.revocationWriteMu.Unlock()
+	s.mu.Lock()
 	caps := make(map[string]int64, len(s.revokedGrants))
 	now := time.Now().UnixMilli()
 	for id, revoked := range s.revokedGrants {
@@ -83,7 +93,13 @@ func (s *Server) saveGrantRevocations() error {
 			caps[id] = revoked.cap
 		}
 	}
-	dir := filepath.Dir(s.revocationPath)
+	s.mu.Unlock()
+	return s.writeGrantRevocations(s.revocationPath, caps)
+}
+
+// Commit an owner-only file containing only IDs and caps before acknowledging a revoke.
+func writeGrantRevocations(path string, caps map[string]int64) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -99,7 +115,7 @@ func (s *Server) saveGrantRevocations() error {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), s.revocationPath); err != nil {
+	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
 	d, err := os.Open(dir)

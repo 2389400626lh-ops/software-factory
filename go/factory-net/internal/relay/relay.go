@@ -106,11 +106,13 @@ func DataPlane(modelTarget, gitTarget, mcpTarget Upstream, grant func(*http.Requ
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		kind := match(r)
 		if kind == "" || (kind == mcp && mcpProxy == nil) {
+			closeUnreadRequest(w)
 			http.NotFound(w, r)
 			return
 		}
 		grantCtx := grant(r)
 		if grantCtx == nil || grantCtx.Err() != nil {
+			closeUnreadRequest(w)
 			http.Error(w, "worker grant required", http.StatusForbidden)
 			return
 		}
@@ -128,6 +130,12 @@ func DataPlane(modelTarget, gitTarget, mcpTarget Upstream, grant func(*http.Requ
 			gitProxy.ServeHTTP(w, r)
 		}
 	})
+}
+
+func closeUnreadRequest(w http.ResponseWriter) {
+	// Reply immediately instead of waiting for net/http to drain the upload.
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 }
 
 func forwarding(target Upstream, strip route) *httputil.ReverseProxy {

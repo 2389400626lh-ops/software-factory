@@ -68,25 +68,29 @@ type Server struct {
 	grants            map[string]*dataGrant
 	grantKeys         map[dataGrantKey]*dataGrant
 	revokedGrants     map[string]*grantRevocation
-	revocationPath    string
 	revocationLoadErr error
 	closing           bool
+
+	revocationPath        string
+	revocationWriteMu     sync.Mutex
+	writeGrantRevocations func(string, map[string]int64) error
 }
 
 // New returns a Server. Call Handler for its routes and Close on shutdown.
 func New(c Config) *Server {
 	s := &Server{
-		gitProxy:      c.GitProxy,
-		gitDataPort:   c.GitDataPort,
-		tn:            c.Tailnet,
-		controlURL:    c.ControlURL,
-		build:         c.Build,
-		logf:          c.Logf,
-		dialTimeout:   c.DialTimeout,
-		exposed:       map[int]*exposure{},
-		grants:        map[string]*dataGrant{},
-		grantKeys:     map[dataGrantKey]*dataGrant{},
-		revokedGrants: map[string]*grantRevocation{},
+		gitProxy:              c.GitProxy,
+		gitDataPort:           c.GitDataPort,
+		tn:                    c.Tailnet,
+		controlURL:            c.ControlURL,
+		build:                 c.Build,
+		logf:                  c.Logf,
+		dialTimeout:           c.DialTimeout,
+		exposed:               map[int]*exposure{},
+		grants:                map[string]*dataGrant{},
+		grantKeys:             map[dataGrantKey]*dataGrant{},
+		revokedGrants:         map[string]*grantRevocation{},
+		writeGrantRevocations: writeGrantRevocations,
 	}
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
