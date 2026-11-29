@@ -22,7 +22,7 @@ Set up one repository for 3–15 engineers. Plan on 45–60 minutes *(est.)*, pl
 - [ ] **Machines.** Set aside the coordinator and at least one worker. Install Git and the factory on each machine, and Docker on the coordinator and workers. A second worker lets you try the [worker-offline runbook](runbooks/worker-offline.md).
 - [ ] **GitHub and model access.** The repository owner can install a write-capable GitHub App on one test repository and supply a model API key and a spending limit. Complete the [solo guide](quickstart.md) through the first live run before inviting the team. Use its install, repository setup, image build and GitHub App instructions. Build the repository's runner and the egress gateway on the coordinator and each worker. Keep the App and model credentials on the coordinator.
 - [ ] **People.** Pick a requester and at least two other people who can review high-risk changes. Collect their GitHub logins and numeric user IDs, and their tailnet logins and numeric user IDs as reported by WhoIs. Each teammate can get their own GitHub ID with `gh api user --jq .id`. Use `user.id` from the [factory-net WhoIs response](../go/factory-net/README.md#api) for the tailnet ID. Make sure your reviewers are eligible under the repository's CODEOWNERS rules.
-- [ ] **Tailnet.** Have a tailnet admin apply the grants below. For Tailscale, use an OAuth client allowed to enroll nodes with the coordinator and worker tags. For Headscale, have a server with TLS and pre-auth keys for the two tags. Keep enrollment credentials out of the repository.
+- [ ] **Tailnet.** Have a tailnet admin apply the grants below. For Tailscale, use an OAuth client allowed to enroll nodes with the coordinator and worker tags *(not yet tried live)*. For Headscale, have a server with TLS and pre-auth keys for the two tags. Keep enrollment credentials out of the repository.
 - [ ] **Slack.** Have a workspace admin install a Slack app with Socket Mode enabled and provide its workspace ID, app-level token, bot token and signing secret. The factory's Socket Mode path uses the two tokens.
 - [ ] **Optional services.** Linear needs a workspace and an OAuth app with `actor=app`. Sentry and PagerDuty need accounts and webhook integrations. If you use a relay, arrange its HTTPS domain, hosting, budget, abuse policy and privacy terms before pointing providers at it. Mobile web push needs a secure web origin. Decide whether to enable Tailscale HTTPS certificates, which publish the certificate names in Certificate Transparency logs.
 
@@ -34,7 +34,7 @@ export PATH="$FACTORY_CHECKOUT_DIR/go/factory-net/bin:$PATH"
 
 ## 2. Set up the tailnet (about 10 minutes, est.)
 
-In this example the coordinator's tailnet name is `mini`. Substitute your names and account IDs throughout. Run the shell commands on the named machine, from its own clone of the repository. Keep each long-running process in its own terminal. Keep `.factory-net/` and `.factory-local/` out of Git.
+In this example the coordinator's tailnet name is `mini`. Substitute your names and account IDs throughout. Run the shell commands on the named machine, from its own clone of the repository. Use a short clone path. macOS limits the full Unix socket pathname to 103 bytes. Keep each long-running process in its own terminal. Keep `.factory-net/` and `.factory-local/` out of Git.
 
 Merge this example into your tailnet policy. Replace the example people and limit the preview grant to people who need to see previews. Review any existing broad grants so they do not give workers extra access.
 
@@ -77,15 +77,17 @@ On the coordinator, provide the OAuth client secret in the environment of the no
 ```sh
 read -rs FACTORY_NET_OAUTH_CLIENT_SECRET
 export FACTORY_NET_OAUTH_CLIENT_SECRET
-factory-net node --state-dir "$PWD/.factory-net/mini" --hostname mini --tag tag:factory-coordinator
+factory-net node --state-dir "$PWD/.factory-net/mini" --hostname mini --tag tag:factory-coordinator --git-port 7353
 ```
+
+The tailnet coordinator refuses to start unless its factory-net node has a fixed, nonzero Git proxy port. The data plane on 7351 forwards workers’ Git traffic to that loopback port. Keep `--git-port 7353` on every start and use a different port for the optional hooks listener.
 
 On Headscale, set `FACTORY_NET_CONTROL_URL` to the server's HTTPS URL and use the tagged pre-auth key in `FACTORY_NET_AUTHKEY` instead of the OAuth secret. Omit the tag flag. Use the same change for workers. Save the policy with your control server and confirm the node is enrolled with its intended tag. Keep each node's state directory for its next start.
 
 ## 3. Start the coordinator and add people (about 5 minutes, est.)
 
 1. In the coordinator's clone, remove the solo `spec.approvals` block from `.factory/workflows/dev.issue-to-pr.yaml`. The built-in change review excludes the requester and the person who started the run. High-risk review needs two people. Commit the repo setup and push it to the default branch. Leave test issues unlabelled until the directory and budgets are set up.
-2. Save a price table at `.factory-local/prices.json` using the format in the [solo guide](quickstart.md#7-start-the-factory-under-a-minute). These example rates are in USD per million tokens. Set the rates for your models before admitting work. The factory can enforce the run's dollar cap only for priced models.
+2. Save a price table at `.factory-local/prices.json` using the format in the [solo guide](quickstart.md#7-start-the-factory-under-a-minute). The placeholder rates below illustrate the format in USD per million tokens. Copy the relevant rates from the solo guide and confirm current pricing for your models before admitting work. The factory can enforce the run's dollar cap only for priced models.
 
    ```json
    {
@@ -93,7 +95,7 @@ On Headscale, set `FACTORY_NET_CONTROL_URL` to the server's HTTPS URL and use th
    }
    ```
 
-3. Start the coordinator. Enter the key when the shell waits for input. Use the same state directory, coordinator node name, owner, tailnet socket and ports on every start.
+3. Start the coordinator. Enter the key when the shell waits for input. Replace the example GitHub login and repository with your own. Use the same state directory, coordinator node name, owner, tailnet socket and ports on every start.
 
    ```sh
    factory validate
@@ -102,19 +104,26 @@ On Headscale, set `FACTORY_NET_CONTROL_URL` to the server's HTTPS URL and use th
    factory up --agents --serve-workers --node mini --repo acme/app --owner alicechen --prices .factory-local/prices.json --tailnet-socket .factory-net/mini/factory-net.sock --web-port 7347 --state-dir .factory-local
    ```
 
-4. In another terminal on the coordinator, initialize the directory once. Bind the first admin's person-owned tailnet login. Add your teammates with their own IDs.
+   The first coordinator start creates an installation ID if this OS account has none. Back it up now in private storage apart from the state directory. [Find the installation ID](runbooks/backups.md#back-up-the-installation-id)
+
+4. In another terminal on the coordinator, initialize the directory once. Bind the first admin's person-owned tailnet login. Replace every example GitHub login and numeric ID with the intended person's own values before running these commands. Use your own tailnet identities too.
 
    ```sh
    factory team init --id alice.chen --github alicechen:12345
    factory team bind alice.chen --tailnet alice@example.com:23456
    factory team add dev.patel --role requester,approver --github devpatel:34567 --tailnet dev@example.com:45678
    factory team add priya.shah --role maintainer --github priyashah:56789 --tailnet priya@example.com:67890
-   factory login --state-dir .factory-local
    ```
 
    An admin can manage the directory and team policy. A maintainer can handle runs, approve and hold a replica. An approver can decide reviews they are eligible for, a requester can submit work, and a viewer can browse allowed runs. Give requesters the approver role as well if they should review plans for their own requests. The change review still excludes them from approving the result.
 
-   Open the one-time login link on the coordinator. Teammates open `http://mini:7347` from their own tailnet nodes. Use the tailnet DNS name if the short name does not resolve in a browser. You should see your own directory identity *(est.)*. Keep the login link private.
+5. If the coordinator has a browser, get a one-time owner link there and open it before the printed expiry, within two minutes. Keep the link private.
+
+   ```sh
+   factory login --state-dir .factory-local
+   ```
+
+   On a headless coordinator, skip the link. Admins and teammates can open `http://mini:7347` from their own tailnet nodes. Use the tailnet DNS name if the short name does not resolve in a browser. You should see your own directory identity *(est.)*.
 
 ## 4. Start a worker on each laptop (about 5 minutes each, est.)
 
@@ -142,13 +151,19 @@ Expect a `ready` JSON line with the node name and `local` in the granted pools *
 
 ## 5. Start a maintainer's replica (about 3 minutes, est.)
 
-Use a **person-owned** tailnet node, separate from any tagged worker on the same laptop. For a reachable local `tailscaled` LocalAPI, start the system backend below after signing into Tailscale or Headscale as the maintainer.
+Use a **person-owned** tailnet node, separate from any tagged worker on the same laptop. Open a fresh terminal for the replica’s node and clear any inherited worker enrollment settings.
+
+```sh
+unset FACTORY_NET_OAUTH_CLIENT_SECRET TS_CLIENT_SECRET FACTORY_NET_AUTHKEY TS_AUTHKEY TS_AUTH_KEY FACTORY_NET_CONTROL_URL TS_CONTROL_URL
+```
+
+For a reachable local `tailscaled` LocalAPI, start the system backend below after signing into Tailscale or Headscale as the maintainer.
 
 ```sh
 factory-net node --backend system --state-dir "$PWD/.factory-net/person"
 ```
 
-If the local API is unavailable, enroll an embedded node using an untagged pre-auth key for that maintainer. On Headscale, set the same control URL as for the worker. Pick one node command and keep the state directory that it enrolled.
+If the local API is unavailable, enroll an embedded node using an untagged auth key for that maintainer. For this embedded option on Headscale, set `FACTORY_NET_CONTROL_URL` to the same HTTPS URL as for the worker. Pick one node command and keep the state directory that it enrolled.
 
 ```sh
 read -rs FACTORY_NET_AUTHKEY
@@ -201,7 +216,7 @@ A group command replaces that group's membership, repository list and budget. Th
 
 1. Enable Socket Mode and Interactivity. Add the `/factory` slash command. Give the app-level token `connections:write` and the bot `commands` and `chat:write` for commands and messages. For mentions, also subscribe to `app_mention` with `app_mentions:read`, invite the bot to the channel and add a `slack.app_mention` intake source.
 2. Store `slack.app_token` and `slack.bot_token` on the coordinator. On macOS add generic-password entries in Keychain Access with service `agentrail-factory` and the secret names as accounts. On Linux use one owner-only file (0600) per secret name in `~/.config/agentrail/secrets` (0700), or under `$XDG_CONFIG_HOME/agentrail/secrets`.
-3. In the generated `.factory/factory.yaml`, add `spec.integrations.slack` and append the `slack_cmd` source to `spec.intake.sources`. Keep any sources, pools, defaults and budgets you already use. This complete example shows where the new entries go. Replace the example workspace, channel and repository.
+3. In the generated `.factory/factory.yaml`, add `spec.integrations.slack` and append the `slack_cmd` source to `spec.intake.sources`. Use the example to place those two entries in your existing file. Keep the `verify_prs` source and the other sources, pools, defaults and budgets the repository already uses. Replace the example workspace, channel and repository.
 
    ```yaml
    apiVersion: factory/v1beta1
@@ -243,7 +258,7 @@ A group command replaces that group's membership, repository list and budget. Th
 - **Linear:** use `linear.agent_session_created` and set `spec.integrations.linear` with the source ID, organization UUID and app user UUID. Set `poll` to true for polling. Store the OAuth app actor token as `linear.token`, and bind each requester's Linear organization/user UUID pair in the directory. Assign a test issue to the app from a linked account. For webhook delivery, also store the source signing secret.
 - **Sentry and PagerDuty:** start with `sentry.issue_alert` or `pagerduty.incident_triggered`. Store the signing secret as `intake.<source_id>.signing_secret`. A direct webhook needs HTTPS ingress to the coordinator's loopback hooks listener. Use the startup command below for direct delivery and route only the provider's `/hooks/v1/<source_id>` endpoint to the loopback listener. For a webhook relay, register one endpoint per source, set `spec.integrations.relay.origin` and its source-to-endpoint mapping under `endpoints`, and store the endpoint's private key as `relay.<source_id>.private_key`. Give the provider the relay's endpoint URL. Confirm the delivery and admission in **Intake**.
 
-For direct Sentry or PagerDuty webhooks, use this in place of the startup command in step 3. Launch it with the same model key in the environment.
+For direct Sentry or PagerDuty webhooks, use this in place of the startup command in step 3. Use the same repository, GitHub login and model key as in step 3.
 
 ```sh
 factory up --agents --serve-workers --node mini --repo acme/app --owner alicechen --prices .factory-local/prices.json --tailnet-socket .factory-net/mini/factory-net.sock --web-port 7347 --state-dir .factory-local --hooks-port 7352

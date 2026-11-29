@@ -9,11 +9,11 @@ Plan a maintenance window. The time to finish open work depends on the runs. All
 3. Leave the workers up while work drains. In **Runs**, let queued and active runs finish or cancel them. Include runs awaiting approval, blocked runs you might otherwise resume and runs awaiting post-merge checks. Check **Timeline** and GitHub for in-flight actions, and check **Intake** again for late requests. Stop worker processes once their work is drained.
 4. Stop the coordinator cleanly. Take a cold copy for inspection using the [backup runbook](backups.md).
 
-Draining matters when moving between Wave 4 builds. Older live runs may retain a model token scope from before a policy fix, a lease without its reservation limit, or a run record missing the map that identifies which stage produced an artifact. Start the new version with those attempts finished or canceled.
+Draining matters when upgrading from early, unpublished 0.2 development builds. Older live runs may retain a model token scope from before a policy fix, a lease without its reservation limit, or a run record missing the map that identifies which stage produced an artifact. Start the new version with those attempts finished or canceled.
 
 ## Start in order
 
-1. **Coordinator first.** Update its factory binaries and restart its factory-net node if it was upgraded. Validate in the repository clone, then start with the same store, installation, node and ports.
+1. **Coordinator first.** Update its factory binaries and restart its factory-net node with the same explicit `--git-port` value if it was upgraded. Validate in the repository clone, then start with the same store, installation, node and ports.
 
    ```sh
    factory validate --team-policy .factory-local/team-policy.yaml
