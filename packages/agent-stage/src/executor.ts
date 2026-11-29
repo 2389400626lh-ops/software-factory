@@ -119,6 +119,30 @@ import {
 import { signOffHistory } from "./sign-off.ts";
 import { type FetchedSkill, fetchSkills, renderSkills, type SkillFetcher } from "./skills.ts";
 
+/**
+ * Scrub the strings rendered from a typed request, keeping its object fields and arrays.
+ * Only work-item parameters have client-defined keys, which are rendered as data too.
+ */
+export function redactPromptStrings<T>(
+  value: T,
+  redact: (text: string) => string,
+  params?: Readonly<Record<string, unknown>>,
+): T {
+  function walk(item: unknown, redactKeys: boolean): unknown {
+    if (typeof item === "string") return redact(item);
+    if (Array.isArray(item)) return item.map((entry) => walk(entry, redactKeys));
+    if (item === null || typeof item !== "object") return item;
+    const freeForm = redactKeys || item === params;
+    return Object.fromEntries(
+      Object.entries(item).map(([key, entry]) => [
+        freeForm ? redact(key) : key,
+        walk(entry, freeForm),
+      ]),
+    );
+  }
+  return walk(value, false) as T;
+}
+
 export type HarnessFactoryContext = {
   sandbox: Sandbox;
   /** The workspace root's absolute path inside the sandbox. */
@@ -842,7 +866,7 @@ class Attempt {
     // Scrub the source strings before fencing, marking agent-written lines, or cutting a
     // briefing title to length. A registered credential still refuses the turn.
     let knownCredential = false;
-    const untrusted = redactDeep(
+    const untrusted = redactPromptStrings(
       {
         workItem: request.workItem,
         ...(request.context && { context: request.context }),
@@ -853,6 +877,7 @@ class Attempt {
         if (this.guard.leaks(text)) knownCredential = true;
         return this.guard.redact(text);
       },
+      request.workItem.params,
     );
     const context: PromptContext = {
       request,
@@ -2010,7 +2035,7 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
     }
     const change = this.outputs.find((o) => o.kind === "change");
     if (change && request.pushRef) {
-      const pushed = await this.pushChange(commitMessage(request, this.summary));
+      const pushed = await this.pushChange(commitMessage(request, this.summary, this.guard.redact));
       if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
       if (!pushed.ok) return this.failedWithEvidence(pushed.error, true);
       if (!pushed.value) {

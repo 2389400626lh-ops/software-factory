@@ -43,16 +43,26 @@ import {
   type PromptContextPack,
   type PromptIntentBriefing,
 } from "../../agent-stage/src/context.ts";
-import { createSecretGuard, redactDeep } from "../../agent-stage/src/secrets.ts";
+import { redactPromptStrings } from "../../agent-stage/src/executor.ts";
+import { createSecretGuard } from "../../agent-stage/src/secrets.ts";
 import type { SecretStore } from "./up-secrets.ts";
+
+/** Enough for 1,024 simultaneous installation tokens, including overlaps during rotation. */
+const MAX_LIVE_GIT_TOKENS = 1024;
 
 /** Observe credentials already obtained by factory up. Reading the list never fetches a secret. */
 export function wireCoordinatorCredentials(
   env: Record<string, string | undefined>,
   now = Date.now,
+  warn?: (message: string) => void,
 ) {
   const stored = new Map<string, string[]>();
   const expiring = new Map<string, number>();
+  let warnedFull = false;
+  function pruneExpired(time: number) {
+    for (const [token, expiry] of expiring) if (expiry <= time) expiring.delete(token);
+    if (expiring.size < MAX_LIVE_GIT_TOKENS) warnedFull = false;
+  }
   const register = (name: string, value: string | undefined) => {
     if (!value) stored.delete(name);
     else if (name.startsWith("intake.") && name.endsWith(".signing_secret"))
@@ -68,18 +78,37 @@ export function wireCoordinatorCredentials(
   type GitCredential = NonNullable<LeaseAccess["git"]>["credential"];
   return {
     *credentials() {
-      for (const value of [env.GITHUB_TOKEN, env.ANTHROPIC_API_KEY, env.OPENAI_API_KEY])
+      pruneExpired(now());
+      for (const value of [
+        env.GITHUB_TOKEN,
+        env.ANTHROPIC_API_KEY,
+        env.OPENAI_API_KEY,
+        env.FACTORY_JUDGE_PROXY_TOKEN,
+      ])
         if (value) yield value;
       for (const values of stored.values()) yield* values;
-      for (const [token, expiry] of expiring) {
-        if (expiry > now()) yield token;
-        else expiring.delete(token);
-      }
+      yield* expiring.keys();
     },
     gitCredential(resolve: GitCredential): GitCredential {
       return async (repo, signal) => {
         const result = await resolve(repo, signal);
-        if (result.ok) expiring.set(result.value.token, result.value.expiresAt);
+        if (!result.ok) return result;
+        const time = now();
+        pruneExpired(time);
+        const { token, expiresAt } = result.value;
+        if (expiresAt <= time) return result;
+        const previous = expiring.get(token);
+        if (previous === undefined && expiring.size >= MAX_LIVE_GIT_TOKENS) {
+          // A team claim releases its lease and retries. Solo opens Git inside the attempt:
+          // sustained saturation can exhaust its infrastructure retry (credential_unavailable).
+          const message = `Git credential registry at its cap of ${MAX_LIVE_GIT_TOKENS} live tokens. Retry after a token expires.`;
+          if (!warnedFull) {
+            warnedFull = true;
+            warn?.(message);
+          }
+          return { ok: false, error: { code: "credential_unavailable", message } };
+        }
+        expiring.set(token, Math.max(previous ?? 0, expiresAt));
         return result;
       };
     },
@@ -443,13 +472,22 @@ export function wireContextPrompt(
       }
 
       if (!pack && !briefing) return undefined;
-      return redactDeep(
+      const context = redactPromptStrings(
         {
           ...(pack ? { pack } : {}),
           ...(briefing ? { briefing } : {}),
         },
         guard.redact,
       );
+      if (!guard.leaks(JSON.stringify(context))) return context;
+      // A value spanning JSON syntax cannot be removed by editing individual strings.
+      // Withhold the affected optional section before the request crosses the wire.
+      if (context.pack && guard.leaks(JSON.stringify({ pack: context.pack }))) delete context.pack;
+      if (context.briefing && guard.leaks(JSON.stringify({ briefing: context.briefing })))
+        delete context.briefing;
+      return (context.pack || context.briefing) && !guard.leaks(JSON.stringify(context))
+        ? context
+        : undefined;
     } catch (error) {
       if (!signal?.aborted) {
         options.onWarning?.(

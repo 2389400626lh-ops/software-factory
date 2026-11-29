@@ -109,3 +109,88 @@ spec:
     await c.dispose();
   }
 }, 90_000);
+
+it("hands the attempt back and warns once when the Git credential registry is full (P2-F96)", async () => {
+  const c = await checkout({
+    short: true,
+    files: {
+      "factory.yaml": factoryYaml().replace(
+        "type: local, isolation: direct",
+        "type: docker, isolation: container",
+      ),
+    },
+  });
+  try {
+    let token = "test-token-new";
+    let primed = false;
+    const up = await c.start({
+      team: true,
+      rt: {
+        gitCredential: async () => ({
+          ok: true,
+          value: { token, expiresAt: Date.now() + 3_600_000 },
+        }),
+        gitProxy: {
+          ...c.proxy,
+          async open(request) {
+            if (!primed) {
+              const signal = new AbortController().signal;
+              // The same provider the proxy uses for refresh, without waiting for real expiries.
+              for (let i = 0; i < 1024; i++) {
+                token = `test-token-live-${i}`;
+                if (!(await request.credential(signal)).ok)
+                  throw Error("unexpected refusal below cap");
+              }
+              primed = true;
+              token = "test-token-new";
+            }
+            return c.proxy.open(request);
+          },
+        },
+      },
+    });
+    if (!up.agents) throw Error("missing factory agents");
+    const run = await up.agents.coordinator.submitWorkItem({
+      title: "Update the widget",
+      source: { type: "factory.web", deliveryId: "cap" },
+      requester: { kind: "user", id: OWNER },
+      repo: SLUG,
+      workflow: "acme.triage",
+      dedupeKey: "manual:cap",
+    });
+    if (!run.ok) throw Error(run.error.message);
+    const workers = up.agents.scheduler.workers;
+    const worker = "fixture-worker";
+    workers.admit(worker, { key: worker, trusted: false, pools: "*", tags: [], relay: false });
+    const hello = await workers.hello(worker, {
+      protocol: 1,
+      version: "fixture",
+      pools: ["workers"],
+      providers: ["docker"],
+      harnesses: ["claude-code"],
+      capacity: { agents: 1 },
+    });
+    expect(hello.ok).toBe(true);
+    const claim = (claimId: string) =>
+      workers.claimRun(
+        run.value.runId,
+        worker,
+        { claimId, free: 1, waitMs: 0 },
+        new AbortController().signal,
+      );
+    for (const id of ["full", "still-full"]) {
+      const result = await claim(id);
+      expect(
+        !result.ok && result.error.code === "unavailable" && (result.error.retryAfterMs ?? 0) > 0,
+      ).toBe(true);
+    }
+    const events = await allEvents(up);
+    expect(events.filter((e) => e.type === "lease.released")).toHaveLength(2);
+    expect(c.warnings.filter((s) => s.includes("1024"))).toHaveLength(1);
+    token = "test-token-live-0";
+    const retry = await claim("reuse-live-token");
+    expect(retry.ok && retry.value?.request.stage.attempt).toBe(1);
+  } finally {
+    await c.dispose();
+  }
+}, 90_000);
