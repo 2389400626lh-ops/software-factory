@@ -153,6 +153,17 @@ describe("GitHub issue and PR comment adapter", () => {
     ).toMatchObject({ ok: false, error: [expect.stringContaining("share a signing secret")] });
   });
 
+  it("accepts both forms of a GitHub App bot mention", () => {
+    const options = { botLogin: "my-factory[bot]" };
+    expect(parseGitHubCommentCommand("@my-factory run", options)).toEqual({ kind: "run" });
+    expect(parseGitHubCommentCommand("@my-factory[bot] guide fix it", options)).toEqual({
+      kind: "guide",
+      mode: "next_turn",
+      message: "fix it",
+    });
+    expect(parseGitHubCommentCommand("@MY-FACTORY RUN", options)).toEqual({ kind: "run" });
+  });
+
   it("records admissions, redacts instructions, and binds an action retry to the same run", async () => {
     const dir = mkdtempSync(join(tmpdir(), "intake-github-"));
     try {

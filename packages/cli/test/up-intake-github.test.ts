@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IntakeEventReceivedPayload, Principal } from "@agentrail/contracts";
+import { createPushIntake, openPushAdmissionStore } from "@agentrail/intake";
 import type { Serve, ServeOptions } from "@agentrail/server";
 import type { Coordinator, DirectoryView, RunView, WorkItemRequest } from "@agentrail/workflow";
 import { describe, expect, it, vi } from "vitest";
@@ -39,6 +40,109 @@ function comment(id: number, body: string, user = alex, number = issue.number) {
 }
 
 describe("factory up GitHub comment intake", () => {
+  it("replays persisted gate guidance after the action moves the run back to an agent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf-p3-f2-comments-"));
+    try {
+      const intake = createPushIntake({
+        sources: [{ id: sourceId, type: "github.issue_comment", workflow: "fix" }],
+        sourceSecrets: [{ sourceId, secrets: [signer] }],
+        githubCommentPermission: async () => 3,
+      });
+      if (!intake.ok) throw Error(intake.error.join(", "));
+      const identity = { kind: "github", login: alex.login, id: alex.id } as const;
+      const directory: Pick<DirectoryView, "mode" | "resolve" | "roles" | "user"> = {
+        mode: "team",
+        resolve: () => requester,
+        roles: () => ["requester"],
+        user: () => ({
+          id: requester.id,
+          status: "active",
+          roles: ["requester"],
+          identities: [identity],
+        }),
+      };
+      let applied: Parameters<Coordinator["act"]>[1] | undefined;
+      const records: IntakeEventReceivedPayload[] = [];
+      const coordinator: Pick<Coordinator, "act" | "recordIntake" | "submitWorkItem"> = {
+        async act(_runId, action) {
+          if (applied)
+            return JSON.stringify(action) === JSON.stringify(applied)
+              ? { ok: false, error: { code: "duplicate", message: "Guidance already applied" } }
+              : {
+                  ok: false,
+                  error: { code: "not_applicable", message: "Idempotency key conflict" },
+                };
+          applied = action;
+          return {
+            ok: false,
+            error: { code: "unavailable", message: "Response lost after commit" },
+          };
+        },
+        async recordIntake(record) {
+          records.push(record);
+          return { ok: true, value: undefined };
+        },
+        async submitWorkItem() {
+          throw Error("Guidance must target the existing run");
+        },
+      };
+      const runs = {
+        active: async () => ["r_issue"],
+        view: async () =>
+          ({
+            status: applied ? "running" : "blocked",
+            current: applied ? { kind: "agent" } : { kind: "blocked", reason: "gate_failed" },
+            template: { name: "fix" },
+            workItem: {
+              id: "w_issue",
+              repo,
+              source: { type: "github.issue", externalId: `${repo}#17` },
+            },
+          }) as RunView,
+      };
+      const delivery = {
+        transport: "webhook" as const,
+        receivedAt: now,
+        sourceId,
+        body: new TextEncoder().encode(
+          JSON.stringify({
+            action: "created",
+            repository: { full_name: repo },
+            issue,
+            comment: comment(110, "/factory guide use a timeout"),
+          }),
+        ),
+        headers: { "x-github-event": "issue_comment", "x-github-delivery": "test-110" },
+      };
+      const signed = {
+        ...delivery,
+        headers: {
+          ...delivery.headers,
+          "x-hub-signature-256": `sha256=${createHmac("sha256", signer).update(delivery.body).digest("hex")}`,
+        },
+      };
+      const path = join(dir, "admissions");
+      const first = await intake.value.processDelivery(
+        signed,
+        now,
+        directory,
+        githubCommentCoordinator(coordinator, runs),
+        openPushAdmissionStore(path),
+      );
+      expect(first).toMatchObject({ ok: false, error: { code: "unavailable" } });
+      expect(applied).toEqual({ kind: "guide", message: "use a timeout" });
+
+      const reopened = openPushAdmissionStore(path);
+      expect(
+        await intake.value.resumePending(githubCommentCoordinator(coordinator, runs), reopened),
+      ).toEqual({ ok: true, value: undefined });
+      expect(reopened.get("comments:110")?.completed).toBe(true);
+      expect(records.every((record) => record.deliveryId === "comments:110")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("admits signed webhooks and polled comments once, passes stable proof, and records refusals", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "sf-p3-05a-comments-"));
     let handle: ServeOptions["fetch"] | undefined;

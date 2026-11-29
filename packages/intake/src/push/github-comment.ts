@@ -41,7 +41,13 @@ function commandPrefixes({ prefix = "/factory", botLogin }: GitHubCommentOptions
   if (!/^\S{1,64}$/.test(prefix)) throw Error("Expected a single GitHub comment command prefix");
   if (botLogin !== undefined && !validLogin(botLogin))
     throw Error("Invalid GitHub comment bot login");
-  return [prefix.toLowerCase(), ...(botLogin === undefined ? [] : [`@${botLogin.toLowerCase()}`])];
+  const prefixes = [prefix.toLowerCase()];
+  if (botLogin !== undefined) {
+    const mention = `@${botLogin.toLowerCase()}`;
+    prefixes.push(mention);
+    if (mention.endsWith("[bot]")) prefixes.push(mention.slice(0, -5));
+  }
+  return prefixes;
 }
 
 export function githubCommentCommandParser(options: GitHubCommentOptions) {
