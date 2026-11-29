@@ -71,6 +71,8 @@ export type ExecOptions = {
   envMode?: "merge" | "replace";
   /** UTF-8 text or raw bytes. The child's stdin is closed after the input. */
   stdin?: string | Uint8Array;
+  /** Keep stdin open for protocol clients that exchange messages with the process. */
+  interactiveStdin?: boolean;
   timeoutMs?: number;
 };
 
@@ -90,6 +92,7 @@ export type SandboxProcess = {
    * Sends a signal at the execution site and waits for exit. Defaults to SIGTERM.
    * A caller can request a stronger signal while an earlier call is still waiting.
    */
+  writeStdin?(bytes: Uint8Array): Promise<void>;
   kill(signal?: SandboxSignal): Promise<void>;
 };
 

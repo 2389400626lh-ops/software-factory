@@ -68,19 +68,22 @@ const passThrough: Domain<Body, Record<string, never>> = {
 const catalog = loadSchemas().find((entry) => entry.kind === "Event");
 if (!catalog) throw new Error("Event catalog is missing");
 const branches = catalog.schema.allOf as {
-  if: { properties: { type: { const: string } } };
+  if: { properties: { type: { const: string }; typeVersion?: { const?: number } } };
   then: { $ref: string };
 }[];
 const eventSchemas = new Map(
-  branches.map((b) => [b.if.properties.type.const, catalog.id + b.then.$ref]),
+  branches.map((b) => [
+    b.if.properties.type.const + "@" + (b.if.properties.typeVersion?.const ?? 1),
+    catalog.id + b.then.$ref,
+  ]),
 );
 function catalogEvent(event: EventEnvelope): event is FactoryEvent {
-  const ref = eventSchemas.get(event.type);
+  const ref = eventSchemas.get(event.type + "@" + event.typeVersion);
   return ref !== undefined && validateRef(ref, event).ok;
 }
 
 // Bump the key when the reducer or snapshot format changes. The log remains authoritative.
-const CHECKPOINT = "server-read-models/v3";
+const CHECKPOINT = "server-read-models/v4";
 interface Checkpoint {
   cursor: number | string;
   skipped: number;

@@ -47,8 +47,8 @@ import type {
   LiveGuidance,
   WorkerService,
 } from "@agentrail/workflow";
+import { createWorkerRunner, type WorkerRunner } from "@agentrail/workflow";
 import { wirePreviews } from "../../cli/src/up-previews.ts";
-import { createWorkerRunner, type WorkerRunner } from "../../workflow/src/worker.ts";
 import { type AttackWorker, POOL, startTeamWorld, type TeamWorld } from "./team-world.ts";
 
 const exec = promisify(execFile);

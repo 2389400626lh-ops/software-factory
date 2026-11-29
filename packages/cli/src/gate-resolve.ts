@@ -4,7 +4,13 @@ import { join, resolve } from "node:path";
 import { type LedgerEntry, type LedgerOutcome, validate } from "@agentrail/contracts";
 import { exportJsonl, parseJsonl } from "@agentrail/ledger";
 import { coreSource } from "@agentrail/server";
-import { resolvePullRequest, sourceVerifyLog, workItemIdFor } from "@agentrail/verify";
+import {
+  type ActionLedgerEntry,
+  actionLedgerEntry,
+  resolvePullRequest,
+  sourceVerifyLog,
+  workItemIdFor,
+} from "@agentrail/verify";
 import { GATE_EXIT, type GateResolveArgs } from "./gate-args.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { defaultStateDir } from "./up.ts";
@@ -46,7 +52,7 @@ function resolvedEntry(
   };
 }
 
-/** The current JSONL format omits artifact commits. Use the matching local verification if kept. */
+/** Legacy JSONL rows may require the matching local verification, if kept. */
 async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<string | undefined> {
   const path = join(defaultStateDir(rt.cwd), "factory.sqlite");
   if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -67,7 +73,12 @@ async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<str
               event.node === entry.provenance.node && event.occurredAt === entry.createdAt;
           if (!sameVerification || event.type !== "artifact.recorded") continue;
           const checked = validate("Event", event);
-          if (!checked.ok || checked.value.type !== "artifact.recorded") continue;
+          if (
+            !checked.ok ||
+            checked.value.type !== "artifact.recorded" ||
+            checked.value.typeVersion !== 1
+          )
+            continue;
           const { manifest } = checked.value.payload;
           if (manifest.type === "git/pull_request" && manifest.git) head = manifest.git.commit;
         }
@@ -81,6 +92,24 @@ async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<str
   }
 }
 
+function parseActionLedger(text: string): ActionLedgerEntry[] {
+  const entries: ActionLedgerEntry[] = [];
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue;
+    try {
+      const { verifiedHeadSha, ...row } = JSON.parse(line);
+      const {
+        entries: [entry],
+      } = parseJsonl(JSON.stringify(row));
+      if (!entry) throw Error("Invalid ledger entry");
+      entries.push(actionLedgerEntry(entry, verifiedHeadSha));
+    } catch {
+      throw Error(`Invalid ledger entry at line ${index + 1}`);
+    }
+  }
+  return entries;
+}
+
 async function resolveLedger(
   path: string,
   args: GateResolveArgs,
@@ -89,8 +118,7 @@ async function resolveLedger(
   rt: ResolveRuntime,
 ) {
   const workItemId = await workItemIdFor(host, args.repo, args.pr);
-  const { entries, problems } = parseJsonl(readFileSync(path, "utf8"));
-  if (problems.length) throw Error(`Invalid ledger entry at line ${problems[0]?.line}`);
+  const entries = parseActionLedger(readFileSync(path, "utf8"));
   const entry = entries
     .filter(({ verifyOnly, workItem }) => verifyOnly && workItem.id === workItemId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
@@ -100,7 +128,9 @@ async function resolveLedger(
   if (entry.outcome.value !== "pending")
     throw Error(`Ledger entry ${entry.id} is already settled (${entry.outcome.value})`);
   const verified =
-    args.outcome === "merged" && args.headSha ? await verifiedHead(entry, rt) : undefined;
+    args.outcome === "merged" && args.headSha
+      ? (entry.verifiedHeadSha ?? (await verifiedHead(entry, rt)))
+      : undefined;
   const next = resolvedEntry(
     entry,
     args.outcome,

@@ -14,7 +14,7 @@ import {
   removeGatewayVolume,
 } from "./gateway.ts";
 import { noCapabilities, SandboxError, type SandboxProvider, type SandboxSpec } from "./index.ts";
-import { type DockerPreview, prepareDockerPreview } from "./preview.ts";
+import { type DockerPreview, prepareDockerPreview, previewNamespace } from "./preview.ts";
 import { positiveNumber, referenceProvider, unsupported } from "./reference.ts";
 import { capture, TRANSPORT_TIMEOUT_MS } from "./transport.ts";
 
@@ -26,7 +26,7 @@ export const dockerCapabilities = Object.freeze({
 });
 
 const host = createHash("sha256")
-  .update(`${hostname()}:${process.getuid?.()}`)
+  .update(`${hostname()}:${process.getuid?.()}${previewNamespace ? ":" + previewNamespace : ""}`)
   .digest("hex")
   .slice(0, 16);
 const ownerLabel = "io.agentrail.owner";
@@ -248,12 +248,19 @@ export function createDockerProvider(options: {
       let released = false;
       const destroy = async () => {
         if (released) return;
-        await remove(name, `name=^/${name}$`);
-        if (hasGateway) {
-          await remove(gatewayName, `name=^/${gatewayName}$`);
-          await removeGatewayVolume(gatewayName);
-        }
-        await preview?.close();
+        // Force-removing PID 1 tears down the entire workload PID namespace,
+        // including detached preview servers. Attempt independent sidecars even
+        // if the daemon fails one removal; a later destroy can retry each one.
+        const results = await Promise.allSettled([
+          remove(name, `name=^/${name}$`),
+          ...(hasGateway ? [remove(gatewayName, `name=^/${gatewayName}$`)] : []),
+        ]);
+        const cleanup = await Promise.allSettled([
+          hasGateway ? removeGatewayVolume(gatewayName) : undefined,
+          preview?.close(),
+        ]);
+        for (const result of [...results, ...cleanup])
+          if (result.status === "rejected") throw result.reason;
         released = true;
       };
       try {

@@ -15,8 +15,12 @@
  *   where the caller says (`synced`, beside the log), and a rebuild clears it, so a copy started
  *   while the coordinator can't be reached still says how old it is.
  */
+
+import { isDeepStrictEqual } from "node:util";
 import type { EventEnvelope, NodeId, Sha256 } from "@agentrail/contracts";
+import { chained, validCommit } from "@agentrail/core";
 import type { Result } from "@agentrail/workflow";
+import { standbyReadiness } from "./blobs.ts";
 import {
   type CallError,
   commitPath,
@@ -131,7 +135,8 @@ export function replicator(
   options: ReplicatorOptions,
   settings: ReplicatorSettings = {},
 ): LocalReplicator {
-  const { log, transport, coordinator, roles, blobRefs, blobs } = options;
+  const { log, transport, roles, blobRefs, blobs } = options;
+  let coordinator = options.coordinator;
   const clock = settings.clock ?? Date.now;
   const sleep = settings.sleep ?? defaultSleep;
   const random = settings.random ?? Math.random;
@@ -199,14 +204,25 @@ export function replicator(
   }
 
   /** The coordinator this session talks to, as hello named it. */
-  type Session = { sender: NodeId };
+  type Session = { sender: NodeId; authority: NonNullable<SyncWelcome["authority"]> };
 
   async function hello(signal: AbortSignal): Promise<Result<Session, Step>> {
+    const localState = await log.authority();
+    const local = localState.state === "replica" ? localState.following : undefined;
+    if (local && local.how !== "initial") {
+      const active = options.candidates?.find(
+        (c) => c.node === local.coordinator && c.key === local.key,
+      );
+      if (active && isDeepStrictEqual(coordinator, options.coordinator))
+        coordinator = active.address;
+    }
     const last = await log.last();
     const body: SyncHello = {
       protocol: SYNC_PROTOCOL,
       version: settings.version ?? "0.0.0",
       roles,
+      ...(local ? { epochSeen: local.epoch, coordinatorKeySeen: local.key } : {}),
+      ...(roles.includes("standby") ? { promotionVersion: 1 as const } : {}),
       clock: clock(),
       ...(last ? { last } : {}),
     };
@@ -227,7 +243,7 @@ export function replicator(
       error: halt ? { next: "halt", error } : { next: "reconnect", state: "failed", error },
     });
     set({ ...status, coordinator: welcome.node });
-    if (welcome.state !== "coordinator")
+    if (welcome.state === "replica")
       return refuse(
         syncError("not_coordinator", `${welcome.node} is a replica, not the coordinator`, {
           ...(welcome.authority ? { coordinator: welcome.authority.coordinator } : {}),
@@ -248,9 +264,48 @@ export function replicator(
       return refuse(syncError("forbidden", "the coordinator didn't grant the replica role"));
     if (!welcome.authority)
       return refuse(syncError("unavailable", "the coordinator named no authority"));
+    if (roles.includes("standby") && !welcome.granted.includes("standby"))
+      return refuse(syncError("forbidden", "standby grant required"));
+    const a = welcome.authority;
+    if (
+      a.how !== "initial" &&
+      !options.candidates?.some(
+        (c) =>
+          c.node === a.coordinator && c.key === a.key && isDeepStrictEqual(c.address, coordinator),
+      )
+    )
+      return refuse(syncError("forbidden", "successor is not pinned"), true);
+    const state = await log.authority();
+    const earlier = state.state === "replica" ? state.following : undefined;
+    if (earlier && a.epoch < earlier.epoch)
+      return refuse(syncError("stale_epoch", "older authority"), true);
+    if (earlier && a.epoch === earlier.epoch && !isDeepStrictEqual(a, earlier) && a.epoch > 1)
+      return refuse(syncError("epoch_conflict", "competing authority"), true);
+    if (
+      welcome.state === "retired" &&
+      welcome.successor &&
+      !roles.includes("standby") &&
+      sameRef(last, welcome.head)
+    ) {
+      const next = options.candidates?.find(
+        (c) => c.node === welcome.successor?.node && c.key === welcome.successor.key,
+      );
+      if (next && !isDeepStrictEqual(next.address, coordinator)) {
+        coordinator = next.address;
+        return {
+          ok: false,
+          error: {
+            next: "reconnect",
+            state: "connecting",
+            error: syncError("unavailable", "connecting to appointed successor"),
+            afterMs: 0,
+          },
+        };
+      }
+    }
     const followed = await log.follow(welcome.authority);
     if (!followed.ok) return refuse(followed.error, followed.error.code === "fork");
-    return { ok: true, value: { sender: welcome.node } };
+    return { ok: true, value: { sender: welcome.node, authority: a } };
   }
 
   /** A stub's commit, fetched alone and checked against the reference the stub gave. */
@@ -317,7 +372,12 @@ export function replicator(
     if (!blobs) return;
     const events = (commit as LogCommit).events;
     try {
-      if (settings.tombstoned && "drop" in blobs && typeof blobs.drop === "function")
+      if (
+        !roles.includes("standby") &&
+        settings.tombstoned &&
+        "drop" in blobs &&
+        typeof blobs.drop === "function"
+      )
         for (const event of events)
           for (const hash of settings.tombstoned(event)) await blobs.drop(hash);
     } catch {
@@ -357,6 +417,61 @@ export function replicator(
         ),
       };
     const read = readValue(answer.value, isLogPage, "log page");
+    if (
+      !read.ok &&
+      "sync" in read.error &&
+      (read.error.sync.code === "fork" || read.error.sync.code === "ahead") &&
+      session.authority.how === "recovery" &&
+      last?.writer === session.authority.adopted.writer &&
+      last.seq > session.authority.adopted.seq
+    ) {
+      const a = session.authority;
+      const opening = await call({
+        method: "GET",
+        path: `${SYNC_ROUTES.log}?${refQuery(a.adopted)}&limit=1`,
+        signal,
+        timeoutMs,
+      });
+      if (!opening.ok) return { step: failed(opening.error, signal) };
+      const page = readValue(opening.value, isLogPage, "adoption proof");
+      if (!page.ok) return { step: failed(page.error, signal) };
+      const first = page.value.commits[0];
+      if (
+        !first ||
+        !validCommit(first) ||
+        first.authority?.kind !== "promote" ||
+        first.writer !== a.writer ||
+        first.seq !== 1 ||
+        !isDeepStrictEqual(first.authority.authority, a)
+      )
+        return {
+          step: {
+            next: "halt",
+            error: syncError("fork", "missing recovery opening"),
+          } satisfies Step,
+        };
+      const { chain, ...body } = first;
+      if (chained(a.adopted.chain, body).commit.chain !== chain)
+        return {
+          step: {
+            next: "halt",
+            error: syncError("fork", "invalid recovery opening"),
+          } satisfies Step,
+        };
+      if (!log.quarantine)
+        return {
+          step: {
+            next: "halt",
+            error: syncError("orphaned", "verified recovery precedes local tail", {
+              adopted: a.adopted,
+            }),
+          } satisfies Step,
+        };
+      const archived = await log.quarantine(a.adopted);
+      return archived.ok
+        ? { step: { next: "continue" } satisfies Step }
+        : { step: { next: "halt", error: archived.error } satisfies Step };
+    }
     if (!read.ok) return { step: failed(read.error, signal) };
     const page: LogPage = read.value;
     if (page.commits.length > SYNC_LIMITS.pageCommits)
@@ -365,6 +480,13 @@ export function replicator(
           { transport: { code: "protocol", message: "the page is over pageCommits" } },
           signal,
         ),
+      };
+    if (!isDeepStrictEqual(page.authority, session.authority))
+      return {
+        step: {
+          next: "halt",
+          error: syncError("fork", "page authority differs from hello"),
+        } satisfies Step,
       };
     const followed = await log.follow(page.authority);
     if (!followed.ok) return { step: { next: "halt", error: followed.error } satisfies Step };
@@ -395,10 +517,26 @@ export function replicator(
       }
     }
     const baseline = await log.baseline();
+    let readiness: ReplicaStatus["readiness"];
+    if (roles.includes("standby") && (!options.standbySnapshot || !blobs))
+      throw new Error("standby blob index and cache required");
+    if (roles.includes("standby") && options.standbySnapshot && blobs) {
+      const snapshot = await options.standbySnapshot();
+      readiness = (
+        await standbyReadiness(
+          snapshot.refs,
+          blobs,
+          baseline,
+          sameRef(snapshot.tip, page.head),
+          signal,
+        )
+      ).readiness;
+    }
     const syncedAt = clock();
     // Beside the commits it came with, before anyone is told: a restart finds the same time.
     await keepSynced(syncedAt);
     set({
+      ...(readiness ? { readiness } : {}),
       state: baseline ? "tailing" : "copying",
       ...(status.coordinator ? { coordinator: status.coordinator } : {}),
       syncedAt,

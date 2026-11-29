@@ -83,6 +83,8 @@ export type EffectResultBody =
   | { ok: false; error: ErrorInfo; retryable: boolean };
 
 export type RunCommand =
+  | import("./review-previews.ts").ReviewBody
+  | import("./control.ts").ControlBody
   | {
       type: "submit";
       runId: string;
@@ -276,6 +278,7 @@ export type RunCommand =
     };
 
 export type DomainDeps = {
+  restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
   configs: { get(digest: string): CompiledWorkflow | undefined };
   /** JSON content of artifacts by hash (triage results), and change stats by change hash. */

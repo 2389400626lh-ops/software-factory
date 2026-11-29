@@ -1,5 +1,5 @@
+import type { InboundDelivery } from "@agentrail/intake";
 import { describe, expect, it } from "vitest";
-import type { InboundDelivery } from "../../intake/src/contract.ts";
 import { createHooksHandler } from "../src/hooks.ts";
 
 function openBody() {

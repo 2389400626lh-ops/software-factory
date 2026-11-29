@@ -84,6 +84,8 @@ export interface AgentsRuntime {
   effectVisibilityMs?: number;
   /** `--serve-workers`: factory-net's API and data plane, and this machine's key (tests). */
   serveWorkers?: ServeWorkersRuntime;
+  reviews?: Parameters<ReturnType<typeof createScheduler>["workers"]["reviews"]["configure"]>[0];
+  control?: Parameters<ReturnType<typeof createScheduler>["workers"]["control"]["configure"]>[0];
   /** Where the integrations' secrets are (P2-39). Default: the platform's (up-secrets.ts). */
   secrets?: SecretStore;
   /**
@@ -168,7 +170,7 @@ export type AgentsStarted = {
    */
   factoryMcp(): ReturnType<typeof wireFactoryMcp> | undefined;
   /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
-  start(url: string): void;
+  start(url: string): void | Promise<void>;
   /**
    * Admits no more input from the server or a listener, and waits (at most `drainMs`) for what
    * was admitted (P2-R3a M7). `close` does this first; `factory up` calls it before it closes

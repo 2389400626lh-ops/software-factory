@@ -1,5 +1,5 @@
 import { validateRef } from "@agentrail/contracts";
-import type { TeamCommand } from "@agentrail/directory";
+import type { DeviceGrant, TeamCommand } from "@agentrail/directory";
 import { isRecord } from "./requests.ts";
 
 /** The wire command contains only the public fields. Validate reusable values against the
@@ -10,7 +10,7 @@ export function directoryCommand(body: unknown): TeamCommand | undefined {
   const keys = (...allowed: string[]) => Object.keys(fields).every((k) => allowed.includes(k));
   const valid = (def: string, v: unknown) => validateRef(`user.schema.json#/$defs/${def}`, v).ok;
   const userId = valid("UserId", fields.id);
-  const name = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 200;
+  const name = (v: unknown) => typeof v === "string" && v.trim().length > 0 && [...v].length <= 200;
   let ok: boolean;
   switch (kind) {
     case "initialize":
@@ -65,4 +65,33 @@ export function directoryCommand(body: unknown): TeamCommand | undefined {
       return;
   }
   if (ok) return body as TeamCommand;
+}
+
+/** Device-key HTTPS currently enrolls replicas. The worker data plane has its own admission. */
+export function nodeGrant(input: unknown): DeviceGrant | undefined {
+  if (
+    !isRecord(input) ||
+    (input.role !== "replica" &&
+      input.role !== "worker" &&
+      input.role !== "mcp_client" &&
+      input.role !== "filtered_replica") ||
+    !Object.keys(input).every((key) => ["role", "pools", "tags", "userId"].includes(key))
+  )
+    return;
+  const strings = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((s) => typeof s === "string" && s.length > 0);
+  const { pools, tags = [] } = input;
+  if (
+    input.role === "filtered_replica"
+      ? typeof input.userId !== "string" || !input.userId
+      : input.userId !== undefined
+  )
+    return;
+  if (strings(pools) && strings(tags))
+    return {
+      role: input.role,
+      pools,
+      tags,
+      ...(typeof input.userId === "string" && { userId: input.userId }),
+    };
 }

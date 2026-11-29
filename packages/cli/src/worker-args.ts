@@ -24,10 +24,13 @@ export interface WorkerArgs {
   tailnetSocket?: string;
   /** The relay's loopback origin (`factory-net relay`), for a tailnet coordinator's data plane. */
   relay?: string;
+  httpsDataOrigin?: string;
+  caFile?: string;
   /** The coordinator's model proxy, for a worker on its machine (default: from `coordinator.json`). */
   modelProxy?: string;
   /** Allow the local sandbox provider: agents run on this machine without isolation. */
   devUnsafeLocalSandbox?: boolean;
+  sandbox?: "e2b";
   /** Print one JSON line on stdout once the coordinator has welcomed it. */
   readyJson?: boolean;
   /** The tailnet ports its previews are published on (`--preview-ports`, default 7400-7449). */
@@ -121,6 +124,21 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
       case "-h":
       case "--help":
         return "help";
+      case "--https-data-origin": {
+        const raw = value();
+        try {
+          args.httpsDataOrigin = httpsOrigin(raw ?? "");
+        } catch {
+          return { ok: false, message: "--https-data-origin requires an HTTPS origin" };
+        }
+        break;
+      }
+      case "--ca-file": {
+        const raw = value();
+        if (!raw || raw.startsWith("-")) return { ok: false, message: "--ca-file requires a path" };
+        args.caFile = raw;
+        break;
+      }
       case "--pool": {
         const v = value();
         if (!v || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(v))
@@ -153,6 +171,10 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
         args.previewPorts = ports;
         break;
       }
+      case "--sandbox":
+        if (value() !== "e2b") return { ok: false, message: "--sandbox expects e2b" };
+        args.sandbox = "e2b";
+        break;
       case "--dev-unsafe-local-sandbox":
         if (inline !== undefined)
           return { ok: false, message: "--dev-unsafe-local-sandbox takes no value" };
@@ -171,12 +193,14 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
   }
   if (!args.coordinator)
     return { ok: false, message: "name the coordinator: --coordinator unix:<socket> or <host>" };
-  if (args.coordinator.transport === "https")
+  if (args.coordinator.transport === "https" && !args.httpsDataOrigin)
     return {
       ok: false,
       message:
-        "a worker needs the coordinator's data plane for its sandboxes' git and model traffic, and that is factory-net's, on the tailnet: use the coordinator's tailnet host name (an https:// coordinator serves replicas)",
+        "an HTTPS worker needs the coordinator's data plane: pass --https-data-origin with the separately configured HTTPS relay origin",
     };
+  if (args.coordinator.transport !== "https" && (args.httpsDataOrigin || args.caFile))
+    return { ok: false, message: "HTTPS relay options require an HTTPS coordinator" };
   if (args.pools.length === 0)
     return { ok: false, message: "name the pools this worker serves: --pool <name>" };
   const tailnet = args.coordinator.transport === "tailnet";

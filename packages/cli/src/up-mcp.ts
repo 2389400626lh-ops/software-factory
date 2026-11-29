@@ -44,6 +44,7 @@ import {
   sameFence,
   sameStageInstance,
 } from "@agentrail/workflow";
+import type { EnterCredentialLane } from "./credential-lane.ts";
 import {
   type GatewayLookup,
   type McpGatewayRuntime,
@@ -215,6 +216,7 @@ export async function wireMcp(options: McpWireOptions) {
     stop.signal.throwIfAborted();
     if (gatewayDown) throw unavailable("MCP gateway stopped");
   }
+  let enterLane: EnterCredentialLane | undefined;
   const bindings = new Map<
     string,
     { binding: Binding; token: string; runId: string; leaseId: string }
@@ -385,7 +387,11 @@ export async function wireMcp(options: McpWireOptions) {
         );
       }),
     ]);
-    tlsFront = await openMcpTlsFront(temporary, hostPort);
+    tlsFront = await openMcpTlsFront(temporary, hostPort, async (token, drain) => {
+      if (!enterLane) return () => {};
+      const binding = [...bindings.values()].find((b) => b.token === token);
+      return binding ? enterLane(binding.leaseId, "mcp_gateway", drain) : undefined;
+    });
     checkGateway();
     ready = true;
     const gateway = { port: tlsFront.port, serverName: tlsFront.serverName, caPem: tlsFront.caPem };
@@ -604,6 +610,9 @@ export async function wireMcp(options: McpWireOptions) {
     }
 
     return {
+      useCredentialLane(enter: EnterCredentialLane) {
+        enterLane = enter;
+      },
       brokerIssuer: BROKER_ISSUER,
       connect,
       connections,

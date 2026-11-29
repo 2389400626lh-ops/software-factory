@@ -5,6 +5,7 @@
 
 import type { PriceTable } from "../driver.ts";
 import type { HarnessError, HarnessEvent, HarnessKind } from "../events.ts";
+import { createGeminiMapper } from "../gemini.ts";
 import { createClaudeStreamJsonMapper } from "../mappers/claude.ts";
 import { createCodexExecJsonMapper } from "../mappers/codex.ts";
 import { createOpenCodeJsonMapper } from "../mappers/opencode.ts";
@@ -26,6 +27,8 @@ export function mapperFor(harness: HarnessKind, askTool?: string): ProtocolMappe
       return createCodexExecJsonMapper(options);
     case "opencode":
       return createOpenCodeJsonMapper(options);
+    case "gemini":
+      return createGeminiMapper();
     case "pi":
       return createPiJsonMapper(options);
     default:

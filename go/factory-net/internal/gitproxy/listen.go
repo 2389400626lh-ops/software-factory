@@ -136,3 +136,9 @@ func (p *Proxy) Close() {
 	}
 	p.client.CloseIdleConnections()
 }
+
+func (p *Proxy) Port() int {
+	_, port, _ := net.SplitHostPort(p.loopAddr)
+	n, _ := strconv.Atoi(port)
+	return n
+}

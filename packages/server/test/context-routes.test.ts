@@ -1,15 +1,16 @@
 // TEAM_API_ROUTES.context and contextRecord (P2-38) over P2-28's context service on a memory
 // store. Synthetic records, per schemas/v1beta1/events.schema.json's context events.
+
+import { contextDomain, contextReader, contextService } from "@agentrail/context";
 import {
   type ContextRecordResponse,
   type ContextSearchResponse,
   type ContextWriteResponse,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import { engine } from "@agentrail/core";
+import { memoryStore } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
-import { contextDomain, contextReader, contextService } from "../../context/src/index.ts";
-import { engine } from "../../core/src/index.ts";
-import { memoryStore } from "../../workflow/src/index.ts";
 import { ALICE, soloApp, type TeamApp, teamApp, teamDirectory } from "./team-app.ts";
 
 const NOW = Date.parse("2026-11-27T09:00:00.000Z");

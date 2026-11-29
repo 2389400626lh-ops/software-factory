@@ -6,6 +6,7 @@ import {
   defaultEgress,
   egressAllowlist,
   type HarnessFactory,
+  modelBaseUrl,
   modelBindingName,
   modelBindings,
 } from "@agentrail/agent-stage";
@@ -15,12 +16,11 @@ import {
   type SandboxProvider,
   type SandboxSpec,
 } from "@agentrail/sandbox";
+import { gatewayRoutes, type ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
 import type { AgentStageOutcome, GitProxy, GitSessionRequest } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
-import { modelBaseUrl } from "../../agent-stage/src/executor.ts";
 import { sandboxSpec } from "../../agent-stage/src/sandbox-spec.ts";
 import { baseRequest, memoryBlobs } from "../../agent-stage/test/support.ts";
-import { gatewayRoutes, type ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import {
   DOCKER_NOT_RUNNING,
   dockerGatewaySandboxes,

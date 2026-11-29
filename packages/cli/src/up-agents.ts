@@ -49,7 +49,8 @@
  * follows ADR-0018: the store is migrated and bound first, the lease table is swept, the listeners
  * open, and only then do the loops start. Without it nothing here changes.
  */
-import { mkdirSync } from "node:fs";
+
+import { existsSync, mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,6 +66,7 @@ import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { reader } from "@agentrail/intake";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import type { EventStore } from "@agentrail/store";
+import { FILTERED_BOOTSTRAP_STREAM } from "@agentrail/sync";
 import {
   buildEvaluators,
   createGatePassRunner,
@@ -89,7 +91,7 @@ import {
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
-import { wireAdmission } from "./up-admission.ts";
+import { previewPolicy, wireAdmission } from "./up-admission.ts";
 import { loadAgentsConfig } from "./up-agents-config.ts";
 import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
 import { inputGate } from "./up-agents-input.ts";
@@ -99,6 +101,7 @@ import { wireContext } from "./up-context.ts";
 import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
+import { coordinatorFilteredDomain } from "./up-filtered.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import { repoResolver, resolverInputs } from "./up-github.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
@@ -195,7 +198,9 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   let mcp: Awaited<ReturnType<typeof wireMcp>> | undefined;
 
   // 4. Storage and the change source.
-  const blobs = directoryBlobStore(join(input.stateDir, "evidence"));
+  const blobs = directoryBlobStore(
+    join(input.stateDir, existsSync(join(input.stateDir, "replica.sqlite")) ? "blobs" : "evidence"),
+  );
   const gitAuth = rt.gitAuth ?? gitAuthFor(connection.tokenProvider, web);
   const cloneUrl = rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`);
   const changes = gitChangeSource({
@@ -270,7 +275,11 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   const { effectors, checks } = wiredEffectors;
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
-  const context = wireContext({ store: input.store, clock: now });
+  const context = wireContext({
+    store: input.store,
+    clock: now,
+    ...(plan && { restricted: { blobs, directory, credentials: textCredentials.credentials } }),
+  });
   // The team policy (P2-47, ADR-0019 §2): its domain on the `team_policy` stream, solo mode too
   // (the server answers 404 there).
   const policy = wirePolicy();
@@ -309,6 +318,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   };
   const engine = workflowEngine({
     store,
+    restrictedArtifacts: !!plan,
     node: WORKFLOW_NODE,
     blobs,
     approvals: approvalPolicies(),
@@ -317,7 +327,13 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
-    domains: [...context.domains, ...policy.domains],
+    domains: [
+      ...context.domains,
+      ...policy.domains,
+      ...(plan
+        ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: coordinatorFilteredDomain(store) }]
+        : []),
+    ],
     // A team's policy (ADR-0019 §3), read from the policy domain's projection: a run's pin is
     // checked against it when it starts. Solo mode has none.
     ...(plan ? { teamPolicy: { view: teamPolicyView } } : {}),
@@ -662,6 +678,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
   });
+  const admission = { documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames };
   const coordinator = createCoordinator({
     engine,
     factory,
@@ -674,12 +691,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
     // submit after the first `team_policy.set` would be refused `stale_policy`.
     // A built-in the team policy refuses is left out with a warning, not a failed compile (P2-F82).
-    ...wireAdmission({
-      documents,
-      loadAgent: agentLoader(factoryDir),
-      effectors: effectorNames,
-      warn,
-    }),
+    ...wireAdmission({ ...admission, warn }),
   });
 
   return startAgentsRuntime(input, config, {
@@ -703,6 +715,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     },
     contextService,
     policyService,
+    policyImpact: (candidate) => previewPolicy(admission, config.repos, candidate),
     contextPrompt,
     sessions,
     effectors: wiredEffectors,

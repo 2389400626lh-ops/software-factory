@@ -24,7 +24,7 @@ while len(payload) < size:
 
 try:
     proc = subprocess.Popen(argv, cwd=cwd, env=env,
-                            stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
+                            stdin=subprocess.PIPE if payload or size == -1 else subprocess.DEVNULL,
                             start_new_session=True)
 except FileNotFoundError:
     sys.exit(127)
@@ -54,6 +54,17 @@ signals = {b"I": signal.SIGINT, b"T": signal.SIGTERM, b"K": signal.SIGKILL}
 sent = set()
 try:
     # A child that never reads stdin must still be interruptible.
+    if size == -1:
+        import queue
+        input_queue = queue.SimpleQueue()
+        def forward():
+            try:
+                while True:
+                    proc.stdin.write(input_queue.get())
+                    proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+        threading.Thread(target=forward, daemon=True).start()
     if payload:
         threading.Thread(target=write_input, daemon=True).start()
     while True:
@@ -72,6 +83,19 @@ try:
                 sys.exit(253)
             if control == b"X":
                 sys.exit(252)
+            if control == b"D" and size == -1:
+                def read_exact(count):
+                    result = bytearray()
+                    while len(result) < count:
+                        chunk = os.read(0, min(count-len(result), 65536))
+                        if not chunk:
+                            sys.exit(253)
+                        result.extend(chunk)
+                    return result
+                data = read_exact(int.from_bytes(read_exact(4), "big"))
+                # Never block signal handling behind an agent that stops reading.
+                input_queue.put(data)
+                continue
             signum = signals[control]
             sent.add(signum)
             signal_group(signum)

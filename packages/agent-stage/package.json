@@ -15,5 +15,8 @@
     "@agentrail/sandbox": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@agentrail/server": "workspace:*"
   }
 }

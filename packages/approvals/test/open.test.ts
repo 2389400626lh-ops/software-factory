@@ -140,7 +140,13 @@ describe("open: exclusions", () => {
     );
     expect(o.quorum[0]?.eligible).toEqual([user("bob")]);
     expect(o.excluded).toEqual([user("alice"), user("ivan"), bot, user("pete")]);
-    expect(o.exclude).toEqual(["requester", "run_initiator", "agent", "last_pusher"]);
+    expect(o.exclude).toEqual([
+      "requester",
+      "run_initiator",
+      "agent",
+      "last_pusher",
+      "contributor",
+    ]);
   });
 
   it("excludes only the parties the policy names", () => {

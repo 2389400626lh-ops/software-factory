@@ -170,6 +170,23 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .orderBy("key")
         .execute(),
     schema: () => schemaVersion(db),
+    async resetReplica() {
+      const role = await db
+        .selectFrom("sf_state")
+        .select("value")
+        .where("bucket", "=", "authority")
+        .where("key", "=", "role")
+        .executeTakeFirst();
+      if (!role || JSON.parse(role.value).role !== "replica")
+        throw new Error("only a replica may replay");
+      await db.deleteFrom("sf_event").execute();
+      await db.deleteFrom("sf_queue").execute();
+      await db.deleteFrom("sf_state").where("bucket", "!=", "orphan").execute();
+    },
+    async activatePromotion() {
+      await db.updateTable("sf_version").set({ version: 4 }).where("version", "=", 3).execute();
+      if ((await schemaVersion(db)) !== 4) throw new Error("journal schema required");
+    },
     activateJournal: () => activate(db),
   };
 }
@@ -191,6 +208,13 @@ async function initialize(
     await migrate(db, postgres);
     return {
       readOnly,
+      ...(!postgres
+        ? {
+            snapshotSqlite: async (path: string) => {
+              await sql`vacuum into ${path}`.execute(db);
+            },
+          }
+        : {}),
       transaction: (work) =>
         db.transaction().execute(async (tx) => {
           await lock(tx, postgres);
@@ -239,4 +263,32 @@ export function openPostgres(config: pg.PoolConfig) {
     new Kysely<Tables>({ dialect: new PostgresDialect({ pool: new pg.Pool(config) }) }),
     true,
   );
+}
+
+export type PostgresTarget = pg.PoolConfig;
+
+/** A private restore schema becomes discoverable only when the CLI publishes its directory pointer. */
+export async function restoreSchema(config: PostgresTarget, name: string, create = false) {
+  if (!/^sf_restore_[a-f0-9]{32}$/.test(name)) throw new Error("invalid private restore schema");
+  if (create) {
+    const admin = new pg.Client(config);
+    await admin.connect();
+    try {
+      await admin.query(`CREATE SCHEMA "${name}"`);
+    } finally {
+      await admin.end();
+    }
+  }
+  return openPostgres({ ...config, options: `${config.options ?? ""} -c search_path=${name}` });
+}
+
+export async function discardUnpublishedSchema(config: PostgresTarget, name: string) {
+  if (!/^sf_restore_[a-f0-9]{32}$/.test(name)) throw new Error("invalid private restore schema");
+  const admin = new pg.Client(config);
+  await admin.connect();
+  try {
+    await admin.query(`DROP SCHEMA "${name}" CASCADE`);
+  } finally {
+    await admin.end();
+  }
 }

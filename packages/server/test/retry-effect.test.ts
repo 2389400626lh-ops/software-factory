@@ -5,8 +5,8 @@
  * Neither starts the stage again under a new attempt (and a new provider marker).
  */
 import { API_ROUTES, type Principal } from "@agentrail/contracts";
+import { type Effector, scriptedEffectors } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
-import { type Effector, scriptedEffectors } from "../../workflow/src/index.ts";
 import { owner, setup } from "../../workflow/test/fixture.ts";
 import { coreSource, createApp } from "../src/index.ts";
 

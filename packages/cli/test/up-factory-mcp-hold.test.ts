@@ -259,7 +259,7 @@ it("holds the retry for the session and starts its gates on the pushed commit", 
       worker,
     ]);
     const artifact = log
-      .filter((e) => e.type === "artifact.recorded")
+      .filter((e) => e.type === "artifact.recorded" && e.typeVersion === 1)
       .find((e) => e.payload.manifest.git?.commit === head);
     expect(artifact?.payload.manifest.name).toBe("change");
     expect(log.find((e) => e.type === "gate.pass_started")?.payload).toMatchObject({

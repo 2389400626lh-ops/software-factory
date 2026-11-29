@@ -19,6 +19,7 @@ import {
   MEDIA_TYPE_HEADER,
   type PeerAddress,
   type PeerTransport,
+  SYNC_ROUTES,
   type SyncError,
   WORKER_ROUTES,
   type WorkerBlackboard,
@@ -125,6 +126,20 @@ export function workerClient(
         { claim },
         { signal, timeoutMs: timeoutMs + claim.waitMs + CLAIM_SETUP_MS },
       ),
+    reviewClaim: (_worker, claim, signal) =>
+      call(
+        SYNC_ROUTES.worker + "reviews/claim",
+        { claim },
+        { signal, timeoutMs: timeoutMs + claim.waitMs + CLAIM_SETUP_MS },
+      ),
+    controlPoll: (_worker, fence, after, waitMs, signal) =>
+      call(
+        SYNC_ROUTES.worker + "control/poll",
+        { fence, after, waitMs },
+        { signal, timeoutMs: timeoutMs + waitMs },
+      ),
+    controlReply: (_worker, fence, reply) =>
+      call(SYNC_ROUTES.worker + "control/reply", { fence, reply }),
     renew: (_worker, fence) => call(WORKER_ROUTES.renew, { fence }),
     pushes: (_worker, fence) => call(WORKER_ROUTES.pushes, { fence }),
     report: (_worker, fence, report) => call(WORKER_ROUTES.report, { fence, report }),

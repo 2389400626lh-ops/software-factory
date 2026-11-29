@@ -17,26 +17,39 @@ import {
   type InboxResponse,
   type LedgerResponse,
   type MeResponse,
+  type NodeForgetResponse,
+  type NodeTokenResponse,
   type Principal,
   type RunActionRequest,
   type RunActionResponse,
   type RunDetailResponse,
   type RunsResponse,
+  type Sha256,
   TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
 } from "@agentrail/contracts";
-import type { TeamCommand } from "@agentrail/directory";
-import { BlobUnavailable } from "@agentrail/sync";
-import type { BlobStore, Coordinator, WorkItemRequest } from "@agentrail/workflow";
+import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
+import { BlobUnavailable, isNodeId } from "@agentrail/sync";
+import {
+  type BlobStore,
+  type Coordinator,
+  hydrateRestrictedArtifact,
+  validRestrictedArtifact,
+  type WorkItemRequest,
+} from "@agentrail/workflow";
 import { type Context, Hono } from "hono";
+import { artifactView } from "./agent-views.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
-import { directoryCommand } from "./directory-request.ts";
+import { controlRoutes } from "./control-routes.ts";
+import { directoryCommand, nodeGrant } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
 import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
 import { type PushOptions, pushRoutes } from "./push-routes.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
+import { restrictedBlobResponse } from "./restricted-access.ts";
+import { reviewPreviewRoutes } from "./review-preview-routes.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
 import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
@@ -247,7 +260,7 @@ export function createApp(options: AppOptions) {
   function accessFor(c: Context<ServerEnv>) {
     if (!team) return;
     const cookie = c.req.header("cookie") ?? "";
-    return eventAccess(team, c.get("caller"), () => sessions.valid(cookie));
+    return eventAccess(team, c.get("caller"), () => sessions.valid(cookie), source.restrictedEvent);
   }
 
   app.use("*", async (c, next) => {
@@ -327,7 +340,17 @@ export function createApp(options: AppOptions) {
       if (!result.ok)
         return result.error === "role_required"
           ? denied(c, "role_required", "directory.manage")
-          : c.json({ ok: false, error: result.error, code: result.error }, 409);
+          : c.json(
+              {
+                ok: false,
+                error:
+                  command.kind === "reactivate_user" && result.error === "duplicate"
+                    ? "user is already active"
+                    : result.error,
+                code: result.error,
+              },
+              409,
+            );
       return c.json({ ok: true }, 202);
     }
     app.use("*", async (c, next) => {
@@ -410,6 +433,19 @@ export function createApp(options: AppOptions) {
       const caller = resolveCaller(team, current, auth.proof, auth.via);
       if (!caller?.view.can(caller.actor, "read"))
         return openHealth ? health(c, false) : denied(c, "unauthenticated");
+      if (!read && team.authorityView) {
+        const node = await team.authorityView();
+        if (node.authority && node.authority !== "active")
+          return c.json(
+            {
+              ok: false,
+              code: "not_coordinator",
+              reason: node.authority,
+              ...(node.successor && { coordinator: node.successor.node }),
+            },
+            503,
+          );
+      }
       if (input) {
         if (!caller.view.can(caller.actor, "directory.manage"))
           return denied(c, "role_required", "directory.manage");
@@ -443,6 +479,52 @@ export function createApp(options: AppOptions) {
       const head = await source.head();
       if (head) c.header(HEAD_HEADER, head);
       return c.json({ nodes: (await team.nodes?.()) ?? [] });
+    });
+    app.post(TEAM_API_ROUTES.nodeTokens, async (c) => {
+      const caller = c.get("caller");
+      if (team.replica) return denied(c, "read_only_replica");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (caller.actor.kind !== "user" || !caller.view.can(caller.actor, "nodes.manage"))
+        return denied(c, "role_required", "nodes.manage");
+      if (!team.nodeAdmin) return error(c, 503, "node enrollment unavailable");
+      const parsed = await jsonBody(c);
+      if (!parsed.ok) return parsed.response;
+      const grant = nodeGrant(parsed.value);
+      if (!grant) return error(c, 400, "expected a node grant with pools and optional tags");
+      if (grant.role === "worker" && !(await team.nodeAdmin.workerReady?.()))
+        return error(c, 400, "HTTPS worker data plane unavailable");
+      try {
+        const token = await team.nodeAdmin.mint(
+          { actor: { kind: "user", id: caller.actor.id }, authenticatedBy: caller.proof },
+          grant,
+        );
+        return c.json({ token } satisfies NodeTokenResponse);
+      } catch (e) {
+        if (e instanceof DeviceRefusal) return denied(c, "role_required", "nodes.manage");
+        throw e;
+      }
+    });
+    app.post(TEAM_API_ROUTES.nodeForget, async (c) => {
+      const caller = c.get("caller");
+      if (team.replica) return denied(c, "read_only_replica");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (caller.actor.kind !== "user" || !caller.view.can(caller.actor, "nodes.manage"))
+        return denied(c, "role_required", "nodes.manage");
+      if (!team.nodeAdmin) return error(c, 503, "node administration unavailable");
+      const node = c.req.param("id");
+      if (!isNodeId(node)) return error(c, 400, "invalid node id");
+      try {
+        await team.nodeAdmin.forget(
+          { actor: { kind: "user", id: caller.actor.id }, authenticatedBy: caller.proof },
+          node,
+        );
+        return c.json({ ok: true } satisfies NodeForgetResponse);
+      } catch (e) {
+        if (!(e instanceof DeviceRefusal)) throw e;
+        return e.message === "nodes.manage required"
+          ? denied(c, "role_required", "nodes.manage")
+          : error(c, 409, e.message);
+      }
     });
   }
 
@@ -492,7 +574,61 @@ export function createApp(options: AppOptions) {
         if (shown === null) return denied(c, "unauthenticated");
         if (shown) events.push(shown);
       }
-      return c.json({ ...body, events });
+      const who = c.get("caller");
+      const sandbox =
+        who?.snapshot &&
+        !team?.replica &&
+        who.actor.kind === "user" &&
+        (await options.wave4?.sandbox?.(id, { actor: who.actor, proof: who.proof }));
+      const rights = team && (await viewerRights(team, who));
+      if (!rights) return denied(c, "unauthenticated");
+      const artifacts = [...(body.artifacts ?? [])];
+      const transcripts = [...(body.transcripts ?? [])];
+      if (!rights.restricted && source.restrictedBlob) {
+        for (const list of [artifacts, transcripts]) {
+          for (let i = list.length - 1; i >= 0; i--)
+            if (await source.restrictedBlob(list[i]!.hash)) list.splice(i, 1);
+        }
+      }
+      if (rights.restricted && options.blobs && source.blobAvailability) {
+        for (const event of body.events) {
+          if (event.type !== "artifact.recorded" || event.typeVersion !== 2) continue;
+          const h = event.payload;
+          if (!validRestrictedArtifact(h) || h.kind === "harness/resume") continue;
+          const allowed = async () =>
+            !!team &&
+            !!(await viewerRights(team, who))?.restricted &&
+            (await source.blobAvailability?.(h.blob.sha256, true, event.id))?.state === "live" &&
+            (await source.blobAvailability?.(h.manifestBlob.sha256, true, event.id))?.state ===
+              "live";
+          const availability = await source.blobAvailability(h.blob.sha256, true, event.id);
+          if (availability?.state === "tombstoned") {
+            artifacts.push({
+              name: h.artifactId,
+              type: h.kind,
+              hash: h.blob.sha256,
+              stage: h.stage,
+              createdAt: event.occurredAt,
+              availability,
+            });
+          } else if (await allowed()) {
+            const record = await hydrateRestrictedArtifact(h, options.blobs, allowed);
+            if (!record) continue;
+            if (h.slot === "transcript" || h.slot === "control_transcript")
+              transcripts.push({ stage: h.stage, hash: h.blob.sha256 });
+            else
+              artifacts.push({ ...artifactView(record.manifest), availability: { state: "live" } });
+          }
+        }
+        if (!team || !(await viewerRights(team, who))?.restricted) return denied(c, "restricted");
+      }
+      return c.json({
+        ...body,
+        events,
+        ...(body.artifacts || artifacts.length ? { artifacts } : {}),
+        ...(body.transcripts || transcripts.length ? { transcripts } : {}),
+        ...(sandbox && { sandbox }),
+      });
     }
     return c.json(body);
   });
@@ -666,19 +802,49 @@ export function createApp(options: AppOptions) {
     ]);
     if (head) c.header(HEAD_HEADER, head);
     if (!blobs) return error(c, 501, "blobs are not available in this mode");
-    if (!referenced) return error(c, 404, "unknown blob");
+    const respond = async (resolve: Parameters<typeof restrictedBlobResponse>[2]) => {
+      const res = await restrictedBlobResponse(
+        hash as Sha256,
+        c.req.method === "HEAD" ? "HEAD" : "GET",
+        resolve,
+        (key) => blobs.get(key),
+      );
+      res.headers.set("content-security-policy", "sandbox");
+      if (res.ok)
+        res.headers.set("content-type", blobMediaType(res.headers.get("content-type") ?? ""));
+      if (head) res.headers.set(HEAD_HEADER, head);
+      return res;
+    };
+    const missing = () => respond(async () => ({ state: "missing" }));
     const caller = c.get("caller");
+    const availability = source.blobAvailability;
+    if (availability && SHA256.exec(hash)?.[0] === hash) {
+      const resolve = async () => {
+        const grant = team ? await viewerRights(team, caller) : { restricted: true };
+        if (
+          !grant ||
+          (caller?.via === "owner_session" && !sessions.valid(c.req.header("cookie") ?? ""))
+        )
+          return { state: "missing" } as const;
+        return availability(hash, grant.restricted);
+      };
+      const state = await resolve();
+      if (state && (state.state !== "live" || referenced))
+        return state.state === "missing"
+          ? missing()
+          : respond(async () => (await resolve()) ?? { state: "missing" });
+    }
+    if (!referenced) return missing();
     async function refusal() {
       if (!team) return;
       const rights = await viewerRights(team, caller);
       if (!rights) return denied(c, "unauthenticated");
-      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true))
-        return denied(c, "restricted");
+      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true)) return missing();
     }
     const before = await refusal();
     if (before) return before;
     const blob = await blobs.get(hash);
-    if (!blob || !(await source.referencesBlob(hash))) return error(c, 404, "unknown blob");
+    if (!blob || !(await source.referencesBlob(hash))) return missing();
     const after = await refusal();
     if (after) return after;
     const headers = new Headers({
@@ -712,13 +878,49 @@ export function createApp(options: AppOptions) {
         now.view.can(now.actor, action),
     );
   }
+  if (!team?.replica && options.wave4?.reviews)
+    reviewPreviewRoutes(
+      app,
+      options.wave4.reviews,
+      (c) =>
+        c.get("caller") ??
+        (!team ? { actor: options.me, proof: { kind: "owner_socket" } } : undefined),
+    );
+  if (team && !team.replica && options.wave4?.control)
+    controlRoutes(app, options.wave4.control, coordinatorCaller);
   const closeSessions = policyRoutes(app, options.wave4, source, {
     error,
     jsonBody,
     replica: !!team?.replica,
+    mayReadRestricted: async (c) =>
+      !team || !!(await viewerRights(team, c.get("caller")))?.restricted,
     mayRead: async (c) => (await accessFor(c)?.mayRead()) ?? true,
   });
-  contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
+  contextRoutes(
+    app,
+    options.context && {
+      ...options.context,
+      restrictedAccess:
+        options.context.restrictedAccess ??
+        ((c) => async (h, event) =>
+          !!(await accessFor(c)?.mayRead()) &&
+          !!(team && (await viewerRights(team, c.get("caller")))?.restricted) &&
+          (await source.blobAvailability?.(h.blob.sha256, true, event))?.state === "live"),
+      expired:
+        options.context.expired ??
+        (async (c, h, event) => {
+          if (
+            !team ||
+            !(await accessFor(c)?.mayRead()) ||
+            !(await viewerRights(team, c.get("caller")))?.restricted
+          )
+            return;
+          const state = await source.blobAvailability?.(h.blob.sha256, true, event);
+          return state?.state === "tombstoned" ? state.tombstone : undefined;
+        }),
+    },
+    { error, jsonBody, caller: teamCaller },
+  );
   connectionRoutes(app, options.connections, {
     error,
     caller: coordinatorCaller,
@@ -766,6 +968,8 @@ export function createApp(options: AppOptions) {
     allowed.push(
       [TEAM_API_ROUTES.users, "GET, HEAD, POST"],
       [TEAM_API_ROUTES.nodes, "GET, HEAD"],
+      [TEAM_API_ROUTES.nodeTokens, "POST"],
+      [TEAM_API_ROUTES.nodeForget, "POST"],
       [TEAM_API_ROUTES.loginCode, "POST"],
       [TEAM_API_ROUTES.login, "GET"],
       [TEAM_API_ROUTES.context, "GET, HEAD, POST"],

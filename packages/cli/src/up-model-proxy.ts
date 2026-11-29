@@ -73,6 +73,7 @@ import {
   modelRefusal,
   restrictsModels,
 } from "@agentrail/workflow";
+import { credentialRequest, type EnterCredentialLane } from "./credential-lane.ts";
 
 /** A run's token cap when nothing else is configured: generous, but a hard stop. */
 export const DEFAULT_RUN_MAX_TOKENS = 50_000_000;
@@ -253,6 +254,7 @@ export type LeaseTokens = {
     id: string;
     runId: string;
     leaseId: string;
+    stage?: { id: string };
     expiresAt: number;
     cap: number;
   }): Promise<
@@ -293,6 +295,7 @@ export type RunTokens = {
 };
 
 export type ModelProxy = {
+  useCredentialLane?(enter: EnterCredentialLane): void;
   url: string;
   providers: Provider[];
   prices: PriceTable;
@@ -611,7 +614,8 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   let source: LeaseTokenSource | undefined;
   const guard = createSecretGuard();
   for (const upstream of Object.values(upstreams)) guard.addCredential(upstream.apiKey);
-  const handler = createModelProxy({
+  let enterLane: EnterCredentialLane | undefined;
+  const modelHandler = createModelProxy({
     upstreams,
     registry,
     now,
@@ -644,6 +648,18 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     },
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
+  async function handler(request: Request) {
+    if (!enterLane) return modelHandler(request);
+    const key = request.headers.get("x-api-key");
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+    if (key && bearer && key !== bearer) return new Response(null, { status: 401 });
+    const token = key ?? bearer;
+    const grant = token && (await registry.lookup(token));
+    return grant && grant.ok && grant.lease
+      ? credentialRequest(request, enterLane, grant.lease.leaseId, "model", modelHandler)
+      : modelHandler(request);
+  }
+
   // The runs' accounts first, then their lease tokens: every lease of a run spends from one. A
   // run taken back spends nothing until its account has been checked (N2).
   for (const run of stored?.runs ?? []) {
@@ -854,7 +870,10 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
           if (held !== undefined) throw new Error(held);
           const { limits, workflow } = await given.runConfig(lease.runId);
           const spent = options.spentBy ? await options.spentBy(lease.runId) : undefined;
+          const stageMaxTokens = agentStagesOf(workflow).find((s) => s.id === lease.stage?.id)
+            ?.limits?.max_tokens;
           const token = await registry.issueLease({
+            ...(stageMaxTokens === undefined ? {} : { stageMaxTokens }),
             id: lease.id,
             leaseId: lease.leaseId,
             runId: lease.runId,
@@ -932,6 +951,9 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     tokens,
     leaseTokens,
     registry,
+    useCredentialLane(enter) {
+      enterLane = enter;
+    },
     close() {
       closing ??= (async () => {
         // No new request from here (the listener answers 503), and none waits for a check.

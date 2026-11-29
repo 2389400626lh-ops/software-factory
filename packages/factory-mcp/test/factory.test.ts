@@ -1,9 +1,13 @@
+import { execFileSync } from "node:child_process";
 // Synthetic MCP client and coordinator, following MCP Streamable HTTP and ADR-0006/0014.
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { memorySource, type RunningServer, startServer } from "@agentrail/server";
+import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
+import { deviceFingerprint } from "@agentrail/sync";
 import type { GitProxy } from "@agentrail/workflow";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -12,18 +16,29 @@ import { z } from "zod";
 import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import { forgeRepository, git as runGit } from "../../agent-stage/test/support.ts";
 import { runAsync } from "../../cli/src/main.ts";
-import { factoryMcpGitAccess, wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
+import {
+  factoryMcpGitAccess,
+  listenRemoteFactoryMcp,
+  openFactoryTailnetAdapter,
+  wireFactoryMcp,
+} from "../../cli/src/up-factory-mcp.ts";
 import { lapsingProxy } from "../../cli/test/serve-workers/git-rpc.ts";
 import { harness as contextHarness } from "../../context/test/helpers.ts";
 import { sqliteOpen } from "../../core/test/stores.ts";
-import { serveNode } from "../../server/src/serve-node.ts";
 import {
   fakeDataPlane,
   fakeGitProxy,
   fakeModelTokens,
 } from "../../workflow/test/dispatch-fakes.ts";
 import { START, setup } from "../../workflow/test/fixture.ts";
-import { type FactoryMcpOptions, factoryMcpHandler, factorySessions, TOOLS } from "../src/index.ts";
+import {
+  type FactoryMcpOptions,
+  factoryMcpHandler,
+  factorySessions,
+  remoteFactoryAdapter,
+  sessionResponseFor,
+  TOOLS,
+} from "../src/index.ts";
 
 const origin = "http://127.0.0.1:7358";
 const url = new URL("/mcp", origin);
@@ -138,7 +153,7 @@ async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: 
   const wiring = wire(origin);
   const grant = { runId, scopes: TOOLS, expiresAt: clock.now + 86400000 };
   const token = await wiring.sessions.issue(grant);
-  return { t, ctx, clock, runId, other, grant, token, wire, plane, ...wiring };
+  return { t, ctx, clock, runId, other, grant, token, wire, plane, git, ...wiring };
 }
 
 function configured(f: Awaited<ReturnType<typeof fixture>>, options: Partial<FactoryMcpOptions>) {
@@ -168,7 +183,10 @@ it("authenticates a configured HTTPS destination and checks Origin against that 
   const f = await fixture();
   const remote = "https://coordinator.example.test";
   const other = "https://other.example.test";
-  const handle = configured(f, { allowedOrigins: [remote] });
+  const peer = { transport: "https", key: "test-peer" } as const;
+  const remoteToken = await f.sessions.issue({ ...f.grant, peer });
+  let proven: typeof peer | undefined;
+  const handle = configured(f, { allowedOrigins: [remote], verifiedPeer: () => proven });
   const request = (dest: string, from?: string, token?: string) =>
     new Request(`${dest}/mcp`, {
       method: "POST",
@@ -181,8 +199,11 @@ it("authenticates a configured HTTPS destination and checks Origin against that 
       },
     });
   expect((await f.handle(request(remote, remote, f.token))).status).toBe(403);
-  expect((await handle(request(remote, remote, f.token))).status).toBe(200);
-  expect((await handle(request(remote, undefined, f.token))).status).toBe(200);
+  expect((await handle(request(remote, remote, f.token))).status).toBe(403);
+  expect((await handle(request(remote, remote, remoteToken))).status).toBe(403);
+  proven = peer;
+  expect((await handle(request(remote, remote, remoteToken))).status).toBe(200);
+  expect((await handle(request(remote, undefined, remoteToken))).status).toBe(200);
   for (const [dest, from] of [
     [remote, other],
     [remote, origin],
@@ -960,6 +981,296 @@ it("migrates existing digest rows, prunes on issue, and keeps revocation across 
     expect(await reopened.authenticate(live)).toBeDefined();
   } finally {
     await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function checkRemoteClaim(
+  f: Awaited<ReturnType<typeof fixture>>,
+  rpc: Awaited<ReturnType<typeof client>>,
+  key: string,
+) {
+  const triage = await rpc.call("work.claim", { key: "triage" });
+  expect(triage.ok).toBe(true);
+  expect(
+    (
+      await rpc.call("submit", {
+        leaseId: triage.claim.leaseId,
+        outputs: [
+          {
+            name: "triage",
+            mediaType: "application/json",
+            content: JSON.stringify({ class: "bugfix", risk: "low", summary: "Fix regression" }),
+          },
+        ],
+      })
+    ).ok,
+  ).toBe(true);
+  await f.t.drain();
+  const result = await rpc.call("work.claim", { key: "implement" });
+  expect(result.ok).toBe(true);
+  const claim = result.claim;
+  expect(new URL(claim.remoteUrl).origin).toBe("http://127.0.0.1:9000");
+  expect(f.plane.grant(`dp:${claim.leaseId}`)?.peerId).toBe(key);
+  const session = f.git.sessions().at(-1);
+  if (!session) throw new Error("Missing git session");
+  const head = "e".repeat(40);
+  expect(f.git.push(session.id, claim.pushRef, head).ok).toBe(true);
+  expect(
+    (
+      await rpc.call("submit", {
+        leaseId: claim.leaseId,
+        outputs: [{ name: "change", headSha: head }],
+      })
+    ).ok,
+  ).toBe(true);
+}
+it("uses the host signing adapter and TLS frontend for a peer-bound scoped extension", async () => {
+  const f = await fixture();
+  f.clock.now = Date.now();
+  const dir = await mkdtemp("/tmp/sf-p3-22-mcp-");
+  const close: Array<() => Promise<unknown>> = [];
+  try {
+    const reserved = createServer();
+    await new Promise<void>((r) => reserved.listen(0, "127.0.0.1", r));
+    const addr = reserved.address();
+    if (!addr || typeof addr === "string") throw Error("missing port");
+    await new Promise<void>((r) => reserved.close(() => r()));
+    const publicOrigin = `https://127.0.0.1:${addr.port}`;
+    const privateKey = generateKeyPairSync("ed25519").privateKey;
+    const peer = { transport: "https", key: deviceFingerprint(privateKey) } as const;
+    const mcp = wireFactoryMcp({
+      origin,
+      publicOrigin,
+      engine: f.t.engine,
+      dispatcher: f.t.scheduler.workers,
+      context: f.ctx.service,
+      sessionRelay: {
+        ready: async () => true,
+        confirms: async (id, p) => f.plane.grant(id)?.peerId === p.key,
+      },
+      coordinator: { credentials: () => [] },
+      extraTools: [
+        {
+          name: "echo",
+          description: "Return input",
+          scope: "work.get",
+          inputSchema: z.object({ v: z.string() }),
+          call: async (a) => a.v,
+        },
+      ],
+    });
+    const keyFile = join(dir, "key"),
+      certFile = join(dir, "cert");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+        "-keyout",
+        keyFile,
+        "-out",
+        certFile,
+      ],
+      { stdio: "ignore" },
+    );
+    const cert = await readFile(certFile);
+    let active = true;
+    const front = await listenRemoteFactoryMcp({
+      wire: mcp,
+      origin: publicOrigin,
+      transport: "https",
+      port: addr.port,
+      host: "127.0.0.1",
+      cert,
+      key: await readFile(keyFile),
+      roleFor: async (d) => (d.key === peer.key && active ? "mcp_client" : undefined),
+    });
+    close.push(front.close);
+    const issued = await mcp.issueSession({
+      runId: f.runId,
+      peer,
+      scopes: ["work.get", "tools.call", "tools.describe", "work.claim", "submit"],
+    });
+    expect(issued.status).toBe(201);
+    const session = sessionResponseFor([publicOrigin]).parse(await issued.json());
+    expect(sessionResponseFor([]).safeParse(session).success).toBe(false);
+    const adapter = await remoteFactoryAdapter({
+      origin: publicOrigin,
+      session,
+      localGitRemote: async (_lease, remoteUrl) =>
+        `http://127.0.0.1:9000/git${new URL(remoteUrl).pathname}`,
+      device: { key: privateKey, node: "laptop", ca: cert },
+    });
+    close.push(adapter.close);
+    const local = await client(adapter.token, new URL(adapter.url));
+    close.push(local.close);
+    expect(await local.list()).toContain("tools.call");
+    expect(await local.call("tools.call", { name: "echo", arguments: { v: "checked" } })).toBe(
+      "checked",
+    );
+    await checkRemoteClaim(f, local, peer.key);
+    active = false;
+    await expect(local.list()).rejects.toThrow();
+    active = true;
+    await mcp.revokeSession({ token: session.token });
+    await expect(local.list()).rejects.toThrow();
+  } finally {
+    for (const fn of close.reverse()) await fn();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
+it("admits a tailnet session over the private socket only for its current WhoIs key", async () => {
+  const f = await fixture();
+  const dir = await mkdtemp("/tmp/sf-p3-22-whois-");
+  f.clock.now = Date.now();
+  const publicOrigin = "https://factory.example.test";
+  const peer = { transport: "tailnet", key: "stable-laptop" } as const;
+  const wire = wireFactoryMcp({
+    origin,
+    publicOrigin,
+    engine: f.t.engine,
+    dispatcher: f.t.scheduler.workers,
+    context: f.ctx.service,
+    sessionRelay: {
+      ready: async () => true,
+      confirms: async (id, p) => f.plane.grant(id)?.peerId === p.key,
+    },
+  });
+  const issue = () => wire.issueSession({ runId: f.runId, peer });
+  const attempts = await Promise.all([issue(), issue()]);
+  expect(attempts.map((r) => r.status).sort()).toEqual([201, 409]);
+  const session = sessionResponseFor([publicOrigin]).parse(
+    await attempts.find((r) => r.status === 201)?.json(),
+  );
+  let key: string = peer.key;
+  let socketPath = "";
+  const front = await listenRemoteFactoryMcp({
+    origin: publicOrigin,
+    wire,
+    transport: "tailnet",
+    port: 443,
+    owner: "test-owner",
+    stateDir: dir,
+    net: {
+      async expose(req) {
+        socketPath = req.target.slice(5);
+        return { ok: true, value: { port: 443, target: req.target, tls: "tailnet-cert" } };
+      },
+      async unexpose() {
+        return { ok: true, value: undefined };
+      },
+      async whois() {
+        return {
+          ok: true,
+          value: {
+            kind: "tagged",
+            node: { id: key, name: "laptop", hostName: "laptop", tailscaleIPs: [] },
+            tags: ["tag:mcp-client"],
+            user: null,
+            capMap: { "agentrail.dev/cap/factory": [{ role: "mcp_client" }] },
+          },
+        };
+      },
+    },
+  });
+  const make = (headers: Record<string, string>) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          socketPath,
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            host: new URL(publicOrigin).host,
+            origin: publicOrigin,
+            "factory-net-remote-addr": "100.64.0.1:1234",
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${session.token}`,
+            ...headers,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+    });
+  try {
+    const adapter = await openFactoryTailnetAdapter({
+      session,
+      origin: publicOrigin,
+      relayOrigin: "http://127.0.0.1:9000",
+      net: {
+        async fetch(url, init) {
+          expect(url).toBe(`${publicOrigin}/mcp`);
+          return await new Promise((resolve, reject) => {
+            const req = httpRequest(
+              {
+                socketPath,
+                path: "/mcp",
+                method: init?.method,
+                headers: {
+                  ...init?.headers,
+                  host: new URL(publicOrigin).host,
+                  "factory-net-remote-addr": "100.64.0.1:1234",
+                },
+              },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk) => chunks.push(chunk));
+                res.on("error", reject);
+                res.on("end", () => {
+                  const body = Buffer.concat(chunks);
+                  resolve({
+                    ok: true,
+                    value: {
+                      body,
+                      headers: { "content-type": String(res.headers["content-type"]) },
+                      status: res.statusCode ?? 500,
+                      text: () => body.toString(),
+                    },
+                  });
+                });
+              },
+            );
+            req.on("error", reject);
+            req.end(init?.body);
+          });
+        },
+      },
+    });
+    const rpc = await client(adapter.token, new URL(adapter.url));
+    try {
+      await checkRemoteClaim(f, rpc, peer.key);
+    } finally {
+      await rpc.close();
+      await adapter.close();
+    }
+    expect(await make({})).toBe(200);
+    expect(await make({ host: "evil.invalid" })).toBe(403);
+    expect(await make({ origin: "https://other.invalid" })).toBe(403);
+    expect(await make({ authorization: "Bearer test-token-gateway" })).toBe(401);
+    key = "different-peer";
+    expect(await make({})).toBe(403);
+    await wire.revokeSession({ token: session.token });
+    key = peer.key;
+    expect(await make({})).toBe(401);
+  } finally {
+    await front.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

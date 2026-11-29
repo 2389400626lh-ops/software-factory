@@ -9,7 +9,15 @@ import { forgetReply, live, own } from "./lease.ts";
 import { takeHead } from "./push-evidence.ts";
 import { ok, refuse, stale, unrecorded, writer } from "./refusals.ts";
 import { releasePaths } from "./reservations.ts";
-import { flying, GRANT_KINDS, holds, land, revokeEach, take } from "./revocations.ts";
+import {
+  flying,
+  GRANT_KINDS,
+  holds,
+  land,
+  retryRevocations,
+  revokeEach,
+  take,
+} from "./revocations.ts";
 
 /**
  * The rest of a live lease's close, after its record was marked closed with the step owed
@@ -229,4 +237,52 @@ export async function release(
   }
   const released: ReleaseAccepted = { leaseId };
   return ok(released);
+}
+
+/** Only the transfer adapter can request this close. Ordinary worker calls stay fenced. */
+export async function drainForHandoff(
+  context: DispatchContext,
+  operation: string,
+  deadline: number,
+) {
+  const drain = context.core.handoffDrain(operation);
+  const scoped = {
+    ...context,
+    core: {
+      ...context.core,
+      leases: {
+        ...context.core.leases,
+        under: drain.under,
+        confirm: drain.confirm,
+        release: drain.release,
+      },
+    },
+  };
+  for (const rec of await context.records.open()) {
+    await context.engine.prepare(rec.runId);
+    const released = await drain.recordRelease({
+      key: "release:" + rec.leaseId,
+      stream: runStream(rec.runId),
+      actor: SYSTEM.scheduler,
+      body: { type: "lease_released", stage: rec.stage, leaseId: rec.leaseId },
+    });
+    if (
+      !released.ok ||
+      (await close(scoped, rec, "released", { live: true, release: true })) !== "closed"
+    )
+      return false;
+  }
+  await awhile(scoped, Promise.all(await retryRevocations(scoped, finish)));
+  if ((await context.records.open()).length) return false;
+  return (await context.records.unrevoked()).every(
+    (r) =>
+      !r.closing &&
+      context.clock() >=
+        Math.max(
+          deadline,
+          r.cap + context.ttl,
+          ...Object.values(r.lapses ?? {}),
+          ...Object.values(r.lapsing ?? {}),
+        ),
+  );
 }

@@ -17,12 +17,17 @@ import {
 import { z } from "zod";
 import metadata from "../package.json" with { type: "json" };
 import { type ExtensionOptions, extensionTools } from "./extensions.ts";
-import type { factorySessions, Scope, Session } from "./sessions.ts";
+import { canonicalMcpOrigin } from "./session-request.ts";
+import type { factorySessions, Scope, Session, SessionPeer } from "./sessions.ts";
 import { key, leaseId, tool } from "./tool.ts";
-import { type ClaimRun, output, sessionWork } from "./work.ts";
+import { type ClaimRun, output, type SessionRelay, sessionWork } from "./work.ts";
 
 export type FactoryMcpOptions = ExtensionOptions & {
   version?: string;
+  publicOrigin?: string;
+  sessionRelay?: SessionRelay;
+  /** Obtained from the ingress transport on this exact Request. */
+  verifiedPeer?: (request: Request) => SessionPeer | undefined;
   /** Additional public endpoint origins. An Origin header must match the request URL. */
   allowedOrigins?: readonly string[];
   origin: string;
@@ -43,6 +48,8 @@ function tools(opts: FactoryMcpOptions, s: Session, bearer: string) {
     s,
     opts.engine,
     bearer,
+    async () => !!(await opts.sessions.forWorker(s.worker)),
+    opts.sessionRelay,
   );
   const by = (op: Scope, k: string) => ({
     key: JSON.stringify([s.worker, op, k]),
@@ -226,18 +233,36 @@ function tools(opts: FactoryMcpOptions, s: Session, bearer: string) {
 
 /** Stateless MCP Streamable HTTP endpoint. Authenticate each POST, including list and call. */
 export function factoryMcpHandler(opts: FactoryMcpOptions) {
-  const origins = new Set([new URL(opts.origin).origin, ...(opts.allowedOrigins ?? [])]);
+  const origins = new Set([
+    new URL(opts.origin).origin,
+    ...(opts.allowedOrigins ?? []).map(canonicalMcpOrigin),
+    ...(opts.publicOrigin ? [canonicalMcpOrigin(opts.publicOrigin)] : []),
+  ]);
   return async (request: Request) => {
     const url = new URL(request.url);
-    if (url.pathname !== "/mcp") return new Response(null, { status: 404 });
+    if (request.url !== `${url.origin}/mcp`) return new Response(null, { status: 404 });
     const from = request.headers.get("origin");
-    if (!origins.has(url.origin) || (from !== null && from !== url.origin))
+    if (
+      request.headers.has("forwarded") ||
+      request.headers.has("x-forwarded-host") ||
+      (request.headers.has("host") && request.headers.get("host") !== url.host) ||
+      !origins.has(url.origin) ||
+      (from !== null && from !== url.origin)
+    )
       return new Response(null, { status: 403 });
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(
       request.headers.get("authorization") ?? "",
     )?.[1];
     const s = token && (await opts.sessions.authenticate(token));
     if (!s) return new Response(null, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+    const peer = opts.verifiedPeer?.(request);
+    const remote =
+      url.protocol !== "http:" || !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
+    if (
+      (remote || s.peer || peer) &&
+      (!remote || !peer || peer.transport !== s.peer?.transport || peer.key !== s.peer.key)
+    )
+      return new Response(null, { status: 403 });
     if (request.method !== "POST")
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
     const available = tools(opts, s, token);

@@ -40,13 +40,15 @@
  * with the lease, as the model token does. A relayed worker's `/mcp` reaches the gateway's
  * loopback TLS front through the data plane; a worker on this host dials that front itself.
  */
+
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { approvalPolicies } from "@agentrail/approvals";
 import type { EventEnvelope, NodeId, NodeSummary, Principal } from "@agentrail/contracts";
-import { PromotedStore } from "@agentrail/core";
+import { enableStandby, missingBlobHolds, PromotedStore, storedRole } from "@agentrail/core";
 import {
   DirectoryCommandError,
   type DirectorySnapshot,
@@ -63,13 +65,14 @@ import {
   type CoreLog,
   errorResponse,
   fileNodeKeys,
+  handoffHandler,
   type PeerAddress,
   type PeerAuthenticator,
   type PeerSeen,
+  promotionSourceLog,
   reauthenticateWith,
   SYNC_ROUTES,
   type SyncRoutes,
-  sourceLog,
   syncError,
   syncPeerHandler,
   syncRoutes,
@@ -98,6 +101,7 @@ import {
   type WorkflowEngine,
   type WorkflowEngineOptions,
 } from "@agentrail/workflow";
+import { readInventory } from "./coordinator.ts";
 import {
   type CoordinatorIdentity,
   coordinatorIdentity,
@@ -107,9 +111,12 @@ import {
 } from "./coordinator-identity.ts";
 import { wireDeviceCoordinator } from "./node-admin.ts";
 import { DEFAULT_DATA_PLANE_PORT, DEFAULT_SYNC_PORT, type UpArgs } from "./up-args.ts";
+import { coordinatorFiltered } from "./up-filtered.ts";
 import { GIT_PROXY_PERSISTENCE } from "./up-git-proxy.ts";
+import { openHttpsWorkerPlane } from "./up-https-relay.ts";
 import type { RemoteMcpLease } from "./up-mcp.ts";
 import { MODEL_TOKEN_PERSISTENCE } from "./up-model-proxy.ts";
+import { coordinatorRetention } from "./up-retention.ts";
 
 // The dispatcher logs adapter failures after extending its lease. Keep this failure scoped to
 // the renewal that observed it, so the worker can retry without releasing the lease.
@@ -156,6 +163,9 @@ export type ServeWorkersPlan = {
    * `serveWorkersAccess` saw its enforcer answer, and `startServeWorkers` reports to the worker.
    */
   lost?: Set<string>;
+  httpsData?: { origin: string; socketPath: string; certFile: string; keyFile: string };
+  tailnetMcp?: ReturnType<typeof import("./up-factory-mcp.ts").factoryTailnetGitRelay>;
+  devicePlane?: Awaited<ReturnType<typeof openHttpsWorkerPlane>>;
   /** Device-key HTTPS (P2-23): the listener's address, certificate and key. */
   https?: {
     host: string;
@@ -199,6 +209,19 @@ export function planServeWorkers(
         return fail(`${flag} ${file}: ${(error as Error).message}`);
       }
     };
+    if (args.httpsDataOrigin && args.httpsDataSocket) {
+      if (
+        args.tailnetSocket &&
+        resolve(cwd, args.tailnetSocket) === resolve(cwd, args.httpsDataSocket)
+      )
+        fail("HTTPS and tailnet require separate factory-net sockets");
+      plan.httpsData = {
+        origin: args.httpsDataOrigin,
+        socketPath: resolve(cwd, args.httpsDataSocket),
+        certFile: resolve(cwd, args.tlsCert),
+        keyFile: resolve(cwd, args.tlsKey),
+      };
+    }
     plan.https = {
       host: args.httpsHost ?? "127.0.0.1",
       port: args.httpsPort,
@@ -252,7 +275,12 @@ export async function checkAuthority(
       );
     throw error;
   }
-  if (state.state === "coordinator") return;
+  if (
+    state.state === "coordinator" ||
+    (identity &&
+      (state.state === "retired" || state.state === "handing_off" || state.state === "recovering"))
+  )
+    return;
   if (state.following)
     return fail(
       `this store is a replica's copy of ${state.following.coordinator}'s log, and a replica never writes. Start factory up on its own state directory.`,
@@ -311,7 +339,43 @@ function leaseAccessOf(input: {
 }): LeaseAccess {
   input.plan.lost ??= new Set();
   const lost = input.plan.lost;
-  const plane = input.plan.tailnet?.dataPlane;
+  const tailPlane = input.plan.tailnet?.dataPlane;
+  const httpsData = input.plan.httpsData;
+  const devicePlane = httpsData
+    ? createDataPlaneClient({ socketPath: httpsData.socketPath })
+    : undefined;
+  const plane = devicePlane
+    ? {
+        async installGrant(grant: Parameters<DataPlane["installGrant"]>[0]) {
+          if (tailPlane && !grant.peerId.startsWith("sha256:"))
+            return tailPlane.installGrant(grant);
+          const ready = input.plan.devicePlane;
+          if (!ready || !(await ready.ready()))
+            return {
+              ok: false,
+              error: { code: "unavailable", message: "HTTPS worker plane unavailable" },
+            } as const;
+          return ready.plane.installGrant(grant);
+        },
+        async renewGrant(id: string, until: number) {
+          const result = await devicePlane.renewGrant(id, until);
+          return !result.ok && result.error.code === "not_found" && tailPlane
+            ? tailPlane.renewGrant(id, until)
+            : result;
+        },
+        async revokeGrant(id: string, cap?: number) {
+          const results = await Promise.all([
+            devicePlane.revokeGrant(id, cap),
+            ...(tailPlane ? [tailPlane.revokeGrant(id, cap)] : []),
+          ]);
+          return (
+            results.find((r) => !r.ok && r.error.code !== "not_found") ??
+            results.find((r) => r.ok) ??
+            results[0]!
+          );
+        },
+      }
+    : tailPlane;
   const git = input.gitProxy;
   const model = input.model;
   /** A renewal's answer: `codes` say the thing renewed is gone. */
@@ -373,7 +437,16 @@ function leaseAccessOf(input: {
     ...(plane
       ? {
           dataPlane: {
-            installGrant: (grant) => plane.installGrant(grant),
+            async installGrant(grant) {
+              if (input.plan.tailnetMcp && grant.id.startsWith("dp:")) {
+                const record = await input.store.transaction((tx) =>
+                  accessIn(tx, grant.id.slice(3)),
+                );
+                if (record && /^mcp-[0-9a-f-]{36}$/.test(record.worker))
+                  return input.plan.tailnetMcp.installGrant(grant);
+              }
+              return plane.installGrant(grant);
+            },
             renewGrant: async (id, expiresAt) =>
               noted(id, await plane.renewGrant(id, expiresAt), ["not_found"]),
             async revokeGrant(id) {
@@ -654,7 +727,7 @@ export function nodeList(heartbeatMs: number, now: () => number = Date.now) {
     };
     seen.set(id, { ...change(was), lastSeenAt: new Date(at).toISOString(), at });
   };
-  const role = (roles: NodeSummary["roles"], r: "worker" | "replica") =>
+  const role = (roles: NodeSummary["roles"], r: NodeSummary["roles"][number]) =>
     roles.includes(r) ? roles : [...roles, r];
   return {
     /** The dispatcher, recording each worker call before it is served. */
@@ -725,6 +798,21 @@ export function teamOptions(input: {
   const { engine } = input;
   return {
     node: input.node,
+    async authorityView() {
+      const state = await engine.core.authority();
+      if (state.state === "replica") throw Error("coordinator binding unavailable");
+      const missing = await engine.options.store.transaction(missingBlobHolds);
+      return {
+        id: input.node,
+        role: "coordinator",
+        epoch: state.authority.epoch,
+        authority: state.state === "coordinator" ? "active" : state.state,
+        ...(state.state === "retired" || state.state === "handing_off"
+          ? { successor: { node: state.successor.node } }
+          : {}),
+        ...(missing.length && { missingBlobHolds: missing }),
+      };
+    },
     async directory() {
       const views = (await engine.core.projections("directory")) as {
         directory?: DirectorySnapshot | null;
@@ -786,6 +874,8 @@ export type ServingWorkers = {
   addresses: PeerAddress[];
   /** The nodes it has heard from. */
   nodes(): Promise<NodeSummary[]>;
+  retentionChanged?(): Promise<void>;
+  nodeAdmin?: Awaited<ReturnType<typeof wireDeviceCoordinator>>["nodeAdmin"];
   close(): Promise<void>;
 };
 
@@ -799,7 +889,7 @@ export async function startServeWorkers(input: {
   engine: WorkflowEngine;
   scheduler: Pick<Scheduler, "workers">;
   store: EventStore;
-  source: CoreSource;
+  source: Pick<CoreSource, "sync" | "referencesBlob">;
   blobs: BlobStore;
   owner: Principal;
   /** Every pool the factory's workflows name: what a worker on this machine may serve. */
@@ -811,6 +901,9 @@ export async function startServeWorkers(input: {
   warn: (message: string) => void;
   /** MCP on workers (P2-F48): the same object `serveWorkersAccess` was given. */
   mcp?: ServeWorkersMcp;
+  remoteLeaseExpiry?: NonNullable<
+    Parameters<typeof openHttpsWorkerPlane>[0]["mcpClient"]
+  >["leaseExpiry"];
 }): Promise<ServingWorkers> {
   const { plan, engine } = input;
   const node: NodeId = plan.identity.coordinator;
@@ -827,7 +920,95 @@ export async function startServeWorkers(input: {
     stop.abort();
     await Promise.allSettled(closing);
   };
-  const log = sourceLog(engine.core as unknown as CoreLog, node);
+  const inventoryFile = process.env.FACTORY_OPERATOR_INVENTORY;
+  const inventory = inventoryFile ? await readInventory(inventoryFile) : undefined;
+  const local = { node, key: plan.identity.key };
+  const candidate = inventory?.candidates[0];
+  const standby =
+    candidate &&
+    inventory &&
+    (await input.store.transaction(async (tx) => {
+      const role = await storedRole(tx);
+      const retired =
+        role?.role === "coordinator" && role.lifecycle?.state === "retired"
+          ? { epoch: role.authority.epoch, successor: role.lifecycle.successor }
+          : undefined;
+      const entry = retired
+        ? inventory.epochs.find((e) => e.epoch === retired.epoch)
+        : inventory.epochs.at(-1);
+      if (entry?.key !== local.key)
+        throw Error("operator inventory belongs to a different coordinator");
+      if (retired) {
+        // Later inventories may appoint another standby. Serve the sealed log, and
+        // grant the transfer route only when its peer still matches this retirement.
+        const { successor } = retired;
+        return successor.key === candidate.key && successor.node === candidate.node
+          ? candidate
+          : undefined;
+      }
+      if (candidate.key === local.key) return;
+      const successor = { node: candidate.node, key: candidate.key };
+      if (role?.role !== "coordinator" || !role.lifecycle)
+        await enableStandby(tx, local, successor);
+      else {
+        const old = JSON.parse((await tx.get("authority", "standby")) ?? "null");
+        if (old?.key !== successor.key || old.node !== successor.node)
+          throw Error("standby appointment changed");
+      }
+      return candidate;
+    }));
+  let transfer: ReturnType<typeof handoffHandler> | undefined;
+  if (standby && inventory) {
+    transfer = handoffHandler(
+      input.store,
+      local,
+      standby,
+      async (operation) => {
+        const deadline = await input.store.transaction(async (tx) => {
+          const key = "handoff:" + operation;
+          const record = JSON.parse((await tx.get("authority", key)) ?? "null");
+          if (!record || record.canceled) throw Error("handoff_canceled");
+          // Handoffs begun by an older binary start their full waiting interval here.
+          if (record.startedAt === undefined) {
+            record.startedAt = engine.clock();
+            await tx.put("authority", key, JSON.stringify(record));
+          }
+          return record.startedAt + inventory.maxCapabilityLifetimeMs;
+        });
+        if (!(await input.scheduler.workers.drainForHandoff(operation, deadline)))
+          return { revoked: false, inFlight: [] };
+        if (!inventory.holders.length || engine.clock() >= deadline)
+          return { revoked: true, inFlight: [] };
+        const path = process.env.FACTORY_HANDOFF_ACKS;
+        if (!path || !existsSync(path)) return { revoked: false, inFlight: [] };
+        const proof = JSON.parse(await readFile(path, "utf8"));
+        const revoked =
+          proof.operation === operation &&
+          proof.revision === inventory.revision &&
+          proof.coordinatorKey === local.key &&
+          Array.isArray(proof.revoked) &&
+          inventory.holders.every((id) => proof.revoked.includes(id));
+        return { revoked, inFlight: [] };
+      },
+      engine.clock,
+    );
+  }
+  const log = promotionSourceLog(engine.core as unknown as CoreLog, node, {}, transfer);
+  const filtered = coordinatorFiltered(engine, node, input.owner);
+  const syncFor = (routes: SyncRoutes): SyncRoutes => ({
+    ...routes,
+    handle(peer, req) {
+      if (peer.roles.includes("filtered_replica")) return filtered(peer, req);
+      const appointed =
+        transfer &&
+        standby &&
+        peer.roles.includes("replica") &&
+        !peer.roles.includes("filtered_replica") &&
+        peer.node === standby.node &&
+        peer.key === (standby.transportKey ?? standby.key);
+      return routes.handle(appointed ? { ...peer, roles: [...peer.roles, "standby"] } : peer, req);
+    },
+  });
   const blobs = {
     store: input.blobs,
     async referenced(hash: string) {
@@ -853,7 +1034,7 @@ export async function startServeWorkers(input: {
     input.warn(`sync route: ${(error as Error)?.message ?? String(error)}`);
   const router = (authenticator: PeerAuthenticator) => ({
     routes: [
-      syncRoutes({ log, blobs, onPeer }),
+      syncFor(syncRoutes({ log, blobs, onPeer })),
       // Without reauthentication, a tailnet worker's claim is refused (R1a-H8).
       workerRoutes(known.observe(workers), {
         reauthenticate: reauthenticateWith(authenticator),
@@ -898,16 +1079,65 @@ export async function startServeWorkers(input: {
     // serves replicas and device enrollment only: it has no data plane for a worker's sandboxes,
     // so a worker's call is refused before the dispatcher sees it (P2-R2a M2).
     const https = plan.https;
+    let nodeAdmin: ServingWorkers["nodeAdmin"];
     if (https) {
       const up = await wireDeviceCoordinator({
         stateDir: input.stateDir,
         engine: engine.core as unknown as Parameters<typeof wireDeviceCoordinator>[0]["engine"],
         tls: https,
-        routes: () => [syncRoutes({ log, blobs, onPeer }), noWorkersOverHttps],
+        routes: () =>
+          (plan.httpsData
+            ? [syncRoutes({ log, blobs, onPeer })]
+            : [syncRoutes({ log, blobs, onPeer }), noWorkersOverHttps]
+          ).map(syncFor),
+        ...(plan.httpsData && {
+          plane: async (directory) => {
+            const cfg = plan.httpsData!;
+            const gateway = input.mcp?.gateway;
+            const plane = await openHttpsWorkerPlane({
+              authority: stop.signal,
+              stateDir: input.stateDir,
+              socketPath: cfg.socketPath,
+              request: {
+                port: Number(new URL(cfg.origin).port || 443),
+                modelTarget: input.modelProxyUrl,
+                owner: plan.identity.key,
+                ...(gateway && {
+                  mcp: { port: gateway.port, serverName: gateway.serverName, caPem: gateway.caPem },
+                }),
+                https: {
+                  origin: cfg.origin,
+                  bindIp: https.host,
+                  certFile: cfg.certFile,
+                  keyFile: cfg.keyFile,
+                },
+              },
+              directory,
+              service: known.observe(workers),
+              ...(input.remoteLeaseExpiry && {
+                mcpClient: {
+                  active: async (d) => (await directory.grant(d))?.role === "mcp_client",
+                  leaseExpiry: input.remoteLeaseExpiry,
+                },
+              }),
+              grantCap: (id) =>
+                input.store.transaction(async (tx) => (await accessIn(tx, id.slice(3)))?.cap),
+              nodeForKey: async (key) =>
+                (
+                  (await engine.core.projections("directory")) as unknown as {
+                    directory: DirectorySnapshot | null;
+                  }
+                ).directory?.nodes?.find((n) => n.key === key && !n.inactive)?.node,
+            });
+            plan.devicePlane = plane;
+            return plane;
+          },
+        }),
         signal: stop.signal,
       });
       closing.push(up.closed);
       addresses.push(up.address);
+      nodeAdmin = up.nodeAdmin;
     }
     // Publish the local address before reconciling the plane, the last fallible step.
     publishCoordinatorInfo(input.stateDir, { node, modelProxy: input.modelProxyUrl });
@@ -940,11 +1170,15 @@ export async function startServeWorkers(input: {
         fail(`factory-net refused to start the data plane: ${started.error.message}`);
     }
     // Let grants for leases that outlive this process lapse on factory-net's clock.
+    const sweeper = coordinatorRetention(input.store, engine, input.warn);
+    stop.signal.addEventListener("abort", () => closing.push(sweeper.close()), { once: true });
     ready = true;
     let closed: Promise<void> | undefined;
     return {
+      retentionChanged: sweeper.trigger,
       identity: plan.identity,
       addresses,
+      ...(nodeAdmin && { nodeAdmin }),
       async nodes() {
         const open = await records.open();
         const running = await input.store.transaction(async (tx) => {

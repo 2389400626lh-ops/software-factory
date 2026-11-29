@@ -230,3 +230,13 @@ export type BlockedReason =
  * have done. 'auto': auto-approved, with sampled audits.
  */
 export type AutonomyMode = "approve" | "shadow" | "auto";
+
+export type RetentionPolicy = {
+  maxAgeDays: {
+    transcripts?: number;
+    traces?: number;
+    previews?: number;
+    restricted_artifacts?: number;
+    restricted_context?: number;
+  };
+};

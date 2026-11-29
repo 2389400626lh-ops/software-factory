@@ -21,6 +21,7 @@
  * argv[2]: a JSON file with the state directory, the tailnet's socket and ports, and the timing.
  */
 import { readFileSync } from "node:fs";
+import { createMemoryVault, generateSigningKey, secret } from "@agentrail/broker";
 import type { Principal } from "@agentrail/contracts";
 import { createDataPlaneClient } from "@agentrail/net";
 import type { CoreSource } from "@agentrail/server";
@@ -30,7 +31,6 @@ import {
   type GitProxy,
   memoryStore,
 } from "@agentrail/workflow";
-import { createMemoryVault, generateSigningKey, secret } from "../../../broker/src/index.ts";
 import { factoryYaml, loadAgent, runnerYaml, setup } from "../../../workflow/test/fixture.ts";
 import type { UpArgs } from "../../src/up-args.ts";
 import { remoteMcpAccess, wireMcp } from "../../src/up-mcp.ts";

@@ -55,6 +55,9 @@
         "@agentrail/workflow": "workspace:*",
         "yaml": "2.9.1",
       },
+      "devDependencies": {
+        "@agentrail/server": "workspace:*",
+      },
     },
     "packages/approvals": {
       "name": "@agentrail/approvals",
@@ -109,6 +112,7 @@
         "@agentrail/broker": "workspace:*",
         "@agentrail/budgets": "workspace:*",
         "@agentrail/cel": "workspace:*",
+        "@agentrail/config": "workspace:*",
         "@agentrail/context": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
@@ -137,6 +141,18 @@
         "@agentrail/telemetry": "workspace:*",
         "@agentrail/verify": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+        "yaml": "2.8.1",
+      },
+      "devDependencies": {
+        "@agentrail/verifier": "workspace:*",
+      },
+    },
+    "packages/config": {
+      "name": "@agentrail/config",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "tar-stream": "^2.1.4",
         "yaml": "2.8.1",
       },
     },
@@ -214,6 +230,10 @@
         "@modelcontextprotocol/sdk": "1.32.2",
         "zod": "4.6.7",
       },
+      "devDependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/server": "workspace:*",
+      },
     },
     "packages/gates": {
       "name": "@agentrail/gates",
@@ -246,6 +266,7 @@
         "@agentrail/sandbox": "workspace:*",
       },
       "devDependencies": {
+        "@agentrail/agent-stage": "workspace:*",
         "fast-check": "^4.3.0",
       },
     },
@@ -260,6 +281,7 @@
         "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
+        "@agentrail/directory": "workspace:*",
         "@agentrail/github-app": "workspace:*",
         "@agentrail/store": "workspace:*",
         "fast-check": "4.11.0",
@@ -317,6 +339,12 @@
       "dependencies": {
         "@agentrail/workflow": "workspace:*",
       },
+      "devDependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/notify": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/sync": "workspace:*",
+      },
     },
     "packages/notify": {
       "name": "@agentrail/notify",
@@ -328,6 +356,7 @@
       },
       "devDependencies": {
         "@agentrail/directory": "workspace:*",
+        "@agentrail/server": "workspace:*",
       },
     },
     "packages/redteam": {
@@ -348,6 +377,12 @@
         "@agentrail/store": "workspace:*",
         "@agentrail/sync": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/approvals": "workspace:*",
+        "@agentrail/broker": "workspace:*",
+        "@agentrail/budgets": "workspace:*",
+        "@agentrail/mcp-gateway": "workspace:*",
       },
     },
     "packages/relay": {
@@ -372,6 +407,19 @@
     "packages/sandbox": {
       "name": "@agentrail/sandbox",
       "version": "0.0.0",
+      "devDependencies": {
+        "@agentrail/harness": "workspace:*",
+      },
+    },
+    "packages/sdk": {
+      "name": "@agentrail/sdk",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/server": "workspace:*",
+      },
     },
     "packages/server": {
       "name": "@agentrail/server",
@@ -395,6 +443,8 @@
         "hono": "4.13.21",
       },
       "devDependencies": {
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/verify": "workspace:*",
         "fast-check": "^4.11.0",
       },
     },
@@ -435,6 +485,7 @@
         "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
+        "@agentrail/broker": "workspace:*",
         "fast-check": "4.11.0",
       },
     },
@@ -476,6 +527,7 @@
       },
       "devDependencies": {
         "@agentrail/ledger": "workspace:*",
+        "@agentrail/net": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
         "yaml": "2.8.1",
@@ -495,6 +547,13 @@
         "yaml": "2.8.1",
       },
       "devDependencies": {
+        "@agentrail/agent-stage": "workspace:*",
+        "@agentrail/approvals": "workspace:*",
+        "@agentrail/budgets": "workspace:*",
+        "@agentrail/context": "workspace:*",
+        "@agentrail/directory": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
+        "@agentrail/server": "workspace:*",
         "fast-check": "^4.11.0",
       },
     },
@@ -548,6 +607,8 @@
 
     "@agentrail/cli": ["@agentrail/cli@workspace:packages/cli"],
 
+    "@agentrail/config": ["@agentrail/config@workspace:packages/config"],
+
     "@agentrail/context": ["@agentrail/context@workspace:packages/context"],
 
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
@@ -593,6 +654,8 @@
     "@agentrail/resources": ["@agentrail/resources@workspace:packages/resources"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
+
+    "@agentrail/sdk": ["@agentrail/sdk@workspace:packages/sdk"],
 
     "@agentrail/server": ["@agentrail/server@workspace:packages/server"],
 
@@ -1207,6 +1270,8 @@
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
 
     "@agentrail/cli/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
+
+    "@agentrail/config/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
 
     "@agentrail/store/kysely": ["kysely@0.28.20", "", {}, "sha512-D7rXCs0Psxq2hqjg15PGzk/k2bsWY1ohT9o/Xzl8SzgWExT6GiHCz4Z0NP1z5uOE3WBG7gJ46kYdgLYCOlaLoA=="],
 

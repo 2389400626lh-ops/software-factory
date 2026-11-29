@@ -76,7 +76,7 @@ const failed = (code: string, message: string, retryable: boolean): AgentStageOu
 });
 
 export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
-  const harnesses = options.harnesses ?? (() => defaultHarnesses());
+  const harnesses = options.harnesses ?? (() => defaultHarnesses(process.env.FACTORY_ACP_COMMAND));
   return leasedExecutor(async (request, hooks) => {
     let gitCredential = options.deps.gitCredential;
     if (options.gitAtCapacity?.()) {

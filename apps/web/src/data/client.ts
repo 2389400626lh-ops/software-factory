@@ -19,10 +19,13 @@ import type {
   ContextSearchResponse,
   ContextWriteResponse,
   CostEstimate,
+  DirectoryCommand,
   DirectoryResponse,
   FindingsReportsResponse,
   LedgerEntry,
   NodeSummary,
+  NodeTokenRequest,
+  NodeTokenResponse,
   NodeView,
   PlanComment,
   PushKeyResponse,
@@ -31,6 +34,7 @@ import type {
   RunPreviewsResponse,
   SessionEvent,
   Sha256,
+  TeamPolicyDryRunResponse,
   TeamPolicyPut,
   TeamPolicyResponse,
   WorkflowsResponse,
@@ -247,8 +251,11 @@ export interface FactoryClient {
   node(): Promise<NodeView | undefined>;
   /** Team mode: the directory. `view: "full"` (with identities) only for those who may see them */
   getDirectory(): Promise<Result<DirectoryResponse>>;
+  changeDirectory?(command: DirectoryCommand): Promise<Result>;
   /** Team mode, maintainers: the workers and replicas the coordinator knows, live */
   listNodes(): Promise<Result<NodeSummary[]>>;
+  mintNodeToken?(grant: NodeTokenRequest): Promise<Result<NodeTokenResponse>>;
+  forgetNode?(id: string): Promise<Result>;
 
   // Phase 2 Wave 3: connections, web push and context records. Push and context are team mode
   // only: solo mode answers `NO_TEAM` and shows none of them. Connections work in solo mode too
@@ -290,6 +297,7 @@ export interface FactoryClient {
   getTeamPolicy(): Promise<Result<TeamPolicyResponse>>;
   /** Sets the team policy (admins), naming the version read; `stale` when another replaced it */
   putTeamPolicy(put: TeamPolicyPut): Promise<PolicyWrite>;
+  previewTeamPolicy?(put: TeamPolicyPut): Promise<Result<TeamPolicyDryRunResponse>>;
   /** Every spend window with a limit, today's and this month's */
   listBudgets(): Promise<Result<BudgetsResponse>>;
   /** A run's open previews */

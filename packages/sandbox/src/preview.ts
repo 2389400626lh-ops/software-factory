@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, readlinkSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -11,6 +13,35 @@ export const defaultPreviewGatewayImage =
 
 export const previewOwnerFile = "owner-start";
 const exec = promisify(execFile);
+
+// A PID is meaningful only within its boot and PID namespace. Put that
+// identity in the directory name so older sweepers also leave it alone.
+export const previewNamespace = (() => {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return createHash("sha256")
+      .update(boot + ":" + readlinkSync("/proc/self/ns/pid"))
+      .digest("hex")
+      .slice(0, 16);
+  } catch {
+    // Without procfs only this process can safely recognize its allocations.
+    return randomUUID().replaceAll("-", "").slice(0, 16);
+  }
+})();
+
+export function previewOwnerPid(
+  name: string,
+  namespace = previewNamespace,
+  { allowLegacy = namespace === undefined } = {},
+): number | undefined {
+  const match = /^sf-pv-([1-9]\d{0,9})-(?:(?:v2|v3-([a-f0-9]{16}))-)?[a-zA-Z0-9]{6}$/.exec(name);
+  if (!match) return undefined;
+  const tag = match[2];
+  if (tag === undefined ? !allowLegacy : tag !== namespace) return undefined;
+  const pid = Number(match[1]);
+  return pid <= 2147483647 ? pid : undefined;
+}
 
 export async function previewProcessStart(pid: number): Promise<string | undefined> {
   try {
@@ -33,7 +64,8 @@ export async function previewProcessStart(pid: number): Promise<string | undefin
 }
 
 export async function makePreviewDirectory(): Promise<string> {
-  const path = await mkdtemp(`/tmp/sf-pv-${process.pid}-v2-`);
+  const owner = previewNamespace ? `v3-${previewNamespace}` : "v2";
+  const path = await mkdtemp(`/tmp/sf-pv-${process.pid}-${owner}-`);
   try {
     const start = await previewProcessStart(process.pid);
     if (start) await writeFile(join(path, previewOwnerFile), start, { mode: 0o600 });

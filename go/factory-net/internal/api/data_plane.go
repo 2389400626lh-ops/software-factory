@@ -24,9 +24,10 @@ const factoryCapability = "agentrail.dev/cap/factory"
 
 // DataPlaneRequest opens a separate tailnet port for the worker relay.
 type DataPlaneRequest struct {
-	Port        int    `json:"port"`
-	ModelTarget string `json:"modelTarget"`
-	Owner       string `json:"owner,omitempty"`
+	HTTPS       *HTTPSPlane `json:"https,omitempty"`
+	Port        int         `json:"port"`
+	ModelTarget string      `json:"modelTarget"`
+	Owner       string      `json:"owner,omitempty"`
 	// MCP is the coordinator's MCP gateway, its TLS front on loopback (P2-F48): a worker's /mcp
 	// goes there, under the lease grant that names its bearer. Absent: /mcp is 404.
 	MCP *MCPTarget `json:"mcp,omitempty"`
@@ -81,7 +82,11 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data plane requires an explicit --git-port for the Git data listener")
 		return
 	}
-	if !s.running(w, r.Context()) {
+	if req.HTTPS == nil && s.tn == nil {
+		writeError(w, 400, CodeBadRequest, "standalone plane requires HTTPS")
+		return
+	}
+	if req.HTTPS == nil && !s.running(w, r.Context()) {
 		return
 	}
 	created, err := s.startDataPlane(req, model, mcp)
@@ -109,11 +114,18 @@ func (p *planeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Caller holds s.mu.
 func (s *Server) dataPlaneRoutes(model *target, mcp relay.Upstream) http.Handler {
+	grant := s.dataGrantFor
+	if s.tn == nil {
+		grant = func(r *http.Request) context.Context {
+			ctx, _ := r.Context().Value(verifiedGrant{}).(context.Context)
+			return ctx
+		}
+	}
 	return relay.DataPlane(
 		relay.Upstream{Origin: model.origin, Socket: model.unix},
 		relay.Upstream{Origin: &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(s.gitDataPort))}},
 		mcp,
-		s.dataGrantFor,
+		grant,
 	)
 }
 
@@ -132,12 +144,22 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.U
 	if s.closing {
 		return false, &apiError{http.StatusConflict, CodeConflict, "server is closing"}
 	}
+	if req.HTTPS != nil && s.tn != nil {
+		return false, &apiError{400, CodeBadRequest, "configure HTTPS on the standalone git-proxy"}
+	}
+	routes := s.dataPlaneRoutes(model, mcp)
 	old := s.dataPlane
+	if old != nil && old.https != nil && (req.HTTPS == nil || *req.HTTPS != *old.https) {
+		return false, &apiError{409, CodeConflict, "stop HTTPS before changing listener identity"}
+	}
+	if req.HTTPS != nil {
+		routes = s.httpsAdmission(*req.HTTPS, routes)
+	}
 	if old != nil && old.owner != req.Owner {
 		return false, &apiError{http.StatusConflict, CodeConflict, "the data plane belongs to another coordinator"}
 	}
 	if old != nil && old.info.Port == req.Port {
-		old.plane.set(s.dataPlaneRoutes(model, mcp))
+		old.plane.set(routes)
 		old.info.Target = req.ModelTarget
 		s.logf("data plane: tailnet port %d kept, model and MCP targets replaced", req.Port)
 		return false, nil
@@ -145,17 +167,25 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.U
 	if s.exposed[req.Port] != nil {
 		return false, &apiError{http.StatusConflict, CodeConflict, "data-plane port is exposed already"}
 	}
-	ln, err := s.tn.Listen(":" + strconv.Itoa(req.Port))
+	var ln net.Listener
+	var err error
+	if req.HTTPS != nil {
+		ln, err = req.HTTPS.listen(req.Port)
+	} else {
+		ln, err = s.tn.Listen(":" + strconv.Itoa(req.Port))
+	}
 	if err != nil {
-		return false, &apiError{http.StatusConflict, CodeConflict, "could not bind data-plane tailnet port: " + err.Error()}
+		return false, &apiError{http.StatusConflict, CodeConflict, "could not bind data-plane port: " + err.Error()}
 	}
 	plane := &planeHandler{}
-	plane.set(s.dataPlaneRoutes(model, mcp))
-	e := &exposure{
+	plane.set(routes)
+	e := &exposure{https: req.HTTPS,
 		info: Exposure{Port: req.Port, Target: req.ModelTarget},
 		ln:   ln,
 		srv: &http.Server{
 			Handler:                      plane,
+			IdleTimeout:                  time.Minute,
+			MaxHeaderBytes:               64 << 10,
 			DisableGeneralOptionsHandler: true,
 			ReadHeaderTimeout:            10 * time.Second,
 			ErrorLog:                     log.New(io.Discard, "", 0),
@@ -163,13 +193,34 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.U
 		plane: plane,
 		owner: req.Owner,
 	}
+	if req.HTTPS != nil {
+		generation, err := req.HTTPS.generation()
+		if err != nil {
+			ln.Close()
+			return false, &apiError{503, CodeUnavailable, "could not verify coordinator generation"}
+		}
+		e.generation = generation
+		go func() {
+			// This response never carries application data. An EOF or an unexpected
+			// byte means the owner generation ended.
+			var one [1]byte
+			generation.Read(one[:])
+			s.stopPlaneIf(e)
+		}()
+	}
 	s.dataPlane = e
 	go func() {
 		if err := e.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.logf("data-plane listener stopped: %v", err)
+			if err := s.stopPlaneIf(e); err != nil {
+				s.logf("stop failed listener: %v", err)
+			}
 		}
 	}()
 	if old != nil {
+		if old.generation != nil {
+			old.generation.Close()
+		}
 		_ = old.srv.Close()
 		_ = old.ln.Close()
 		s.logf("data plane: moved from tailnet port %d to %d", old.info.Port, req.Port)
@@ -188,30 +239,35 @@ func (s *Server) tailnetPeer(r *http.Request) *apitype.WhoIsResponse {
 	return who
 }
 
-func (s *Server) workerPeerID(r *http.Request) string {
-	who := s.tailnetPeer(r)
-	if who == nil {
-		return ""
-	}
+func hasRole(who *apitype.WhoIsResponse, role string) bool {
 	for _, raw := range who.CapMap[factoryCapability] {
 		var grant struct {
 			Role  string   `json:"role"`
 			Pools []string `json:"pools"`
 			Tags  []string `json:"tags"`
 		}
-		if json.Unmarshal([]byte(raw), &grant) == nil && grant.Role == "worker" {
-			return string(who.Node.StableID)
+		if json.Unmarshal([]byte(raw), &grant) == nil && grant.Role == role {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
-func (s *Server) stopDataPlane() error {
+func (s *Server) stopDataPlane() error { return s.stopPlaneIf(nil) }
+
+func (s *Server) stopPlaneIf(expected *exposure) error {
 	s.mu.Lock()
 	e := s.dataPlane
+	if expected != nil && e != expected {
+		s.mu.Unlock()
+		return nil
+	}
 	if e == nil {
 		s.mu.Unlock()
 		return &apiError{http.StatusNotFound, CodeNotFound, "data plane is not active"}
+	}
+	if e.generation != nil {
+		e.generation.Close()
 	}
 	_ = e.srv.Close()
 	_ = e.ln.Close()
@@ -230,8 +286,25 @@ func (s *Server) stopDataPlane() error {
 	return nil
 }
 
-func (s *Server) handleStopDataPlane(w http.ResponseWriter, _ *http.Request) {
-	if err := s.stopDataPlane(); err != nil {
+func (s *Server) handleStopDataPlane(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MembershipSocket string `json:"membershipSocket"`
+	}
+	if !readDataJSON(w, r, &req, true) {
+		return
+	}
+	var expected *exposure
+	if req.MembershipSocket != "" {
+		s.mu.Lock()
+		expected = s.dataPlane
+		matches := expected != nil && expected.https != nil && expected.https.MembershipSocket == req.MembershipSocket
+		s.mu.Unlock()
+		if !matches {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	if err := s.stopPlaneIf(expected); err != nil {
 		writeAPIError(w, err)
 		return
 	}

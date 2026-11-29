@@ -40,6 +40,7 @@
 import type {
   ApprovalChannel,
   ApprovalDecidedPayload,
+  ArtifactTombstonedV2Payload,
   Binding,
   ContextRecordContent,
   ContextRecordKind,
@@ -57,6 +58,7 @@ import type {
   PreviewView,
   Principal,
   PublicDirectory,
+  ReviewLink,
   Role,
   RunId,
   RunSummary,
@@ -119,6 +121,7 @@ export type RunsResponse = RunSummary[];
 
 /** GET runs/:id (404 with ApiError when unknown). */
 export type RunDetailResponse = {
+  sandbox?: { leaseId: string; commandControl: true; control?: ControlView };
   run: RunSummary;
   /** One card per artifact version, newest first. The first is the current one. */
   evidence: EvidenceCard[];
@@ -142,6 +145,7 @@ export type RunDetailResponse = {
 
 /** One artifact a stage produced. Content artifacts are fetched from `blob` by `hash`. */
 export type ArtifactView = {
+  availability?: ContentAvailability;
   name: string;
   /** `factory/triage`, `text/spec` or `git/change`. */
   type: string;
@@ -347,6 +351,10 @@ export const TEAM_API_ROUTES = {
   users: `${API_PREFIX}/users`,
   /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
   nodes: `${API_PREFIX}/nodes`,
+  /** POST a NodeTokenRequest (nodes.manage). The response contains a one-time token. */
+  nodeTokens: `${API_PREFIX}/nodes/tokens`,
+  /** POST to revoke a device binding (nodes.manage). */
+  nodeForget: `${API_PREFIX}/nodes/:id/forget`,
   /**
    * POST, on the owner's 0600 socket only (`factory login`): a one-time code for a browser session
    * as the owner (`LoginCodeResponse`). Any other channel answers 403 `AccessError`. On a
@@ -506,6 +514,22 @@ export type TeamPolicyPut = {
   reason?: string;
 };
 
+/** Advertised by GET team-policy when PUT with dryRun=true can safely preview a candidate. */
+export const TEAM_POLICY_DRY_RUN_HEADER = "x-factory-dry-run";
+
+export type TeamPolicyImpact = { repo: string; workflow: string } & (
+  | { status: "ok" }
+  | { status: "raised"; raised: string[] }
+  | { status: "refused"; reasons: string[] }
+);
+
+/** PUT team-policy?dryRun=true. Each summary count is over repository/workflow pairs. */
+export type TeamPolicyDryRunResponse = {
+  dryRun: true;
+  impacts: TeamPolicyImpact[];
+  summary: Record<TeamPolicyImpact["status"], number>;
+};
+
 /** Why a team policy change was refused. */
 export type TeamPolicyRefusal = {
   ok: false;
@@ -536,7 +560,42 @@ export type BudgetWindowView = {
 export type BudgetsResponse = { at: Timestamp; windows: BudgetWindowView[] };
 
 /** GET `TEAM_API_ROUTES.runPreviews`. */
-export type RunPreviewsResponse = { previews: PreviewView[] };
+export type ReviewTarget = Pick<ReviewLink, "artifactHash" | "headSha">;
+export type StartReview = ReviewTarget & { key: string };
+export type ReviewView = ReviewLink & {
+  stage: StageInstance;
+  requestedBy: Principal;
+  state: "queued" | "starting" | "open" | "closed" | "failed";
+  expiresAt: number;
+  previewId?: string;
+  url?: string;
+  reason?: string;
+};
+export type Take = { leaseId: string; key: string };
+export type ControlRef = { leaseId: string; controlId: string };
+export type ControlView = ControlRef & {
+  holder: Principal;
+  state: "pausing" | "held" | "closing";
+  expiresAt: number;
+  maxExpiresAt: number;
+};
+export type RunCommand = ControlRef & { key: string; command: string };
+export type EndControl = ControlRef & { key: string; disposition: "resume" | "submit" };
+export type RunPreviewsResponse = { previews: PreviewView[]; reviews?: ReviewView[] };
+export type TombstoneInfo =
+  | ArtifactTombstonedV2Payload
+  | {
+      sha256: Sha256;
+      reason: "retention" | "manual" | "secret_detected";
+      tombstonedAt: Timestamp;
+    };
+export type ContentAvailability =
+  | { state: "live" }
+  | { state: "tombstoned"; tombstone: TombstoneInfo };
+export type ArtifactTombstonedResponse = {
+  ok: false;
+  error: { code: "artifact_tombstoned"; tombstone: TombstoneInfo };
+};
 
 /**
  * One SSE message of `TEAM_API_ROUTES.runSession`: a harness event of the running attempt, in the
@@ -599,6 +658,7 @@ export type ConnectionsResponse = {
 
 /** POST `TEAM_API_ROUTES.factoryMcpSessions`. */
 export type FactoryMcpSessionRequest = {
+  peer?: { transport: "https" | "tailnet"; key: string };
   runId: RunId;
   /** The session's scopes, the Factory MCP's names (`work.claim`, `submit`, …). Default: all. */
   scopes?: string[];
@@ -643,6 +703,7 @@ export type ContextWriteInfo = {
 
 /** A context record as the API serves it (P2-28's `ContextRecord`). */
 export type ContextRecordView = {
+  availability?: ContentAvailability;
   id: string;
   kind: ContextRecordKind;
   revision: number;
@@ -793,6 +854,11 @@ export type MeView = {
 
 /** The node that answered, for the header bar and the replica banner (ADR-0013, ADR-0018). */
 export type NodeView = {
+  authority?: "active" | "handing_off" | "retired" | "recovering";
+  successor?: { node: string };
+  ready?: boolean;
+  readiness?: { ready: boolean; caughtUp: boolean; missingBlobs: number; missing?: Sha256[] };
+  missingBlobHolds?: { runId: string; missing: Sha256[] }[];
   /** This node's id. */
   id: string;
   /**
@@ -822,7 +888,7 @@ export type NodeSummary = {
   id: string;
   /** The stable transport key the node id is bound to (ADR-0013). */
   key: string;
-  roles: ("worker" | "replica")[];
+  roles: ("worker" | "replica" | "filtered_replica" | "standby" | "mcp_client")[];
   transport: "unix" | "tailnet" | "https";
   /** A person's own machine. Tagged nodes (shared workers) have none. */
   owner?: Principal;
@@ -840,6 +906,16 @@ export type NodeSummary = {
 
 /** GET nodes */
 export type NodesResponse = { nodes: NodeSummary[] };
+
+/** Node roles supported by the current HTTPS enrollment transport. */
+export type NodeTokenRequest = {
+  role: "replica" | "worker" | "filtered_replica" | "mcp_client";
+  userId?: string;
+  pools: string[];
+  tags?: string[];
+};
+export type NodeTokenResponse = { token: string };
+export type NodeForgetResponse = { ok: true };
 
 /**
  * GET users. `full` (with identities) for callers who may `read_restricted`; `public` for the
@@ -949,12 +1025,14 @@ export type AccessRefusal =
    * 503: this replica is still copying the coordinator's baseline of history, so anything it
    * answered could be partial; `coordinator` is where to read meanwhile.
    */
-  | "replica_syncing";
+  | "replica_syncing"
+  | "not_coordinator";
 
 export type AccessError = {
   ok: false;
   error: string;
   code: AccessRefusal;
+  reason?: "retired" | "handing_off" | "recovering";
   /** For `role_required`: any one of these roles would do. */
   needs?: Role[];
   /** For `read_only_replica` and `replica_syncing`. */

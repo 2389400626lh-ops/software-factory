@@ -4,8 +4,8 @@ import { createServer, request } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createLocalProvider } from "@agentrail/sandbox/local";
 import { expect, it } from "vitest";
-import { createLocalProvider } from "../../sandbox/src/local.ts";
 import { createPreviewPublisher } from "../src/worker-preview.ts";
 
 async function availablePort() {

@@ -27,7 +27,7 @@
  * checks no reports.
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
-import type { Fence } from "@agentrail/core";
+import { type Fence, journalAcceptedPush, orderedCommits } from "@agentrail/core";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { AcceptedHead, AgentStageRequest, GitPushRecord, LeaseId } from "./contract.ts";
 import type { HeldReservation } from "./reservations.ts";
@@ -177,7 +177,19 @@ export type LeaseUpload = {
 };
 
 /** A run's accepted head for one ref, and the head a report in progress would make it. */
-type HeadRecord = { current?: AcceptedHead; pending?: AcceptedHead };
+type HeadRecord = {
+  current?: AcceptedHead;
+  pending?: AcceptedHead;
+  adopted?: {
+    runId: string;
+    ref: string;
+    sha: string;
+    artifact: string;
+    leaseId?: string;
+    sessionId?: never;
+    push?: never;
+  };
+};
 
 const fenceKey = (f: Fence) => `fence:${JSON.stringify([f.stream, f.generation, f.epoch])}`;
 const claimKey = (worker: string, claimId: string) => `claim:${JSON.stringify([worker, claimId])}`;
@@ -275,8 +287,10 @@ export async function handedBackIn(tx: StoreTransaction, leaseId: string): Promi
  * the live fence of the lease whose close it comes from (R1a-H7), that the log took its hand-back
  * (`handedBackIn`, R3f M1, R3h M1), and marks that close's head taken (P2-F38, H5).
  */
-export const acceptHeadIn = (tx: StoreTransaction, head: AcceptedHead) =>
-  write(tx, headKey(head.runId, head.ref), { current: head } satisfies HeadRecord);
+export async function acceptHeadIn(tx: StoreTransaction, head: AcceptedHead) {
+  await journalAcceptedPush(tx, head, head.push.at);
+  await write(tx, headKey(head.runId, head.ref), { current: head } satisfies HeadRecord);
+}
 
 /**
  * Records a grant inside the caller's transaction (one under writer authority and the fence that
@@ -387,7 +401,7 @@ export function leaseRecords(store: EventStore) {
     async head(runId: string, ref: string, recorded: (leaseId: string) => Promise<boolean>) {
       const h = await tx((t) => read<HeadRecord>(t, headKey(runId, ref)));
       if (h?.pending && (await recorded(h.pending.leaseId))) return h.pending;
-      return h?.current;
+      return h?.current ?? h?.adopted;
     },
     /** Notes the head a report will make the run's, before the report is recorded. */
     pendingHead(head: AcceptedHead) {
@@ -401,11 +415,14 @@ export function leaseRecords(store: EventStore) {
       return tx(async (t) => {
         const h = await read<HeadRecord>(t, headKey(runId, ref));
         if (!h?.pending || h.pending.leaseId !== leaseId) return;
+        if (accepted) await journalAcceptedPush(t, h.pending, h.pending.push.at);
         const next: HeadRecord = accepted
           ? { current: h.pending }
           : h.current
             ? { current: h.current }
-            : {};
+            : h.adopted
+              ? { adopted: h.adopted }
+              : {};
         await write(t, headKey(runId, ref), next);
       });
     },
@@ -413,3 +430,45 @@ export function leaseRecords(store: EventStore) {
 }
 
 export type LeaseRecords = ReturnType<typeof leaseRecords>;
+
+/** Restore report evidence from accepted git artifacts without inventing a push/session record. */
+export async function rebuildAcceptedHeads(tx: StoreTransaction) {
+  const receipts = await tx.entries?.("receipt");
+  if (!receipts) throw new Error("receipt enumeration required");
+  const outcomes = new Map<string, string>();
+  for (const { key, value } of receipts) {
+    if (!key.startsWith("outcome:")) continue;
+    for (const id of (JSON.parse(value) as { events: string[] }).events)
+      outcomes.set(id, key.slice(8));
+  }
+  for await (const commit of orderedCommits(tx)) {
+    if (commit.acceptedHead) {
+      const h = commit.acceptedHead;
+      await write(tx, headKey(h.runId, h.ref), { current: h });
+    }
+    for (const event of commit.events) {
+      if (event.type !== "artifact.recorded") continue;
+      const { manifest } = event.payload as import("@agentrail/contracts").ArtifactRecordedPayload;
+      const git = manifest.git;
+      if (
+        manifest.type !== "git/change" ||
+        !git?.branch ||
+        !git.commit ||
+        !event.stream.startsWith("run:")
+      )
+        continue;
+      const runId = manifest.producedBy.runId;
+      if (event.stream !== "run:" + runId) continue;
+      const ref = "refs/heads/" + git.branch;
+      const leaseId = outcomes.get(event.id);
+      const adopted = {
+        runId,
+        ref,
+        sha: git.commit,
+        artifact: event.id,
+        ...(leaseId ? { leaseId } : {}),
+      };
+      await write(tx, headKey(runId, ref), { adopted });
+    }
+  }
+}

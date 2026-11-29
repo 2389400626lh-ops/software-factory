@@ -11,6 +11,7 @@ import type {
   Metadata,
   Name,
   PoolRef,
+  RetentionPolicy,
   WorkflowRef,
 } from "./common.ts";
 import type { PoolSpec } from "./pool.ts";
@@ -133,7 +134,7 @@ export type Integrations = {
      * certificates, whose names appear in public Certificate Transparency logs), or a PEM
      * certificate chain and key you provide (files).
      */
-    https: 
+    https:
       | "tailscale"
       | {
         cert_file: string;
@@ -200,9 +201,5 @@ export type FactorySpec = {
   defaults?: Defaults;
   budgets?: Budgets;
   integrations?: Integrations;
-  /**
-   * How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a
-   * tombstone.
-   */
-  retention?: { [key: string]: Duration | "forever" };
+  retention?: { [key: string]: Duration | "forever" } | RetentionPolicy;
 };

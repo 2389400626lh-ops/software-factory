@@ -5,8 +5,8 @@ import {
   TEAM_API_ROUTES as routes,
   type SessionEvent,
 } from "@agentrail/contracts";
+import { PolicyError } from "@agentrail/directory";
 import { expect, it } from "vitest";
-import { PolicyError } from "../../directory/src/policy.ts";
 import { memorySource, type PolicyRoutesOptions, toEvents } from "../src/index.ts";
 import { policyRoutePermissions } from "../src/policy-routes.ts";
 import { sessionFromRing } from "../src/session-ring.ts";
@@ -466,6 +466,42 @@ it("clears the heartbeat at shutdown even when a pending write is backpressured"
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(stopped).toBe(true);
     await expect(response.text()).rejects.toThrow();
+  } finally {
+    h.close();
+  }
+});
+
+it("advertises and previews candidate policy without calling set", async () => {
+  const h = await teamApp({
+    wave4: {
+      policy: {
+        read: async () => ({ version: 0 }),
+        set: async () => {
+          throw Error("preview called set");
+        },
+      },
+      policyImpact: async (candidate) => {
+        expect(candidate.policy).toEqual(policy);
+        return [{ repo: "org/repo", workflow: "build@1", status: "ok" }];
+      },
+    },
+  });
+  try {
+    expect((await h.owner(routes.teamPolicy)).headers.get("x-factory-dry-run")).toBe("1");
+    const init = { method: "PUT", body: { expect: 0, policy } };
+    const path = `${routes.teamPolicy}?dryRun=true`;
+    expect((await h.peer(path, init)).status).toBe(403);
+    h.role("admin");
+    const result = await h.peer(path, init);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({
+      dryRun: true,
+      impacts: [{ repo: "org/repo", workflow: "build@1", status: "ok" }],
+      summary: { ok: 1, raised: 0, refused: 0 },
+    });
+    expect(await (await h.owner(routes.teamPolicy)).json()).toEqual({ version: 0 });
+    expect((await h.owner(path, { ...init, body: { expect: 1, policy } })).status).toBe(409);
+    expect((await h.owner(path, { ...init, body: { expect: 0, policy: {} } })).status).toBe(422);
   } finally {
     h.close();
   }

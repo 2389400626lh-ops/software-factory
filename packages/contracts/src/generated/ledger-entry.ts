@@ -146,7 +146,7 @@ export type LedgerOutcome = {
    * effect.succeeded; 'approval' from an approval decision; 'run_status' from the run's final
    * status; 'none' while pending.
    */
-  basis: 
+  basis:
     | "change_merged"
     | "change_closed"
     | "change_reverted"

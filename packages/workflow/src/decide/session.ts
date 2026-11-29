@@ -43,6 +43,16 @@ type LeaseEnd = "attempt_ended" | "lease_lost" | "canceled";
  * `expireLease`.
  */
 export function endSession(m: DecisionContext, leaseId: string, why: LeaseEnd) {
+  const hold = m.s.control;
+  if (hold?.leaseId === leaseId && hold.state !== "closed" && hold.reason !== "lease_lost")
+    emit(m, "session.control_lost", {
+      leaseId,
+      controlId: hold.controlId,
+      stage: hold.stage,
+      runId: m.s.runId,
+      holder: hold.holder,
+      reason: "lease_lost",
+    });
   for (const p of openPreviews(m.s, leaseId))
     emit(m, "preview.closed", {
       runId: m.s.runId,
@@ -135,7 +145,11 @@ export function guideLive(m: DecisionContext, message: string, mode: string, act
       "invalid_decision",
       `Live guidance is at most ${LIVE_GUIDANCE_CHARS.toLocaleString("en-US")} characters.`,
     );
-  const running = agentAttempts(m.s).filter((a) => holdsLive(m, a));
+  const running = agentAttempts(m.s).filter(
+    (a) =>
+      holdsLive(m, a) &&
+      !(m.s.control?.leaseId === a.lease?.leaseId && m.s.control?.state !== "closed"),
+  );
   if (running.length === 0)
     refuse(
       "not_applicable",

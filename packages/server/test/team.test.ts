@@ -1,5 +1,6 @@
 // Synthetic directory and catalog events follow ADR-0015 and schemas/v1beta1/user.schema.json.
 // Tailnet replies are the factory-net WhoIs wire goldens, shared with the sync authenticator.
+
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -11,11 +12,12 @@ import {
   type RunActionRequest,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import type { DirectorySnapshot } from "@agentrail/directory";
+import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
+import { replicaReads } from "@agentrail/sync";
+import type { Coordinator } from "@agentrail/workflow";
+import { hashBytes } from "@agentrail/workflow";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DirectorySnapshot } from "../../directory/src/index.ts";
-import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "../../net/src/index.ts";
-import { replicaReads } from "../../sync/src/reads.ts";
-import type { Coordinator } from "../../workflow/src/contract.ts";
 import {
   createApp,
   eventDisclosure,
@@ -417,6 +419,11 @@ describe("team transports", () => {
     expect(await (await get(API_ROUTES.workItems, "POST")).json()).toMatchObject({
       code: "read_only_replica",
     });
+    for (const path of [API_ROUTES.nodeTokens, API_ROUTES.nodeForget.replace(":id", "node-1")]) {
+      const denied = await get(path, "POST");
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "read_only_replica" });
+    }
     const { url } = (await (await get(TEAM_API_ROUTES.loginCode, "POST")).json()) as {
       url: string;
     };
@@ -506,9 +513,10 @@ describe("event disclosure", () => {
   }
   it("protects restricted content even when a normal manifest also names the same hash", async () => {
     const h = await setup();
-    const fact = demoEvents().find((e) => e.type === "artifact.recorded");
-    if (fact?.type !== "artifact.recorded") throw new Error("missing demo artifact");
-    const { manifest } = fact.payload;
+    const fact = demoEvents().find((e) => e.type === "artifact.recorded" && e.typeVersion === 1);
+    if (fact?.type !== "artifact.recorded" || fact.typeVersion !== 1)
+      throw new Error("missing demo artifact");
+    const manifest = { ...fact.payload.manifest, hash: hashBytes("fixture") };
     h.source.append(
       toEvents(
         ["restricted", "normal"].map((sensitivity) => ({
@@ -528,7 +536,7 @@ describe("event disclosure", () => {
     const app = createApp({ ...h.options, blobs: { get }, port: () => PORT });
     const blob = () =>
       app.fetchOn("tailnet")(wire(API_ROUTES.blob.replace(":hash", manifest.hash)));
-    expect(await (await blob()).json()).toMatchObject({ code: "restricted" });
+    expect(await (await blob()).json()).toEqual({ ok: false, error: { code: "not_found" } });
     expect(get).not.toHaveBeenCalled();
     h.role("maintainer");
     expect(await (await blob()).text()).toBe("fixture");
@@ -779,4 +787,31 @@ it("accepts a valid owner session among duplicate cookies", () => {
   expect(cookie).toBeDefined();
   expect(sessions.valid(`factory_owner=test-token-invalid; ${cookie}`)).toBe(true);
   expect(sessions.valid(`${cookie}; factory_owner=test-token-invalid`)).toBe(true);
+});
+
+it("allows node administration only for admins and keeps the token response uncached", async () => {
+  const h = await setup();
+  const mint = vi.fn(async () => "test-token-example");
+  const forget = vi.fn(async () => {});
+  h.team.nodeAdmin = { mint, forget };
+  const tokens = "/api/v0/nodes/tokens";
+  const forgotten = "/api/v0/nodes/laptop/forget";
+  const grant = { role: "replica", pools: ["general"], tags: ["linux"] };
+  for (const role of ["viewer", "requester", "approver", "maintainer"] as const) {
+    h.role(role);
+    expect((await h.peer(tokens, "POST", grant)).status).toBe(403);
+    expect((await h.peer(forgotten, "POST")).status).toBe(403);
+  }
+  h.role("admin");
+  expect((await h.peer(tokens, "POST", { ...grant, role: "worker" })).status).toBe(400);
+  const token = await h.peer(tokens, "POST", grant);
+  expect(token.status).toBe(200);
+  expect(token.headers.get("cache-control")).toBe("no-store");
+  expect(await token.json()).toEqual({ token: "test-token-example" });
+  expect((await h.peer(forgotten, "POST")).status).toBe(200);
+  const admin = { actor: { kind: "user", id: alice }, authenticatedBy: identity };
+  expect(mint.mock.calls).toEqual([[admin, grant]]);
+  expect(forget.mock.calls).toEqual([[admin, "laptop"]]);
+  h.team.nodeAdmin.workerReady = async () => true;
+  expect((await h.peer(tokens, "POST", { ...grant, role: "worker" })).status).toBe(200);
 });

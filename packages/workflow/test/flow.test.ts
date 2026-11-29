@@ -1,7 +1,7 @@
 // The dev.issue-to-pr workflow end to end, with fakes for every interface the engine hands work to.
 import type { FactoryEvent } from "@agentrail/contracts";
+import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
-import { createProjection } from "../../server/src/projection.ts";
 import { owner, REPO, requester, reviewer, second, setup } from "./fixture.ts";
 
 const ofType = <T extends FactoryEvent["type"]>(events: FactoryEvent[], type: T) =>
@@ -389,9 +389,9 @@ describe("questions, budgets and cancel", () => {
         ?.payload.resume,
     ).toBe(asked?.resume);
     expect(
-      ofType(await t.events(runId), "artifact.recorded").some(
-        (e) => e.payload.manifest.type === "harness/resume",
-      ),
+      ofType(await t.events(runId), "artifact.recorded")
+        .filter((e) => e.typeVersion === 1)
+        .some((e) => e.payload.manifest.type === "harness/resume"),
     ).toBe(false);
     expect((await t.view(runId)).current).toMatchObject({
       kind: "approval",

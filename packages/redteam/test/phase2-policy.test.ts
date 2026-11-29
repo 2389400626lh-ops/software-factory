@@ -17,11 +17,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TeamPolicy, TeamPolicySpec } from "@agentrail/contracts";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
-import { readFactoryDir } from "@agentrail/workflow";
+import { digestOf, readFactoryDir } from "@agentrail/workflow";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compileUnderPolicy, effectorNames } from "../../cli/src/up-admission.ts";
 import { findFactoryNet } from "../../cli/src/up-git-proxy.ts";
-import { digestOf } from "../../workflow/src/canonical.ts";
 import { loadAgent } from "../../workflow/test/fixture.ts";
 import { startTeamWorld, type TailnetCaller, type TeamWorld } from "./team-world.ts";
 

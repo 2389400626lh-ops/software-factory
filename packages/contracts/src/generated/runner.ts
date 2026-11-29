@@ -57,7 +57,7 @@ export type RunnerSpec = {
   /** No other lease runs on the machine during a measurement. */
   exclusive?: boolean;
   cpu_pinning?: boolean;
-  cpu_governor?: 
+  cpu_governor?:
     | "performance"
     | "powersave"
     | "ondemand"
@@ -79,4 +79,7 @@ export type RunnerPreview = {
   command?: string;
   /** Fetched until it answers before the preview opens. */
   ready_path?: string;
+  db_branch?: {
+    hook: string;
+  };
 };

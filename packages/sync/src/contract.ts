@@ -3,9 +3,6 @@
  * Owned by the lead (docs/phase-2/plan.md, P2-00, revised in P2-00b after the P2-R0 review and in
  * P2-00c after the P2-R0b re-check). Don't change it in a task branch; ask in your report.
  *
- * Phase 2 has one coordinator per team, the only writer, for the team's whole life. Promotion,
- * handoff and recovery are Phase 3 (ADR-0018's appendix keeps their design and its types).
- *
  * | Piece                                         | Implemented by                           |
  * | --------------------------------------------- | ---------------------------------------- |
  * | `LogCommit` (the store's commit journal)      | P2-01a, in @agentrail/core and store     |
@@ -19,10 +16,7 @@
  *
  * The rules:
  *
- * - **One writer per log.** The coordinator's log is the team's. Replicas never write it;
- *   workers never write events at all (they call `WorkerService`). The writer id is the store's
- *   own node id (`CoordinatorAuthority.writer`), never derived, so it always fits the envelope's
- *   event-id validator and no other writer can share it.
+ * - **One active writer per epoch.** A successor adopts the immediately preceding journal tip.
  * - **The unit is a commit.** One store transaction is one `LogCommit`: its events, the command
  *   receipts it wrote, its queue changes, and any authority change. Pages carry whole commits and
  *   a replica ingests each in one transaction, so a replica never holds half a decision.
@@ -59,7 +53,9 @@ import type {
   CoordinatorAuthority,
   EffectAttempt,
   LeaseId,
+  NodeRole,
   Result,
+  Successor,
   WorkerRefusal,
 } from "@agentrail/workflow";
 
@@ -70,6 +66,7 @@ export const SYNC_PROTOCOL = 1;
 export const SYNC_PREFIX = "/sync/v1";
 
 export const SYNC_ROUTES = {
+  handoff: `${SYNC_PREFIX}/handoff`,
   /** POST `SyncHello` → `SyncWelcome`. Every node answers it, replicas and retired nodes too. */
   hello: `${SYNC_PREFIX}/hello`,
   /**
@@ -262,6 +259,8 @@ export const FACTORY_CAPABILITY = "agentrail.dev/cap/factory";
 
 /** Limits every implementation enforces on both ends. */
 export const SYNC_LIMITS = {
+  standbys: 1,
+  handoffDrainMs: 60_000,
   /** Most commits in one page. */
   pageCommits: 500,
   /**
@@ -300,7 +299,29 @@ export type TransportKind = "unix" | "tailnet" | "https";
  *   `read_restricted` (maintainers, admins). Anyone else reads through the coordinator's HTTP API
  *   (ADR-0013). Phase 3 adds a `standby` role that may be promoted.
  */
-export type NodeRole = "worker" | "replica";
+export type {
+  AuthorityState,
+  AuthorityTip,
+  CoordinatorAuthority,
+  FenceCheck,
+  NodeRole,
+  OperatorFence,
+  Successor,
+} from "@agentrail/workflow";
+export type StandbyReadiness = {
+  caughtUp: boolean;
+  missingBlobs: number;
+  missing?: Sha256[];
+  ready: boolean;
+};
+export type HandoffRequest = {
+  operation: string;
+  epoch: number;
+  successor: Successor;
+  checkpoint: CommitRef;
+};
+export type HandoffResult = { epoch: number; final: CommitRef; inFlight: string[] };
+export type Candidate = Successor & { address: PeerAddress };
 
 /**
  * One grant in a tailnet node's capability map under `FACTORY_CAPABILITY`, as the tailnet policy
@@ -368,6 +389,10 @@ export interface PeerAuthenticator {
 // ─── Errors ──────────────────────────────────────────────────────────────────────────────────────
 
 export type SyncErrorCode =
+  | "stale_epoch"
+  | "epoch_conflict"
+  | "orphaned"
+  | "standby_not_ready"
   /** 401: the transport couldn't prove who is calling. */
   | "unauthenticated"
   /** 403: the caller lacks the role, its key doesn't match its node id, or the blob isn't served. */
@@ -400,6 +425,10 @@ export type SyncErrorCode =
   | "unavailable";
 
 export type SyncError = {
+  canceledOperation?: string;
+  epoch?: number;
+  adopted?: CommitRef;
+  reason?: "retired" | "handing_off" | "recovering";
   code: SyncErrorCode;
   message: string;
   retryAfterMs?: number;
@@ -479,11 +508,11 @@ export type Baseline = { events: number; receipts: number; rows: number };
  * log holding it holds the whole baseline. A replica serves nothing until it has ingested it.
  * Phase 3 adds `retire` and `resume` (ADR-0018's appendix).
  */
-export type AuthorityChange = {
-  kind: "start";
-  authority: CoordinatorAuthority;
-  baseline: Baseline;
-};
+export type AuthorityChange =
+  | { kind: "start"; authority: CoordinatorAuthority; baseline: Baseline }
+  | { kind: "retire"; epoch: number; successor: Successor; inFlight: string[] }
+  | { kind: "promote"; authority: Extract<CoordinatorAuthority, { how: "handoff" | "recovery" }> }
+  | { kind: "resume"; by: Principal };
 
 /**
  * One store transaction, as the coordinator committed it and as every replica stores it.
@@ -494,6 +523,7 @@ export type AuthorityChange = {
  * JSON sorts object keys and has no whitespace.
  */
 export type LogCommit = {
+  acceptedHead?: import("@agentrail/core").AcceptedPush;
   writer: NodeId;
   seq: number;
   chain: Sha256;
@@ -528,6 +558,9 @@ export type CommitStub = { stub: true; ref: CommitRef; sizeBytes: number };
 // ─── Handshake ───────────────────────────────────────────────────────────────────────────────────
 
 export type SyncHello = {
+  epochSeen?: number;
+  coordinatorKeySeen?: string;
+  promotionVersion?: 1;
   protocol: typeof SYNC_PROTOCOL;
   /** The caller's `factory` version, for the node list. */
   version: string;
@@ -540,6 +573,8 @@ export type SyncHello = {
 };
 
 export type SyncWelcome = {
+  successor?: Successor;
+  promotionVersion?: 1;
   protocol: typeof SYNC_PROTOCOL;
   /** This node's id. */
   node: NodeId;
@@ -574,6 +609,7 @@ export type LogPage = {
 
 /** The coordinator's log, as the sync routes serve it. P2-01b implements it over core. */
 export interface SourceLog {
+  handoff?(peer: PeerIdentity, req: HandoffRequest): Promise<Result<HandoffResult, SyncError>>;
   readonly node: NodeId;
   authority(): Promise<AuthorityState>;
   /**
@@ -616,6 +652,7 @@ export type IngestResult =
  * authority it follows; the first commit it ingests binds that authority.
  */
 export interface ReplicaLog {
+  quarantine?(adopted: CommitRef): Promise<Result<{ exported: number; path: string }, SyncError>>;
   /** The last commit held. Absent: none. */
   last(): Promise<CommitRef | undefined>;
   ingest(commit: unknown, sender: NodeId): Promise<IngestResult>;
@@ -636,6 +673,7 @@ export interface ReplicaLog {
 }
 
 export type ReplicaStatus = {
+  readiness?: StandbyReadiness;
   /** `copying`: not yet holding the `start` commit, so it serves nothing (ADR-0013). */
   state: "connecting" | "copying" | "tailing" | "stopped" | "failed" | "rebuilding";
   coordinator?: NodeId;
@@ -659,6 +697,12 @@ export interface Replicator {
 
 /** What a replicator is built from (P2-01b). The composition root passes the domain's refs. */
 export type ReplicatorOptions = {
+  candidates?: readonly Candidate[];
+  standbySnapshot?: () => Promise<{
+    tip: CommitRef | undefined;
+    refs: ReadonlyMap<Sha256, Set<string>>;
+  }>;
+
   log: ReplicaLog;
   transport: PeerTransport;
   /** The coordinator, by one address (`factory replica --coordinator <addr>`). */
@@ -768,6 +812,19 @@ export interface PeerListener {
  * under its prefix.
  */
 export interface SyncRoutes {
+  admitWorker?(): Promise<SyncError | undefined>;
   readonly prefix: string;
   handle(peer: PeerIdentity, request: InboundPeerRequest): Promise<PeerResponse>;
 }
+
+export { standbyReadiness, standbyReferences } from "./blobs.ts";
+// Transfer-capable adapters share the sync package's public entry point.
+export { handoffHandler } from "./handoff.ts";
+export { promotionSourceLog } from "./log.ts";
+export {
+  listOrphans,
+  type OrphanArchive,
+  quarantineOrphans,
+  replicaQuarantine,
+} from "./quarantine.ts";
+export { standbySnapshot } from "./standby.ts";

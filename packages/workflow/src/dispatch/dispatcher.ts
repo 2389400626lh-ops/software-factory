@@ -198,37 +198,69 @@ import type { NodeId } from "@agentrail/contracts";
 import type { PathReservations, WorkClaim, WorkerHello, WorkerService } from "../contract.ts";
 import type { RunView } from "../state.ts";
 import { claimFor, claimRun } from "./claim.ts";
-import { release } from "./close.ts";
+import { drainForHandoff, release } from "./close.ts";
 import { createDispatchContext, kick } from "./context.ts";
+import { controlService } from "./control.ts";
 import { ineligibleFor, type MatchingGrant, welcomeWorker } from "./matching.ts";
 import { type DispatcherOptions, type GrantCheck, portRange, type WorkerGrant } from "./options.ts";
 import { previewClosed, previewOpened, previewViewer } from "./previews.ts";
 import { acceptedHead, pushes } from "./push-evidence.ts";
 import { renew } from "./renewal.ts";
 import { submitReport } from "./reports.ts";
+import { reviewService } from "./review-previews.ts";
 import { guidanceDelivered, sessionEvents } from "./sessions.ts";
 import { sweep } from "./sweep.ts";
 import { leaseBlackboard, leaseBlobs } from "./worker-data.ts";
 
 export function createDispatcher(options: DispatcherOptions) {
   const context = createDispatchContext(options);
+  const reviews = reviewService(context);
+  const control = controlService(context);
   const { grants, records } = context;
   const service: WorkerService = {
-    hello: (worker, hello) => welcomeWorker(context, worker, hello),
+    hello: (worker, hello) => {
+      if (!options.engine.options.directory && hello.commandControl) {
+        const { commandControl: _, ...solo } = hello;
+        return welcomeWorker(context, worker, solo);
+      }
+      return welcomeWorker(context, worker, hello);
+    },
     claim: (worker, claim, signal) => claimFor(context, worker, claim, signal),
-    renew: (worker, fence) => renew(context, worker, fence),
+    renew: (worker, fence) =>
+      fence.stream.startsWith("review:")
+        ? reviews.renew(worker, fence)
+        : renew(context, worker, fence),
     pushes: (worker, fence) => pushes(context, worker, fence),
     report: (worker, fence, report) => submitReport(context, worker, fence, report),
-    release: (worker, fence, reason) => release(context, worker, fence, reason),
+    release: (worker, fence, reason) =>
+      fence.stream.startsWith("review:")
+        ? reviews.release(worker, fence)
+        : release(context, worker, fence, reason),
     sessionEvents: (worker, fence, events) => sessionEvents(context, worker, fence, events),
     guidanceDelivered: (worker, fence, delivered) =>
       guidanceDelivered(context, worker, fence, delivered),
-    previewOpened: (worker, fence, preview) => previewOpened(context, worker, fence, preview),
-    previewClosed: (worker, fence, closed) => previewClosed(context, worker, fence, closed),
-    previewViewer: (worker, fence, request) => previewViewer(context, worker, fence, request),
+    previewOpened: (worker, fence, preview) =>
+      fence.stream.startsWith("review:")
+        ? reviews.publish(worker, fence, preview)
+        : previewOpened(context, worker, fence, preview),
+    previewClosed: (worker, fence, closed) =>
+      fence.stream.startsWith("review:")
+        ? reviews.failed(worker, fence, closed.previewId)
+        : previewClosed(context, worker, fence, closed),
+    previewViewer: (worker, fence, request) =>
+      fence.stream.startsWith("review:")
+        ? reviews.viewer(worker, fence, request)
+        : previewViewer(context, worker, fence, request),
   };
   return {
     ...service,
+    drainForHandoff: (operation: string, deadline: number) =>
+      drainForHandoff(context, operation, deadline),
+    reviews,
+    reviewClaim: reviews.claim,
+    control,
+    controlPoll: control.poll,
+    controlReply: control.reply,
     ineligibleFor: (view: RunView, grant: MatchingGrant, hello: WorkerHello) =>
       ineligibleFor(context, view, grant, hello),
     /**
@@ -257,7 +289,11 @@ export function createDispatcher(options: DispatcherOptions) {
     previewsOn(range: { first: number; last: number }) {
       context.previewPorts = portRange(range) ?? context.previewPorts;
     },
-    sweep: (opts: { skip?(leaseId: string): boolean } = {}) => sweep(context, opts),
+    sweep: (opts: { skip?(leaseId: string): boolean } = {}) =>
+      Promise.allSettled([reviews.sweep(), control.sweep()]).then((results) => {
+        for (const r of results) if (r.status === "rejected") context.onError(r.reason);
+        return sweep(context, opts);
+      }),
     blobs: leaseBlobs(context),
     blackboard: leaseBlackboard(context),
     kick: () => kick(context),

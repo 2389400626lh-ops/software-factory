@@ -5,6 +5,9 @@ import { request } from "node:https";
 import { join } from "node:path";
 import { engine } from "@agentrail/core";
 import { directoryDomain } from "@agentrail/directory";
+import { isWhoIs, REMOTE_ADDR_HEADER } from "@agentrail/net";
+import { createApp, memorySource } from "@agentrail/server";
+import { serveNode } from "@agentrail/server/serve-node";
 import {
   DEVICE_ROUTES,
   deviceFingerprint,
@@ -56,6 +59,7 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
   const store = memoryStore();
   const stop = new AbortController();
   const closed: Promise<void>[] = [];
+  let closeApi: (() => Promise<void>) | undefined;
   try {
     const { cert, key } = await loopbackTls(dir);
     const e = engine(store, "coord", directoryDomain());
@@ -84,10 +88,70 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
     closed.push(server.closed);
     if (server.address.transport !== "https") throw Error("expected TLS");
     const origin = server.address.origin;
+    const whois: unknown = JSON.parse(
+      await readFile(
+        new URL("../../../go/factory-net/internal/api/testdata/whois-user.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    if (!isWhoIs(whois) || whois.kind !== "user") throw Error("invalid WhoIs golden");
+    await e.handle({
+      key: "add-admin",
+      stream: "directory",
+      actor: admin.actor,
+      body: {
+        kind: "add_user",
+        user: {
+          id: "other.admin",
+          roles: ["admin"],
+          identities: [{ kind: "tailnet", id: whois.user.id, login: whois.user.loginName }],
+        },
+        authenticatedBy: admin.authenticatedBy,
+      },
+    });
+    let apiPort = 0;
+    const hosts: string[] = [];
+    const app = createApp({
+      version: "test",
+      me: admin.actor,
+      source: memorySource([]),
+      port: () => apiPort,
+      team: {
+        node: "coord",
+        directory: async () => (await e.projections("directory")).directory,
+        nodeAdmin: server.nodeAdmin,
+        tailnet: {
+          stateDir: dir,
+          port: 0,
+          hosts,
+          net: {
+            whois: async () => ({ ok: true, value: whois }),
+            expose: async (input) => ({ ok: true, value: { ...input, tls: "none" } }),
+            unexpose: async () => ({ ok: true, value: undefined }),
+          },
+        },
+      },
+    });
+    const api = await serveNode({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        request.headers.set(REMOTE_ADDR_HEADER, "100.64.0.1:1234");
+        return app.fetchOn("tailnet")(request);
+      },
+    });
+    closeApi = () => {
+      app.closeStreams();
+      return api.close();
+    };
+    apiPort = api.port;
+    const remote = `http://127.0.0.1:${apiPort}`;
+    hosts.push(new URL(remote).host);
     const token = async (...flags: string[]) => {
       const r = await runAsync(["node", "token", "replica", "test", ...flags, "--state-dir", dir], {
         cwd: dir,
       });
+      expect(r.stderr).toBe("");
       expect(r.code).toBe(0);
       return r.stdout.trim();
     };
@@ -99,7 +163,7 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
     };
     expect((await command(["join", origin, "test-token-invalid"])).code).toBe(1);
     await expect(readDeviceProfile(first)).rejects.toThrow();
-    const invite = await token();
+    const invite = await token("--coordinator", remote);
     expect(await command(["join", origin, invite])).toMatchObject({ code: 0 });
     expect((await command(["join", origin, invite])).code).toBe(1);
     // Simulate interruption after the coordinator committed and before the CLI published the profile.
@@ -118,7 +182,7 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
     expect(await probe(first, true)).toMatchObject({ ok: true, value: { status: 200 } });
     const second = join(dir, "second");
     expect(await probe(second, true)).toMatchObject({ ok: true, value: { status: 403 } });
-    expect((await command(["forget", node], dir)).code).toBe(0);
+    expect((await command(["forget", node, "--coordinator", remote], dir)).code).toBe(0);
     expect(await probe(first, true)).toMatchObject({ ok: true, value: { status: 403 } });
     expect((await command(["join", origin, await token()], second)).code).toBe(0);
     const retiredKey = await deviceKey(second);
@@ -148,10 +212,19 @@ it("enrolls over verified loopback TLS, records and enforces forget and self-ret
       "retired",
       undefined,
     ]);
+    const events = (await e.historyPage()).map(({ event }) => event);
+    expect(events.find((event) => event.type === "node.joined")?.actor).toEqual({
+      kind: "user",
+      id: "other.admin",
+    });
+    expect(events.find((event) => event.type === "node.retired")?.actor).toEqual({
+      kind: "user",
+      id: "other.admin",
+    });
     expect(await e.replay()).toMatchObject({ matches: true });
   } finally {
     stop.abort();
-    await Promise.all(closed);
+    await Promise.all([...closed, closeApi?.()]);
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }

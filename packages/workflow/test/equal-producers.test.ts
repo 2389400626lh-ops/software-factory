@@ -168,7 +168,10 @@ describe("qualified agent inputs", () => {
       if (equal) expect(v.versions.some((a) => a.stage.id === "polish")).toBe(false);
       expect(inputs).toEqual([[first?.hash]]);
       const output = (await t.events(runId)).find(
-        (e) => e.type === "artifact.recorded" && e.payload.manifest.name === "notes",
+        (e) =>
+          e.type === "artifact.recorded" &&
+          e.typeVersion === 1 &&
+          e.payload.manifest.name === "notes",
       );
       expect(output).toMatchObject({ payload: { manifest: { derivedFrom: [first?.hash] } } });
       expect(v.status).toBe("succeeded");

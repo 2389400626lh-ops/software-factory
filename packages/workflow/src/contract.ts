@@ -592,6 +592,7 @@ export interface GatePassRunner {
 
 /** The parties separation of duties is about, for one approval. */
 export type ApprovalParties = {
+  contributors?: Principal[];
   requester: Principal;
   initiator: Principal;
   /** The bot identity the agent acted as. */
@@ -885,45 +886,34 @@ export interface Coordinator {
 
 // ─── Phase 2: the coordinator's identity (P2-00b, P2-00c, ADR-0018) ──────────────────────────────
 
-/**
- * Who writes the team's log, as every node persists it. Phase 2 has exactly one coordinator per
- * team, the only writer, for the team's whole life: there is no promotion, handoff or recovery
- * (Phase 3; ADR-0018's appendix keeps that design). Core (P2-01a) writes the record once, in the
- * transaction that migrates the store and writes its first commit (`AuthorityChange` `start` in
- * `@agentrail/sync`), and refuses commands, timers, effect dispatch and lease grants on a node
- * that doesn't hold it. A replica keeps the record it first followed and refuses any other.
- *
- * Terms. The *coordinator epoch* is core's lease `generation`. It is 1 in Phase 2, and a restart
- * doesn't change it, so a lease granted before a restart still renews after it. The *lease epoch*
- * is the per-stream counter in `Fence.epoch`, which rises on every claim.
- */
-export type CoordinatorAuthority = {
-  /** The coordinator epoch (core's lease generation). Always 1 in Phase 2. */
-  epoch: number;
-  /** The node that holds it: its transport identity (the tailnet host name, or the unix id). */
-  coordinator: NodeId;
-  /**
-   * The writer id every commit of this log carries: the node id of the first engine that started
-   * the store (P2-01a), fixed from then on. In a Phase 1 store that is whichever engine ran first,
-   * not necessarily `workflow`. It is a `NodeId`, so every event id
-   * and commit reference built from it passes the envelope's validator, and it is never derived
-   * from anything else, so it can't collide with another writer: the log has no other.
-   */
-  writer: NodeId;
-  /** The coordinator's stable transport key, so another machine can't claim its node id. */
-  key: string;
-  /** How the epoch began. Phase 2 has one way: `factory up` (solo or `--serve-workers`). */
-  how: "initial";
+/** Authority lineage and lifecycle (ADR-0021). */
+export type NodeRole = "worker" | "replica" | "standby" | "filtered_replica" | "mcp_client";
+export type AuthorityTip = { writer: NodeId; seq: number; chain: Sha256 };
+export type Successor = { node: NodeId; key: string };
+export type FenceCheck = "old_coordinator_stopped" | "forge_key_rotated" | "model_keys_rotated";
+export type OperatorFence = {
+  operator: Principal;
+  confirmed: FenceCheck[];
+  at: string;
+  burnedEpochs?: number[];
 };
-
-/**
- * This node's place, as core reports it (`engine.authority()`, P2-01a). Only `coordinator` takes
- * commands, fires timers, grants leases and dispatches effects; a replica refuses all four
- * (`not-authority`).
- */
+export type CapabilityAuthority = { epoch: number; coordinatorKey: string };
+type AuthorityBase = { epoch: number; coordinator: NodeId; writer: NodeId; key: string };
+export type CoordinatorAuthority = AuthorityBase &
+  (
+    | { how: "initial" }
+    | { how: "handoff"; adopted: AuthorityTip }
+    | { how: "recovery"; adopted: AuthorityTip; fencedBy: OperatorFence }
+  );
 export type AuthorityState =
   | { state: "coordinator"; authority: CoordinatorAuthority }
-  /** A read-only replica, following `following` once it has ingested its first commit. */
+  | {
+      state: "handing_off" | "retired";
+      authority: CoordinatorAuthority;
+      successor: Successor;
+      following?: never;
+    }
+  | { state: "recovering"; authority: CoordinatorAuthority; following?: never }
   | { state: "replica"; following?: CoordinatorAuthority };
 
 /**
@@ -1020,6 +1010,10 @@ export type LeaseId = `${string}:${string}:${number}:g${number}e${number}`;
 
 /** What a worker says about itself when it connects. */
 export type WorkerHello = {
+  commandControl?: true;
+  reviewPreview?: true;
+  epochSeen?: number;
+  coordinatorKeySeen?: string;
   /** The worker protocol version it speaks. */
   protocol: 1;
   /** The `factory` version, for the node list. */
@@ -1040,6 +1034,8 @@ export type WorkerHello = {
 };
 
 export type WorkerWelcome = {
+  coordinatorKey?: string;
+  opening?: AuthorityTip;
   coordinator: NodeId;
   epoch: number;
   /** The pools this worker may serve: what it offered, cut down to its grant. */
@@ -1203,6 +1199,8 @@ export type ReleaseAccepted = { leaseId: LeaseId };
 
 export type WorkerRefusal = {
   code: /** The lease isn't current. Stop the attempt; `reason` says why. */
+    | "stale_epoch"
+    | "epoch_conflict"
     | "stale_fence"
     /** This node is a replica; `coordinator` names where to go. */
     | "not_coordinator"
@@ -1216,7 +1214,7 @@ export type WorkerRefusal = {
     | "unavailable";
   message: string;
   /** For `stale_fence`. */
-  reason?: "expired" | "reclaimed" | "released" | "canceled";
+  reason?: "retired" | "superseded" | "expired" | "reclaimed" | "released" | "canceled";
   epoch?: number;
   coordinator?: NodeId;
   retryAfterMs?: number;
@@ -1242,6 +1240,23 @@ export type WorkerRefusal = {
  *   recovered by retrying the claim with its `claimId`; otherwise the lease expires.
  */
 export interface WorkerService {
+  reviewClaim?(
+    worker: NodeId,
+    claim: WorkClaim,
+    signal: AbortSignal,
+  ): Promise<Result<ReviewAssignment | null, WorkerRefusal>>;
+  controlPoll?(
+    worker: NodeId,
+    fence: Fence,
+    after: number,
+    waitMs: number,
+    signal: AbortSignal,
+  ): Promise<Result<ControlPoll, WorkerRefusal>>;
+  controlReply?(
+    worker: NodeId,
+    fence: Fence,
+    reply: ControlReply,
+  ): Promise<Result<{ accepted: true }, WorkerRefusal>>;
   hello(worker: NodeId, hello: WorkerHello): Promise<Result<WorkerWelcome, WorkerRefusal>>;
   /** Long-polls for one attempt. `null`: nothing was ready within `waitMs`. */
   claim(
@@ -1843,4 +1858,67 @@ export type SpawnOrigin = {
   dependsOn: string[];
   /** The parent's spawn depth plus one (a run started by intake is depth 0). */
   depth: number;
+};
+
+/** ADR-0022. A review has its own fetch-only lease. */
+export type ReviewTarget = { artifactHash: string; headSha: string };
+export type StartReview = ReviewTarget & { key: string };
+export type ReviewLink = ReviewTarget & { reviewId: string };
+export type ReviewView = ReviewLink & {
+  stage: StageInstance;
+  requestedBy: Principal;
+  state: "queued" | "starting" | "open" | "closed" | "failed";
+  expiresAt: number;
+  previewId?: string;
+  url?: string;
+  reason?: string;
+};
+export type ReviewRunner = RunnerSpec & {
+  preview: NonNullable<RunnerSpec["preview"]> & { command: string; db_branch?: { hook: string } };
+};
+export type ReviewAssignment = {
+  claimId: string;
+  reviewId: string;
+  runId: string;
+  stage: StageInstance;
+  lease: LeaseGrant;
+  target: ReviewTarget;
+  repo: string;
+  runner: ReviewRunner;
+  fetch: GitSession;
+};
+export interface ReviewDatabase {
+  ensure(input: {
+    reviewId: string;
+    headSha: string;
+    expiresAt: number;
+  }): Promise<{ branchId: string; binding: Uint8Array }>;
+  drop(input: { reviewId: string }): Promise<void>;
+}
+export type Take = { leaseId: string; key: string };
+export type ControlRef = { leaseId: string; controlId: string };
+export type ControlView = ControlRef & {
+  holder: Principal;
+  state: "pausing" | "held" | "closing";
+  expiresAt: number;
+  maxExpiresAt: number;
+};
+export type ControlCommand = ControlRef & { key: string; command: string };
+export type EndControl = ControlRef & { key: string; disposition: "resume" | "submit" };
+export type ControlDirective = ControlRef &
+  (
+    | { op: "pause" | "quiesce" | "resume" | "submit" }
+    | { op: "exec"; seq: number; command: string }
+  );
+export type ControlReply = ControlRef &
+  (
+    | { op: "paused" | "quiesced" | "failed" }
+    | { op: "output"; seq: number; chunk: number; text: string }
+    | { op: "done"; seq: number; exitCode: number }
+  );
+export type ControlPoll = {
+  cursor: number;
+  directive: ControlDirective | null;
+  expiresAt?: number;
+  maxExpiresAt?: number;
 };

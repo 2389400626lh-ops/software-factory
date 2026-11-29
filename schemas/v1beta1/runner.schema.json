@@ -211,6 +211,17 @@
           "description": "Fetched until it answers before the preview opens.",
           "type": "string",
           "pattern": "^/"
+        },
+        "db_branch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hook"],
+          "properties": {
+            "hook": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,62}$"
+            }
+          }
         }
       }
     }

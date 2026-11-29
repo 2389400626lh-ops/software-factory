@@ -63,6 +63,25 @@ function tomlKey(key: string): string {
 export function isolatedLayout(harness: HarnessKind, input: IsolatedLayoutInput): IsolatedLayout {
   const home = join(input.runDir, "home");
   const servers = Object.entries(input.mcpServers ?? {});
+  if (harness === "gemini" || harness === "acp") {
+    const configDir = home;
+    const gemini = join(home, ".gemini");
+    const settings = {
+      security: { folderTrust: { enabled: true } },
+      mcpServers: Object.fromEntries(servers.map(([name, httpUrl]) => [name, { httpUrl }])),
+    };
+    return {
+      home,
+      configDir,
+      skillsDir: harness === "gemini" ? join(gemini, "skills") : join(home, ".agents", "skills"),
+      env: { HOME: home },
+      files:
+        harness === "gemini"
+          ? [{ path: join(gemini, "settings.json"), content: JSON.stringify(settings) }]
+          : [],
+      isolation: { configDir },
+    };
+  }
   if (harness === "codex") {
     const configDir = join(input.runDir, "codex");
     const lines = [
@@ -170,5 +189,17 @@ export function isolatedLayout(harness: HarnessKind, input: IsolatedLayoutInput)
       ENABLE_CLAUDEAI_MCP_SERVERS: "false",
     },
     isolation: { configDir, mcpConfigPath },
+  };
+}
+
+export function isolatedEnv(spec: SessionSpec) {
+  const home = spec.isolation?.configDir;
+  if (!home?.startsWith("/")) throw new Error("Missing run-owned home");
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: home + "/.config",
+    XDG_DATA_HOME: home + "/.local/share",
+    XDG_STATE_HOME: home + "/.local/state",
+    XDG_CACHE_HOME: home + "/.cache",
   };
 }

@@ -106,12 +106,16 @@ async function resolveLocked(
       ? events.findLast(
           (e) =>
             e.type === "artifact.recorded" &&
+            e.typeVersion === 1 &&
             e.payload.manifest.type === "git/pull_request" &&
             e.payload.manifest.git !== undefined &&
             (input.headSha === undefined || e.payload.manifest.git.commit === input.headSha),
         )
       : undefined;
-  const manifest = artifact?.type === "artifact.recorded" ? artifact.payload.manifest : undefined;
+  const manifest =
+    artifact?.type === "artifact.recorded" && artifact.typeVersion === 1
+      ? artifact.payload.manifest
+      : undefined;
   const headSha = input.headSha ?? manifest?.git?.commit;
   if (!headSha) return { ok: false, error: "No verified head is recorded. Supply --head <sha>." };
   const resolution: RunResolution = {

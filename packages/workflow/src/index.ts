@@ -1,3 +1,4 @@
+export * from "./blob-ledger.ts";
 export * from "./blob-refs.ts";
 export * from "./canonical.ts";
 export * from "./cel.ts";
@@ -19,6 +20,8 @@ export * from "./partition-overlap.ts";
 export * from "./replay.ts";
 export * from "./reservations.ts";
 export * from "./reservations-context.ts";
+export { referenceLedger } from "./restricted-recorder.ts";
+export * from "./retention.ts";
 export * from "./scheduler.ts";
 export * from "./scripted.ts";
 export * from "./simple.ts";

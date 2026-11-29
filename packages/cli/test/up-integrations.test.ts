@@ -6,10 +6,10 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openEncryptedVault, secret } from "@agentrail/broker";
 import type { Integrations } from "@agentrail/contracts";
 import { compileFactory, type FactoryDocument } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openEncryptedVault, secret } from "../../broker/src/index.ts";
 import { agentLoader } from "../src/agent-loader.ts";
 import { parseUpArgs } from "../src/up-args.ts";
 import { loadIntegrations } from "../src/up-integrations.ts";

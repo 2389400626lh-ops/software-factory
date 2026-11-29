@@ -41,7 +41,7 @@ type DirectoryEvent = Extract<
 >;
 type ToFact<E> = E extends DirectoryEvent ? Pick<E, "type" | "payload" | "typeVersion"> : never;
 type DirectoryFact = ToFact<DirectoryEvent>;
-export type TeamRefusal = DirectoryRefusal | "unstable_identity";
+export type TeamRefusal = DirectoryRefusal | "role_required";
 type Decision = { ok: true; facts: DirectoryFact[] } | { ok: false; error: TeamRefusal };
 const refused = (error: TeamRefusal): Decision => ({ ok: false, error });
 function emit(fact: DirectoryFact): Decision {
@@ -92,12 +92,14 @@ export function decideDirectory(snapshot: DirectorySnapshot | null, cmd: TeamCom
   }
   if (cmd.kind === "remove_group")
     return emit({ type: "group.removed", typeVersion: 1, payload: { id: cmd.id } });
-  if (cmd.kind === "set_default_role")
+  if (cmd.kind === "set_default_role") {
+    if (cmd.role != null && cmd.role !== "viewer") return refused("role_required");
     return emit({
       type: "directory.default_role_set",
       typeVersion: 1,
-      payload: { role: cmd.role },
+      payload: { role: cmd.role ?? null },
     });
+  }
   const { id } = cmd;
   const user = snapshot.users.find((u) => u.id === id);
   if (!user) return refused("unknown_user");
@@ -126,6 +128,7 @@ export function decideDirectory(snapshot: DirectorySnapshot | null, cmd: TeamCom
         payload: { id, reason: cmd.reason },
       });
     case "reactivate_user":
+      if (user.status === "active") return refused("duplicate");
       return emit({ type: "user.reactivated", typeVersion: 1, payload: { id } });
     case "bind_identity":
       if (privileged(user.roles) && !stableSubject(cmd.identity))
@@ -235,7 +238,7 @@ export function foldDirectory(
       return { ...state, groups: state.groups.filter((g) => g.id !== event.payload.id) };
     case "directory.default_role_set": {
       const { defaultRole: _, ...rest } = state;
-      return event.payload.role ? { ...rest, defaultRole: event.payload.role } : rest;
+      return event.payload.role === "viewer" ? { ...rest, defaultRole: "viewer" } : rest;
     }
   }
 }

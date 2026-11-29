@@ -437,21 +437,28 @@
           "$ref": "#/$defs/Integrations"
         },
         "retention": {
-          "description": "How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a tombstone.",
-          "type": "object",
-          "propertyNames": {
-            "pattern": "^[a-z][a-z0-9_]*/(?:\\*|[a-z][a-z0-9_]*)$"
-          },
-          "additionalProperties": {
-            "oneOf": [
-              {
-                "$ref": "common.schema.json#/$defs/Duration"
+          "oneOf": [
+            {
+              "description": "How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a tombstone.",
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]*/(?:\\*|[a-z][a-z0-9_]*)$"
               },
-              {
-                "const": "forever"
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "$ref": "common.schema.json#/$defs/Duration"
+                  },
+                  {
+                    "const": "forever"
+                  }
+                ]
               }
-            ]
-          }
+            },
+            {
+              "$ref": "common.schema.json#/$defs/RetentionPolicy"
+            }
+          ]
         }
       }
     }

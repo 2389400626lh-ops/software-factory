@@ -51,9 +51,11 @@ import type {
 } from "./process.ts";
 import type { ExecProtocol } from "./protocols.ts";
 import { createAsyncQueue } from "./queue.ts";
+import { redactDeep, type SecretGuard } from "./secrets.ts";
 import { createTurnTracker, type TurnOutcome } from "./turn.ts";
 
 export interface ExecDriverOptions {
+  readonly secretGuard?: SecretGuard;
   readonly protocol: ExecProtocol;
   readonly runner: ProcessRunner;
   /**
@@ -78,6 +80,7 @@ const ZERO_COST: Cost = { usd: 0, source: "reported" };
 
 export function createExecDriver(options: ExecDriverOptions): HarnessDriver {
   const { protocol } = options;
+  const guard = options.secretGuard;
   const driverId = protocol.driverId;
 
   const validate = (spec: SessionSpec): HarnessError | undefined => {
@@ -85,7 +88,10 @@ export function createExecDriver(options: ExecDriverOptions): HarnessDriver {
     if (!spec.runId || !spec.stageId) {
       return harnessError("invalid_spec", "spec.runId and spec.stageId are required");
     }
-    const leaked = [...findRawCredentials(spec.env), ...findRawCredentials(options.extraEnv ?? {})];
+    if (protocol.requiresIsolatedHome && !spec.isolation?.configDir?.startsWith("/"))
+      return harnessError("invalid_spec", "An absolute run-owned configDir is required");
+    const checkEnv = guard?.checkEnv ?? findRawCredentials;
+    const leaked = [...checkEnv(spec.env), ...checkEnv(options.extraEnv ?? {})];
     if (leaked.length > 0) {
       return harnessError(
         "secret_in_env",
@@ -158,6 +164,7 @@ function createExecSession(
   initial: SessionStart,
 ): HarnessSession {
   const { protocol, runner } = options;
+  const guard = options.secretGuard;
   const clock = options.clock ?? Date.now;
   const signalGraceMs = options.timing?.signalGraceMs ?? 1000;
   const exitGraceMs = options.timing?.exitGraceMs ?? 2000;
@@ -245,7 +252,7 @@ function createExecSession(
 
     const handleLine = (line: string) => {
       const wasDone = tracker.state.done;
-      const outcome = tracker.line(line);
+      const outcome = tracker.line(guard ? guard.redact(line) : line);
       emit(outcome.events);
       if (outcome.stop && !stopping) {
         stopReason ??= outcome.stop;
@@ -271,18 +278,24 @@ function createExecSession(
 
     const done = (async (): Promise<TurnResult> => {
       emit(tracker.start());
-      const invocation = protocol.invocation({
+      const turnInput = {
         spec,
         prompt: input.prompt,
         ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
-      });
-      const spawning = runner.spawn({
+      };
+      const invocation = protocol.invocation(turnInput);
+      const spawn = {
         command,
         args: [...prefixArgs, ...invocation.args],
         cwd: spec.cwd,
-        env: { ...spec.env, ...invocation.env, ...options.extraEnv },
+        env: protocol.requiresIsolatedHome
+          ? { ...spec.env, ...options.extraEnv, ...invocation.env }
+          : { ...spec.env, ...invocation.env, ...options.extraEnv },
         stdin: invocation.stdin,
-      });
+      };
+      const spawning = protocol.spawn
+        ? protocol.spawn(runner, spawn, turnInput)
+        : runner.spawn(spawn);
       let gaveUp = false;
       const spawned = await Promise.race([
         spawning,
@@ -303,7 +316,10 @@ function createExecSession(
       if (!spawned.ok) {
         outcome = interrupted
           ? { kind: "interrupted", exit: { code: null, signal: "abandoned" } }
-          : { kind: "spawn_failed", message: spawned.error.message };
+          : {
+              kind: "spawn_failed",
+              message: guard ? guard.redact(spawned.error.message) : spawned.error.message,
+            };
         if (gaveUp) exit = { code: null, signal: "abandoned" };
       } else {
         proc = spawned.process;
@@ -372,7 +388,7 @@ function createExecSession(
           exitSignal: exit.signal,
           malformedLines: state.malformedLines,
           unknownLines: state.unknownLines,
-          stderrTail,
+          stderrTail: guard ? guard.redact(stderrTail) : stderrTail,
         },
       };
     })();
@@ -397,13 +413,13 @@ function createExecSession(
       const turn = ++turnCounter;
       const queue = createAsyncQueue<HarnessEvent>();
       const running = runTurn(turn, input, (events) => {
-        for (const e of events) queue.push(e);
+        for (const e of events) queue.push(guard ? redactDeep(e, guard.redact) : e);
       });
       active = running;
       const result = running.done.then((r) => {
         queue.close();
         active = undefined;
-        return r;
+        return guard ? redactDeep(r, guard.redact) : r;
       });
       return ok({ turn, events: queue.iterable, result });
     },

@@ -20,7 +20,7 @@ import {
   feedbackText,
   type LineComment,
 } from "../state.ts";
-import { ownerOf, parties, rolesOf, sameParty } from "./access.ts";
+import { contributorsOf, ownerOf, parties, rolesOf, sameParty } from "./access.ts";
 import { retryAgent } from "./agent-attempt.ts";
 import { stageCompleted } from "./artifacts.ts";
 import type { RunCommand } from "./commands.ts";
@@ -39,6 +39,8 @@ import {
   stages,
   waitMs,
 } from "./context.ts";
+import { assignSeats } from "./quorum.ts";
+import { enter } from "./stages.ts";
 import { block, setTimer, status, wait } from "./status.ts";
 
 /**
@@ -68,6 +70,7 @@ function neverAuto(
   bindsTo: readonly Binding[],
   stageId: string,
 ): string | undefined {
+  if (contributorsOf(m.s).length) return "a human contributed to this run";
   const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const guard = personFirst(m, bindsTo, stageId);
   if (guard !== undefined)
@@ -139,10 +142,45 @@ export function satisfiedFor(
     .filter(
       (a) =>
         a.status === "satisfied" &&
+        independentApproval(m, a) &&
         !(byPerson && a.auto === true) &&
         a.bindsTo.some((b) => b.name === name && b.hash === hash),
     )
     .at(-1);
+}
+
+/** A recorded quorum loses its authority when any counted reviewer becomes a contributor. */
+export function independentApproval(m: DecisionContext, a: ApprovalRecord) {
+  const contributors = contributorsOf(m.s);
+  if (!contributors.length) return true;
+  if (a.auto) return false;
+  const eligible: Principal[] = [];
+  for (const d of a.decisions) {
+    if (
+      (d.decision === "approve" || d.decision === "edit") &&
+      !excludedReviewer(m, a, d.actor) &&
+      (!m.directory || m.directory.can(d.actor, "approvals.decide")) &&
+      !eligible.some((x) => samePrincipal(x, d.actor))
+    )
+      eligible.push(d.actor);
+  }
+  const seats = assignSeats(
+    a.quorum.map((q) => ({ ...q, eligible: q.eligible ?? [] })),
+    eligible,
+    m.directory,
+  );
+  return seats.total > 0 && seats.filled === seats.total;
+}
+
+export function reopenForIndependence(m: DecisionContext, a: ApprovalRecord, effectStage: string) {
+  emit(m, "approval.independence_lost", {
+    runId: m.s.runId,
+    approvalId: a.approvalId,
+    effectStage,
+  });
+  const stage = { ...a.stage, attempt: (m.s.attempts[a.stage.id] ?? a.stage.attempt) + 1 };
+  status(m, "running", { reason: "stage_started", stage });
+  emit(m, "stage.started", { runId: m.s.runId, kind: "approval", stage });
 }
 
 function policyName(m: DecisionContext, stage: ApprovalStage): string | undefined {
@@ -212,12 +250,22 @@ export function openApproval(
       stage: cmd.stage,
     });
   const o = opened.value;
-  const quorum = o.quorum.filter((q) => q.required >= 1);
+  const contributors = contributorsOf(m.s);
+  const quorum = o.quorum
+    .filter((q) => q.required >= 1)
+    .map((q) => ({
+      ...q,
+      eligible: q.eligible.filter((x) => !contributors.some((c) => sameParty(m, c, x))),
+    }));
+  if (quorum.some((q) => q.eligible.length < q.required))
+    return block(m, "policy_denied", "Too few independent reviewers remain.", { stage: cmd.stage });
   if (quorum.length === 0)
     return block(m, "policy_denied", `Approval ${name} has no quorum.`, { stage: cmd.stage });
   const mode = autonomy?.mode;
   // In shadow mode the policy says what auto mode would have done.
-  const would = (o as ApprovalOpened & { wouldAutoApprove?: unknown }).wouldAutoApprove;
+  const would = contributors.length
+    ? false
+    : (o as ApprovalOpened & { wouldAutoApprove?: unknown }).wouldAutoApprove;
   emit(m, "approval.requested", {
     runId: m.s.runId,
     stage: cmd.stage,
@@ -225,7 +273,10 @@ export function openApproval(
     policy: name,
     bindsTo,
     quorum: quorum.map((q) => ({ group: q.group, required: q.required, eligible: q.eligible })),
-    excluded: o.excluded,
+    excluded: [
+      ...o.excluded,
+      ...contributorsOf(m.s).filter((c) => !o.excluded.some((x) => sameParty(m, c, x))),
+    ],
     ...(o.expiresAt === undefined ? {} : { expiresAt: iso(o.expiresAt) }),
     ...(mode === undefined ? {} : { autonomyMode: mode }),
     ...(mode === "shadow" && typeof would === "boolean" ? { wouldAutoApprove: would } : {}),
@@ -306,6 +357,14 @@ export function closeApproval(
     });
     stageCompleted(m, a.stage, "succeeded");
     status(m, "approved", { reason: "approved", stage: a.stage });
+    const pending = m.s.approvalRecheck;
+    if (pending?.approvalStage === a.stage.id) {
+      const target = stageDef(m, pending.effectStage);
+      if (target?.kind === "effect") {
+        enter(m, target);
+        return;
+      }
+    }
     m.advance(m, a.stage.id);
     return;
   }
@@ -413,6 +472,7 @@ export function excludedReviewer(m: DecisionContext, a: ApprovalRecord, actor: P
   const p = parties(m);
   const declared = m.config.approvals[a.policy]?.exclude ?? DEFAULT_EXCLUDE;
   return (
+    p.contributors.some((x) => sameParty(m, x, actor)) ||
     a.excluded.some((x) => sameParty(m, x, actor)) ||
     sameParty(m, actor, p.agent) ||
     (declared.includes("requester") && sameParty(m, actor, p.requester)) ||
@@ -490,14 +550,16 @@ export function decideApproval(
     approvalId: approval.approvalId,
     bindsTo: approval.bindsTo,
     opened: openedOf(approval, policy),
-    decisions: prior.map((d) => ({
-      actor: d.actor,
-      decision: d.decision,
-      channel: d.channel,
-      ...(d.group === undefined ? {} : { group: d.group }),
-      ...(d.comment === undefined ? {} : { comment: d.comment }),
-      at: Date.parse(d.at),
-    })),
+    decisions: prior
+      .filter((d) => !p.contributors.some((c) => sameParty(m, c, d.actor)))
+      .map((d) => ({
+        actor: d.actor,
+        decision: d.decision,
+        channel: d.channel,
+        ...(d.group === undefined ? {} : { group: d.group }),
+        ...(d.comment === undefined ? {} : { comment: d.comment }),
+        at: Date.parse(d.at),
+      })),
     status: "open",
   };
   const channel: ApprovalChannel = via;
@@ -528,6 +590,11 @@ export function decideApproval(
     ...(comment === "" ? {} : { comment }),
     ...(comments.length === 0 ? {} : { comments }),
   });
+  if (
+    accepted.closed === "satisfied" &&
+    !independentApproval(m, m.s.approvals[approval.approvalId] ?? approval)
+  )
+    return;
   if (accepted.closed && !collect)
     closeApproval(m, m.s.approvals[approval.approvalId] as ApprovalRecord, accepted.closed, said);
 }
@@ -565,6 +632,7 @@ export function escalationTargets(m: DecisionContext, a: ApprovalRecord): Princi
     (x) =>
       x.kind === "user" &&
       !a.excluded.some((e) => sameParty(m, e, x)) &&
+      !p.contributors.some((c) => sameParty(m, c, x)) &&
       !sameParty(m, x, p.agent) &&
       !sameParty(m, x, p.lastPusher) &&
       (!m.directory || m.directory.can(x, "approvals.decide")),

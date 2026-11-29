@@ -1,5 +1,8 @@
-import type { KeyObject } from "node:crypto";
-import { createServer, request as tlsRequest } from "node:https";
+import { type KeyObject, X509Certificate } from "node:crypto";
+import { createServer as createHttpServer, type RequestListener } from "node:http";
+import { request as tlsRequest } from "node:https";
+import { isIP, type Socket } from "node:net";
+import { createServer as createTlsServer, type TLSSocket, type TlsOptions } from "node:tls";
 import { errorResponse, isHash, okResponse, parseJson, syncError } from "./codec.ts";
 import {
   type NodeGrant,
@@ -40,7 +43,13 @@ export interface DeviceMembership {
 }
 export function httpsOrigin(input: string) {
   const url = new URL(input);
-  if (url.protocol !== "https:" || url.username || url.password || url.href !== `${url.origin}/`)
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    (input !== url.origin && input !== `${url.origin}/`) ||
+    url.host.includes("*")
+  )
     throw new Error("expected an HTTPS coordinator origin");
   return url.origin;
 }
@@ -79,6 +88,29 @@ export function httpsReauthenticate(auth: PeerAuthenticator): Reauthenticate {
   };
 }
 
+/** Hand the actual TLS socket to the HTTP parser. The HTTPS compatibility wrapper on
+ * Bun omits client certificate APIs from the IncomingMessage's socket. */
+export function tlsHttpServer(options: TlsOptions, receive: RequestListener) {
+  const http = createHttpServer(receive);
+  http.on("checkContinue", receive);
+  const sockets = new Set<Socket>();
+  const server = createTlsServer(
+    { handshakeTimeout: 10000, ...options, ALPNProtocols: ["http/1.1"] },
+    (socket) => {
+      http.emit("connection", socket);
+    },
+  );
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return Object.assign(server, {
+    closeAllConnections() {
+      for (const socket of sockets) socket.destroy();
+    },
+  });
+}
+
 export function httpsListener(options: {
   host: string;
   port: number;
@@ -87,12 +119,14 @@ export function httpsListener(options: {
   directory: DeviceMembership;
   now?: () => number;
   advertisedOrigin?: string;
+  /** Private CA that issues certificates for the enrolled Ed25519 device keys. */
+  clientCa?: string | Buffer;
 }): PeerListener {
   return {
     async listen(handle, signal) {
       const verifier = deviceVerifier(options.now);
       const advertised = options.advertisedOrigin && httpsOrigin(options.advertisedOrigin);
-      const receive = serveAdmittedHttp(async (head) => {
+      const admitted = serveAdmittedHttp(async (head) => {
         if (head.method === "GET" && head.path === DEVICE_ROUTES.challenge)
           return { limit: 0, receive: async () => okResponse(verifier.challenge) };
         const signed = verifier.verifyHeaders(head);
@@ -143,11 +177,51 @@ export function httpsListener(options: {
           },
         };
       });
-      const server = createServer(
-        { cert: options.cert, key: options.key, minVersion: "TLSv1.2" },
+      let authority = advertised ? new URL(advertised) : undefined;
+      const receive: RequestListener = (req, res) => {
+        const tls = req.socket as TLSSocket & { servername?: string };
+        const host = authority?.hostname.replace(/^\[|\]$/g, "");
+        const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((h) => h.toLowerCase());
+        if (
+          !authority ||
+          req.headers.host !== authority.host ||
+          (tls.servername !== host && !(host && isIP(host) && !tls.servername)) ||
+          names.length !== new Set(names).size ||
+          names.includes("forwarded") ||
+          names.some((n) => n.startsWith("x-forwarded-"))
+        ) {
+          res.writeHead(403, { connection: "close" }).end();
+          return;
+        }
+        if (options.clientCa && req.url !== DEVICE_ROUTES.challenge) {
+          try {
+            const cert = new X509Certificate(tls.getPeerCertificate().raw);
+            if (
+              !tls.authorized ||
+              cert.publicKey.export({ type: "spki", format: "der" }).toString("base64url") !==
+                req.headers["x-device-public"]
+            )
+              throw Error();
+          } catch {
+            res.writeHead(403, { connection: "close" }).end();
+            return;
+          }
+        }
+        admitted(req, res);
+      };
+      const server = tlsHttpServer(
+        {
+          cert: options.cert,
+          key: options.key,
+          minVersion: "TLSv1.2",
+          ...(options.clientCa && {
+            ca: options.clientCa,
+            requestCert: true,
+            rejectUnauthorized: true,
+          }),
+        },
         receive,
       );
-      server.on("checkContinue", receive);
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
         server.listen(options.port, options.host, () => {
@@ -159,6 +233,7 @@ export function httpsListener(options: {
       if (!address || typeof address === "string")
         throw new Error("missing HTTPS listener address");
       const host = options.host.includes(":") ? `[${options.host}]` : options.host;
+      authority ??= new URL(`https://${host}:${address.port}`);
       const closed = new Promise<void>((resolve) => {
         const stop = () => {
           server.close(() => resolve());
@@ -183,7 +258,7 @@ function exchange(
   req: PeerRequest,
   signal: AbortSignal,
   limit: number,
-  ca?: string | Buffer,
+  tls: { ca?: string | Buffer; cert?: string | Buffer; key?: string | Buffer },
 ): Promise<PeerResponse> {
   return new Promise((resolve, reject) => {
     const headers = {
@@ -192,7 +267,7 @@ function exchange(
     };
     const out = tlsRequest(
       origin,
-      { path: req.path, method: req.method, headers, signal, ca, rejectUnauthorized: true },
+      { path: req.path, method: req.method, headers, signal, ...tls, rejectUnauthorized: true },
       (res) => {
         const chunks: Buffer[] = [];
         let bytes = 0;
@@ -226,6 +301,7 @@ export function httpsTransport(options: {
   node: string;
   key: KeyObject;
   ca?: string | Buffer;
+  clientIdentity?: { cert: string | Buffer; key: string | Buffer };
   timeoutMs?: number;
   now?: () => number;
 }): PeerTransport {
@@ -242,7 +318,7 @@ export function httpsTransport(options: {
           { method: "GET", path: DEVICE_ROUTES.challenge },
           signal,
           2048,
-          options.ca,
+          { ...(options.ca && { ca: options.ca }), ...options.clientIdentity },
         );
         const envelope = parseJson(challenge.body)?.value;
         if (
@@ -261,16 +337,16 @@ export function httpsTransport(options: {
           req,
           options.now?.(),
         );
-        return {
-          ok: true,
-          value: await exchange(
-            origin,
-            { ...req, headers },
-            signal,
-            SYNC_LIMITS.blobBytes,
-            options.ca,
-          ),
-        };
+        const response = await exchange(
+          origin,
+          { ...req, headers },
+          signal,
+          SYNC_LIMITS.blobBytes,
+          { ...(options.ca && { ca: options.ca }), ...options.clientIdentity },
+        );
+        if (response.status >= 300 && response.status < 400)
+          return { ok: false, error: { code: "protocol", message: "HTTPS redirect refused" } };
+        return { ok: true, value: response };
       } catch {
         return {
           ok: false,
@@ -283,3 +359,6 @@ export function httpsTransport(options: {
     },
   };
 }
+
+export * from "./https-relay.ts";
+export * from "./relay-auth.ts";

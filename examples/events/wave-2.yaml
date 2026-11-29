@@ -1,0 +1,441 @@
+id: "coord-a:501"
+node: "coord-a"
+seq: 501
+hlc: "001795770000000:0000:coord-a"
+type: "review.queued"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "reviewId": "review1",
+    "key": "key1",
+    "stage": { "id": "build", "attempt": 1 },
+    "artifactHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestedBy": { "kind": "user", "id": "alice" },
+    "expiresAt": 1,
+  }
+---
+id: "coord-a:502"
+node: "coord-a"
+seq: 502
+hlc: "001795770000000:0000:coord-a"
+type: "review.joined"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload: { "runId": "r_wave2", "reviewId": "review1", "key": "key1" }
+---
+id: "coord-a:503"
+node: "coord-a"
+seq: 503
+hlc: "001795770000000:0000:coord-a"
+type: "review.claimed"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "reviewId": "review1",
+    "fence": { "stream": "review:review1", "holder": "worker-a", "epoch": 1, "generation": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "claimId": "claimId1",
+    "pool": "default",
+    "exclusive": false,
+    "expiresAt": 1,
+  }
+---
+id: "coord-a:504"
+node: "coord-a"
+seq: 504
+hlc: "001795770000000:0000:coord-a"
+type: "review.ended"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload: { "runId": "r_wave2", "reviewId": "review1", "reason": "stopped" }
+---
+id: "coord-a:505"
+node: "coord-a"
+seq: 505
+hlc: "001795770000000:0000:coord-a"
+type: "review.cleaned"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload: { "runId": "r_wave2", "reviewId": "review1" }
+---
+id: "coord-a:506"
+node: "coord-a"
+seq: 506
+hlc: "001795770000000:0000:coord-a"
+type: "review.stop_acknowledged"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload: { "runId": "r_wave2", "reviewId": "review1" }
+---
+id: "coord-a:507"
+node: "coord-a"
+seq: 507
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_requested"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "holder": { "kind": "user", "id": "alice" },
+    "proof": { "kind": "owner_socket" },
+    "maxExpiresAt": 1,
+    "expiresAt": 1,
+  }
+---
+id: "coord-a:508"
+node: "coord-a"
+seq: 508
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_taken"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "holder": { "kind": "user", "id": "alice" },
+    "maxExpiresAt": 1,
+  }
+---
+id: "coord-a:509"
+node: "coord-a"
+seq: 509
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_renewed"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "expiresAt": 1,
+  }
+---
+id: "coord-a:510"
+node: "coord-a"
+seq: 510
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_closing"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "reason": "stopped",
+  }
+---
+id: "coord-a:511"
+node: "coord-a"
+seq: 511
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_lost"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "reason": "lease_lost",
+    "holder": { "kind": "user", "id": "alice" },
+  }
+---
+id: "coord-a:512"
+node: "coord-a"
+seq: 512
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_released"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "reason": "stopped",
+    "holder": { "kind": "user", "id": "alice" },
+  }
+---
+id: "coord-a:513"
+node: "coord-a"
+seq: 513
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_restored"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+  }
+---
+id: "coord-a:514"
+node: "coord-a"
+seq: 514
+hlc: "001795770000000:0000:coord-a"
+type: "session.control_resumed"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+  }
+---
+id: "coord-a:515"
+node: "coord-a"
+seq: 515
+hlc: "001795770000000:0000:coord-a"
+type: "session.command_admitted"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "seq": 1,
+    "holder": { "kind": "user", "id": "alice" },
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  }
+---
+id: "coord-a:516"
+node: "coord-a"
+seq: 516
+hlc: "001795770000000:0000:coord-a"
+type: "session.command_dispatched"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "seq": 1,
+  }
+---
+id: "coord-a:517"
+node: "coord-a"
+seq: 517
+hlc: "001795770000000:0000:coord-a"
+type: "session.command_incomplete"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "seq": 1,
+    "reason": "stopped",
+  }
+---
+id: "coord-a:518"
+node: "coord-a"
+seq: 518
+hlc: "001795770000000:0000:coord-a"
+type: "session.command_acknowledged"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "leaseId": "review1:build:1:g1e1",
+    "controlId": "control1",
+    "seq": 1,
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "op": "output",
+    "chunk": 1,
+    "size": 1,
+  }
+---
+id: "coord-a:519"
+node: "coord-a"
+seq: 519
+hlc: "001795770000000:0000:coord-a"
+type: "approval.independence_lost"
+typeVersion: 1
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload: { "runId": "r_wave2", "approvalId": "approval1", "effectStage": "merge" }
+---
+id: "coord-a:520"
+node: "coord-a"
+seq: 520
+hlc: "001795770000000:0000:coord-a"
+type: "context.record_created"
+typeVersion: 2
+stream: "context:record:record1"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "recordId": "record1",
+    "kind": "note",
+    "revision": 1,
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sensitivity": "restricted",
+    "scope": { "level": "team" },
+    "blob":
+      {
+        "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sizeBytes": 1,
+        "mediaType": "application/json",
+      },
+  }
+---
+id: "coord-a:521"
+node: "coord-a"
+seq: 521
+hlc: "001795770000000:0000:coord-a"
+type: "context.record_revised"
+typeVersion: 2
+stream: "context:record:record1"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "recordId": "record1",
+    "kind": "note",
+    "revision": 2,
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sensitivity": "restricted",
+    "scope": { "level": "team" },
+    "blob":
+      {
+        "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sizeBytes": 1,
+        "mediaType": "application/json",
+      },
+    "previousDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  }
+---
+id: "coord-a:522"
+node: "coord-a"
+seq: 522
+hlc: "001795770000000:0000:coord-a"
+type: "context.record_retired"
+typeVersion: 2
+stream: "context:record:record1"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "recordId": "record1",
+    "kind": "note",
+    "revision": 2,
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sensitivity": "restricted",
+  }
+---
+id: "coord-a:523"
+node: "coord-a"
+seq: 523
+hlc: "001795770000000:0000:coord-a"
+type: "artifact.recorded"
+typeVersion: 2
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "scheduler" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "artifactId": "art_example",
+    "runId": "r_wave2",
+    "stage": { "id": "build", "attempt": 1 },
+    "kind": "text/spec",
+    "slot": 1,
+    "sensitivity": "restricted",
+    "blob":
+      {
+        "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sizeBytes": 1,
+        "mediaType": "application/json",
+      },
+    "manifestBlob":
+      {
+        "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sizeBytes": 1,
+        "mediaType": "application/json",
+      },
+  }
+---
+id: "coord-a:524"
+node: "coord-a"
+seq: 524
+hlc: "001795770000000:0000:coord-a"
+type: "artifact.tombstoned"
+typeVersion: 2
+stream: "run:r_wave2"
+actor: { "kind": "system", "component": "retention" }
+occurredAt: "2026-11-27T10:00:00.000Z"
+payload:
+  {
+    "refEvent": "coord-a:501",
+    "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "reason": "retention",
+    "policy": { "maxAgeDays": 1, "class": "transcripts" },
+    "tombstonedAt": "2026-11-27T10:00:00.000Z",
+  }

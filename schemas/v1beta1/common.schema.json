@@ -434,6 +434,45 @@
       "description": "'approve': a person approves. 'shadow': a person approves and the system records what auto would have done. 'auto': auto-approved, with sampled audits.",
       "type": "string",
       "enum": ["approve", "shadow", "auto"]
+    },
+    "RetentionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxAgeDays"],
+      "properties": {
+        "maxAgeDays": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "transcripts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            },
+            "traces": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            },
+            "previews": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            },
+            "restricted_artifacts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            },
+            "restricted_context": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500
+            }
+          },
+          "minProperties": 1
+        }
+      }
     }
   }
 }

@@ -1,6 +1,6 @@
 import type { GateRow } from "@agentrail/contracts";
+import * as card from "@agentrail/gates/evidence-summary";
 import { describe, expect, it } from "vitest";
-import * as card from "../../verify/src/card.ts";
 
 const artifactHash = `sha256:${"a".repeat(64)}`;
 const pass: GateRow = {

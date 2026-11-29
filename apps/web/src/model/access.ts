@@ -230,6 +230,7 @@ const REFUSAL: Record<AccessRefusal, string> = {
   restricted: "This is restricted to maintainers and admins",
   read_only_replica: "This is a read-only replica: act on the coordinator",
   not_a_person: "Requests from a worker node can't act for a person",
+  not_coordinator: "This coordinator cannot accept writes.",
   replica_syncing: "This replica is still copying history from the coordinator",
   flow_unavailable: "Signing in here works only on the coordinator's machine: use a code instead",
 };

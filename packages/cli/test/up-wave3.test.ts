@@ -10,6 +10,7 @@ import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { importSigningKey } from "@agentrail/broker";
 import {
   API_ROUTES,
   type ConnectionsResponse,
@@ -20,14 +21,15 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
+import { createRelayApp, memoryRelayStore, registerEndpoint } from "@agentrail/relay";
 import { formatLock, LOCK_FILE, lockCatalogDirectory } from "@agentrail/resources";
 import { noCapabilities, SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import type { ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { unixTransport, workerClient } from "@agentrail/sync";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
-import { importSigningKey } from "../../broker/src/index.ts";
 import {
   appUserId,
   graphqlSession,
@@ -35,8 +37,6 @@ import {
   page,
   person,
 } from "../../linear/test/fixtures/linear.ts";
-import { createRelayApp, memoryRelayStore, registerEndpoint } from "../../relay/src/index.ts";
-import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { fakeSocketModeServer, until } from "../../slack/test/fake-slack.ts";
 import { PRIYA, slashCommand, TEAM } from "../../slack/test/fixtures.ts";
 import cli from "../package.json" with { type: "json" };

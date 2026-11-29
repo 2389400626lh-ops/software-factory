@@ -1,5 +1,5 @@
+import { leasedExecutor } from "@agentrail/agent-stage";
 import { expect, it } from "vitest";
-import { leasedExecutor } from "../../agent-stage/src/executor.ts";
 import { type AgentStageRequest, compileFactory, createScheduler } from "../src/index.ts";
 import { factoryYaml, loadAgent, runnerYaml, setup } from "./fixture.ts";
 

@@ -815,11 +815,11 @@ for (const backend of backends)
           });
           expect((await solo.leases.renew(fenced.lease, 60_000)).ok).toBe(true);
           expect((await solo.handle(add("k2", "solo again"))).ok).toBe(true);
-          expect((await log(solo)).map((c) => c.authority?.authority.epoch)).toEqual([
-            1,
-            undefined,
-            undefined,
-          ]);
+          expect(
+            (await log(solo)).map((c) =>
+              c.authority?.kind === "start" ? c.authority.authority.epoch : undefined,
+            ),
+          ).toEqual([1, undefined, undefined]);
 
           // A promoted store nothing has started yet is refused the same way: no `start` is
           // written for a team on it.

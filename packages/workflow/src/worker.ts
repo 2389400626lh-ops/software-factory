@@ -80,10 +80,17 @@ export type WorkerRunnerOptions = {
   claimWaitMs?: number;
   newId?(): string;
   previews?: PreviewPublisher;
+  runReview?(
+    assignment: import("./contract.ts").ReviewAssignment,
+    firstSend: Instant,
+    answerSend: Instant,
+    signal: AbortSignal,
+  ): Promise<void>;
+  controlAttempt?(assignment: AttemptAssignment, signal: AbortSignal): Promise<void>;
   /** For attempts granted without a git session: Phase 1's own sessions, through this proxy. */
   gitProxy?: GitProxy;
   /** Rewrites a session's URL for the sandbox, to the relay's `/git/…` (ADR-0014). */
-  gitRemote?(remoteUrl: string): string;
+  gitRemote?(remoteUrl: string, leaseId: string): string;
   /** The first backoff after a refused hello or claim. Default 1 s, doubling to 30 s. */
   retryMs?: number;
   onError?(error: unknown): void;
@@ -134,7 +141,10 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   /** The claim whose answer hasn't arrived: retried with the same id. */
   let pending: string | undefined;
 
-  const free = () => Math.max(0, capacity - attempts.size);
+  const reviewJobs = new Map<string, Promise<void>>();
+  const reviewStop = new AbortController();
+  let reviewRequest: { id: string; firstSend: Instant } | undefined;
+  const free = () => Math.max(0, capacity - attempts.size - reviewJobs.size);
   const wakeSlots = () => {
     for (const wake of [...slotWaiters]) wake();
   };
@@ -364,6 +374,14 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
           }
         : {}),
     };
+    const controlStop = new AbortController();
+    const controlSignal = AbortSignal.any([controlStop.signal, attempt.controller.signal]);
+    const controls = options.controlAttempt?.(attempt.assignment, controlSignal).catch((error) => {
+      if (!controlSignal.aborted) {
+        onError(error);
+        attempt.controller.abort();
+      }
+    });
     let outcome: AgentStageOutcome;
     try {
       outcome = await options.executor.run(request, {
@@ -384,6 +402,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         usage: { costUsd: 0 },
       };
     }
+    controlStop.abort();
+    await controls;
     clearTimeout(previewTimer);
     delete attempt.armPreview;
     await preview?.close().catch(onError);
@@ -447,6 +467,42 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     waitMs: number,
     signal: AbortSignal,
   ): Promise<"started" | "none" | "refused"> {
+    if (options.runReview && service.reviewClaim && !pending) {
+      const answerSend = at();
+      reviewRequest ??= { id: newId(), firstSend: answerSend };
+      const review = await service.reviewClaim(
+        worker,
+        {
+          claimId: reviewRequest.id,
+          free: free(),
+          waitMs: 0,
+          ...(welcome && { pools: welcome.pools }),
+        },
+        signal,
+      );
+      if (!review.ok && review.error.code === "unavailable") return "refused";
+      const { firstSend } = reviewRequest;
+      reviewRequest = undefined;
+      if (review.ok && review.value) {
+        const assignment = review.value;
+        const id = assignment.lease.leaseId;
+        if (stopping || signal.aborted) {
+          releaseUnrun(assignment.lease.fence);
+          return "none";
+        }
+        if (!reviewJobs.has(id)) {
+          const job = options
+            .runReview(assignment, firstSend, answerSend, reviewStop.signal)
+            .catch(onError)
+            .finally(() => {
+              reviewJobs.delete(id);
+              wakeSlots();
+            });
+          reviewJobs.set(id, job);
+        }
+        return "started";
+      }
+    }
     pending ??= newId();
     const claim = {
       claimId: pending,
@@ -496,7 +552,9 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
           ok: true,
           value: {
             id: session.id,
-            remoteUrl: options.gitRemote ? options.gitRemote(session.remoteUrl) : session.remoteUrl,
+            remoteUrl: options.gitRemote
+              ? options.gitRemote(session.remoteUrl, attempt.assignment.lease.leaseId)
+              : session.remoteUrl,
             expiresAt: session.expiresAt,
           },
         };
@@ -563,8 +621,9 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
 
   async function stop() {
     stopping = true;
+    reviewStop.abort();
     for (const a of attempts.values()) a.controller.abort();
-    await Promise.allSettled(inFlight());
+    await Promise.allSettled([...inFlight(), ...reviewJobs.values()]);
   }
 
   return {

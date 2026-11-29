@@ -17,17 +17,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
-import { createLocalProvider } from "@agentrail/sandbox/local";
-import type { AgentDefinition, AgentStageRequest } from "@agentrail/workflow";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type AgentStageDeps,
   createAgentStageExecutor,
   defaultAgentsFactoryDir,
   HEADINGS,
   loadAgent,
-} from "../../agent-stage/src/index.ts";
+} from "@agentrail/agent-stage";
+import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
+import { createLocalProvider } from "@agentrail/sandbox/local";
+import type { AgentDefinition, AgentStageRequest } from "@agentrail/workflow";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import {
   baseRequest,

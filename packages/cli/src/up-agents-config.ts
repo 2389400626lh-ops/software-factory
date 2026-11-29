@@ -215,6 +215,7 @@ export async function loadAgentsConfig(
   // 2. Where agents may run.
   const sandboxes = agentSandboxes({
     devLocal: args.devUnsafeLocalSandbox === true,
+    ...(args.sandbox && { sandbox: args.sandbox }),
     ...(rt.gateway ? { gateway: rt.gateway } : {}),
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),

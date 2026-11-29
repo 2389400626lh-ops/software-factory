@@ -237,7 +237,7 @@ export function applyLedger(
     default: {
       // artifact.recorded names its run inside the manifest; every other run event at the top.
       const runId =
-        event.type === "artifact.recorded"
+        event.type === "artifact.recorded" && event.typeVersion === 1
           ? event.payload.manifest.producedBy.runId
           : (event.payload as { runId?: unknown }).runId;
       const prev = typeof runId === "string" ? lookup(state, "runs", runId) : undefined;
@@ -526,6 +526,7 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       return { ...run, applied: { ...mark, ...(hash === undefined ? {} : { hash }) } };
     }
     case "artifact.recorded": {
+      if (event.typeVersion !== 1) return run;
       const { hash, git } = event.payload.manifest;
       if (git === undefined || own(run.commits ?? {}, hash) !== undefined) {
         return run;

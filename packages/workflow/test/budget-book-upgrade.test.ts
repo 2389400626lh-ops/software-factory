@@ -4,10 +4,11 @@
  * projection, so the coordinator's first transaction folds it from the whole log, and admission
  * never reads a book missing this month's spend; an open run's later usage is counted too.
  */
+
+import { admit } from "@agentrail/budgets";
 import type { EventEnvelope } from "@agentrail/contracts";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
-import { admit } from "../../budgets/src/admission.ts";
 import { budgetBookOf, EMPTY_BOOK, reduceBook } from "../src/budget-book.ts";
 import {
   type BudgetPolicy,

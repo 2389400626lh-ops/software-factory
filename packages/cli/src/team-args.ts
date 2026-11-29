@@ -13,7 +13,7 @@ export type { TeamInitCommand };
 export type TeamCommandBody = DirectoryCommand | TeamInitCommand;
 
 export interface TeamArgs {
-  /** The subcommand, as typed: init, add, role, bind, unbind, deactivate or group. */
+  /** The subcommand as typed. */
   sub: TeamSub;
   command: TeamCommandBody;
   stateDir: string | undefined;
@@ -24,10 +24,13 @@ export type TeamParsed = { ok: true; args: TeamArgs } | { ok: false; message: st
 export const TEAM_SUBCOMMANDS = [
   "init",
   "add",
+  "update",
   "role",
   "bind",
   "unbind",
   "deactivate",
+  "reactivate",
+  "default-role",
   "group",
 ] as const;
 export type TeamSub = (typeof TEAM_SUBCOMMANDS)[number];
@@ -160,6 +163,7 @@ export function parseTeamArgs(argv: readonly string[]): TeamParsed {
     "--state-dir",
     ...(sub === "init" ? ["--id", "--github", "--name"] : []),
     ...(sub === "add" ? ["--role", "--name", ...Object.keys(IDENTITY_FLAGS)] : []),
+    ...(sub === "update" ? ["--name"] : []),
     ...(sub === "bind" || sub === "unbind" ? Object.keys(IDENTITY_FLAGS) : []),
     ...(sub === "deactivate" ? ["--reason"] : []),
     ...(sub === "group" ? ["--name", "--member", "--repo", "--daily-usd", "--monthly-usd"] : []),
@@ -257,6 +261,25 @@ export function parseTeamArgs(argv: readonly string[]): TeamParsed {
         },
       });
     }
+    case "update":
+    case "reactivate": {
+      const [id, ...extra] = positionals;
+      if (extra.length) return fail(`unexpected argument: ${extra[0]}`);
+      const user = userId(id, `team ${sub}`);
+      if (isFail(user)) return user;
+      if (sub === "reactivate") return done({ kind: "reactivate_user", id: user });
+      const displayName = name();
+      if (isFail(displayName)) return displayName;
+      if (displayName === undefined || [...displayName].length > 200)
+        return fail("team update needs --name with 1 to 200 characters");
+      return done({ kind: "update_user", id: user, displayName });
+    }
+    case "default-role": {
+      const [role] = positionals;
+      if (positionals.length !== 1 || (role !== "viewer" && role !== "none"))
+        return fail("team default-role needs viewer or none");
+      return done({ kind: "set_default_role", role: role === "viewer" ? role : null });
+    }
     case "role": {
       const [id, ...roleTexts] = positionals;
       const user = userId(id, "team role");
@@ -348,8 +371,7 @@ export function parseTeamArgs(argv: readonly string[]): TeamParsed {
   }
 }
 
-export const TEAM_USAGE_LINE =
-  "factory team <init|add|role|bind|unbind|deactivate|group> ... [--state-dir <dir>]";
+export const TEAM_USAGE_LINE = `factory team <${TEAM_SUBCOMMANDS.join("|")}> ... [--state-dir <dir>]`;
 
 export const TEAM_USAGE = `team      Manage the team directory: who may do what (ADR-0015). Each command is one change,
           sent to the running \`factory up\` over its owner socket (<state dir>/owner.sock), which
@@ -361,6 +383,8 @@ export const TEAM_USAGE = `team      Manage the team directory: who may do what 
           (\`gh api user --jq .id\` prints it). Until someone runs it, nothing changes.
   factory team add <user.id> --role <role>[,<role>] [--name <display name>] [<identity>]...
           Add a user with the roles given.
+  factory team update <user.id> --name <display name>
+          Change a user's display name.
   factory team role <user.id> <role>...
           Replace a user's roles with the ones given.
   factory team bind <user.id> <identity>
@@ -369,6 +393,10 @@ export const TEAM_USAGE = `team      Manage the team directory: who may do what 
           it from one before binding it to another.
   factory team deactivate <user.id> --reason <text>
           The user keeps their history but can do nothing.
+  factory team reactivate <user.id>
+          Restore a deactivated user's access.
+  factory team default-role <viewer|none>
+          Grant viewer access to unlisted tailnet users, or require directory membership.
   factory team group <group.id> [--name <name>] [--member <user.id>]... [--repo <owner/name>]...
                      [--daily-usd <n>] [--monthly-usd <n>]
           Create or replace a group: list every member, repository and budget it should have.

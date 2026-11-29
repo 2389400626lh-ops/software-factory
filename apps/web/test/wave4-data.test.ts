@@ -433,3 +433,15 @@ describe("the team demo (fixture client)", () => {
     expect((await solo.listLedger()).every((e) => e.groups === undefined)).toBe(true);
   });
 });
+
+it("only sends a policy preview PUT after the coordinator advertises dry-run support", async () => {
+  const w = world(ADMIN);
+  expect(await w.client.previewTeamPolicy?.({ policy: DEMO_POLICY, expect: 3 })).toEqual({
+    ok: false,
+    error: "This coordinator does not support policy previews",
+  });
+  expect(w.server.hits.filter((hit) => hit.route === "teamPolicy")).toMatchObject([
+    { method: "GET" },
+  ]);
+  expect(w.state.team?.policy?.get().version).toBe(3);
+});

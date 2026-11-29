@@ -22,6 +22,7 @@ export interface SpawnSpec {
   readonly env: Readonly<Record<string, string>>;
   /** Written to the child's stdin, which is then closed. Absent: stdin is closed at once. */
   readonly stdin?: string;
+  readonly interactiveStdin?: boolean;
 }
 
 export interface ProcessExit {
@@ -44,6 +45,7 @@ export interface RunningProcess {
   /** Resolves once, when the process has exited. Never rejects. */
   readonly exit: Promise<ProcessExit>;
   /** Sends a signal. A no-op after exit. Never throws. */
+  writeStdin?(line: string): Promise<void>;
   kill(signal: ProcessSignal): void;
 }
 

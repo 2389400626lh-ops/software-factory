@@ -52,3 +52,45 @@ const image = process.env.SF_P2_41_PREVIEW_IMAGE;
   },
   90_000,
 );
+
+it("only interprets a Linux preview PID inside its owner's namespace", async () => {
+  const { previewOwnerPid } = await import("@agentrail/sandbox/preview");
+  const owner = "1234567890abcdef";
+  const name = "sf-pv-42-v3-" + owner + "-AbCdEf";
+  expect(previewOwnerPid(name, owner)).toBe(42);
+  expect(previewOwnerPid(name, "0000000000000000")).toBeUndefined();
+  expect(previewOwnerPid("sf-pv-42-v2-AbCdEf", owner)).toBeUndefined();
+});
+
+(image ? it : it.skip)(
+  "removes a detached preview workload and sidecar on stop",
+  async () => {
+    if (!image) throw new Error("missing fixture image");
+    const prefix = "sf-p3-26a-preview";
+    const box = await createDockerProvider({
+      image,
+      containerNamePrefix: prefix,
+      previewGatewayImage: image,
+    }).create({ ttlMs: 60000, ports: [38101] });
+    try {
+      const proc = await box.exec([
+        "python3",
+        "-c",
+        'import subprocess; subprocess.Popen(["sleep","60"], start_new_session=True,stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)',
+      ]);
+      expect(await proc.exit).toEqual({ reason: "exit", code: 0 });
+      await box.stop();
+      const docker = promisify(execFile);
+      const containers = await docker("docker", [
+        "ps",
+        "-q",
+        "--filter",
+        "name=" + prefix + "-" + box.id,
+      ]);
+      expect(containers.stdout.trim()).toBe("");
+    } finally {
+      await box.destroy();
+    }
+  },
+  90000,
+);

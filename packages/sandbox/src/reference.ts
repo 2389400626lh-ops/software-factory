@@ -10,15 +10,19 @@ import {
   type SandboxProvider,
   type SandboxRef,
   type SandboxSpec,
+  type SnapshotRef,
 } from "./index.ts";
 import { capture, exchange, type Invocation, supervised, type Transport } from "./transport.ts";
 import { fileTool, supervisor } from "./workspace-tools.ts";
 
 type Backend = {
+  id?: string;
+  validateEnv?(env: Readonly<Record<string, string>>): void;
   root: string;
   invoke: Transport;
   expose?(port: number): Promise<URL>;
   stop?(): Promise<void>;
+  snapshot?(): Promise<SnapshotRef>;
   destroy(): Promise<void>;
 };
 
@@ -104,7 +108,10 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
     }
     if (options.timeoutMs !== undefined) duration(options.timeoutMs, "timeoutMs");
     validateEnv(options.env ?? {});
+    backend.validateEnv?.(options.env ?? {});
     const stdin = options.stdin === undefined ? Buffer.alloc(0) : Buffer.from(options.stdin);
+    if (options.interactiveStdin && options.stdin !== undefined)
+      throw new SandboxError("invalid", "Interactive stdin cannot include initial input");
     const replaceEnv = options.envMode === "replace";
     const invocation = backend.invoke([
       "python3",
@@ -115,10 +122,10 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
       JSON.stringify(replaceEnv ? (options.env ?? {}) : { ...spec.env, ...options.env }),
       replaceEnv ? "replace" : "merge",
       options.timeoutMs === undefined ? "" : String(options.timeoutMs / 1000),
-      String(stdin.length),
+      options.interactiveStdin ? "-1" : String(stdin.length),
       ...argv,
     ]);
-    const process = supervised(invocation, stdin, options.timeoutMs);
+    const process = supervised(invocation, stdin, options.timeoutMs, options.interactiveStdin);
     live.add(process);
     void process.exit.then(() => live.delete(process));
     return process;
@@ -175,8 +182,17 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
     await destroying;
   }
 
+  const snapshot = backend.snapshot;
   return {
     id: ref.id,
+    ...(snapshot
+      ? {
+          snapshot: async () => {
+            assertRunning();
+            return snapshot();
+          },
+        }
+      : {}),
     exec,
     async expose(port) {
       assertRunning();
@@ -235,8 +251,9 @@ export function referenceProvider(options: ReferenceOptions): SandboxProvider {
         state: "running",
       };
       const backend = await options.provision(id, spec);
-      const sandbox = manage(ref, spec, backend, () => boxes.delete(id));
-      boxes.set(id, ref);
+      ref.id = backend.id ?? id;
+      const sandbox = manage(ref, spec, backend, () => boxes.delete(ref.id));
+      boxes.set(ref.id, ref);
       return sandbox;
     },
     async list(labels: Labels = {}) {

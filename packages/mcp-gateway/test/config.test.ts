@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { rootCertificates } from "node:tls";
 import { expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { generateGatewayConfig, lintGatewayConfig } from "../src/index.ts";
@@ -123,5 +124,47 @@ it("requires HTTPS for a remote MCP endpoint", () => {
         upstreams: spikeDeployment.upstreams.map((u) => ({ ...u, endpoint })),
       }).ok,
     ).toBe(ok);
+  }
+});
+
+it("pins a validated CA with certificate and hostname verification", () => {
+  const caBundlePem = rootCertificates[0];
+  if (!caBundlePem) throw Error("Missing CA fixture");
+  const deployment = {
+    ...spikeDeployment,
+    upstreams: spikeDeployment.upstreams.map((upstream) =>
+      upstream.server === "tracker"
+        ? {
+            ...upstream,
+            endpoint: "https://tracker.example.test/mcp",
+            caBundlePem,
+          }
+        : upstream,
+    ),
+  };
+  const generated = generateGatewayConfig(deployment);
+  if (!generated.ok) throw Error(generated.error.code);
+  const { targets } = parse(generated.value).binds[0].listeners[0].routes[0].backends[0].mcp;
+  expect(
+    targets.find((target: { name: string }) => target.name === "tracker").policies.backendTLS,
+  ).toEqual({ root: "/run/sf/mcp-ca-tracker.pem" });
+  expect(lintGatewayConfig(generated.value, deployment).ok).toBe(true);
+});
+
+it("rejects empty, malformed and path-like CA bundle inputs", () => {
+  for (const caBundlePem of [
+    "",
+    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+    "../ca.pem",
+  ]) {
+    const result = generateGatewayConfig({
+      ...spikeDeployment,
+      upstreams: spikeDeployment.upstreams.map((upstream) => ({
+        ...upstream,
+        endpoint: "https://tracker.example.test/mcp",
+        caBundlePem,
+      })),
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "invalid_deployment" } });
   }
 });

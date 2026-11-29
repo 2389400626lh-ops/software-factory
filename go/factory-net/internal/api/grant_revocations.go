@@ -88,6 +88,13 @@ func (s *Server) saveGrantRevocations() error {
 	s.mu.Lock()
 	caps := make(map[string]int64, len(s.revokedGrants))
 	now := time.Now().UnixMilli()
+	// A device grant belongs to this TLS verifier generation. Persist its cap as a
+	// restart tombstone before admission, including across an unclean shutdown.
+	for id, g := range s.grants {
+		if g.device != nil && g.maxExpiresAt > now {
+			caps[id] = g.maxExpiresAt
+		}
+	}
 	for id, revoked := range s.revokedGrants {
 		if revoked.cap > now {
 			caps[id] = revoked.cap

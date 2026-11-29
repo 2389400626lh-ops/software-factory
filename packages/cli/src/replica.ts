@@ -42,6 +42,11 @@ import { coreSource, eventDisclosure, type Serve, startServer } from "@agentrail
 import { type EventStore, openSqlite, type SqliteOpen } from "@agentrail/store";
 import {
   deviceKey,
+  discoverFiltered,
+  FILTERED_BOOTSTRAP_STREAM,
+  type FilteredPeer,
+  filteredBootstrapDomain,
+  filteredStore,
   httpsTransport,
   type LocalReplicaBlobs,
   type LocalReplicaLog,
@@ -52,14 +57,18 @@ import {
   type ReplicaStatus,
   replicaBlobs,
   replicaLog,
+  replicaQuarantine,
   replicaReads,
+  replicateFiltered,
   replicator,
+  standbySnapshot,
   tailnetTransport,
   unixTransport,
 } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
 import { runBlobReferences, runDomain } from "@agentrail/workflow";
-import { isNodeId, nodeIdFromHost, OWNER_SOCKET } from "./coordinator-identity.ts";
+import { readInventory } from "./coordinator.ts";
+import { installationKey, isNodeId, nodeIdFromHost, OWNER_SOCKET } from "./coordinator-identity.ts";
 import { VERSION } from "./main.ts";
 import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
@@ -95,6 +104,7 @@ export function replicaRoutes() {
     { prefix: "", domain: run },
     { prefix: "directory", domain: directoryDomain() },
     replicaContextDomain(),
+    { prefix: FILTERED_BOOTSTRAP_STREAM, domain: filteredBootstrapDomain(() => false) },
     ...wirePolicy().domains,
   ];
 }
@@ -216,7 +226,7 @@ export function replicaServer(options: {
         blobs: input.blobs,
         ownerSocket: input.ownerSocket,
         // One context reader for the process, over the store the server reads.
-        context: { service: replicaContext(input.store) },
+        context: { service: replicaContext(input.store, input.blobs) },
         // The team policy, read from the copy (ADR-0019 §2); a write is refused by its engine.
         wave4: {
           policy: wirePolicy().attach({
@@ -486,11 +496,12 @@ export async function startReplica(
   }
 
   const storePath = join(stateDir, "replica.sqlite");
+  const domain = replicaDomain();
   const files = replicaStoreFile({
     open: rt.sqlite,
     path: storePath,
     node,
-    domain: replicaDomain(),
+    domain,
   });
   let log: LocalReplicaLog<ReplicaViewCore>;
   try {
@@ -548,8 +559,51 @@ export async function startReplica(
     coordinator,
   });
   let last = "";
+  const activeStore = () => {
+    const store = files.store();
+    if (!store) throw Error("replica store unavailable");
+    return store;
+  };
+  const book = process.env.FACTORY_OPERATOR_INVENTORY;
+  let candidates: Awaited<ReturnType<typeof readInventory>>["candidates"] | undefined;
+  try {
+    candidates = book ? (await readInventory(book)).candidates : undefined;
+    if (args.standby) {
+      const id = installationKey({ create: false });
+      if (!id.ok || !candidates?.some((c) => c.node === node && c.key === id.value.key))
+        throw Error("standby requires an appointed installation in FACTORY_OPERATOR_INVENTORY");
+    }
+  } catch (error) {
+    await log.close();
+    return { ok: false, message: String(error) };
+  }
   const follower = replicator(
-    { log, transport, coordinator, roles: ["replica"], blobRefs: runBlobReferences, blobs },
+    {
+      log: {
+        ...log,
+        quarantine: (adopted) =>
+          replicaQuarantine({
+            store: activeStore(),
+            domain,
+            dir: join(stateDir, "exports"),
+            blobRefs: runBlobReferences,
+            async pin(hashes) {
+              const result = await blobs.pin(hashes);
+              if (result.missing.length) throw Error("orphan blobs unavailable");
+            },
+          })(adopted),
+      },
+      transport,
+      coordinator,
+      roles: args.standby ? ["replica", "standby"] : ["replica"],
+      blobRefs: runBlobReferences,
+      blobs,
+      ...(candidates && { candidates }),
+      ...(args.standby && {
+        standbySnapshot: () =>
+          activeStore().transaction((tx) => standbySnapshot(tx, runBlobReferences, new Map())),
+      }),
+    },
     {
       version: VERSION,
       synced,
@@ -625,7 +679,81 @@ export async function startReplica(
 }
 
 /** Runs `factory replica` until `rt.stop` resolves. Returns the exit code. */
+/** A fixed-view device has its own SQLite schema. It never opens the full replica database or takes authority. */
+async function followFiltered(args: ReplicaArgs, rt: ReplicaRuntime, source: string) {
+  const coordinator = args.coordinator;
+  if (coordinator.transport !== "https") throw Error("a joined HTTPS device is required");
+  const stateDir = resolve(rt.cwd, args.stateDir ?? join(defaultStateDir(rt.cwd), "replica"));
+  prepareDir(stateDir);
+  const profile = await readDeviceProfile(stateDir);
+  if (profile.origin !== coordinator.origin)
+    throw Error("device is bound to a different coordinator");
+  const transport =
+    rt.transport ??
+    httpsTransport({
+      node: profile.node,
+      key: await deviceKey(stateDir),
+      ...(rt.ca && { ca: rt.ca }),
+    });
+  const stop = new AbortController();
+  void rt.stop.then(() => stop.abort());
+  const peer: FilteredPeer = {
+    node: source,
+    async request(method, path, body, headers) {
+      if (method !== "GET" && method !== "POST") throw Error("unsupported filtered request");
+      const answer = await transport.request(coordinator, {
+        method,
+        path,
+        signal: stop.signal,
+        ...(body && { body }),
+        ...(headers && { headers }),
+      });
+      if (!answer.ok) throw Error(answer.error.message);
+      return answer.value;
+    },
+  };
+  const candidates = new Set([source]);
+  const head = await discoverFiltered(peer, candidates);
+  const path = join(stateDir, "filtered.sqlite");
+  const db = rt.sqlite(path);
+  try {
+    const store = filteredStore(db, source, head.stream);
+    let ready = false;
+    while (!stop.signal.aborted) {
+      const cursor = await replicateFiltered(peer, candidates, store);
+      if (!ready && args.readyJson)
+        rt.out(
+          JSON.stringify({ event: "ready", node: profile.node, store: path, view: cursor.view }) +
+            "\n",
+        );
+      ready = true;
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          stop.signal.removeEventListener("abort", wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, rt.waitMs ?? 2000);
+        if (stop.signal.aborted) wake();
+        else stop.signal.addEventListener("abort", wake, { once: true });
+      });
+    }
+  } catch (error) {
+    if (!stop.signal.aborted) throw error;
+  } finally {
+    db.close();
+  }
+}
 export async function replica(args: ReplicaArgs, rt: ReplicaRuntime): Promise<number> {
+  if (args.filteredSource) {
+    try {
+      await followFiltered(args, rt, args.filteredSource);
+      return 0;
+    } catch (e) {
+      rt.err("factory replica: " + String(e) + "\n");
+      return 1;
+    }
+  }
   const result = await startReplica(args, rt);
   if (!result.ok) {
     rt.err(`factory replica: ${result.message}\n`);

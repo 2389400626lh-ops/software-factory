@@ -8,6 +8,7 @@ import type {
   Harness,
   ModelSelector,
   Name,
+  RetentionPolicy,
   RiskTier,
   Sha256,
 } from "./common.ts";
@@ -33,6 +34,7 @@ export type TeamPolicySpec = {
   floors?: PolicyFloors;
   allow?: PolicyAllow;
   budgets?: TeamBudgets;
+  retention?: RetentionPolicy;
 };
 
 /**

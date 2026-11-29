@@ -23,11 +23,13 @@ import (
 )
 
 type exposure struct {
-	info  Exposure
-	ln    net.Listener
-	srv   *http.Server
-	owner string
-	files CertificateFiles
+	generation io.ReadCloser
+	https      *HTTPSPlane
+	info       Exposure
+	ln         net.Listener
+	srv        *http.Server
+	owner      string
+	files      CertificateFiles
 	// The data plane's routes (startDataPlane), or an exposure's reverse proxy to its target,
 	// replaceable in place.
 	plane  *planeHandler
@@ -151,6 +153,26 @@ func (s *Server) expose(ctx context.Context, req ExposeRequest, owner string) (E
 // application still decides which authenticated peers may use each route.
 func (s *Server) requireTailnetPeer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" {
+			if r.RequestURI != "/mcp" {
+				w.WriteHeader(403)
+				return
+			}
+			host := r.Host
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			for k := range r.Header {
+				if strings.EqualFold(k, "Forwarded") || strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+					w.WriteHeader(403)
+					return
+				}
+			}
+			if r.TLS != nil && r.TLS.ServerName != host {
+				w.WriteHeader(403)
+				return
+			}
+		}
 		if s.tailnetPeer(r) == nil {
 			// Reply immediately instead of waiting for net/http to drain the upload.
 			w.Header().Set("Connection", "close")
@@ -189,6 +211,12 @@ func (s *Server) unexpose(ctx context.Context, port int, owner string) error {
 // Close stops every exposure.
 func (s *Server) Close(ctx context.Context) {
 	s.mu.Lock()
+	// An HTTPS listener owns these device grants for its current generation.
+	for _, g := range s.grants {
+		if g.device != nil {
+			s.removeDataGrant(g)
+		}
+	}
 	s.closing = true
 	// Keep the tombstones for the final snapshot and any save that is already in flight.
 	for _, revoked := range s.revokedGrants {
@@ -358,7 +386,9 @@ func (t *target) reverseProxy(logf func(string, ...any)) http.Handler {
 			stripOwnHeaders(pr.Out.Header)
 			// RemoteAddr is the peer's tailnet ip:port, set by tsnet.
 			pr.Out.Header.Set(HeaderRemoteAddr, pr.In.RemoteAddr)
-			pr.SetXForwarded()
+			if !(t.private && pr.In.URL.Path == "/mcp") {
+				pr.SetXForwarded()
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			logf("expose: forwarding to %s failed: %v", t.origin.Host, err)

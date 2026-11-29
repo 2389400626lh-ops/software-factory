@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   type Actor,
+  type ArtifactTombstonedV2Payload,
   type EventEnvelope,
   type EventId,
   formatEventId,
   type NodeId,
   type Sha256,
+  validate,
 } from "@agentrail/contracts";
 import { type EventStore, journal, type Pending, type StoreTransaction } from "@agentrail/store";
 import {
@@ -41,6 +43,7 @@ import {
   type EffectAttempt,
   genesis,
   type IngestResult,
+  isReservedWriterId,
   type QueueChange,
   validAuthority,
   validCommit,
@@ -50,6 +53,7 @@ import type { Command, Domain, Effect, Fact, Fence, Json, Lease, Views } from ".
 import { validEnvelope } from "./envelope.ts";
 import { encode } from "./json.ts";
 import { deadline, heldNow, leases, permits } from "./leases.ts";
+import { emptyLineage, extendLineage } from "./lineage.ts";
 import {
   appendCommit,
   CommitTooLarge,
@@ -62,12 +66,29 @@ import {
   store as storeCommit,
 } from "./log.ts";
 import { projectionStore } from "./projections.ts";
+import {
+  missingForStream,
+  pendingReview,
+  repairMissing,
+  requireFullStore,
+  tombstoneKey,
+} from "./promotion.ts";
 
 const component: Actor = { kind: "system", component: "coordinator" };
 /** The most due rows `dispatch` reads at a time while it passes held rows over. */
 const DUE_PAGE = 4096;
 
 export type EngineOptions = {
+  /** Resolve opaque execution inputs inside the decision transaction. */
+  prepareRunView?(tx: StoreTransaction, run: Json, now: number): Promise<Json>;
+  /** Stage immutable content before the event is validated, projected, or journaled. */
+  prepareFact?(
+    tx: StoreTransaction,
+    fact: Fact,
+    command: Readonly<Command<Json>>,
+    views: Readonly<Views>,
+    now: number,
+  ): Promise<Fact>;
   /** Phase 1's `ingest`: the one origin that may relay user-attributed events. */
   coordinatorNode?: string;
   maxPeerSkewMs?: number;
@@ -141,6 +162,8 @@ export function engine<C extends Json, S extends Views>(
   domain: Domain<C, S>,
   clock = Date.now,
   {
+    prepareFact,
+    prepareRunView,
     coordinatorNode = node,
     maxPeerSkewMs = 300_000,
     role = "coordinator",
@@ -151,6 +174,8 @@ export function engine<C extends Json, S extends Views>(
   }: EngineOptions = {},
 ) {
   formatEventId(node, 1);
+  if (isReservedWriterId(node) || (identity && isReservedWriterId(identity.coordinator)))
+    throw new Error("reserved node id");
   if (!Number.isSafeInteger(maxPeerSkewMs) || maxPeerSkewMs < 0)
     throw new RangeError("invalid maximum peer skew");
   const self: Self = { node, role, ...(identity ? { identity } : {}) };
@@ -267,6 +292,7 @@ export function engine<C extends Json, S extends Views>(
     const stored = await storedRole(tx);
     if (role === "replica" || stored?.role === "replica") return false;
     // Before the migration and before any binding: a refused store is left as it was.
+    await requireFullStore(tx);
     const refused = await promoted(tx, self, stored);
     if (refused) throw new PromotedStore(refused.generation, refused.bound);
     if (stored) {
@@ -329,9 +355,18 @@ export function engine<C extends Json, S extends Views>(
     );
     return true;
   }
-  /** Why this engine may not write now, if it may not. */
-  async function gate(tx: StoreTransaction, now: number) {
-    if (!(await standing(tx, self)).writes) return "not-authority" as const;
+  async function draining(tx: StoreTransaction, operation: string) {
+    return (
+      (await standing(tx, self)).state.state === "handing_off" &&
+      (await tx.get("authority", "operation")) === operation
+    );
+  }
+  /** Refuse writes when authority or the local clock cannot admit them. */
+  async function gate(tx: StoreTransaction, now: number, operation?: string) {
+    if (
+      !(operation === undefined ? (await standing(tx, self)).writes : await draining(tx, operation))
+    )
+      return "not-authority" as const;
     // A clock that jumped forward and came back leaves the HLC ahead. Writing on would put every
     // later event further ahead than a replica accepts, so a coordinator that replicas follow
     // waits for its wall clock (ADR-0013). Solo mode has no replica to protect and writes on, as
@@ -401,7 +436,12 @@ export function engine<C extends Json, S extends Views>(
     // A decision's events carry the time the decision was made, not a later reading.
     now = clock(),
   ) {
-    const seq = ((await tx.latest(node))?.seq ?? 0) + 1;
+    const role = await storedRole(tx);
+    const author =
+      role?.role === "coordinator" && role.authority.how !== "initial"
+        ? role.authority.writer
+        : node;
+    const seq = ((await tx.latest(author))?.seq ?? 0) + 1;
     const { causationId: own, ...body } = fact;
     const causationId = own ?? cause;
     const event: EventEnvelope = {
@@ -409,9 +449,9 @@ export function engine<C extends Json, S extends Views>(
       stream,
       actor,
       seq,
-      node,
-      id: formatEventId(node, seq),
-      hlc: tick(node, now, await tx.get("clock", "hlc")),
+      node: author,
+      id: formatEventId(author, seq),
+      hlc: tick(author, now, await tx.get("clock", "hlc")),
       occurredAt: new Date(now).toISOString(),
       ...(causationId === undefined ? {} : { causationId }),
       ...(correlationId === undefined ? {} : { correlationId }),
@@ -419,6 +459,11 @@ export function engine<C extends Json, S extends Views>(
     return JSON.parse(encode(event)) as EventEnvelope;
   }
   async function emit(tx: StoreTransaction, event: EventEnvelope) {
+    if (
+      event.type === "node.joined" &&
+      isReservedWriterId((event.payload as { node: string }).node)
+    )
+      throw new Error("reserved node id");
     if (!validEnvelope(event) || !accepted(event))
       throw new TypeError("Domain emitted invalid event");
     await append(tx, event, true);
@@ -430,6 +475,7 @@ export function engine<C extends Json, S extends Views>(
     worker: boolean,
     token?: Fence,
     request?: { digest: Sha256 },
+    operation?: string,
   ): Promise<Handled> {
     const cmd: Command<C> = JSON.parse(encode(command));
     const fence = token && { ...token };
@@ -439,6 +485,13 @@ export function engine<C extends Json, S extends Views>(
     try {
       return await run<Handled>(async (tx, draft) => {
         const { now } = draft;
+        const state = (await standing(tx, self)).state.state;
+        if (
+          operation !== undefined
+            ? !(await draining(tx, operation))
+            : state === "retired" || state === "recovering" || state === "handing_off"
+        )
+          return { ok: false, error: "not-authority" };
         if (worker && !fence) return { ok: false, error: "stale-fence" };
         // The lease that admits it: one on the command's own stream, or one the domain says may
         // fence it with a key of its own (a fanout branch's, P2-R3d H3). Either is read here, in
@@ -470,7 +523,7 @@ export function engine<C extends Json, S extends Views>(
               : receipt.digest === digest;
           return same ? { ok: true, ids: receipt.events } : { ok: false, error: "key-conflict" };
         }
-        const refused = await gate(tx, now);
+        const refused = await gate(tx, now, operation);
         if (refused === "not-authority") return { ok: false, error: refused };
         if (worker && !(await live())) return { ok: false, error: "stale-fence" };
         if (worker && !domain.workerCommand?.(cmd))
@@ -502,7 +555,9 @@ export function engine<C extends Json, S extends Views>(
     cause?: EventId,
   ) {
     const ids: EventId[] = [];
-    const views = await state(tx, cmd.stream);
+    const rows = await state(tx, cmd.stream);
+    const views =
+      prepareRunView && rows.run ? { ...rows, run: await prepareRunView(tx, rows.run, now) } : rows;
     // The leases the decision reads (P2-R1 M7): their rows as this transaction holds them.
     const keys = domain.leasesRead?.(cmd, views) ?? [];
     const held: Record<string, Lease> = {};
@@ -514,7 +569,15 @@ export function engine<C extends Json, S extends Views>(
       ids.push(
         await emit(
           tx,
-          await makeEvent(tx, fact, cmd.stream, cmd.actor, cmd.correlationId, cause, now),
+          await makeEvent(
+            tx,
+            prepareFact ? await prepareFact(tx, fact, cmd, views, now) : fact,
+            cmd.stream,
+            cmd.actor,
+            cmd.correlationId,
+            cause,
+            now,
+          ),
         ),
       );
     return ids;
@@ -565,6 +628,20 @@ export function engine<C extends Json, S extends Views>(
       if (rows.length < size) return;
     }
   }
+  async function settle(tx: StoreTransaction, job: Effect, valid: Json | undefined, now: number) {
+    const own = owns(job.stream);
+    const reaction = own ? domain.completed?.(structuredClone(job), valid) : undefined;
+    const completion: Fact =
+      valid === undefined
+        ? { type: "effect.result_invalid", typeVersion: 1, payload: { key: job.key } }
+        : { type: "effect.succeeded", typeVersion: 1, payload: { key: job.key, result: valid } };
+    if (!(await tx.finish("effect", job.key))) return false;
+    if (!own) {
+      const { stream, correlationId, cause } = job;
+      await emit(tx, await makeEvent(tx, completion, stream, component, correlationId, cause, now));
+    } else if (reaction) await decideAndAppend(tx, JSON.parse(encode(reaction)), now, job.cause);
+    return true;
+  }
   return {
     /** This engine instance's id: new at every start, and named by each attempt it makes. */
     incarnation,
@@ -579,6 +656,28 @@ export function engine<C extends Json, S extends Views>(
      */
     handle: (command: Command<C>, fence?: Fence, request?: { digest: Sha256 }) =>
       handle(command, fence !== undefined, fence, request),
+    /** Owner-only close operations. Every transaction rechecks the persisted handoff nonce. */
+    handoffDrain(operation: string) {
+      const { under, release, confirm } = leases(store, clock, async (tx) => ({
+        writes: await draining(tx, operation),
+        solo: false,
+      }));
+      return {
+        under,
+        release,
+        confirm,
+        recordRelease(command: Command<C>) {
+          const body = command.body as { type?: string; leaseId?: string };
+          if (
+            body?.type !== "lease_released" ||
+            !body.leaseId ||
+            command.key !== "release:" + body.leaseId
+          )
+            throw Error("expected lease release");
+          return handle(command, false, undefined, undefined, operation);
+        },
+      };
+    },
     handleWorker: (command: Command<C>, fence: Fence, request?: { digest: Sha256 }) =>
       handle(command, true, fence, request),
     /** The receipt of a decided command, on any node that holds its commit. */
@@ -613,6 +712,9 @@ export function engine<C extends Json, S extends Views>(
               : { ok: false, error: "id-conflict" };
           if (
             value.node === node ||
+            isReservedWriterId(value.node) ||
+            (value.type === "node.joined" &&
+              isReservedWriterId((value.payload as { node: string }).node)) ||
             !accepted(value) ||
             (sender !== coordinatorNode &&
               (value.actor.kind === "user" || !domain.acceptsPeer?.(value))) ||
@@ -661,14 +763,17 @@ export function engine<C extends Json, S extends Views>(
           return { ok: false, error: "invalid-commit" };
         // A store with history and no authority record follows nobody, and is never made to.
         if (!role && (await populated(tx))) return { ok: false, error: "not-followed" };
-        const start = commit.authority?.authority;
+        const start = commit.authority?.kind === "start" ? commit.authority.authority : undefined;
         // Nothing followed yet: only `start` can say whom to follow.
-        const following = role?.following ?? start;
+        const source = role?.source ?? role?.following ?? start;
+        if (!source || sender !== source.coordinator) return { ok: false, error: "not-followed" };
+        const following = role?.following ?? start ?? source;
+        if (start && start.key && source.how === "initial" && !isDeepStrictEqual(source, start))
+          return { ok: false, error: "not-followed" };
+
         if (
-          !following ||
-          commit.writer !== following.writer ||
-          sender !== following.coordinator ||
-          (start && start.writer !== following.writer)
+          source.how === "initial" &&
+          (commit.writer !== source.writer || (start && start.writer !== following.writer))
         )
           return { ok: false, error: "not-followed" };
         const log = journal(tx);
@@ -676,18 +781,41 @@ export function engine<C extends Json, S extends Views>(
         if (kept) {
           // A commit held already is a no-op, when it is that commit. The chain held binds the
           // body, so a replay with the original chain string and another body is refused too.
-          const from =
-            commit.seq === 1
-              ? genesis(commit.writer)
-              : (await log.find(commit.writer, commit.seq - 1))?.chain;
+          const previous = kept.position > 1 ? await log.body(kept.position - 1) : undefined;
+          const from = previous ? JSON.parse(previous).chain : genesis(commit.writer);
           return kept.chain === chain && from && chained(from, body).commit.chain === chain
             ? { ok: true, inserted: false }
             : { ok: false, error: "chain-mismatch" };
         }
+        const previous = await log.head();
         const last = await log.last(commit.writer);
         if (commit.seq !== (last?.seq ?? 0) + 1) return { ok: false, error: "sequence-gap" };
-        const checked = chained(last?.chain ?? genesis(commit.writer), body);
+        const checked = chained(previous?.chain ?? genesis(commit.writer), body);
         if (checked.commit.chain !== chain) return { ok: false, error: "chain-mismatch" };
+
+        const prefix = role?.lineage ?? {
+          ...emptyLineage(),
+          ...(previous ? { tip: previous } : {}),
+          ...(role?.baseline ? { baseline: role.baseline, authority: following } : {}),
+          legacy: role?.legacy ?? { events: 0, receipts: 0, rows: 0 },
+        };
+        const baseline = commit.authority?.kind === "start" ? commit.authority.baseline : undefined;
+        if (baseline && !isDeepStrictEqual(prefix.legacy, baseline))
+          return { ok: false, error: "baseline-mismatch" };
+        let lineage: import("./lineage.ts").Lineage;
+        try {
+          lineage = extendLineage(prefix, commit);
+        } catch {
+          return { ok: false, error: "invalid-commit" };
+        }
+        if (
+          lineage.authority &&
+          (lineage.authority.epoch > source.epoch ||
+            (lineage.authority.epoch === source.epoch &&
+              source.how !== "initial" &&
+              !isDeepStrictEqual(source, lineage.authority)))
+        )
+          return { ok: false, error: "not-followed" };
         const final = commit.events.at(-1);
         if (
           // Legacy commits come first, then `start`, once, then everything else.
@@ -745,13 +873,18 @@ export function engine<C extends Json, S extends Views>(
           carried.receipts += commit.receipts?.length ?? 0;
           carried.rows += commit.queue?.length ?? 0;
         }
-        const baseline = commit.authority?.baseline;
+
         if (baseline && !isDeepStrictEqual(baseline, carried)) refuse("baseline-mismatch");
         const watermark = await tx.get("clock", "hlc");
         if (!watermark || commit.hlc > watermark) await tx.put("clock", "hlc", commit.hlc);
         await storeRole(tx, {
           role: "replica",
-          following,
+          following:
+            lineage.authority?.how === "initial" && source.how === "initial"
+              ? source
+              : (lineage.authority ?? following),
+          lineage,
+          source,
           legacy: carried,
           ...(baseline ? { baseline } : role?.baseline ? { baseline: role.baseline } : {}),
         });
@@ -798,6 +931,152 @@ export function engine<C extends Json, S extends Views>(
         const role = (await storedRole(tx))?.role;
         return { ...(role ? { role } : {}), empty: !(await populated(tx)) };
       }),
+    pendingReview: () => run(pendingReview, false),
+    repairMissing: (verify: (hash: Sha256) => Promise<boolean>) =>
+      run(async (tx) => {
+        const state = (await standing(tx, self)).state;
+        if (
+          (state.state !== "coordinator" && state.state !== "recovering") ||
+          state.authority.how !== "recovery"
+        )
+          throw Error("recovery authority required");
+        return repairMissing(tx, verify);
+      }, false),
+    async reconcileEffect(
+      key: string,
+      by: import("@agentrail/contracts").Principal,
+      decision: { action: "hold" | "retry" } | { action: "delivered"; result: Json },
+      note?: string,
+    ) {
+      return run(async (tx, { now }) => {
+        const state = (await standing(tx, self)).state;
+        if (
+          (state.state !== "recovering" && state.state !== "coordinator") ||
+          state.authority.how === "initial"
+        )
+          throw new Error("not_coordinator");
+        const reviewKey = `review:${state.authority.epoch}:${key}`;
+        const earlier = await tx.get("authority", reviewKey);
+        if (earlier && isDeepStrictEqual(JSON.parse(earlier).decision, decision)) return;
+        if (!tx.pending) throw new Error("pending queue unavailable");
+        const row = (await tx.pending()).find((r) => r.kind === "effect" && r.key === key);
+        if (!row) throw new Error("unknown pending effect");
+        const { effect } = await marked(tx, row);
+        const holds: string[] = JSON.parse((await tx.get("authority", "effect-holds")) ?? "[]");
+        if (!holds.includes(key) && (!effect.effectKey || !holds.includes(effect.effectKey)))
+          throw new Error("effect is not held for review");
+        if (decision.action === "delivered") await settle(tx, effect, decision.result, now);
+        if (decision.action !== "hold")
+          await tx.put(
+            "authority",
+            "effect-holds",
+            JSON.stringify(holds.filter((k) => k !== key && k !== effect.effectKey)),
+          );
+        await tx.put("authority", reviewKey, JSON.stringify({ by, decision, note, at: now }));
+      });
+    },
+    /** Owner-local retention sweep during recovery, including verified tombstones exported by peers. */
+    async reconcileTombstones(
+      items: readonly (
+        | { stream: string; expiry: ArtifactTombstonedV2Payload }
+        | {
+            stream: string;
+            hash: Sha256;
+            reason: "retention" | "manual" | "secret_detected";
+          }
+      )[],
+    ) {
+      return run(async (tx, { now }) => {
+        const state = (await standing(tx, self)).state;
+        if (state.state !== "recovering") throw new Error("recovering coordinator required");
+        const dead = new Set(
+          (await tx.history()).filter((e) => e.type === "artifact.tombstoned").map(tombstoneKey),
+        );
+        for (const item of items) {
+          const versioned = "expiry" in item;
+          const fact: Fact = {
+            type: "artifact.tombstoned",
+            typeVersion: versioned ? 2 : 1,
+            payload: versioned
+              ? { ...item.expiry, tombstonedAt: new Date(now).toISOString() }
+              : { hash: item.hash, reason: item.reason },
+          };
+          const event = await makeEvent(
+            tx,
+            fact,
+            item.stream,
+            versioned ? { kind: "system", component: "retention" } : component,
+            undefined,
+            undefined,
+            now,
+          );
+          if (!validate("Event", event).ok) throw Error("invalid tombstone");
+          const ref = tombstoneKey(event);
+          if (dead.has(ref)) continue;
+          if (versioned) {
+            const reference = await tx.event(item.expiry.refEvent);
+            if (!reference) {
+              await tx.put(
+                "authority",
+                `tombstone:${state.authority.epoch}:${ref}`,
+                "not_applicable",
+              );
+              continue;
+            }
+            const checked = reference && validate("Event", reference);
+            const original = checked?.ok ? checked.value : undefined;
+            const hashes =
+              original?.type === "artifact.recorded"
+                ? original.typeVersion === 1
+                  ? [original.payload.manifest.hash]
+                  : [original.payload.blob.sha256, original.payload.manifestBlob.sha256]
+                : original?.typeVersion === 2 &&
+                    (original.type === "context.record_created" ||
+                      original.type === "context.record_revised")
+                  ? [original.payload.blob.sha256]
+                  : [];
+            if (original?.stream !== item.stream || !hashes.includes(item.expiry.sha256))
+              throw Error("quarantined retention reference is outside the adopted prefix");
+          }
+          await append(tx, event, false);
+          if (versioned)
+            await tx.put(
+              "checkpoint",
+              "retention-collection/" + item.expiry.sha256,
+              JSON.stringify({ hash: item.expiry.sha256 }),
+            );
+          dead.add(ref);
+        }
+      });
+    },
+    /** Local reference maintenance uses the same authority, clock and commit fence as commands. */
+    async retentionTransaction<T>(
+      work: (
+        tx: StoreTransaction,
+        now: number,
+        append: (stream: string, fact: Fact) => Promise<void>,
+      ) => Promise<T>,
+    ) {
+      return run(async (tx, { now }) => {
+        if (await gate(tx, now)) throw Error("not_coordinator");
+        return work(tx, now, async (stream, fact) => {
+          if (fact.type !== "artifact.tombstoned" || fact.typeVersion !== 2)
+            throw Error("expected reference tombstone");
+          await emit(
+            tx,
+            await makeEvent(
+              tx,
+              fact,
+              stream,
+              { kind: "system", component: "retention" },
+              undefined,
+              undefined,
+              now,
+            ),
+          );
+        });
+      });
+    },
     /** The last commit in the log. */
     head: () => run((tx) => head(tx), false),
     /**
@@ -881,7 +1160,12 @@ export function engine<C extends Json, S extends Views>(
       try {
         return await run(async (tx, { now }) => {
           if (await gate(tx, now)) return false;
-          const row = await tx.next("timer", now);
+          let row = await tx.next("timer", now);
+          const skipped: string[] = [];
+          while (row && (await missingForStream(tx, JSON.parse(row.body).stream))) {
+            skipped.push(row.key);
+            row = await tx.next("timer", now, skipped);
+          }
           if (!row) return false;
           picked = row.key;
           const { event, cause, stream, correlationId } = JSON.parse(row.body);
@@ -900,7 +1184,9 @@ export function engine<C extends Json, S extends Views>(
         // A timer whose commit can never be written must not block the ones behind it.
         if (!(error instanceof CommitTooLarge) || picked === undefined) throw error;
         const key = picked;
-        await run((tx) => tx.failTimer(key));
+        await run(async (tx, { now }) => {
+          if (!(await gate(tx, now))) await tx.failTimer(key);
+        });
         return true;
       }
     },
@@ -930,6 +1216,15 @@ export function engine<C extends Json, S extends Views>(
         for (const [key, until] of waits) if (until <= mono) waits.delete(key);
         for await (const row of dueEffects(tx, now)) {
           const { effect, legacy } = await marked(tx, row);
+          const effectHolds: string[] = JSON.parse(
+            (await tx.get("authority", "effect-holds")) ?? "[]",
+          );
+          if (
+            effectHolds.includes(row.key) ||
+            (effect.effectKey && effectHolds.includes(effect.effectKey)) ||
+            (await missingForStream(tx, effect.stream))
+          )
+            continue;
           const { redeliverAfterMs: after, effectKey } = effect;
           const attempts = await attemptsOf(tx, row.key);
           const previous =
@@ -979,24 +1274,20 @@ export function engine<C extends Json, S extends Views>(
       } catch {
         valid = undefined;
       }
-      const own = owns(job.stream);
-      const reaction = own ? domain.completed?.(structuredClone(job), valid) : undefined;
-      const completion: Fact =
-        valid === undefined
-          ? { type: "effect.result_invalid", typeVersion: 1, payload: { key: job.key } }
-          : { type: "effect.succeeded", typeVersion: 1, payload: { key: job.key, result: valid } };
       return run(async (tx, { now }) => {
         const refused = await gate(tx, now);
-        if (refused) return { status: "retry", key: job.key, refused } as const;
-        if (!(await tx.finish("effect", job.key))) return { status: "already-recorded" } as const;
-        if (!own) {
-          const { stream, correlationId, cause } = job;
-          await emit(
-            tx,
-            await makeEvent(tx, completion, stream, component, correlationId, cause, now),
-          );
-        } else if (reaction)
-          await decideAndAppend(tx, JSON.parse(encode(reaction)), now, job.cause);
+        if (refused) {
+          const state = await standing(tx, self);
+          const attempt = (await attemptsOf(tx, job.key)).at(-1);
+          if (
+            refused !== "not-authority" ||
+            state.state.state !== "handing_off" ||
+            attempt?.incarnation !== incarnation ||
+            attempt.n !== _attempt.n
+          )
+            return { status: "retry", key: job.key, refused } as const;
+        }
+        if (!(await settle(tx, job, valid, now))) return { status: "already-recorded" } as const;
         const status = valid === undefined ? "invalid-result" : "recorded";
         return { status, key: job.key } as const;
       });

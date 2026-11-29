@@ -1,5 +1,6 @@
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { Fence, Lease } from "./domain.ts";
+import { missingForStream } from "./promotion.ts";
 
 /**
  * A lease's row: the lease, when it was last granted or renewed, and the two absolute bounds it
@@ -177,6 +178,7 @@ export function leases(
       return store.transaction(async (tx) => {
         if (!(await grants(tx))) return { ok: false, error: "not-authority" } as const;
         const now = clock();
+        if (await missingForStream(tx, stream)) return { ok: false, error: "busy" } as const;
         const previous = await current(tx, stream, now);
         const gen = await generation(tx);
         if (previous && previous.generation === gen && previous.expires > now)

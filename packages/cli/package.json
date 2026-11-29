@@ -20,6 +20,7 @@
     "@agentrail/broker": "workspace:*",
     "@agentrail/budgets": "workspace:*",
     "@agentrail/cel": "workspace:*",
+    "@agentrail/config": "workspace:*",
     "@agentrail/context": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
@@ -49,5 +50,8 @@
     "@agentrail/verify": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "yaml": "2.8.1"
+  },
+  "devDependencies": {
+    "@agentrail/verifier": "workspace:*"
   }
 }

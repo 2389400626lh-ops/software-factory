@@ -7,10 +7,14 @@
     ".": "./src/index.ts",
     "./testkit": "./src/testkit.ts",
     "./local": "./src/local.ts",
+    "./e2b": "./src/e2b.ts",
     "./docker": "./src/docker.ts",
     "./ssh": "./src/ssh.ts",
     "./gateway": "./src/gateway.ts",
     "./preview": "./src/preview.ts"
   },
-  "version": "0.0.0"
+  "version": "0.0.0",
+  "devDependencies": {
+    "@agentrail/harness": "workspace:*"
+  }
 }
