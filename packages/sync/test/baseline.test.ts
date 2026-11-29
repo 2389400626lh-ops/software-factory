@@ -115,7 +115,7 @@ describe("a replica's baseline", () => {
             return undefined;
           const page = body<Page>(response).value;
           const start = page.commits[0] as LogCommit | undefined;
-          if (!start?.authority) return undefined;
+          if (start?.authority?.kind !== "start") return undefined;
           const previous = new URLSearchParams(request.path.split("?")[1]).get("chain");
           const { chain: _chain, ...rest } = start;
           const forged = chained(previous as LogCommit["chain"], {

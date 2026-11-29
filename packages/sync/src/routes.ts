@@ -11,10 +11,13 @@
  *
  * A replica's node serves hello only: the log, commits and blobs answer `not_coordinator`.
  */
+
 import type { Sha256 } from "@agentrail/contracts";
+import { isReservedWriterId } from "@agentrail/core";
 import type { BlobStore } from "@agentrail/workflow";
 import {
   errorResponse,
+  isHandoffRequest,
   isHash,
   isHello,
   isNodeId,
@@ -51,7 +54,12 @@ export type PeerSeen =
 export type SyncRoutesOptions = {
   log: LogSource;
   /** The coordinator's blobs, and whether the log references one that no tombstone removed. */
-  blobs?: { store: BlobStore; referenced(hash: Sha256): Promise<boolean> };
+  blobs?: {
+    store: BlobStore;
+    referenced(hash: Sha256): Promise<boolean>;
+    executionHeld?(hash: Sha256): Promise<boolean>;
+    expired?(hash: Sha256, now: number): Promise<boolean>;
+  };
   clock?: () => number;
   /** Largest clock difference accepted from a peer (`SYNC_LIMITS.skewMs`). */
   maxSkewMs?: number;
@@ -95,14 +103,18 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
           `your clock and this node's differ by ${skew} ms; at most ${maxSkewMs} ms is allowed`,
         ),
       );
-    seen({ kind: "hello", peer, hello: body, at: now });
+
     const state = await log.authority();
-    const authority = state.state === "coordinator" ? state.authority : state.following;
+    if (state.state === "coordinator" || state.state === "replica")
+      seen({ kind: "hello", peer, hello: body, at: now });
+    const authority = state.state === "replica" ? state.following : state.authority;
     const head = await log.head();
     const welcome: SyncWelcome = {
       protocol: SYNC_PROTOCOL,
       node: log.node,
       state: state.state,
+      ...("successor" in state ? { successor: state.successor } : {}),
+      ...(log.handoff ? { promotionVersion: 1 } : {}),
       ...(authority ? { authority } : {}),
       ...(head ? { head } : {}),
       granted: body.roles.filter((role) => peer.roles.includes(role)),
@@ -160,9 +172,9 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
     };
   }
 
-  async function blob(hash: string): Promise<PeerResponse> {
+  async function blob(hash: string, standby: boolean): Promise<PeerResponse> {
     const state = await log.authority();
-    if (state.state !== "coordinator")
+    if (state.state === "replica")
       return errorResponse(
         syncError("not_coordinator", "this node is a replica: ask the coordinator for blobs", {
           ...(state.following ? { coordinator: state.following.coordinator } : {}),
@@ -170,9 +182,14 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
       );
     const missing = errorResponse(syncError("not_found", "no such blob"));
     // One answer for "never existed", "not referenced" and "tombstoned": nothing to probe.
-    if (!blobs || !isHash(hash) || !(await blobs.referenced(hash))) return missing;
+    if (
+      !blobs ||
+      !isHash(hash) ||
+      !((await blobs.referenced(hash)) || (standby && (await blobs.executionHeld?.(hash))))
+    )
+      return missing;
     const found = await blobs.store.get(hash);
-    if (!found) return missing;
+    if (!found || (await blobs.expired?.(hash, clock()))) return missing;
     if (found.content.byteLength > SYNC_LIMITS.blobBytes)
       return errorResponse(syncError("too_large", "the blob is over the size a node serves"));
     return {
@@ -186,10 +203,31 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
   }
 
   return {
+    async admitWorker() {
+      const state = await log.authority();
+      if (
+        state.state === "retired" ||
+        state.state === "handing_off" ||
+        state.state === "recovering"
+      )
+        return syncError("not_coordinator", "coordinator admission is closed", {
+          reason: state.state,
+        });
+    },
     prefix: SYNC_PREFIX,
     async handle(peer, request) {
       const { pathname, search } = splitPath(request.path);
-      const replica = peer.roles.includes("replica");
+      const standby = peer.roles.includes("standby") && !peer.roles.includes("filtered_replica");
+      const replica =
+        !peer.roles.includes("filtered_replica") && (peer.roles.includes("replica") || standby);
+      if (pathname === SYNC_ROUTES.handoff && log.handoff) {
+        if (request.method !== "POST") return invalid("handoff requires POST");
+        if (!standby) return forbidden("appointed standby required");
+        const req = parseJson(request.body)?.value;
+        if (!isHandoffRequest(req)) return invalid("malformed handoff");
+        const reply = await log.handoff(peer, req);
+        return reply.ok ? okResponse(reply.value) : errorResponse(reply.error);
+      }
       if (pathname === SYNC_ROUTES.hello)
         return request.method === "POST" ? hello(peer, request) : invalid("hello is a POST");
       const get = request.method === "GET";
@@ -216,7 +254,7 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
       if (parts.length === 2 && parts[0] === "blobs") {
         if (!get) return wrongMethod();
         return replica
-          ? blob(parts[1] ?? "")
+          ? blob(parts[1] ?? "", standby)
           : forbidden("only a replica reads blobs here; a worker reads them under its lease");
       }
       return errorResponse(syncError("not_found", "no such sync route"));
@@ -249,7 +287,13 @@ export function syncPeerHandler(options: RouterOptions) {
     pathname === prefix || pathname.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`);
   return async (peer: PeerIdentity, request: InboundPeerRequest): Promise<PeerResponse> => {
     try {
+      if (isReservedWriterId(peer.node)) return forbidden("reserved node id");
       const { pathname } = splitPath(request.path);
+      if (pathname.startsWith(SYNC_ROUTES.worker)) {
+        const guard = groups.find((g) => g.admitWorker)?.admitWorker;
+        const refused = await guard?.();
+        if (refused) return errorResponse(refused);
+      }
       const group = groups.find((candidate) => under(candidate.prefix, pathname));
       if (!group) return errorResponse(syncError("not_found", "no such sync route"));
       return await group.handle(peer, request);
@@ -270,3 +314,5 @@ export function syncServer(options: RouterOptions & { authenticator: PeerAuthent
     }
   };
 }
+
+export { promotionSourceLog } from "./log.ts";

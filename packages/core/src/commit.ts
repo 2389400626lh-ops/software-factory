@@ -6,10 +6,15 @@
  * `@agentrail/workflow`'s `CoordinatorAuthority`, `AuthorityState` and `EffectAttempt`, field for
  * field. Core can't import either package (both depend on it), so it declares them.
  *
- * Phase 3: Phase 2 has one coordinator for a team and replicas that never promote. Handoff,
- * retirement, recovery and writer ids per epoch come with promotion.
  */
-import type { Actor, EventEnvelope, EventId, NodeId, Sha256 } from "@agentrail/contracts";
+import type {
+  Actor,
+  EventEnvelope,
+  EventId,
+  NodeId,
+  Principal,
+  Sha256,
+} from "@agentrail/contracts";
 import Ajv from "ajv";
 import { canonical, sha256 } from "./canonical.ts";
 import { actorSchema, eventIdSchema, nodeIdSchema, object } from "./envelope.ts";
@@ -24,24 +29,33 @@ export const COMMIT_LIMITS = {
 } as const;
 
 /** Who writes a team's log. Written once, in the log's `start` commit. */
-export type CoordinatorAuthority = {
-  /** The coordinator epoch: the lease generation. 1 in Phase 2. */
-  epoch: number;
-  /** The coordinator's transport identity. In solo mode, the writer id. */
-  coordinator: NodeId;
-  /** The writer id every commit of this log carries: the node id the store was started under. */
-  writer: NodeId;
-  /** The coordinator's stable transport key. Empty in solo mode. */
-  key: string;
-  how: "initial";
+export type NodeRole = "worker" | "replica" | "standby" | "filtered_replica" | "mcp_client";
+export type AuthorityTip = { writer: NodeId; seq: number; chain: Sha256 };
+export type Successor = { node: NodeId; key: string };
+export type FenceCheck = "old_coordinator_stopped" | "forge_key_rotated" | "model_keys_rotated";
+export type OperatorFence = {
+  operator: Principal;
+  confirmed: FenceCheck[];
+  at: string;
+  burnedEpochs?: number[];
 };
-
-/**
- * This engine's place on its store. A coordinator takes commands, fires timers, grants leases
- * and dispatches effects. A replica does none of them (`not-authority`): it ingests commits.
- */
+export type CapabilityAuthority = { epoch: number; coordinatorKey: string };
+type AuthorityBase = { epoch: number; coordinator: NodeId; writer: NodeId; key: string };
+export type CoordinatorAuthority = AuthorityBase &
+  (
+    | { how: "initial" }
+    | { how: "handoff"; adopted: AuthorityTip }
+    | { how: "recovery"; adopted: AuthorityTip; fencedBy: OperatorFence }
+  );
 export type AuthorityState =
   | { state: "coordinator"; authority: CoordinatorAuthority }
+  | {
+      state: "handing_off" | "retired";
+      authority: CoordinatorAuthority;
+      successor: Successor;
+      following?: never;
+    }
+  | { state: "recovering"; authority: CoordinatorAuthority; following?: never }
   | { state: "replica"; following?: CoordinatorAuthority };
 
 export type CommitRef = { writer: NodeId; seq: number; chain: Sha256 };
@@ -86,22 +100,38 @@ export type QueueChange =
 export type Baseline = { events: number; receipts: number; rows: number };
 
 /** The log's first commit that isn't legacy: who writes it, and the baseline before it. */
-export type AuthorityChange = {
-  kind: "start";
-  authority: CoordinatorAuthority;
-  baseline: Baseline;
-};
+export type AuthorityChange =
+  | { kind: "start"; authority: CoordinatorAuthority; baseline: Baseline }
+  | { kind: "retire"; epoch: number; successor: Successor; inFlight: string[] }
+  | { kind: "promote"; authority: Extract<CoordinatorAuthority, { how: "handoff" | "recovery" }> }
+  | { kind: "resume"; by: Principal };
 
 /**
  * One store transaction, as the coordinator committed it and as every replica stores it. A log
- * has one writer and one chain.
+ * has one chain across its successive writers.
  *
  * `events` are the writer's own, with one exception Phase 1 left: a process that runs a second
  * engine on the store under another node id (`factory up` runs `workflow` and `local`), or that
  * ingested another node's events one by one, has events of other nodes in its log. They ride in
  * the store's commits like any other, each checked against its own node's sequence.
  */
+export type AcceptedPush = {
+  runId: string;
+  ref: string;
+  sha: string;
+  leaseId: `${string}:${string}:${number}:g${number}e${number}`;
+  sessionId: string;
+  push: {
+    ref: string;
+    oldSha: string;
+    newSha: string;
+    at: number;
+    accepted: boolean;
+    reason?: string;
+  };
+};
 export type LogCommit = {
+  acceptedHead?: AcceptedPush;
   writer: NodeId;
   seq: number;
   chain: Sha256;
@@ -145,6 +175,12 @@ export type IngestResult =
 // ─── The chain ────────────────────────────────────────────────────────────────────────────────
 
 /** What a log's first commit chains from. */
+export function mintWriterId(epoch: number, key: string): NodeId {
+  if (!Number.isInteger(epoch) || epoch < 1 || epoch > 999999 || !key)
+    throw new RangeError("invalid writer epoch or key");
+  return `e${epoch}-${sha256(key).slice(7, 19)}`;
+}
+export const isReservedWriterId = (id: string) => /^e[1-9][0-9]{0,5}-[0-9a-f]{12}$/.test(id);
 export const genesis = (writer: NodeId): Sha256 => sha256(`agentrail-commits/v1|${writer}`);
 
 /**
@@ -184,15 +220,66 @@ const hash = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" };
 const count = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const tally = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const kind = { enum: ["effect", "timer"] };
-const authority = object({
+const tip = object({ writer: nodeIdSchema, seq: count, chain: hash });
+const successor = object({ node: nodeIdSchema, key: text });
+const principal = object(
+  { kind: { enum: ["user", "team", "bot", "system"] }, id: text, displayName: text },
+  ["kind", "id"],
+);
+const fence = object(
+  {
+    operator: principal,
+    at: text,
+    confirmed: {
+      type: "array",
+      uniqueItems: true,
+      contains: { const: "old_coordinator_stopped" },
+      items: { enum: ["old_coordinator_stopped", "forge_key_rotated", "model_keys_rotated"] },
+    },
+    burnedEpochs: { type: "array", uniqueItems: true, items: count },
+  },
+  ["operator", "at", "confirmed"],
+);
+const base = {
   epoch: count,
   coordinator: nodeIdSchema,
   writer: nodeIdSchema,
   key: { type: "string" },
-  how: { const: "initial" },
-});
+};
+const initialAuthority = object({ ...base, epoch: { const: 1 }, how: { const: "initial" } });
+const successorBase = {
+  ...base,
+  key: text,
+  epoch: { type: "integer", minimum: 2, maximum: 999999 },
+  adopted: tip,
+};
+const promotedAuthority = {
+  oneOf: [
+    object({ ...successorBase, how: { const: "handoff" } }),
+    object({ ...successorBase, how: { const: "recovery" }, fencedBy: fence }),
+  ],
+};
+const authority = { oneOf: [initialAuthority, promotedAuthority] };
 const commitSchema = object(
   {
+    acceptedHead: object({
+      runId: text,
+      ref: text,
+      sha: text,
+      leaseId: text,
+      sessionId: text,
+      push: object(
+        {
+          ref: text,
+          oldSha: text,
+          newSha: text,
+          at: tally,
+          accepted: { const: true },
+          reason: text,
+        },
+        ["ref", "oldSha", "newSha", "at", "accepted"],
+      ),
+    }),
     writer: nodeIdSchema,
     seq: count,
     chain: hash,
@@ -239,11 +326,23 @@ const commitSchema = object(
         ],
       },
     },
-    authority: object({
-      kind: { const: "start" },
-      authority,
-      baseline: object({ events: tally, receipts: tally, rows: tally }),
-    }),
+    authority: {
+      oneOf: [
+        object({
+          kind: { const: "start" },
+          authority: initialAuthority,
+          baseline: object({ events: tally, receipts: tally, rows: tally }),
+        }),
+        object({ kind: { const: "promote" }, authority: promotedAuthority }),
+        object({
+          kind: { const: "retire" },
+          epoch: count,
+          successor,
+          inFlight: { type: "array", items: text, uniqueItems: true },
+        }),
+        object({ kind: { const: "resume" }, by: principal }),
+      ],
+    },
     legacy: { const: true },
   },
   ["writer", "seq", "chain", "hlc", "events"],

@@ -31,7 +31,12 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
       .execute();
     const version = await tx.selectFrom("sf_version").selectAll().executeTakeFirst();
     // A Phase 1 store stays one until the engine imports its history (`activateJournal`).
-    if (version?.version === SCHEMA_VERSION || version?.version === PHASE1_SCHEMA) return;
+    if (
+      version?.version === 4 ||
+      version?.version === SCHEMA_VERSION ||
+      version?.version === PHASE1_SCHEMA
+    )
+      return;
     if (version?.version === 1) {
       await schema
         .alterTable("sf_queue")

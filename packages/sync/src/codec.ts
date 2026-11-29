@@ -5,6 +5,7 @@
  * when it is ingested.
  */
 import type { NodeId, Sha256 } from "@agentrail/contracts";
+import { validAuthority } from "@agentrail/core";
 import type { CoordinatorAuthority, Result } from "@agentrail/workflow";
 import {
   type CommitRef,
@@ -31,6 +32,10 @@ export const SYNC_STATUS: Record<SyncErrorCode, number> = {
   not_found: 404,
   not_coordinator: 409,
   fork: 409,
+  stale_epoch: 409,
+  epoch_conflict: 409,
+  orphaned: 409,
+  standby_not_ready: 409,
   ahead: 409,
   clock_skew: 409,
   invalid: 400,
@@ -83,7 +88,7 @@ export function parseJson(body: Uint8Array): { value: unknown } | undefined {
 const NODE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const HASH = /^sha256:[0-9a-f]{64}$/;
 const CODES = new Set<string>(Object.keys(SYNC_STATUS));
-const ROLES = new Set<string>(["worker", "replica"]);
+const ROLES = new Set<string>(["worker", "replica", "standby", "filtered_replica", "mcp_client"]);
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -101,14 +106,7 @@ export function isCommitRef(value: unknown): value is CommitRef {
 }
 
 export function isAuthority(value: unknown): value is CoordinatorAuthority {
-  return (
-    record(value) &&
-    count(value.epoch) &&
-    isNodeId(value.coordinator) &&
-    isNodeId(value.writer) &&
-    typeof value.key === "string" &&
-    value.how === "initial"
-  );
+  return validAuthority(value);
 }
 
 const isRoles = (value: unknown): value is NodeRole[] =>
@@ -131,6 +129,9 @@ export function isHello(value: unknown): value is SyncHello {
     value.protocol === SYNC_PROTOCOL &&
     typeof value.version === "string" &&
     isRoles(value.roles) &&
+    (value.epochSeen === undefined || count(value.epochSeen)) &&
+    (value.coordinatorKeySeen === undefined || typeof value.coordinatorKeySeen === "string") &&
+    (value.promotionVersion === undefined || value.promotionVersion === 1) &&
     time(value.clock) &&
     (value.last === undefined || isCommitRef(value.last))
   );
@@ -141,9 +142,17 @@ export function isWelcome(value: unknown): value is SyncWelcome {
     record(value) &&
     value.protocol === SYNC_PROTOCOL &&
     isNodeId(value.node) &&
-    (value.state === "coordinator" || value.state === "replica") &&
+    ["coordinator", "replica", "handing_off", "retired", "recovering"].includes(
+      String(value.state),
+    ) &&
     (value.authority === undefined || isAuthority(value.authority)) &&
     (value.head === undefined || isCommitRef(value.head)) &&
+    (value.successor === undefined ||
+      (record(value.successor) &&
+        isNodeId(value.successor.node) &&
+        typeof value.successor.key === "string" &&
+        value.successor.key.length > 0)) &&
+    (value.promotionVersion === undefined || value.promotionVersion === 1) &&
     isRoles(value.granted) &&
     time(value.serverTime) &&
     time(value.maxSkewMs)
@@ -273,4 +282,19 @@ export function readValue<T>(
   if (!parsed || !record(parsed.value) || parsed.value.ok !== true || !check(parsed.value.value))
     return { ok: false, error: protocolError(`the peer's ${what} is malformed`) };
   return { ok: true, value: parsed.value.value };
+}
+
+export function isHandoffRequest(v: unknown): v is import("./contract.ts").HandoffRequest {
+  return (
+    record(v) &&
+    typeof v.operation === "string" &&
+    v.operation.length > 0 &&
+    v.operation.length <= 256 &&
+    count(v.epoch) &&
+    record(v.successor) &&
+    isNodeId(v.successor.node) &&
+    typeof v.successor.key === "string" &&
+    v.successor.key.length > 0 &&
+    isCommitRef(v.checkpoint)
+  );
 }

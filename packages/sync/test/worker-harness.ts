@@ -282,7 +282,7 @@ export async function coordinatorFor(
      * A new coordinator process on the same store; it sweeps before it serves (ADR-0018).
      * `without`: adapters it starts without; `core`: other core options than the first start's.
      */
-    async restart(change: Pick<Start, "core" | "without"> = {}) {
+    async restart(change: Pick<Start, "core" | "without" | "store"> = {}) {
       t = await start({ store: t.store, blobs: t.blobs, ...change });
       await t.scheduler.workers.sweep();
       routes = serve();
