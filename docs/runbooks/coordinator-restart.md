@@ -10,7 +10,7 @@ Use this runbook when the coordinator process needs a restart on the same machin
 
 ## Unplanned restart
 
-1. Check if the machine, Docker and the coordinator's factory-net node are up. Check that the original state directory and installation ID are available. If the node is down, start it with its existing state and name.
+1. Check if the machine, Docker and the coordinator's factory-net node are up. Check that the original state directory and [installation ID](backups.md#back-up-the-installation-id) are available. If the node is down, start it with its existing state, name and explicit `--git-port` value (7353 in the quickstart).
 2. Make sure the old coordinator is stopped. Start the coordinator exactly as before. If it refuses the store, read the startup error before trying again. Keep the original state and logs for diagnosis.
 3. If the machine rebooted, note which attempts were active. Restarting factory-net loses its in-memory Git sessions. The coordinator will re-offer attempts whose lease or required access is gone.
 

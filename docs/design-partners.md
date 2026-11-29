@@ -15,12 +15,24 @@ Follow the [team quickstart](team-quickstart.md) to set up an always-on coordina
 | 3 | Fan out a small task and compare the branches. Try a partitioned change with distinct paths, and check the gates on the integrated result. Try spawn with a dependency and check that the dependent task waits. For a workflow with a preview, open it from a second machine using the run’s Sandbox tab, join the live session and send guidance. Record whether the preview opened, whether the guidance reached the attempt and what happened when the lease ended. |
 | 4 | Set a small group budget on the pilot workflows. Start two runs close together when the budget can admit only one, then check the budget window and the blocked run. Compare the week's findings with your notes and decide which observations to share. |
 
+### Before week 3
+
+1. On each Docker Desktop worker, pull the pinned preview gateway image. The worker names this image at startup if it is missing.
+
+   ```sh
+   docker pull node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+   ```
+
+2. In the runner your workflow uses, set `spec.preview.port` to the app’s port in the sandbox (for example 5173). Set `spec.preview.command` if the runner should start the app after setup. Otherwise have the agent start it. Bind the app to loopback inside the sandbox and set `spec.preview.ready_path` if the preview should wait for an HTTP path to answer. For Vite, list the workers’ tailnet hostnames used in the preview URLs in `server.allowedHosts`. The [team quickstart](team-quickstart.md#2-set-up-the-tailnet-about-10-minutes-est) shows the tailnet preview-port grant.
+3. Use [dev.split-feature.yaml](../examples/workflows/dev.split-feature.yaml) for partitioned fanout and [sre.investigate.yaml](../examples/workflows/sre.investigate.yaml) for a spawn stage. Adapt the templates, runners and gates to your repository. To try a dependency, give the spawn stage a `from` field naming a `factory/tasks` artifact produced by a planner. In the task list, give the second task a `dependsOn` list containing the first task’s ID. The [dependency test](../packages/workflow/test/spawn.test.ts) shows both the parent workflow and the task list. Run `factory validate` and `factory plan` after each edit.
+
 ## What to watch
 
 - **Inbox.** Look here for work that needs a decision or attention. Open the run and review its evidence before acting. Note when a card leaves you unsure who should act or what to do.
 - **Insights.** Review acceptance and cost trends. Use the group filter to compare the runs attributed to your group. Keep the cost estimates and the number of runs in view when interpreting a change.
 - **Budgets.** Check the spend and reservations for the current budget windows. A run blocked as `budget_exceeded` failed admission. Its details tell you which limit to address. An authorized budget-window owner can approve an over-budget start with a reason.
-- **Blocked runs.** The run is waiting on a condition or decision. Open its details for the reason. `needs_connection` calls for a connection before work can continue. `policy_denied` calls for resolving the policy or pool issue shown. `outcome_unknown` means an external write may already have happened. Look up the named effect in the provider before deciding whether to retry. A `stalled` run is waiting for a worker to run its attempt again.
+- **Blocked runs.** The run is waiting on a condition or decision. Open its details for the reason. `needs_connection` calls for a connection before work can continue. `policy_denied` calls for resolving the policy or pool issue shown. `outcome_unknown` means an external write may already have happened. Look up the named effect in the provider before deciding whether to retry.
+- **Stalled runs.** A run marked `stalled` is waiting for an eligible worker to run its attempt again.
 
 ## Weekly findings report
 
@@ -43,3 +55,7 @@ The factory is local-first and sends nothing home to the project team. Your conf
 Stop submitting work. Let active runs finish or cancel them from the coordinator. Stop the foreground worker and replica processes with Ctrl+C, then stop the coordinator the same way and let it finish shutting down. Stop the factory-net processes you started for the pilot after the factory processes have exited.
 
 Stopping preserves the coordinator's run store and evidence, the workers' local state, and the replicas' read-only copies in their configured state directories. By default the coordinator uses `.factory-local/` beside the factory configuration, with `worker/` and `replica/` under the corresponding state root on each peer. The coordinator installation ID and saved credentials live separately and are retained. Keep state and installation identity if you plan to restart on the same coordinator. Existing pull requests and provider activity are still visible in those services. A replica is a browsing copy and cannot take over as coordinator.
+
+Embedded nodes keep tailnet keys in their configured `.factory-net/<node>/` directories. A replica using the system backend uses the device and keys managed by the system’s tailnet client. Devices remain enrolled after the processes stop. When retiring the pilot, remove its dedicated devices and grants from the tailnet and revoke the OAuth client or pre-auth keys you created for it.
+
+On the coordinator, the integration secrets for Slack, Linear, the relay and signed intake live in the macOS Keychain (service `agentrail-factory`) or in `~/.config/agentrail/secrets/` on Linux (under an absolute `$XDG_CONFIG_HOME/agentrail/` if set). GitHub App metadata remains under `~/.config/agentrail/github-apps/` (or its XDG equivalent). The App secrets are in the same files on Linux and in the Keychain on macOS. Uninstall pilot-only GitHub and Slack apps and revoke any other credentials created just for the pilot when you are done. Docker images stay on the coordinator and workers until you remove them.

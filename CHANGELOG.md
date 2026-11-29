@@ -49,8 +49,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Upgrade notes
 
 - Drain active runs before upgrading. On first coordinator start, a 0.1 store migrates in one transaction. Its events, command receipts and pending outbox and timer entries become a replication baseline. Replicas wait for the whole baseline before serving it. The budget book rebuilds from the log once. Runs created before group attribution contribute to the other applicable windows. Pending lookup effects from 0.1 follow the same ambiguity wait before redelivery.
-- Keep the coordinator's installation ID with your operational records, separately from the state directory. Losing that ID locks the coordinator out of its team store. There is no rebind command. See [ADR-0018](docs/decisions/0018-coordinator-authority.md) and the [upgrade runbooks](docs/runbooks/).
-- Stores from early, unpublished Wave 4 builds have three upgrade limits. Before P2-F81, a restored model account can retain its original scope and an old path-backed lease can outlive its reservation until renewal. Before P2-F80, a run missing its producer map can resolve an equal-content producer reference using the old lookup and differ on replay. These limits concern upgrades between Wave 4 builds.
+- Keep the coordinator's installation ID with your operational records, separately from the state directory. Losing that ID locks the coordinator out of its team store. There is no rebind command. See [ADR-0018](docs/decisions/0018-coordinator-authority.md) and the [upgrade runbook](docs/runbooks/upgrade.md).
+- Stores from early, unpublished 0.2 development builds have three upgrade limits. A restored model account can retain its original scope. An old path-backed lease can outlive its reservation until renewal. A run missing its producer map can resolve an equal-content producer reference using the old lookup and differ on replay.
 
 ### Still to check live
 
