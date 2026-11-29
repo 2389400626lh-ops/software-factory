@@ -22,6 +22,7 @@ type Backend = {
   invoke: Transport;
   expose?(port: number): Promise<URL>;
   stop?(): Promise<void>;
+  snapshotStops?: boolean;
   snapshot?(): Promise<SnapshotRef>;
   destroy(): Promise<void>;
 };
@@ -189,7 +190,9 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
       ? {
           snapshot: async () => {
             assertRunning();
-            return snapshot();
+            const result = await snapshot();
+            if (backend.snapshotStops) ref.state = "stopped";
+            return result;
           },
         }
       : {}),

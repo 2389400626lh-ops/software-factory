@@ -26,6 +26,7 @@ export interface E2BOptions {
 export class E2BSandboxProvider implements SandboxProvider {
   readonly id = "e2b";
   private readonly provider: SandboxProvider;
+  readonly destroyById: (id: string) => Promise<void>;
   constructor(options: E2BOptions = {}) {
     const configuredKey = options.apiKey ?? process.env.E2B_API_KEY;
     if (!configuredKey?.trim()) throw new SandboxError("invalid", "E2B API key is required");
@@ -41,12 +42,20 @@ export class E2BSandboxProvider implements SandboxProvider {
           redirect: "error",
         });
         if (method === "DELETE" && res.status === 404) return;
+        if (!res.ok && res.status < 500 && res.status !== 429)
+          throw new SandboxError("invalid", "E2B sandbox lifecycle request failed");
         if (!res.ok) throw new Error();
         if (method !== "DELETE" && res.status !== 204) return await res.json();
-      } catch {
+      } catch (error) {
+        if (error instanceof SandboxError && error.code === "invalid")
+          throw new SandboxError("invalid", "E2B sandbox lifecycle request failed");
         throw new SandboxError("unavailable", "E2B sandbox lifecycle request failed");
       }
     }
+    this.destroyById = async (id) => {
+      if (!/^[a-z0-9-]+$/.test(id)) throw new SandboxError("invalid", "Invalid sandbox ID");
+      await control("/sandboxes/" + id, "DELETE");
+    };
     function validateEnv(env: Readonly<Record<string, string>>) {
       if (
         Object.entries(env).some(
