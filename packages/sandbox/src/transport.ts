@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { Readable } from "node:stream";
+import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type ProcessExit,
@@ -8,11 +8,21 @@ import {
   type SandboxSignal,
 } from "./index.ts";
 
-export type Invocation = {
-  command: string;
-  args: readonly string[];
-  env?: NodeJS.ProcessEnv;
+export type TransportProcess = {
+  stdin: Writable;
+  stdout: Readable;
+  stderr: Readable;
+  kill(): void;
+  exited: Promise<number | null>;
 };
+
+export type Invocation =
+  | (() => TransportProcess)
+  | {
+      command: string;
+      args: readonly string[];
+      env?: NodeJS.ProcessEnv;
+    };
 
 export type Transport = (argv: readonly string[]) => Invocation;
 
@@ -20,7 +30,9 @@ export const TRANSPORT_TIMEOUT_MS = 90_000;
 
 const hostEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
 
-function launch({ command, args, env = hostEnv }: Invocation) {
+function launch(invocation: Invocation): TransportProcess {
+  if (typeof invocation === "function") return invocation();
+  const { command, args, env = hostEnv } = invocation;
   const child = spawn(command, args, { env, stdio: "pipe" });
   child.stdin.on("error", () => {});
   // If a consumer leaves early, the reader used here can be destroyed.
@@ -30,7 +42,13 @@ function launch({ command, args, env = hostEnv }: Invocation) {
     child.once("error", () => resolve(null));
     child.once("exit", resolve);
   });
-  return { child, exited };
+  return {
+    stdin: child.stdin,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited,
+    kill: () => child.kill("SIGKILL"),
+  };
 }
 
 // After the input frame, transport stdin carries signal requests until exit.
@@ -40,9 +58,11 @@ export function supervised(
   invocation: Invocation,
   stdin: Uint8Array,
   timeoutMs?: number,
+  interactive = false,
 ): SandboxProcess {
   const started = Date.now();
-  const { child, exited } = launch(invocation);
+  const child = launch(invocation);
+  const { exited } = child;
   if (stdin.length) child.stdin.write(stdin);
   const sent = new Set<SandboxSignal>();
   let timedOut = false;
@@ -55,7 +75,7 @@ export function supervised(
     if (child.stderr.readableFlowing === null) child.stderr.resume();
     child.stdin.write(byte);
     if (force && watchdog === undefined) {
-      watchdog = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      watchdog = setTimeout(() => child.kill(), 5_000);
       watchdog.unref();
     }
   }
@@ -83,6 +103,20 @@ export function supervised(
   });
 
   return {
+    ...(interactive
+      ? {
+          writeStdin(data: Uint8Array) {
+            const header = Buffer.alloc(5);
+            header[0] = 68;
+            header.writeUInt32BE(data.length, 1);
+            return new Promise<void>((resolve, reject) =>
+              child.stdin.write(Buffer.concat([header, data]), (err) =>
+                err ? reject(err) : resolve(),
+              ),
+            );
+          },
+        }
+      : {}),
     stdout: child.stdout,
     stderr: child.stderr,
     exit,
@@ -103,14 +137,15 @@ export async function* exchange(
   input?: AsyncIterable<Uint8Array>,
   timeoutMs = TRANSPORT_TIMEOUT_MS,
 ): AsyncGenerator<Uint8Array> {
-  const { child, exited } = launch(invocation);
+  const child = launch(invocation);
+  const { exited } = child;
   child.stderr.resume();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<false>((resolve) => {
     timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      child.kill();
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
@@ -140,7 +175,7 @@ export async function* exchange(
     }
   } finally {
     child.stdin.destroy();
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    child.kill();
     await Promise.race([exited, deadline]);
     clearTimeout(timer);
   }

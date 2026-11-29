@@ -50,10 +50,18 @@ export function createLocalProcessRunner(): ProcessRunner {
           if (stdin) {
             stdin.on("error", () => {});
             if (spec.stdin !== undefined) stdin.end(spec.stdin);
-            else stdin.end();
+            else if (!spec.interactiveStdin) stdin.end();
           }
           const running: RunningProcess = {
             ...(child.pid === undefined ? {} : { pid: child.pid }),
+            ...(spec.interactiveStdin && stdin
+              ? {
+                  writeStdin: (line: string) =>
+                    new Promise<void>((resolve, reject) =>
+                      stdin.write(line, (err) => (err ? reject(err) : resolve())),
+                    ),
+                }
+              : {}),
             stdout: chunks(child.stdout),
             stderr: chunks(child.stderr),
             exit,

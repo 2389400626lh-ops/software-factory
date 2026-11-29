@@ -15,6 +15,7 @@ import { createCodexExecJsonMapper } from "./mappers/codex.ts";
 import { createOpenCodeJsonMapper } from "./mappers/opencode.ts";
 import { createPiJsonMapper } from "./mappers/pi.ts";
 import { type PermissionPolicy, ruleMatches } from "./permission.ts";
+import type { ProcessRunner, SpawnResult, SpawnSpec } from "./process.ts";
 import type { ProtocolMapper } from "./turn.ts";
 
 export interface InvocationInput {
@@ -38,7 +39,10 @@ export interface ExecProtocol {
   readonly driverId: string;
   /** Executable name inside the sandbox. */
   readonly binary: string;
+  /** Requires an absolute run-owned home and gives its isolation env precedence over extras. */
+  readonly requiresIsolatedHome?: boolean;
   readonly capabilities: HarnessCapabilities;
+  spawn?(runner: ProcessRunner, spawn: SpawnSpec, input: InvocationInput): Promise<SpawnResult>;
   invocation(input: InvocationInput): Invocation;
   createMapper(spec: SessionSpec): ProtocolMapper;
   /** Files holding the native session, relative to the config dir. */

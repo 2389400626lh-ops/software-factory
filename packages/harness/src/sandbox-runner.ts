@@ -30,12 +30,19 @@ export function sandboxProcessRunner(
         const process = await sandbox.exec([spec.command, ...spec.args], {
           cwd: toWorkspace(spec.cwd),
           env: spec.env,
+          ...(spec.interactiveStdin ? { interactiveStdin: true } : {}),
           envMode: "replace",
           ...(spec.stdin !== undefined ? { stdin: spec.stdin } : {}),
         });
+        const writeStdin = process.writeStdin?.bind(process);
         return {
           ok: true,
           process: {
+            ...(writeStdin
+              ? {
+                  writeStdin: (line: string) => writeStdin(new TextEncoder().encode(line)),
+                }
+              : {}),
             stdout: process.stdout,
             stderr: process.stderr,
             exit: process.exit.then(

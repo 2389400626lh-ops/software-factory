@@ -228,6 +228,9 @@ export const CREDENTIAL_ENV_VARS: readonly string[] = Object.freeze([
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
   "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_API_KEY",
+  "GEMINI_API_KEY",
+  "E2B_API_KEY",
 ]);
 
 /** Names of env vars that carry a real-looking credential. Values are never returned. */
