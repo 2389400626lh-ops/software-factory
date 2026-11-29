@@ -228,6 +228,7 @@ func backend(t *testing.T) (*httptest.Server, chan *http.Request) {
 
 func TestExposeForwardsWithCallerAddress(t *testing.T) {
 	f := newFake(runningStatus())
+	f.whois["127.0.0.1"] = whoisAlice()
 	_, hs := newTestServer(t, f)
 	be, seen := backend(t)
 
@@ -299,6 +300,7 @@ func TestExposeForwardsWithCallerAddress(t *testing.T) {
 
 func TestExposeUnixTargetAndDeadBackend(t *testing.T) {
 	f := newFake(runningStatus())
+	f.whois["127.0.0.1"] = whoisAlice()
 	_, hs := newTestServer(t, f)
 
 	dir, err := os.MkdirTemp("", "fn")

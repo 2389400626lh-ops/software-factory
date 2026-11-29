@@ -139,6 +139,7 @@ const (
 	CodeMethodNotAllowed = "method_not_allowed"
 	CodeConflict         = "conflict"
 	CodeNotRunning       = "not_running"
+	CodeUnauthenticated  = "unauthenticated"
 	CodeForbidden        = "forbidden"
 	CodeUnavailable      = "unavailable"
 	CodeDialFailed       = "dial_failed"

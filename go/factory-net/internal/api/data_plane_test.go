@@ -98,6 +98,52 @@ func TestDataPlaneRequiresWhoIsGrant(t *testing.T) {
 	}
 }
 
+func TestTailnetDenialDoesNotReadBody(t *testing.T) {
+	tn := newFake(runningStatus())
+	tn.whois["100.64.0.1"] = whoisAlice()
+	tn.whois["100.64.0.3"] = whoisWorker2()
+	s := New(Config{Tailnet: tn, GitDataPort: 1})
+	t.Cleanup(func() { s.Close(t.Context()) })
+	be := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("denied request reached the backend")
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	t.Cleanup(be.Close)
+	callAPI(t, s.Handler(), "POST", "/expose", `{"port":80,"target":`+jsonString(be.URL)+`}`, 201)
+	callAPI(t, s.Handler(), "POST", "/data-plane", `{"port":81,"modelTarget":`+jsonString(be.URL)+`}`, 201)
+	for _, tc := range []struct {
+		name, addr, path string
+		handler          http.Handler
+		want             int
+	}{
+		{"unknown exposure peer", "100.64.0.99:10", "/", s.exposed[80].srv.Handler, 401},
+		{"unknown data-plane peer", "100.64.0.99:10", "/model/openai/v1/responses", s.dataPlane.srv.Handler, 403},
+		{"wrong data-plane role", "100.64.0.1:10", "/model/openai/v1/responses", s.dataPlane.srv.Handler, 403},
+		{"worker without lease", "100.64.0.3:10", "/model/openai/v1/responses", s.dataPlane.srv.Handler, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &unreadTailnetBody{}
+			req := httptest.NewRequest("POST", tc.path, body)
+			req.RemoteAddr = tc.addr
+			req.Header.Set(HeaderRemoteAddr, "100.64.0.3:10")
+			req.Header.Set("Authorization", "Bearer test-token-model")
+			res := httptest.NewRecorder()
+			tc.handler.ServeHTTP(res, req)
+			if res.Code != tc.want || body.reads != 0 || res.Header().Get("Connection") != "close" {
+				t.Fatalf("status %d, body reads %d, connection %q; want status %d, zero reads and close",
+					res.Code, body.reads, res.Header().Get("Connection"), tc.want)
+			}
+		})
+	}
+}
+
+type unreadTailnetBody struct{ reads int }
+
+func (b *unreadTailnetBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, io.ErrUnexpectedEOF
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

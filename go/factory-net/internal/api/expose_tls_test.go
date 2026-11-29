@@ -50,6 +50,7 @@ func testCertificate(t *testing.T, serial int64) (cert, key []byte) {
 
 func TestExposeFileCertificate(t *testing.T) {
 	f := newFake(runningStatus())
+	f.whois["127.0.0.1"] = whoisAlice()
 	_, hs := newTestServer(t, f)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.Host+" "+r.Header.Get("X-Forwarded-Proto"))
@@ -113,6 +114,7 @@ func TestExposeTailnetCertExplainsMissingSupport(t *testing.T) {
 
 func TestExposeObtainsAndServesTailnetCertificate(t *testing.T) {
 	f := newFake(runningStatus())
+	f.whois["127.0.0.1"] = whoisAlice()
 	f.st.CertDomains = []string{tlsHost}
 	firstCert, firstKey := testCertificate(t, 1)
 	secondCert, secondKey := testCertificate(t, 2)
