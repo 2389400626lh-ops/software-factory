@@ -642,6 +642,12 @@ export const NARRATED_EVENT_TYPES = [
   "node.joined",
   "node.retired",
   "directory.initialized",
+  "directory.identity_bound",
+  "directory.identity_unbound",
+  "directory.org_materialized",
+  "directory.users_merged",
+  "directory.sso_provisioned",
+  "directory.forge_group_set",
   "user.added",
   "user.updated",
   "user.roles_set",
@@ -928,6 +934,36 @@ export function narrate(e: FactoryEvent): Narrative {
       return { kind: "system", text: `Node ${e.payload.node} joined as a ${e.payload.role}` };
     case "node.retired":
       return { kind: "system", text: `Node ${e.payload.node} was ${e.payload.reason}` };
+    case "directory.identity_bound":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Linked a ${e.payload.identity.kind} account to ${e.payload.id}`,
+      };
+    case "directory.identity_unbound":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Unlinked a ${e.payload.identity.kind} account from ${e.payload.id}`,
+      };
+    case "directory.org_materialized":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Applied organization revision ${e.payload.revision} to ${e.payload.teamId}`,
+      };
+    case "directory.users_merged":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Merged ${e.payload.from} into ${e.payload.into}`,
+      };
+    case "directory.sso_provisioned":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Created ${e.payload.id} through single sign-on`,
+      };
+    case "directory.forge_group_set":
+      return {
+        kind: e.actor.kind === "user" ? "human" : "system",
+        text: `Mapped ${e.payload.forge.kind} group ${e.payload.handle} to ${e.payload.groupId}`,
+      };
     case "directory.initialized":
       return { kind: "human", text: `Initialized the directory with owner ${e.payload.owner}` };
     case "user.added":

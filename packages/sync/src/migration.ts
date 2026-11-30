@@ -557,7 +557,7 @@ export function verifyImportReport(report: ImportReport, trustedPublicKey: strin
 type ImportedRowKind = "commit" | "event" | "receipt" | "effect" | "timer" | "blob";
 type ImportedRow = { imported: true; manifestDigest: Sha256; sourceTeam: string };
 export async function importedRow(
-  tx: StoreTransaction,
+  tx: Pick<StoreTransaction, "get">,
   kind: ImportedRowKind,
   key: string,
 ): Promise<ImportedRow | undefined> {

@@ -8,8 +8,9 @@
  * writes it. A store a running `factory up` holds is refused, not read: `factory up` keeps
  * SQLite's exclusive lock until it stops, so no other process can read one consistent state.
  */
+
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { LedgerEntry } from "@agentrail/contracts";
 import {
   type FindingsWindow,
@@ -21,6 +22,7 @@ import {
 import type { EventStore } from "@agentrail/store";
 import type { FindingsArgs } from "./findings-args.ts";
 import { readLedgerEntries, type StoreRuntime } from "./ledger.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 
 export type FindingsRuntime = Pick<StoreRuntime, "openStore" | "cwd" | "out" | "err"> & {
@@ -165,7 +167,7 @@ function fromFile(file: string, rt: FindingsRuntime): LedgerEntry[] | undefined 
 
 /** Entries from the event store in `dir`, opened read-only. Undefined when it can't be read. */
 async function fromStore(dir: string, rt: FindingsRuntime): Promise<LedgerEntry[] | undefined> {
-  const path = join(dir, "factory.sqlite");
+  const path = resolveDefaultStorePath(dir);
   // Only a store that already exists is read.
   if (!existsSync(path)) {
     rt.err(

@@ -31,6 +31,14 @@ export const ROLE_TEXT: Record<Role, string> = {
 /** An identity as one line: the channel and the account, with its stable id when bound with one. */
 export function identityText(i: Identity): { channel: string; account: string; stable?: string } {
   switch (i.kind) {
+    case "gitlab":
+      return { channel: "GitLab", account: `${i.origin}/${i.userId}` };
+    case "bitbucket":
+      return { channel: "Bitbucket", account: i.accountUuid };
+    case "saml":
+      return { channel: "SAML", account: `${i.issuer} / ${i.subject.value}` };
+    case "oidc":
+      return { channel: "OIDC", account: `${i.issuer} / ${i.sub}` };
     case "github":
       return {
         channel: "GitHub",

@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { chained, genesis } from "@agentrail/core";
 import { type LoginSession, oidcAdapter } from "@agentrail/directory";
 import { expect, it } from "vitest";
-import { type SsoRouteHost, ssoRoutes } from "../src/sso-routes.ts";
+import { createApp, memorySource, type SsoRouteHost } from "../src/index.ts";
 
 const ctx = {
   tenantId: "tenant",
@@ -74,8 +74,15 @@ function fixture() {
       },
     },
   };
-  const handler = ssoRoutes(host);
+  const { fetch: handler } = createApp({
+    sso: host,
+    port: () => 3000,
+    version: "test",
+    me: { kind: "user", id: "owner" },
+    source: memorySource(),
+  });
   return {
+    handler,
     host,
     events,
     rights,
@@ -83,7 +90,12 @@ function fixture() {
       session = undefined;
     },
     req: (path: string, method = "GET") =>
-      handler(new Request(`https://sp.test/api/v0/${path}`, { method })),
+      handler(
+        new Request(`http://localhost:3000/api/v0/${path}`, {
+          method,
+          headers: { host: "localhost:3000", origin: "http://localhost:3000" },
+        }),
+      ),
   };
 }
 it("binds link initiation to the active account and rejects an unsolicited callback", async () => {
@@ -94,7 +106,7 @@ it("binds link initiation to the active account and rejects an unsolicited callb
   f.logout();
   expect((await f.req("sso/link", "POST"))?.status).toBe(403);
   expect((await f.req("sso/oidc/callback?code=test&state=unknown"))?.status).toBe(400);
-  expect(await (await f.req("org"))?.json()).toEqual({ orgId: "o", teams: [] });
+  expect(await (await f.req("org"))?.json()).toEqual({ orgId: "o", teams: [], canExport: true });
 });
 it("checks full-history rights before capture and again before releasing bytes", async () => {
   const f = fixture();
@@ -110,4 +122,36 @@ it("checks full-history rights before capture and again before releasing bytes",
   const denied = await f.req("audit/export");
   expect(denied?.status).toBe(403);
   expect(await denied?.text()).toBe("");
+});
+
+it("admits the identity provider's cross-site POST only at the SAML assertion consumer", async () => {
+  const f = fixture();
+  const post = (path: string, host = "localhost:3000") =>
+    f.handler(
+      new Request(`http://localhost:3000/api/v0/sso/${path}`, {
+        method: "POST",
+        headers: { host, origin: "https://idp.test" },
+      }),
+    );
+  // The OIDC-only host rejects SAML during connection selection.
+  expect((await post("saml/acs")).status).toBe(400);
+  expect((await post("link")).status).toBe(403);
+  expect((await post("saml/acs", "other.test")).status).toBe(403);
+});
+
+it("exports a signed audit bundle with only the audit host configured", async () => {
+  const { host, events } = fixture();
+  const { app } = createApp({
+    audit: host.audit,
+    port: () => 3000,
+    version: "test",
+    me: { kind: "user", id: "owner" },
+    source: memorySource(),
+  });
+  const response = await app.request("/api/v0/audit/export", {
+    headers: { host: "localhost:3000" },
+  });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/x-ndjson");
+  expect(events).toEqual(["logged", "captured", "published"]);
 });

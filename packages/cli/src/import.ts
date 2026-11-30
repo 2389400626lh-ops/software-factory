@@ -11,7 +11,6 @@ import {
   rm,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import type { Sha256 } from "@agentrail/contracts";
 import { canonical } from "@agentrail/core";
 import type { SqliteOpen, TeamScope, TenantScopedStore } from "@agentrail/store";
@@ -27,39 +26,10 @@ import {
   keepCoordinatorNode,
 } from "./coordinator-identity.ts";
 import { handoffReservation, openMigrationSqlite, recoveryReservation } from "./export.ts";
+import type { ImportArgs } from "./migration-args.ts";
 import { replicaDomain } from "./replica.ts";
 
-export type ImportArgs = { dir: string; into: string; digest: Sha256; node?: string };
-const usage =
-  "factory import <dir> --into <target> --digest <trusted-manifest-sha256> [--node <nodeId>]";
-export function parseImportArgs(argv: string[]) {
-  if (argv.includes("--help") || argv.includes("-h")) return { command: "help" } as const;
-  try {
-    const { positionals, values: v } = parseArgs({
-      args: argv,
-      allowPositionals: true,
-      options: { into: { type: "string" }, digest: { type: "string" }, node: { type: "string" } },
-    });
-    if (
-      positionals.length === 1 &&
-      positionals[0] &&
-      v.into &&
-      v.digest &&
-      /^sha256:[0-9a-f]{64}$/.test(v.digest) &&
-      (!v.node || isNodeId(v.node))
-    )
-      return {
-        command: "import",
-        args: {
-          dir: positionals[0],
-          into: v.into,
-          digest: v.digest,
-          ...(v.node && { node: v.node }),
-        },
-      } as const;
-  } catch {}
-  return { command: "error", message: usage } as const;
-}
+export { type ImportArgs, parseImportArgs } from "./migration-args.ts";
 export type HostedMigrationTarget = {
   into: string;
   target: TeamScope;

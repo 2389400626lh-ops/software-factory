@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { type LedgerEntry, type LedgerOutcome, validate } from "@agentrail/contracts";
 import { exportJsonl, parseJsonl } from "@agentrail/ledger";
 import { coreSource } from "@agentrail/server";
@@ -13,6 +13,7 @@ import {
 } from "@agentrail/verify";
 import { GATE_EXIT, type GateResolveArgs } from "./gate-args.ts";
 import type { StoreRuntime } from "./ledger.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 
 type ResolveRuntime = StoreRuntime & {
@@ -54,7 +55,7 @@ function resolvedEntry(
 
 /** Legacy JSONL rows may require the matching local verification, if kept. */
 async function verifiedHead(entry: LedgerEntry, rt: ResolveRuntime): Promise<string | undefined> {
-  const path = join(defaultStateDir(rt.cwd), "factory.sqlite");
+  const path = resolveDefaultStorePath(defaultStateDir(rt.cwd));
   if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
   const stream = `run:${entry.runId}`;
   const store = await rt.openStore(path, { readOnly: true });
@@ -161,7 +162,7 @@ export async function gateResolve(args: GateResolveArgs, rt: ResolveRuntime): Pr
     } else {
       const path = args.store
         ? resolve(rt.cwd, args.store)
-        : join(defaultStateDir(rt.cwd), "factory.sqlite");
+        : resolveDefaultStorePath(defaultStateDir(rt.cwd));
       if (!statSync(path).isFile()) throw Error(`Expected a SQLite event store at ${path}`);
       const store = await rt.openStore(path);
       try {

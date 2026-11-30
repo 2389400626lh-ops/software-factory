@@ -1,6 +1,6 @@
-import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
-import { evaluateSlos, type SloObservation, statusRoutes } from "../src/status-routes.ts";
+import { createApp, memorySource } from "../src/index.ts";
+import { evaluateSlos, type SloObservation } from "../src/status-routes.ts";
 
 const now = Date.parse("2026-11-29T00:00:00.000Z");
 const at = now - 61_000;
@@ -74,7 +74,6 @@ describe("hosted status", () => {
   });
 
   it("exposes only fixed public fields and authenticates before loading operator data", async () => {
-    const app = new Hono();
     const incident = {
       incidentId: "tenant-private",
       payload: "private impact",
@@ -85,28 +84,37 @@ describe("hosted status", () => {
       queueDepths: { privateTeam: 10 },
       incidents: [incident],
     }));
-    statusRoutes(app, {
-      readStatus: async () => ({
-        region: "test-region",
-        observedAt: now,
-        observations,
-        outages: ["relayDelivery"],
-        tenantId: "private",
-      }),
-      readOperator,
-      authorizeOperator: async (request) =>
-        request.headers.get("authorization") === "Bearer test-operator",
+    const { app } = createApp({
+      port: () => 3000,
+      version: "test",
+      me: { kind: "user", id: "owner" },
+      source: memorySource(),
+      status: {
+        readStatus: async () => ({
+          region: "test-region",
+          observedAt: now,
+          observations,
+          outages: ["relayDelivery"],
+          tenantId: "private",
+        }),
+        readOperator,
+        authorizeOperator: async (request) =>
+          request.headers.get("authorization") === "Bearer test-operator",
+      },
     });
-    const publicResponse = await app.request("/status");
+    const publicResponse = await app.request("/status", { headers: { host: "localhost:3000" } });
     expect(await publicResponse.json()).toEqual({
       region: "test-region",
       observedAt: new Date(now).toISOString(),
       components: { controlPlane: "unknown", workerClaim: "unknown", relayDelivery: "outage" },
     });
-    expect((await app.request("/api/v0/operator/status")).status).toBe(401);
+    expect(
+      (await app.request("/api/v0/operator/status", { headers: { host: "localhost:3000" } }))
+        .status,
+    ).toBe(401);
     expect(readOperator).not.toHaveBeenCalled();
     const response = await app.request("/api/v0/operator/status", {
-      headers: { authorization: "Bearer test-operator" },
+      headers: { host: "localhost:3000", authorization: "Bearer test-operator" },
     });
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toMatchObject({

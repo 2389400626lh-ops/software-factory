@@ -18,6 +18,8 @@ import { installationDir, installationKey } from "../src/coordinator-identity.ts
 import { parseExportArgs, resolveDefaultStorePath, runExport } from "../src/export.ts";
 import { parseImportArgs, runImport } from "../src/import.ts";
 
+import { runAsync } from "../src/main.ts";
+
 const driver = (
   process.versions.bun
     ? await import("@agentrail/store/sqlite-bun")
@@ -52,14 +54,26 @@ it("uses the promoted SQLite path and publishes and retries one destination", as
     expect(resolveDefaultStorePath(state)).toBe(join(state, "replica.sqlite"));
     const key = installationKey({ dir: installationDir(env) });
     if (!key.ok) throw Error(key.error);
-    const exp = parseExportArgs(["bundle", "--target-node", "new", "--target-key", key.value.key]);
-    if (exp.command !== "export") throw Error("export parser");
-    const result = await runExport(exp.args, dir, driver, srcEnv);
+    const findings = await runAsync(["findings", "--state-dir", state, "--json"], {
+      cwd: dir,
+      openStore: (path, options) => {
+        expect(path).toBe(join(state, "replica.sqlite"));
+        return openSqlite(driver, path, options);
+      },
+    });
+    expect(findings.code).toBe(0);
+    const result = await runAsync(
+      ["export", "bundle", "--target-node", "new", "--target-key", key.value.key],
+      { cwd: dir, env: srcEnv },
+    );
     expect(result.stderr).toBe("");
     const digest = JSON.parse(result.stdout).manifestDigest;
     const imp = parseImportArgs(["bundle", "--into", into, "--digest", digest, "--node", "new"]);
     if (imp.command !== "import") throw Error("import parser");
-    const first = await runImport(imp.args, dir, driver, env);
+    const first = await runAsync(
+      ["import", "bundle", "--into", into, "--digest", digest, "--node", "new"],
+      { cwd: dir, env },
+    );
     expect(first.stderr).toBe("");
     expect(await runImport(imp.args, dir, driver, env)).toEqual(first);
     expect((await runImport({ ...imp.args, into: join(dir, "copy") }, dir, driver, env)).code).toBe(

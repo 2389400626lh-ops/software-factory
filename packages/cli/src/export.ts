@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import { canonical, mintWriterId, type OperatorFence, sameTip, storedRole } from "@agentrail/core";
 import { openSqlite, type SqliteOpen } from "@agentrail/store";
 import { exportMigration, type RecoveryReservation } from "@agentrail/sync";
@@ -10,7 +9,6 @@ import { directoryBlobStore } from "@agentrail/verify";
 import { hashBytes } from "@agentrail/workflow";
 import {
   assessHolderFence,
-  fenceChecks,
   type HolderFenceEvidence,
   readInventory,
   updateInventory,
@@ -20,16 +18,13 @@ import {
   installationApart,
   installationDir,
   installationKey,
-  isInstallationKey,
-  isNodeId,
 } from "./coordinator-identity.ts";
+import type { ExportArgs } from "./migration-args.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 
-export function resolveDefaultStorePath(stateDir: string) {
-  const factory = join(stateDir, "factory.sqlite"),
-    replica = join(stateDir, "replica.sqlite");
-  return existsSync(factory) || !existsSync(replica) ? factory : replica;
-}
+export { type ExportArgs, parseExportArgs } from "./migration-args.ts";
+export { resolveDefaultStorePath } from "./store-path.ts";
 /** Inventory completed and failed rows as well as pending work on the same locked connection. */
 export async function openMigrationSqlite(
   driver: SqliteOpen,
@@ -49,47 +44,6 @@ export async function openMigrationSqlite(
         return work(migrationTx);
       }),
   };
-}
-export type ExportArgs = {
-  dir: string;
-  targetKey: string;
-  targetNode: string;
-  confirmed?: OperatorFence["confirmed"];
-};
-const usage =
-  "factory export <dir> --target-key <installationKey> --target-node <nodeId> [--allow-offline-recovery --confirm <checks>]";
-export function parseExportArgs(argv: string[]) {
-  if (argv.includes("--help") || argv.includes("-h")) return { command: "help" } as const;
-  try {
-    const { positionals, values: v } = parseArgs({
-      args: argv,
-      allowPositionals: true,
-      options: {
-        "target-key": { type: "string" },
-        "target-node": { type: "string" },
-        "allow-offline-recovery": { type: "boolean" },
-        confirm: { type: "string" },
-      },
-    });
-    const [dir] = positionals,
-      targetKey = v["target-key"],
-      targetNode = v["target-node"],
-      confirmed = fenceChecks(v.confirm);
-    if (
-      positionals.length === 1 &&
-      dir &&
-      targetKey &&
-      isInstallationKey(targetKey) &&
-      targetNode &&
-      isNodeId(targetNode) &&
-      (v["allow-offline-recovery"] ? confirmed : !v.confirm)
-    )
-      return {
-        command: "export",
-        args: { dir, targetKey, targetNode, ...(confirmed && { confirmed }) },
-      } as const;
-  } catch {}
-  return { command: "error", message: usage } as const;
 }
 function inventoryPath(env: NodeJS.ProcessEnv) {
   return env.FACTORY_OPERATOR_INVENTORY ?? join(installationDir(env), "inventory.json");

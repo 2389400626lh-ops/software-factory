@@ -9,6 +9,8 @@
     "@agentrail/contracts": "workspace:*",
     "@agentrail/harness": "workspace:*",
     "@agentrail/ledger": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {

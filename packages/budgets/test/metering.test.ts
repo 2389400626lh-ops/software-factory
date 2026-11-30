@@ -1,5 +1,7 @@
+import { openSqlite } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
 import {
+  appendMeterRow,
   apportionAdjustment,
   createModelPriceCatalog,
   type MeterRow,
@@ -220,4 +222,64 @@ describe("model metering and daily settlement", () => {
       }).ok,
     ).toBe(false);
   });
+});
+
+it("checks the migration checkpoint before enqueueing a replayed billing fact", async () => {
+  const { open } = process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node");
+  const store = await openSqlite(open, ":memory:");
+  try {
+    await store.transaction(async (tx) => {
+      const facts: MeterRow[] = [],
+        queued: string[] = [];
+      const writer = {
+        get: tx.get,
+        findFact: async () => undefined,
+        insertFact: async (_key: string, row: MeterRow) => {
+          facts.push(row);
+          return undefined;
+        },
+        enqueue: async (key: string) => {
+          queued.push(key);
+        },
+      };
+      // The queue of engine effects and the meter outbox are separate tables.
+      const origin = {
+        kind: "event" as const,
+        key: "old:1",
+        destination: { tenantId: "destination", teamId: "new" },
+      };
+      await tx.put(
+        "checkpoint",
+        "migration/event/old:1",
+        JSON.stringify({
+          imported: true,
+          sourceTeam: model.teamId,
+          manifestDigest: "sha256:" + "a".repeat(64),
+        }),
+      );
+      expect((await appendMeterRow(writer, model)).ok).toBe(false);
+      expect(facts).toEqual([]);
+      expect((await appendMeterRow(writer, model, origin)).ok).toBe(true);
+      expect(facts[0]).toMatchObject({
+        ...origin.destination,
+        imported: true,
+        sourceBillingIdentity: { tenantId: model.tenantId, teamId: model.teamId, id: model.id },
+      });
+      expect(queued).toEqual([]);
+      expect(
+        (
+          await appendMeterRow(
+            writer,
+            { ...model, ...origin.destination },
+            { ...origin, key: "new:1" },
+          )
+        ).ok,
+      ).toBe(true);
+      expect(queued).toHaveLength(1);
+    });
+  } finally {
+    await store.close();
+  }
 });

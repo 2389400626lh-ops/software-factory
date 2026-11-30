@@ -52,7 +52,9 @@ import { restrictedBlobResponse } from "./restricted-access.ts";
 import { reviewPreviewRoutes } from "./review-preview-routes.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
+import { type AuditExportHost, type SsoOptions, ssoRoutes } from "./sso-routes.ts";
 import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
+import { type StatusRoutesOptions, statusRoutes } from "./status-routes.ts";
 import {
   actionRefusal,
   authenticate,
@@ -81,6 +83,9 @@ export type ActionHandler = (
 
 export interface AppOptions {
   team?: TeamOptions;
+  sso?: SsoOptions;
+  audit?: AuditExportHost;
+  status?: StatusRoutesOptions;
   source: ReadModelSource;
   version: string;
   /** The local owner, returned by GET me. */
@@ -297,13 +302,27 @@ export function createApp(options: AppOptions) {
           (listener === "owner_socket" && host === "localhost");
     if (!allowed) return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
     // CSRF: state-changing requests must come from our own origin.
-    if (!SAFE.has(c.req.method)) {
+    // The SAML assertion consumer receives a cross-site POST from the identity provider.
+    // Its adapter verifies the signed assertion and binds it to the browser request.
+    const samlCallback =
+      options.sso &&
+      !team?.replica &&
+      c.req.path === "/api/v0/sso/saml/acs" &&
+      c.req.method === "POST";
+    if (!SAFE.has(c.req.method) && !samlCallback) {
       const origin = c.req.header("origin");
       if (origin !== `${servesTls(team, listener) ? "https" : "http"}://${host}`)
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
   });
+
+  if (options.status && !team?.replica) statusRoutes(app, options.status);
+  if ((options.sso || options.audit) && !team?.replica) {
+    const hosted = ssoRoutes(options.sso, options.audit ?? options.sso?.audit);
+    for (const route of ["/api/v0/org", "/api/v0/audit/export", "/api/v0/sso/*"])
+      app.use(route, async (c, next) => (await hosted(c.req.raw)) ?? next());
+  }
 
   for (const [route, handle] of [
     [TEAM_API_ROUTES.factoryMcpSessions, options.factoryMcpSessions],

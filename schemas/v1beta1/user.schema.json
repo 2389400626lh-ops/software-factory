@@ -54,7 +54,7 @@
     },
     "IdentityKind": {
       "type": "string",
-      "enum": ["github", "tailnet", "slack", "linear"]
+      "enum": ["github", "tailnet", "slack", "linear", "oidc", "saml", "gitlab", "bitbucket"]
     },
     "Identity": {
       "description": "How a person is named on one channel. The coordinator resolves an identity to a directory user before it records any principal, so separation of duties compares one id whatever the channel.",
@@ -104,6 +104,46 @@
           },
           "then": {
             "$ref": "#/$defs/LinearIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "oidc" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/OidcIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "saml" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/SamlIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "gitlab" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/GitlabIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "bitbucket" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/BitbucketIdentity"
           }
         }
       ]
@@ -473,6 +513,146 @@
           }
         }
       }
+    },
+    "OidcIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "connectionId", "issuer", "sub"],
+      "properties": {
+        "kind": {
+          "const": "oidc"
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "issuer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sub": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SamlIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "connectionId", "issuer", "spEntityId", "subject"],
+      "properties": {
+        "kind": {
+          "const": "saml"
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "issuer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spEntityId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "format", "value"],
+              "properties": {
+                "kind": {
+                  "const": "nameId"
+                },
+                "format": {
+                  "const": "persistent"
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "name", "value"],
+              "properties": {
+                "kind": {
+                  "const": "attribute"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "GitlabIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "origin", "userId"],
+      "properties": {
+        "kind": {
+          "const": "gitlab"
+        },
+        "origin": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^/?#@]+$"
+        },
+        "userId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "BitbucketIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "accountUuid"],
+      "properties": {
+        "kind": {
+          "const": "bitbucket"
+        },
+        "accountUuid": {
+          "type": "string",
+          "pattern": "^(?:[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}|\\{[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}\\})$"
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "HostedDirectoryIdentity": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/OidcIdentity"
+        },
+        {
+          "$ref": "#/$defs/SamlIdentity"
+        },
+        {
+          "$ref": "#/$defs/GitlabIdentity"
+        },
+        {
+          "$ref": "#/$defs/BitbucketIdentity"
+        }
+      ]
     }
   }
 }

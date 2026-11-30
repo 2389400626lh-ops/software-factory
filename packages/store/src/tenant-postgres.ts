@@ -8,6 +8,7 @@ export type TenantQuery = <Row extends pg.QueryResultRow = pg.QueryResultRow>(
   params?: unknown[],
 ) => Promise<pg.QueryResult<Row>>;
 export type TenantTransaction = StoreTransaction & {
+  queueInventory(): Promise<(Pending & { ordinal: number; done: number })[]>;
   fenced: ReturnType<typeof fencedState>;
   state: ReturnType<typeof tenantState>;
 };
@@ -134,6 +135,16 @@ export function hostedOperations(query: TenantQuery): TenantTransaction {
           ])
         ).rowCount === 1
       );
+    },
+    async queueInventory() {
+      const { rows } = await query<Pending & { ordinal: string; done: number }>(
+        "SELECT kind,key,due,body,ordinal,done FROM hosted.sf_queue ORDER BY ordinal,kind,key",
+      );
+      return rows.map((row) => {
+        const ordinal = Number(row.ordinal);
+        if (!Number.isSafeInteger(ordinal)) throw new Error("unsafe hosted queue ordinal");
+        return { ...row, ordinal };
+      });
     },
     async pending() {
       return (

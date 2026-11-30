@@ -106,6 +106,14 @@ export function decideDirectory(snapshot: DirectorySnapshot | null, cmd: TeamCom
     };
   }
   if (!snapshot) return refused("unknown_user");
+  // Hosted identities require the hosted binding or SSO ceremony even when supplied
+  // through an older client that only knows the generic directory commands.
+  const legacy = (i: Identity) => ["github", "tailnet", "linear", "slack"].includes(i.kind);
+  if (
+    ((cmd.kind === "bind_identity" || cmd.kind === "unbind_identity") && !legacy(cmd.identity)) ||
+    (cmd.kind === "add_user" && cmd.user.identities?.some((i) => !legacy(i)))
+  )
+    return refused("role_required");
   const occupied = (i: Identity) =>
     snapshot.users.some((u) => u.identities.some((bound) => sameIdentity(i, bound)));
   if (cmd.kind === "add_user") {
@@ -500,7 +508,13 @@ export function directoryDomain(): Domain<
         reduce: (state, e) => foldDirectory(state, e as DirectoryEvent, e.occurredAt),
       },
     },
-    accepts: (e) => directoryEvent(e) && (validHostedFact(e) || validate("Event", e).ok),
+    accepts: (e) =>
+      directoryEvent(e) &&
+      validate("Event", e).ok &&
+      (!e.type.startsWith("directory.") ||
+        e.type === "directory.initialized" ||
+        e.type === "directory.default_role_set" ||
+        validHostedFact(e)),
     decide(command, { directory }, now) {
       const { actor, body } = command;
       if (body.kind === "join_node" || body.kind === "forget_node" || body.kind === "retire_node") {
