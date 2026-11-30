@@ -23,6 +23,7 @@ import pg from "pg";
 import { expect, it } from "vitest";
 import {
   exportMigration,
+  importedRow,
   importMigration,
   type MigrationDestination,
   migrationIdentity,
@@ -159,10 +160,19 @@ async function roundTrip(hosted?: { storage: Destination["storage"]; bound: Even
     ).toBe(false);
     if (hosted) opts.storage = hosted.storage;
     const report = await importMigration(opts);
-    expect(verifyImportReport(report, installation.publicKey)).toBe(true);
-    expect(verifyImportReport({ ...report, destinationEpoch: 42 }, installation.publicKey)).toBe(
+    expect(verifyImportReport(report, m.targetInstallationKey)).toBe(true);
+    expect(verifyImportReport({ ...report, destinationEpoch: 42 }, m.targetInstallationKey)).toBe(
       false,
     );
+    const { publicKey: _publicKey, signature: _signature, ...body } = report;
+    const impostor = migrationIdentity("ef".repeat(32));
+    expect(verifyImportReport(impostor.sign(body), m.targetInstallationKey)).toBe(false);
+    expect(
+      verifyImportReport(
+        impostor.sign({ ...body, targetInstallationKey: impostor.key }),
+        m.targetInstallationKey,
+      ),
+    ).toBe(false);
     expect(report.restored).toEqual(m.contents);
     expect(report.destinationEpoch).toBe(2);
     expect(await importMigration(opts)).toEqual(report);
@@ -188,6 +198,23 @@ async function roundTrip(hosted?: { storage: Destination["storage"]; bound: Even
       expect(
         JSON.parse((await tx.get("checkpoint", "migration/event/solo:1")) ?? "null"),
       ).toMatchObject({ imported: true });
+      expect(
+        JSON.parse((await tx.get("checkpoint", `migration/blob/${live}`)) ?? "null"),
+      ).toMatchObject({
+        imported: true,
+        importedGeneration: m.sourceAuthority.epoch,
+        cutoverAt: later,
+      });
+      expect(
+        await importedRow(tx, "blob", live, { generation: m.sourceAuthority.epoch, at }),
+      ).toMatchObject({ imported: true });
+      expect(
+        await importedRow(tx, "blob", live, { generation: m.sourceAuthority.epoch, at: later }),
+      ).toBeUndefined();
+      expect(
+        await importedRow(tx, "blob", live, { generation: report.destinationEpoch, at }),
+      ).toBeUndefined();
+      expect(await importedRow(tx, "blob", live)).toBeUndefined();
       expect((await verifyJournal(tx)).authority).toMatchObject({ adopted: m.tip });
       return commits;
     });
