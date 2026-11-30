@@ -121,6 +121,93 @@ describe("model metering and daily settlement", () => {
     ).toBe(false);
   });
 
+  it("caps a credit at the eligible charges and returns the excess for settlement", () => {
+    const credit = {
+      ...period,
+      at: end,
+      provider: model.provider,
+      accountRef: model.accountRef,
+      product: "model",
+      id: "oversized-credit",
+      reason: "credit",
+      deltaUsd: "-10",
+    } as const;
+    const result = apportionAdjustment(credit, [model]);
+    expect(result).toMatchObject({
+      ok: true,
+      value: [{ billedUsd: "-9.1", corrects: model.id }],
+      unallocatedUsd: "0.9",
+    });
+    if (!result.ok) throw Error(result.error);
+    const close = reconcilePeriod({
+      period,
+      rows: [model, ...result.value],
+      statements: [
+        {
+          provider: model.provider,
+          accountRef: model.accountRef,
+          product: "model",
+          grossUsd: "9.1",
+          settledUsd: "0",
+          inputTokens: 1_000_000n,
+          outputTokens: 2_000_000n,
+          cacheReadTokens: 1_000_000n,
+          cacheWriteTokens: 0n,
+        },
+      ],
+      adjustments: [credit],
+      inventory: [],
+    });
+    expect(close).toMatchObject({ ok: false, billedUsd: "0", unallocatedAdjustmentsUsd: "0.9" });
+  });
+
+  it("reports BYO-key tokens without including them in provider statement matching", () => {
+    const ratedByo = rateModelObservation(
+      {
+        ...observation,
+        usageId: "customer-usage",
+        credential: { ...observation.credential, keyOrigin: "byo" },
+        cacheWriteTokens: 11,
+      },
+      {
+        ...price,
+        prices: price.prices.map((p) => ({ ...p, cacheWritePerMillionUsd: "0.1" })),
+      },
+    );
+    if (!ratedByo.ok || ratedByo.value.status !== "rated") throw Error("Expected rated BYO model");
+    const byo = ratedByo.value.row;
+    const input = { period, adjustments: [], inventory: [] };
+    expect(reconcilePeriod({ ...input, rows: [byo], statements: [] })).toMatchObject({
+      ok: true,
+      billedUsd: "0",
+      byoModelTokens: {
+        inputTokens: "1000000",
+        outputTokens: "2000000",
+        cacheReadTokens: "1000000",
+        cacheWriteTokens: "11",
+      },
+    });
+    expect(
+      reconcilePeriod({
+        ...input,
+        rows: [model, byo],
+        statements: [
+          {
+            provider: model.provider,
+            accountRef: model.accountRef,
+            product: "model",
+            grossUsd: "9.1",
+            settledUsd: "9.1",
+            inputTokens: 1_000_000n,
+            outputTokens: 2_000_000n,
+            cacheReadTokens: 1_000_000n,
+            cacheWriteTokens: 0n,
+          },
+        ],
+      }),
+    ).toMatchObject({ ok: true, billedUsd: "9.1" });
+  });
+
   it("compares exact gross cost, credits, physical byte-time and invoiced storage", () => {
     const credit = {
       ...period,
@@ -256,7 +343,7 @@ it("checks the migration checkpoint before enqueueing a replayed billing fact", 
         JSON.stringify({
           imported: true,
           sourceTeam: model.teamId,
-          manifestDigest: "sha256:" + "a".repeat(64),
+          manifestDigest: `sha256:${"a".repeat(64)}`,
         }),
       );
       expect((await appendMeterRow(writer, model)).ok).toBe(false);
@@ -282,4 +369,69 @@ it("checks the migration checkpoint before enqueueing a replayed billing fact", 
   } finally {
     await store.close();
   }
+});
+
+it("excludes the imported blob generation and meters a new generation of the same content", async () => {
+  const manifestDigest = `sha256:${"a".repeat(64)}`;
+  const hash = "b".repeat(64);
+  const facts: MeterRow[] = [];
+  const queued: string[] = [];
+  const writer = {
+    get: async (_bucket: string, key: string) =>
+      key === `migration/blob/sha256:${hash}`
+        ? JSON.stringify({ imported: true, sourceTeam: "old-team", manifestDigest })
+        : undefined,
+    findFact: async () => undefined,
+    insertFact: async (_key: string, row: MeterRow) => {
+      facts.push(row);
+      return undefined;
+    },
+    enqueue: async (key: string) => {
+      queued.push(key);
+    },
+  };
+  const source = { kind: "blob", key: `sha256:${hash}`, destination: scope } as const;
+  const charge = (objectVersion: string) =>
+    storageMeterRow({
+      ...scope,
+      kind: "storage",
+      bucketOrigin: "platform",
+      provider: "store",
+      accountRef: "account",
+      bucketRef: "bucket",
+      objectSha256: hash,
+      objectVersion,
+      storageEvent: "period_charge",
+      deltaBytes: "0",
+      byteMilliseconds: "10",
+      periodStart: start,
+      periodEnd: end,
+      billedUsd: "0.03",
+    });
+  expect(
+    (
+      await appendMeterRow(writer, charge("old"), {
+        ...source,
+        blobGeneration: { objectVersion: "old", manifestDigest },
+      })
+    ).ok,
+  ).toBe(true);
+  expect(
+    (
+      await appendMeterRow(writer, charge("new"), {
+        ...source,
+        blobGeneration: { objectVersion: "old", manifestDigest },
+      })
+    ).ok,
+  ).toBe(false);
+  expect(
+    (
+      await appendMeterRow(writer, charge("new"), {
+        ...source,
+        blobGeneration: { objectVersion: "new" },
+      })
+    ).ok,
+  ).toBe(true);
+  expect(facts.map((fact) => fact.imported)).toEqual([true, undefined]);
+  expect(queued).toHaveLength(1);
 });

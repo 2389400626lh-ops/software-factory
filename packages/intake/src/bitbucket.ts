@@ -10,7 +10,6 @@ import {
 import type { InboundDelivery, SourceSecrets } from "./contract.ts";
 import {
   deliveryDigest,
-  deliveryUuid,
   type ForgeIntakeObservation,
   type ForgeIntakeResult,
   type ForgePollCursor,
@@ -55,7 +54,7 @@ export function createBitbucketWebhook(client: ReturnType<typeof createBitbucket
         ...delivery,
         provider: "bitbucket",
         auth: "signature",
-        eventKey: deliveryUuid(delivery.headers["x-request-uuid"]) ?? deliveryDigest(delivery.body),
+        eventKey: `${deliveryDigest(delivery.body)}:${delivery.headers["x-event-key"] ?? ""}`,
       },
     };
   }
@@ -161,7 +160,9 @@ export function createBitbucketWebhook(client: ReturnType<typeof createBitbucket
       const user = action?.user ?? payload.actor;
       if (!user) return { ok: false, code: "malformed", message: "Invalid Bitbucket reviewer" };
       const actor = bitbucketIdentity(user);
-      const head = string(object(object(pr.source)?.commit)?.hash);
+      const hash = string(object(object(pr.source)?.commit)?.hash);
+      if (!hash) return { ok: false, code: "malformed", message: "Missing Bitbucket review head" };
+      const head = await client.resolveCommit(hash, signal);
       // X-Event-Key is not covered by the body HMAC. Confirm the state and reviewer via the API.
       const reviews = await client.reviews({ repoId: binding.repoId, number }, signal);
       const review = reviews.find(

@@ -1,6 +1,12 @@
 import { expect, it } from "vitest";
-import { createBitbucketClient, unresolvedCommitters } from "../src/index.ts";
 import {
+  createBitbucketClient,
+  identityKey,
+  statusKey,
+  unresolvedCommitters,
+} from "../src/index.ts";
+import {
+  base,
   bitbucketBinding,
   bitbucketPr,
   bitbucketUser,
@@ -14,6 +20,8 @@ import {
 
 it("reads Bitbucket diffstat, review states and build status with immutable repository binding", async () => {
   const user = { uuid: "{dddddddd-dddd-dddd-dddd-dddddddddddd}", nickname: "reviewer" };
+  let current: string | undefined;
+  let writes = 0;
   const fake = await fakeForge(async (req, res) => {
     const path = req.url?.split("?")[0]?.split("/").slice(5).join("/");
     if (path === "pullrequests/2")
@@ -44,13 +52,26 @@ it("reads Bitbucket diffstat, review states and build status with immutable repo
       return reply(res, { values: [{ id: 1, user, content: { raw: "Looks good" } }] });
     if (path === `commit/${head}/statuses`)
       return reply(res, { values: [{ state: "INPROGRESS" }] });
-    if (path === `commit/${head}/statuses/build`) return reply(res, await payload(req), 201);
+    if (path === `commit/${head}/statuses/build/${statusKey("run", "verify")}`)
+      return current
+        ? reply(res, { key: statusKey("run", "verify"), state: current })
+        : reply(res, {}, 404);
+    if (path === `commit/${head}/statuses/build`) {
+      const body = await payload(req);
+      current = String(body.state);
+      writes++;
+      return reply(res, body, 201);
+    }
     return reply(res, {}, 404);
   });
   try {
     const client = createBitbucketClient({ ...fake, binding: bitbucketBinding, workspaceId });
     const key = { repoId, number: 2 };
-    expect(await client.readChange(key)).toMatchObject({ head, checks: "pending" });
+    expect(await client.readChange(key)).toMatchObject({
+      head,
+      checks: "pending",
+      approvals: ["user:bitbucket/cccccccc-cccc-cccc-cccc-cccccccccccc"],
+    });
     expect(await client.listFiles(key)).toMatchObject([
       { path: "new", previousPath: "old", status: "renamed" },
     ]);
@@ -73,6 +94,13 @@ it("reads Bitbucket diffstat, review states and build status with immutable repo
     expect(await client.publishStatus(status)).toBe(
       await client.publishStatus({ ...status, state: "passed" }),
     );
+    expect(writes).toBe(2);
+    for (const terminal of ["SUCCESSFUL", "FAILED", "STOPPED"]) {
+      current = terminal;
+      expect(await client.publishStatus(status)).toBe(statusKey("run", "verify"));
+      expect(current).toBe(terminal);
+    }
+    expect(writes).toBe(2);
     await expect(client.readChange({ ...key, repoId: "wrong" })).rejects.toThrow("repository");
   } finally {
     await fake.close();
@@ -95,4 +123,43 @@ it("refuses a pagination URL outside the exact Bitbucket collection", async () =
   } finally {
     await fake.close();
   }
+});
+
+it("canonicalizes Bitbucket identities from braced UUIDs", () => {
+  expect(
+    identityKey({ kind: "bitbucket", accountUuid: bitbucketUser.uuid.toUpperCase(), login: "bot" }),
+  ).toBe("user:bitbucket/cccccccc-cccc-cccc-cccc-cccccccccccc");
+});
+
+it("resolves abbreviated pull request SHAs and refuses an unrelated or missing commit", async () => {
+  const pr = bitbucketPr();
+  let resolved = head;
+  const client = createBitbucketClient({
+    binding: bitbucketBinding,
+    workspaceId,
+    credential: () => "test-token-forge",
+    fetch: async (url) => {
+      if (url.pathname.endsWith("/pullrequests/2"))
+        return Response.json(
+          bitbucketPr({
+            state: "MERGED",
+            source: { ...pr.source, commit: { hash: head.slice(0, 12) } },
+            destination: { ...pr.destination, commit: { hash: base.slice(0, 12) } },
+            merge_commit: { hash: head.slice(0, 12) },
+          }),
+        );
+      if (url.pathname.endsWith(`/commit/${head.slice(0, 12)}`)) {
+        return resolved ? Response.json({ hash: resolved }) : new Response(null, { status: 404 });
+      }
+      if (url.pathname.endsWith(`/commit/${base.slice(0, 12)}`))
+        return Response.json({ hash: base });
+      throw Error("Unexpected path");
+    },
+  });
+  const key = { repoId, number: 2 };
+  expect(await client.readChangeState(key)).toMatchObject({ head, base, landed: head });
+  resolved = base;
+  await expect(client.readChangeState(key)).rejects.toThrow(/prefix/);
+  resolved = "";
+  await expect(client.readChangeState(key)).rejects.toThrow(/404/);
 });

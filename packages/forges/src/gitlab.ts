@@ -14,6 +14,7 @@ import {
   bind,
   digest,
   type ForgeConnection,
+  ForgeHttpError,
   http,
   identityKey,
   type JsonObject,
@@ -79,6 +80,39 @@ export function createGitLabClient(options: ForgeConnection) {
     if (branch.name !== ref) throw Error("Unexpected GitLab branch");
     return sha(object(branch.commit).id);
   }
+  const readProject = async (signal?: AbortSignal) =>
+    assertRepo(await api.data(`/api/v4/projects/${repoId}`, { signal }), "id");
+
+  async function readLanding(
+    mr: JsonObject,
+    head: string,
+    baseRef: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const mergeCommit = mr.merge_commit_sha == null ? undefined : sha(mr.merge_commit_sha);
+    // Explicit evidence of a rewrite rules out landing the approved head.
+    if (mergeCommit !== undefined && mergeCommit !== head) return mergeCommit;
+    if (mr.squash_commit_sha != null) return sha(mr.squash_commit_sha);
+
+    const project = await readProject(signal);
+    if (project.merge_method === "ff") {
+      try {
+        const tip = await readBranch(baseRef, signal);
+        if (tip === head) return head;
+        const refs = new URLSearchParams([
+          ["refs[]", head],
+          ["refs[]", tip],
+        ]);
+        const ancestor = await api.data(`repository/merge_base?${refs}`, { signal });
+        if (sha(ancestor.id) === head) return head;
+      } catch (error) {
+        // A removed branch or unrelated history can leave the graph lookup empty.
+        if (!(error instanceof ForgeHttpError) || error.status !== 404) throw error;
+      }
+    }
+    return mergeCommit;
+  }
+
   async function normalize(mr: JsonObject, signal?: AbortSignal): Promise<ForgeChange> {
     assertRepo(mr, "target_project_id");
     const number = positiveId(mr.iid);
@@ -100,6 +134,7 @@ export function createGitLabClient(options: ForgeConnection) {
             ? "unknown"
             : "pending";
     const revision = normalizedTime(mr.updated_at);
+    const landed = raw === "merged" ? await readLanding(mr, head, baseRef, signal) : undefined;
     return {
       repoId,
       number,
@@ -117,8 +152,7 @@ export function createGitLabClient(options: ForgeConnection) {
       checks,
       approvals: [],
       ...(mr.author != null && { author: actor(mr.author) }),
-      ...(typeof mr.merge_commit_sha === "string" &&
-        mr.merge_commit_sha.length > 0 && { landed: sha(mr.merge_commit_sha) }),
+      ...(landed && { landed }),
       ...(revision && { revision }),
     };
   }
@@ -145,9 +179,10 @@ export function createGitLabClient(options: ForgeConnection) {
       throw Error("GitLab merge request changed during the read");
   }
   async function readBranchForMerge(change: ForgeChange, signal?: AbortSignal) {
-    const project = assertRepo(await api.data(`/api/v4/projects/${repoId}`, { signal }), "id");
+    const project = await readProject(signal);
     if (project.merge_method !== "ff" || project.only_allow_merge_if_pipeline_succeeds !== true)
       throw Error("GitLab requires fast-forward-only merges and required pipelines");
+    if (project.squash_option !== "never") throw Error("GitLab requires squashing to be disabled");
     const branch = await api.data(`repository/branches/${encodeURIComponent(change.baseRef)}`, {
       signal,
     });

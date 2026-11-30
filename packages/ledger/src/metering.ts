@@ -472,10 +472,11 @@ export async function appendMeterRow(
 }
 
 /** Apply inside the hosted migration, then install P3-30 scope policies on both tables. */
+// Keep in sync with the metering block in the hosted schema. Requires hosted team provisioning.
 export const METERING_SCHEMA_SQL = `
-CREATE TABLE meter_rows (
-  tenant_id text NOT NULL,
-  team_id text NOT NULL,
+CREATE TABLE hosted.meter_rows (
+  tenant_id uuid NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true),'')::uuid,
+  team_id text NOT NULL DEFAULT NULLIF(current_setting('app.team_id', true),''),
   id text NOT NULL,
   org_id text NOT NULL,
   project_id text NOT NULL,
@@ -520,6 +521,7 @@ CREATE TABLE meter_rows (
   )) STORED,
   target_adjustable boolean GENERATED ALWAYS AS (CASE WHEN kind = 'adjustment' THEN true END) STORED,
   PRIMARY KEY (tenant_id, team_id, id),
+  FOREIGN KEY (tenant_id, team_id) REFERENCES hosted.team_versions (tenant_id, team_id),
   UNIQUE (tenant_id, team_id, id, imported),
   UNIQUE (tenant_id, team_id, id, adjustable),
   CHECK (
@@ -556,17 +558,32 @@ CREATE TABLE meter_rows (
     corrects IS NOT NULL AND upstream_adjustment_id IS NOT NULL AND billed_usd IS NOT NULL AND billed_usd < 0
   )),
   FOREIGN KEY (tenant_id, team_id, corrects, target_adjustable)
-    REFERENCES meter_rows (tenant_id, team_id, id, adjustable)
+    REFERENCES hosted.meter_rows (tenant_id, team_id, id, adjustable)
 );
 
-CREATE TABLE meter_billing_outbox (
-  tenant_id text NOT NULL,
-  team_id text NOT NULL,
+CREATE TABLE hosted.meter_billing_outbox (
+  tenant_id uuid NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true),'')::uuid,
+  team_id text NOT NULL DEFAULT NULLIF(current_setting('app.team_id', true),''),
   id text NOT NULL,
   imported boolean NOT NULL DEFAULT false CHECK (NOT imported),
   attempted boolean NOT NULL DEFAULT false,
   receipt text CHECK (receipt IS NULL OR (attempted AND length(btrim(receipt)) > 0)),
   PRIMARY KEY (tenant_id, team_id, id),
-  FOREIGN KEY (tenant_id, team_id, id, imported) REFERENCES meter_rows (tenant_id, team_id, id, imported)
+  FOREIGN KEY (tenant_id, team_id) REFERENCES hosted.team_versions (tenant_id, team_id),
+  FOREIGN KEY (tenant_id, team_id, id, imported) REFERENCES hosted.meter_rows (tenant_id, team_id, id, imported)
 );
+
+ALTER TABLE hosted.meter_rows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hosted.meter_rows FORCE ROW LEVEL SECURITY;
+CREATE POLICY team_rows ON hosted.meter_rows FOR ALL TO sf_app
+  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''))
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''));
+GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.meter_rows TO sf_app;
+
+ALTER TABLE hosted.meter_billing_outbox ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hosted.meter_billing_outbox FORCE ROW LEVEL SECURITY;
+CREATE POLICY team_rows ON hosted.meter_billing_outbox FOR ALL TO sf_app
+  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''))
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''));
+GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.meter_billing_outbox TO sf_app;
 `;

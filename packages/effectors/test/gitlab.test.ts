@@ -45,6 +45,8 @@ const bot = gitLabIdentity(gitlabBinding.origin, gitlabUser);
 it("reconciles approved GitLab FF merges and refuses head, base, check and approval mismatches", async () => {
   let mr = gitlabMr();
   let target = base;
+  let squashOption: string | undefined = "never";
+  let ancestor = head;
   let writes = 0;
   const fake = await fakeForge(async (req, res) => {
     const path = req.url?.replace("/api/v4/projects/42", "");
@@ -54,16 +56,25 @@ it("reconciles approved GitLab FF merges and refuses head, base, check and appro
       return reply(res, {
         id: 42,
         merge_method: "ff",
+        squash_option: squashOption,
         only_allow_merge_if_pipeline_succeeds: true,
       });
     if (path === "/repository/branches/main")
       return reply(res, { name: "main", protected: true, commit: { id: target } });
+    if (path?.startsWith("/repository/merge_base?")) {
+      expect(new URL(req.url ?? "", gitlabBinding.origin).searchParams.getAll("refs[]")).toEqual([
+        head,
+        target,
+      ]);
+      return reply(res, { id: ancestor });
+    }
     if (path === "/merge_requests/2/merge") {
       const body = await payload(req);
       expect(body).toEqual({ sha: head, squash: false, auto_merge: false });
       if (mr.state === "merged") return reply(res, {}, 405);
       writes++;
-      mr = gitlabMr({ state: "merged", merge_commit_sha: head });
+      mr = gitlabMr({ state: "merged", merge_commit_sha: null });
+      target = head;
       // Simulate a lost reply after GitLab applied the merge.
       req.socket.destroy();
       return;
@@ -92,11 +103,23 @@ it("reconciles approved GitLab FF merges and refuses head, base, check and appro
     expect(await merge.apply(effect, signal)).toMatchObject({ error: { code: "base_moved" } });
     expect(writes).toBe(0);
     target = base;
+    for (const value of ["always", "default_on", "default_off", undefined]) {
+      squashOption = value;
+      expect(await merge.apply(effect, signal)).toMatchObject({ ok: false });
+      expect(writes).toBe(0);
+    }
+    squashOption = "never";
     expect(await merge.apply(effect, signal)).toMatchObject({
       ok: true,
       result: { mergeSha: head },
     });
-    expect(await merge.apply(effect, signal)).toMatchObject({ ok: true });
+    target = other;
+    expect(await merge.apply(effect, signal)).toMatchObject({
+      ok: true,
+      result: { mergeSha: head },
+    });
+    ancestor = base;
+    expect(await merge.apply(effect, signal)).toMatchObject({ ok: false, retryable: true });
     mr = gitlabMr({ state: "merged", merge_commit_sha: other });
     expect(await merge.apply(effect, signal)).toMatchObject({ error: { code: "merge_conflict" } });
     expect(writes).toBe(1);
@@ -115,8 +138,9 @@ it("recovers GitLab open, comment and revert writes after lost replies and sets 
     const path = req.url?.replace("/api/v4/projects/42/", "") ?? "";
     if (path.startsWith("repository/branches/")) {
       const name = decodeURIComponent(path.slice("repository/branches/".length));
-      return reply(res, { name, commit: { id: name === "main" ? base : head } });
+      return reply(res, { name, commit: { id: head } });
     }
+    if (req.url === "/api/v4/projects/42") return reply(res, { id: 42, merge_method: "ff" });
     if (path.startsWith("merge_requests?")) {
       const url = new URL(req.url ?? "", gitlabBinding.origin);
       return reply(
@@ -159,7 +183,9 @@ it("recovers GitLab open, comment and revert writes after lost replies and sets 
       createGitLabClient({ ...fake, binding: gitlabBinding }),
       {
         bot,
-        prepareRevert: async () => {
+        prepareRevert: async ({ original, mergedCommit }) => {
+          expect(original.landed).toBe(head);
+          expect(mergedCommit).toBe(head);
           prepared++;
           return { headSha: head };
         },
@@ -189,8 +215,8 @@ it("recovers GitLab open, comment and revert writes after lost replies and sets 
     });
     expect(await apply("mark_ready")).toMatchObject({ ok: true });
     expect(await apply("mark_ready")).toMatchObject({ ok: true });
-    current = gitlabMr({ state: "merged", merge_commit_sha: head });
-    const revert = { mergedCommit: head, baseSha: base };
+    current = gitlabMr({ state: "merged", merge_commit_sha: null });
+    const revert = { mergedCommit: head, baseSha: head };
     expect(await apply("revert", revert)).toMatchObject({ ok: false, retryable: true });
     expect(await apply("revert", revert)).toMatchObject({ ok: true, result: { status: "merged" } });
     expect([changes.length, notes.length, readyWrites, prepared]).toEqual([2, 1, 1, 1]);

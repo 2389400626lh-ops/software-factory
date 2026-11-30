@@ -32,10 +32,16 @@ export {
 } from "@agentrail/ledger";
 
 type JournalMeterSource = {
-  kind: Parameters<typeof importedRow>[1];
   key: string;
   destination: TeamScope;
-};
+} & (
+  | { kind: Exclude<Parameters<typeof importedRow>[1], "blob"> }
+  | {
+      kind: "blob";
+      /** Trusted storage/cutover evidence for this physical generation. */
+      blobGeneration?: { objectVersion: string; manifestDigest?: string };
+    }
+);
 
 /** For journal replay, look up the physical source row in the same team transaction
  * that inserts the metering fact and its outbox entry. Provider observations can
@@ -63,7 +69,22 @@ export async function appendMeterRow(
   const parsed = validateMeterRow(candidate);
   if (!parsed.ok) return parsed;
   const row = parsed.value;
-  if (!(await importedRow(tx, source.kind, source.key))) {
+  const marker = await importedRow(tx, source.kind, source.key);
+  let imported = marker !== undefined;
+  if (source.kind === "blob") {
+    const generation = source.blobGeneration;
+    if (
+      row.kind !== "storage" ||
+      source.key !== `sha256:${row.objectSha256}` ||
+      (generation && generation.objectVersion !== row.objectVersion) ||
+      (marker && !generation) ||
+      (generation?.manifestDigest !== undefined &&
+        generation.manifestDigest !== marker?.manifestDigest)
+    )
+      return { ok: false, error: "Blob metering requires matching physical generation provenance" };
+    imported = generation?.manifestDigest !== undefined;
+  }
+  if (!imported) {
     if (row.tenantId !== source.destination.tenantId || row.teamId !== source.destination.teamId)
       return { ok: false, error: "Unmarked metering fact belongs to another scope" };
     return appendLedgerMeterRow(tx, row);
@@ -245,11 +266,15 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+type AdjustmentAllocation =
+  | { ok: true; value: readonly AdjustmentMeterRow[]; unallocatedUsd: string }
+  | { ok: false; error: string; unallocatedUsd?: string };
+
 /** Compute immutable deltas using pre-adjustment charges. Call with the full eligible account period. */
 export function apportionAdjustment(
   request: UpstreamAdjustment,
   rows: readonly MeterRow[],
-): MeterResult<readonly AdjustmentMeterRow[]> {
+): AdjustmentAllocation {
   const { id, provider, accountRef, product, start, end, at, reason, deltaUsd, target } = request;
   if (
     !isMeterTimestamp(start) ||
@@ -278,10 +303,16 @@ export function apportionAdjustment(
     return weight > 0n ? [{ row, key, weight }] : [];
   });
   const total = candidates.reduce((sum, item) => sum + item.weight, 0n);
+  const requested = -meterDecimalUnits(deltaUsd);
   if (total === 0n || new Set(candidates.map(({ key }) => key)).size !== candidates.length) {
-    return { ok: false, error: "Adjustment has no unambiguous platform-billed usage" };
+    return {
+      ok: false,
+      error: "Adjustment has no unambiguous platform-billed usage",
+      unallocatedUsd: meterDecimal(requested),
+    };
   }
-  const magnitude = -meterDecimalUnits(deltaUsd);
+  const excess = requested > total ? requested - total : 0n;
+  const magnitude = requested - excess;
   const splits = candidates
     .map((item) => ({
       ...item,
@@ -328,5 +359,5 @@ export function apportionAdjustment(
     if (adjustment.value.kind !== "adjustment") throw new Error("Expected validated adjustment");
     adjustments.push(adjustment.value);
   }
-  return { ok: true, value: adjustments };
+  return { ok: true, value: adjustments, unallocatedUsd: meterDecimal(excess) };
 }

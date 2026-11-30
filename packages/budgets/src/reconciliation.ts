@@ -42,10 +42,15 @@ export type ReconciliationInput = {
   adjustments: readonly UpstreamAdjustment[];
   inventory: readonly PhysicalInventory[];
 };
+const tokenFields = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+type TokenField = (typeof tokenFields)[number];
+
 export type ReconciliationReport = {
   ok: boolean;
   differences: string[];
   explainedAdjustmentsUsd: string;
+  unallocatedAdjustmentsUsd: string;
+  byoModelTokens: Record<TokenField, string>;
   billedUsd: string;
 };
 
@@ -141,11 +146,24 @@ export function reconcilePeriod(input: ReconciliationInput): ReconciliationRepor
   const { period, rows, statements, adjustments, inventory } = input;
   const { start, end } = period;
   const differences: string[] = [];
+  const byoTokens = {
+    inputTokens: 0n,
+    outputTokens: 0n,
+    cacheReadTokens: 0n,
+    cacheWriteTokens: 0n,
+  };
   if (!isMeterTimestamp(start) || !isMeterTimestamp(end) || start >= end) {
     return {
       ok: false,
       differences: ["Invalid reconciliation period"],
       explainedAdjustmentsUsd: "0",
+      unallocatedAdjustmentsUsd: "0",
+      byoModelTokens: {
+        inputTokens: "0",
+        outputTokens: "0",
+        cacheReadTokens: "0",
+        cacheWriteTokens: "0",
+      },
       billedUsd: "0",
     };
   }
@@ -182,9 +200,17 @@ export function reconcilePeriod(input: ReconciliationInput): ReconciliationRepor
   const expected = new Set<string>();
   const settledDeltas = new Map<string, bigint>();
   let explained = 0n;
+  let unallocated = 0n;
   for (const adjustment of adjustments) {
     const allocated = apportionAdjustment(adjustment, originalRows);
-    if (adjustment.start !== start || adjustment.end !== end || !allocated.ok) {
+    const inPeriod = adjustment.start === start && adjustment.end === end;
+    if (inPeriod && allocated.unallocatedUsd && allocated.unallocatedUsd !== "0") {
+      unallocated += meterDecimalUnits(allocated.unallocatedUsd);
+      differences.push(
+        `Unallocated upstream adjustment ${adjustment.id}: ${allocated.unallocatedUsd} USD`,
+      );
+    }
+    if (!inPeriod || !allocated.ok) {
       differences.push(`Unattributed upstream adjustment ${adjustment.id}`);
       continue;
     }
@@ -205,8 +231,13 @@ export function reconcilePeriod(input: ReconciliationInput): ReconciliationRepor
     if (!expected.has(key)) differences.push(`Unexpected posted adjustment ${key}`);
   }
 
+  for (const row of originalRows) {
+    if (row.kind !== "model" || row.keyOrigin !== "byo") continue;
+    for (const field of tokenFields) byoTokens[field] += BigInt(row[field] ?? 0);
+  }
   const providerUsage = originalRows.filter(
-    (row) => row.kind === "model" || row.kind === "compute_hosted",
+    (row): row is Extract<MeterRow, { kind: "model" | "compute_hosted" }> =>
+      (row.kind === "model" && row.keyOrigin === "platform") || row.kind === "compute_hosted",
   );
   const providerGroups = groupBy(providerUsage, (row) =>
     providerKey(row, row.kind === "model" ? "model" : "compute"),
@@ -231,12 +262,7 @@ export function reconcilePeriod(input: ReconciliationInput): ReconciliationRepor
       );
     }
     if (statement.product === "model") {
-      for (const field of [
-        "inputTokens",
-        "outputTokens",
-        "cacheReadTokens",
-        "cacheWriteTokens",
-      ] as const) {
+      for (const field of tokenFields) {
         const actual = group.reduce(
           (sum, row) => sum + (row.kind === "model" ? BigInt(row[field] ?? 0) : 0n),
           0n,
@@ -277,6 +303,13 @@ export function reconcilePeriod(input: ReconciliationInput): ReconciliationRepor
     ok: differences.length === 0,
     differences,
     explainedAdjustmentsUsd: meterDecimal(explained),
+    unallocatedAdjustmentsUsd: meterDecimal(unallocated),
+    byoModelTokens: {
+      inputTokens: byoTokens.inputTokens.toString(),
+      outputTokens: byoTokens.outputTokens.toString(),
+      cacheReadTokens: byoTokens.cacheReadTokens.toString(),
+      cacheWriteTokens: byoTokens.cacheWriteTokens.toString(),
+    },
     billedUsd: meterDecimal(billed),
   };
 }

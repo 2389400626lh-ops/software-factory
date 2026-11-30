@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createOutboundTransport } from "@agentrail/net/outbound-transport";
 import type { ForgeBinding, ForgeCommit, ForgeIdentity } from "./contract.ts";
 
 export type JsonObject = Record<string, unknown>;
@@ -57,7 +58,7 @@ export const effectMarker = (run: string, key: string) =>
 export function identityKey(identity: ForgeIdentity): string {
   return identity.kind === "gitlab"
     ? `user:gitlab/${encodeURIComponent(identity.origin)}/${identity.userId}`
-    : `user:bitbucket/${identity.accountUuid}`;
+    : `user:bitbucket/${identity.accountUuid.replace(/^\{|\}$/g, "").toLowerCase()}`;
 }
 export function unresolvedCommitters(
   commits: readonly ForgeCommit[],
@@ -106,7 +107,7 @@ export function http(
   auth: "PRIVATE-TOKEN" | "Authorization",
 ) {
   const root = new URL(urlRoot);
-  const fetcher = options.fetch ?? fetch;
+  const fetcher = options.fetch ?? createOutboundTransport();
   async function request(path: string, params: RequestOptions = {}, pinnedPath?: string) {
     const url = new URL(path, root);
     if (
