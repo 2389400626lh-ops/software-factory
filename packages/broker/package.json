@@ -8,7 +8,8 @@
     ".": "./src/index.ts",
     "./testing/oauth-fixture": "./test/oauth-fixture.ts",
     "./testing": "./src/testing/index.ts",
-    "./connections": "./src/oauth-handler.ts"
+    "./connections": "./src/oauth-handler.ts",
+    "./kms-vault": "./src/kms-vault.ts"
   },
   "dependencies": {
     "@agentrail/blobs": "workspace:*",
