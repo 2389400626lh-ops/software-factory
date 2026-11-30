@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
 import { memoryStore } from "../src/memory-store.ts";
-import { placementStore, workerPlacements } from "../src/placement.ts";
+import { placementStore, type TenantPlacementBacking, workerPlacements } from "../src/placement.ts";
 
-function fixture() {
+function fixture(tenantBacking?: TenantPlacementBacking) {
   const store = memoryStore(),
     scope = { tenantId: "t", teamId: "x" };
   let clock = 0,
@@ -11,6 +11,7 @@ function fixture() {
   const live = new Set<string>();
   const workers = workerPlacements({
     store,
+    ...(tenantBacking && { tenantBacking }),
     now: () => clock,
     quota: async () => ({
       tenantConcurrent: 1,
@@ -124,4 +125,35 @@ it("exposes the HTTPS membership port and fences unused tokens at forget", async
   await membership.retire(f.peer);
   expect(await membership.grant(f.peer)).toBeUndefined();
   await expect(membership.join(f.peer, old)).rejects.toThrow();
+});
+
+it("enforces tenant quota across team stores and retains only a bounded released history", async () => {
+  const shared = memoryStore();
+  const backing: TenantPlacementBacking = {
+    transaction: (tenant, fn) => {
+      expect(tenant).toBe("t");
+      return shared.transaction(fn);
+    },
+  };
+  const a = fixture(backing),
+    b = fixture(backing);
+  const sibling = { ...b.scope, teamId: "second" };
+  try {
+    await a.workers.join(a.scope, a.peer, await a.workers.issue(a.scope, a.peer, a.grant, 200));
+    await b.workers.join(sibling, b.peer, await b.workers.issue(sibling, b.peer, b.grant, 200));
+    const active = await a.workers.reserve(a.r, a.peer);
+    await expect(b.workers.reserve({ ...b.r, ...sibling }, b.peer)).rejects.toThrow("quota");
+    const placements = placementStore(b.store, backing);
+    await placements.transaction("t", async (rows) => {
+      for (let i = 0; i < 1100; i++)
+        rows.push({ ...active, leaseId: "released-" + i, state: "released" });
+    });
+    await placements.transaction("t", async (rows) => {
+      expect(rows).toHaveLength(1025);
+      expect(rows[0]).toEqual(active);
+      expect(rows.some((p) => p.leaseId === "released-0")).toBe(false);
+    });
+  } finally {
+    await Promise.all([a.store.close(), b.store.close(), shared.close()]);
+  }
 });

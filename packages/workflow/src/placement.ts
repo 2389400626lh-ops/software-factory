@@ -21,13 +21,26 @@ async function withRows<T>(
   const key = placementKey(tenantId);
   const rows: Placement[] = JSON.parse((await tx.get("lease", key)) ?? "[]");
   const result = await update(rows);
-  await tx.put("lease", key, JSON.stringify(rows));
+  // Keep a bounded replay window for duplicate attempts. Unsettled rows always
+  // count against quota and must survive until cleanup completes.
+  const released = rows.filter((row) => row.state === "released");
+  const expired = new Set(released.slice(0, Math.max(0, released.length - 1024)));
+  await tx.put("lease", key, JSON.stringify(rows.filter((row) => !expired.has(row))));
   return result;
 }
 /** Use the shared coordinator store so concurrent teams reserve against one tenant limit. */
-export function placementStore(store: EventStore): PlacementStore {
+export interface TenantPlacementBacking {
+  transaction<T>(tenantId: string, apply: (tx: StoreTransaction) => Promise<T>): Promise<T>;
+}
+export function placementStore(
+  store: EventStore,
+  tenantBacking?: TenantPlacementBacking,
+): PlacementStore {
   return {
-    transaction: (tenantId, update) => store.transaction((tx) => withRows(tx, tenantId, update)),
+    transaction: (tenantId, update) => {
+      const apply = (tx: StoreTransaction) => withRows(tx, tenantId, update);
+      return tenantBacking ? tenantBacking.transaction(tenantId, apply) : store.transaction(apply);
+    },
   };
 }
 type Device = { node: string; key: string };
@@ -71,6 +84,7 @@ function relayGrant(p: Placement) {
 }
 export function workerPlacements(options: {
   store: EventStore;
+  tenantBacking?: TenantPlacementBacking;
   now?: () => number;
   quota(scope: TeamScope): Promise<PlacementQuota>;
   /** Verify the live workflow lease and coordinator epoch before handover or reconnect. */
@@ -83,6 +97,11 @@ export function workerPlacements(options: {
 }) {
   const { store } = options,
     now = options.now ?? Date.now;
+  // Device enrollment, revocation and reservations must share one transaction.
+  const transaction = <T>(scope: TeamScope, apply: (tx: StoreTransaction) => Promise<T>) =>
+    options.tenantBacking
+      ? options.tenantBacking.transaction(scope.tenantId, apply)
+      : store.transaction(apply);
   async function binding(
     tx: StoreTransaction,
     scope: TeamScope,
@@ -106,13 +125,13 @@ export function workerPlacements(options: {
               p.provider === "worker" &&
               p.state === "cleanup",
           );
-        const p = await store.transaction((tx) =>
+        const p = await transaction(scope, (tx) =>
           withRows(tx, scope.tenantId, async (rows) => pending(rows)),
         );
         if (!p) return;
         await options.revoke(scope, relayGrant(p));
         await options.settle({ ...p });
-        await store.transaction((tx) =>
+        await transaction(scope, (tx) =>
           withRows(tx, scope.tenantId, async (rows) => {
             const row = pending(rows);
             if (row) row.state = "released";
@@ -126,7 +145,7 @@ export function workerPlacements(options: {
     scope: TeamScope,
     trigger: { device?: Device; epoch?: number; leaseId?: string } = {},
   ) {
-    const targets = await store.transaction(async (tx) => {
+    const targets = await transaction(scope, async (tx) => {
       if (trigger.device) {
         await tx.put(
           "lease",
@@ -160,7 +179,7 @@ export function workerPlacements(options: {
   }
   /** Called only after the Wave 2 HTTPS signed join has verified device possession. */
   async function join(scope: TeamScope, peer: HttpsPeer, token: string) {
-    await store.transaction(async (tx) => {
+    await transaction(scope, async (tx) => {
       const e: Enrollment | null = JSON.parse((await tx.get("lease", tokenKey(token))) ?? "null");
       if (
         !e ||
@@ -193,7 +212,7 @@ export function workerPlacements(options: {
       )
         return denied();
       const token = randomBytes(32).toString("base64url");
-      await store.transaction(async (tx) => {
+      await transaction(scope, async (tx) => {
         const generation = (await tx.get("lease", generationKey(scope, device))) ?? null;
         await tx.put(
           "lease",
@@ -217,7 +236,7 @@ export function workerPlacements(options: {
           join(scope, { ...device, transport: "https" }, token),
         retire: (device: Device) => reap(scope, { device }),
         async grant(device: Device) {
-          const raw = await store.transaction((tx) =>
+          const raw = await transaction(scope, (tx) =>
             tx.get("lease", deviceKey(scope, device.node)),
           );
           const entry: Enrollment | null = JSON.parse(raw ?? "null");
@@ -229,7 +248,7 @@ export function workerPlacements(options: {
     async reserve(request: Assignment, peer: HttpsPeer) {
       const r = structuredClone(request);
       const quota = await options.quota({ tenantId: r.tenantId, teamId: r.teamId });
-      const p = await store.transaction(async (tx) => {
+      const p = await transaction(r, async (tx) => {
         const { grant } = await binding(tx, r, peer);
         if (
           !grant.pools.includes(r.pool) ||
@@ -275,7 +294,7 @@ export function workerPlacements(options: {
         // revoke that races ahead of installation while enrollment is forgotten.
         await options.install(r, grant);
         if (!(await options.confirms(r, grant)) || !(await options.authorized(p))) return denied();
-        return await store.transaction(async (tx) => {
+        return await transaction(r, async (tx) => {
           await binding(tx, r, peer);
           return withRows(tx, r.tenantId, async (rows) => {
             const row = rows.find((row) => sameScope(row, r) && row.leaseId === p.leaseId);
@@ -291,7 +310,7 @@ export function workerPlacements(options: {
     },
     async reconnect(scope: TeamScope, peer: HttpsPeer, leaseId: string, epoch: number) {
       const current = () =>
-        store.transaction(async (tx) => {
+        transaction(scope, async (tx) => {
           await binding(tx, scope, peer);
           return withRows(tx, scope.tenantId, async (rows) => {
             const p = rows.find(

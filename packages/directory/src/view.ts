@@ -13,8 +13,8 @@ import {
   sameIdentity,
   stableSubject,
 } from "./identity.ts";
-
 import { type AuthorizationScope, scopedRoles } from "./org.ts";
+import { freshGrant, jitGrant } from "./sso.ts";
 
 export const permissionTable = {
   read: "viewer",
@@ -57,18 +57,24 @@ export type TeamDirectoryView = DirectoryView & {
 export function directoryView(
   snapshot: DirectorySnapshot,
   scope?: AuthorizationScope,
+  now = scope?.now ?? Date.now,
 ): TeamDirectoryView {
   const user = (id: string) => snapshot.users.find((u) => u.id === id);
   function roles(p: Principal, requireForge = true): Role[] {
     const u = p.kind === "user" ? user(p.id) : undefined;
     if (u?.status !== "active") return [];
     const grants = scope ? scopedRoles(snapshot, u.id, scope, requireForge) : [];
+    const jit = jitGrant(snapshot, u.id);
     const local =
       scope?.projectId !== undefined ||
       (scope &&
         (scope.tenantId !== snapshot.org?.tenantId || scope.teamId !== snapshot.org?.teamId))
         ? []
-        : u.roles;
+        : !jit
+          ? u.roles
+          : freshGrant(jit, now())
+            ? ["viewer" as const]
+            : [];
     return [...new Set([...local, ...grants].flatMap((r) => implied[r]))];
   }
 

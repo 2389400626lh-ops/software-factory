@@ -8520,6 +8520,15 @@
       "additionalProperties": false,
       "required": ["id", "identity"],
       "properties": {
+        "grant": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checkedAt", "expiresAt"],
+          "properties": {
+            "checkedAt": { "type": "integer", "minimum": 0 },
+            "expiresAt": { "type": "integer", "minimum": 0 }
+          }
+        },
         "id": {
           "$ref": "user.schema.json#/$defs/UserId"
         },

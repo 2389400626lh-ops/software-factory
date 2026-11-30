@@ -2,7 +2,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { expect, it } from "vitest";
 import { SignedXml } from "xml-crypto";
-import { discoverOidcConnection, oidcAdapter, samlAdapter } from "../src/index.ts";
+import { discoverOidcConnection, oidcAdapter, samlAdapter, transactions } from "../src/index.ts";
 
 const ctx = {
   tenantId: "tenant",
@@ -69,12 +69,16 @@ for (const alg of ["RS256", "ES256"] as const)
           dsaEncoding: "ieee-p1363",
         }).toString("base64url");
       const url = `${conf.redirectUri}?code=test-code&state=${p.get("state")}`;
+      await expect(adapter.complete(url, "unbound-browser")).rejects.toThrow();
       const result = await adapter.complete(url, browser);
       await expect(adapter.complete(url, browser)).rejects.toThrow();
       return result;
     }
     expect((await login()).proof.identity).toEqual({ kind: "oidc", issuer, sub: "subject" });
+    expect((await login({ iat: time + 30, nbf: time + 30 })).proof.checkedAt).toBe(ms);
     for (const delta of [
+      { iat: time + 90 },
+      { nbf: time + 90 },
       { iss: "other" },
       { aud: "other" },
       { aud: ["app", "other"] },
@@ -171,7 +175,20 @@ for (const algorithm of ["rsa", "ec"] as const)
     await expect(
       adapter.complete(fixture().replace("stable", "changed"), ctx.browserId),
     ).rejects.toThrow();
-    const xml = fixture();
+    const iso = (seconds: number) => new Date(ms + seconds * 1000).toISOString();
+    const skew = (seconds: number) => (s: string) =>
+      s
+        .replace(/IssueInstant="[^"]+"/, `IssueInstant="${iso(seconds)}"`)
+        .replace("<s:Conditions ", `<s:Conditions NotBefore="${iso(seconds)}" `);
+    await expect(adapter.complete(fixture(skew(90)), ctx.browserId)).rejects.toThrow();
+    await expect(
+      adapter.complete(
+        fixture((s) => s.replace(/NotOnOrAfter="[^"]+"/, `NotOnOrAfter="${iso(0)}"`)),
+        ctx.browserId,
+      ),
+    ).rejects.toThrow();
+    const xml = fixture(skew(30));
+    await expect(adapter.complete(xml, "different-browser")).rejects.toThrow();
     expect((await adapter.complete(xml, ctx.browserId)).proof.identity).toMatchObject({
       subject:
         algorithm === "rsa"
@@ -223,4 +240,29 @@ it("fetches keys and exchanges PKCE codes only at the configured issuer's discov
     `${issuer}/keys`,
     `${issuer}/tokens`,
   ]);
+});
+
+it("bounds browser starts and evicts the oldest pending state under a distributed flood", () => {
+  let time = 0;
+  const states = transactions<{ context: typeof ctx }>(() => time);
+  const put = (browserId: string) => states.put({ context: { ...ctx, browserId } });
+  const first = put("first");
+  for (let i = 0; i < 4096; i++) put(String(i));
+  expect(() => states.consume(first, "first")).toThrow();
+  const legitimate = put("other");
+  expect(states.consume(legitimate, "other").context.browserId).toBe("other");
+  for (let i = 0; i < 32; i++) put("repeating");
+  expect(() => put("repeating")).toThrow();
+  time += 60_000;
+  expect(put("repeating")).toBeTruthy();
+});
+it("refuses private discovery destinations on its default transport", async () => {
+  for (const ip of ["127.0.0.1", "10.1.2.3", "[::1]"])
+    await expect(
+      discoverOidcConnection({
+        issuer: "https://" + ip,
+        clientId: "app",
+        redirectUri: "https://sp.test/cb",
+      }),
+    ).rejects.toThrow("destination refused");
 });

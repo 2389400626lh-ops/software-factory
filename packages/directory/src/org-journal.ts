@@ -3,6 +3,7 @@ import { canonical } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import {
   type OrgFact,
+  type OrgGrant,
   type OrgHierarchy,
   projectTeam,
   type ScopeRef,
@@ -13,6 +14,11 @@ import { freshGrant, type SsoProof } from "./sso.ts";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const domain = "agentrail/org-audit/v1\n";
+type Freshness = { checkedAt: number; expiresAt: number };
+type Assignment =
+  | Extract<OrgGrant, { source: "admin" }>
+  | (Omit<Extract<OrgGrant, { source: "sso" }>, keyof Freshness> & Partial<Freshness>);
+type JournalHierarchy = Omit<OrgHierarchy, "grants"> & { grants: Assignment[] };
 export type OrgEntry = {
   at: number;
   checkedAt?: number;
@@ -23,9 +29,46 @@ export type OrgEntry = {
   action: string;
   reason: string;
   affected: ScopeRef[];
-  org: OrgHierarchy;
+  org: JournalHierarchy;
 };
-export type OrgJournal = { entries: OrgEntry[]; pending: OrgFact[] };
+export type OrgJournal = {
+  entries: OrgEntry[];
+  pending: OrgFact[];
+  freshness?: Record<string, Freshness>;
+  lastChecks?: Record<string, number>;
+};
+const freshnessKey = (userId: string, connectionId: string) => canonical([userId, connectionId]);
+function assignment(g: Assignment): Assignment {
+  if (g.source === "admin") return g;
+  const { checkedAt: _, expiresAt: __, ...binding } = g;
+  return binding;
+}
+function currentOrg(org: JournalHierarchy, state: OrgJournal): OrgHierarchy {
+  return {
+    ...org,
+    grants: org.grants.map((g) => {
+      if (g.source === "admin") return g;
+      const window = state.freshness?.[canonical(assignment(g))];
+      // v1 journal entries embed the original proof window.
+      return {
+        ...g,
+        checkedAt: window?.checkedAt ?? g.checkedAt ?? 0,
+        expiresAt: window?.expiresAt ?? g.expiresAt ?? 0,
+      };
+    }),
+  };
+}
+function sortedGrants(grants: Assignment[]) {
+  return grants.map((g) => canonical(g)).sort();
+}
+function deliveryKey(fact: OrgFact) {
+  return canonical([
+    fact.payload.tenantId,
+    fact.payload.teamId,
+    fact.payload.journalRef,
+    hash(canonical(fact.payload.grants)),
+  ]);
+}
 type Change = {
   expectedRevision: number;
   actor: string;
@@ -64,46 +107,71 @@ export function appendOrgChange(state: OrgJournal, change: Change, now: number):
     last = state.entries.at(-1);
   validateHierarchy(next);
   if (!actor || !reason || !action) throw Error("Missing org audit metadata");
-  if (last && !canChangeHierarchy(last.org, next, actor, now))
+  if (last && !canChangeHierarchy(currentOrg(last.org, state), next, actor, now))
     throw Error("Org administration required");
   return recordChange(state, change, now);
 }
-function recordChange(state: OrgJournal, change: Change, now: number, checkedAt?: number) {
+function recordChange(state: OrgJournal, change: Change, now: number) {
   const { next, actor, action, reason } = change,
     last = state.entries.at(-1);
   if (change.expectedRevision !== (last?.revision ?? 0)) throw Error("Stale org revision");
-  const ids = new Set([...next.teams, ...(last?.org.teams ?? [])].map((t) => t.id));
-  const affected = [...ids].filter(
-    (id) =>
-      !last ||
-      canonical(projectTeam(next, id)) !== canonical(projectTeam(last.org, id)) ||
-      next.teams.some((t) => t.id === id) !== last.org.teams.some((t) => t.id === id),
-  );
-  const revision = (last?.revision ?? 0) + 1;
-  const entry = {
-    at: now,
-    ...(checkedAt !== undefined && { checkedAt }),
-    revision,
-    previous: last?.ref ?? hash(domain + canonical([next.tenantId, next.orgId])),
-    actor,
-    action,
-    reason,
-    affected: [
-      { kind: "org", id: next.orgId },
-      ...affected.map((id) => ({ kind: "team" as const, id })),
-    ] as ScopeRef[],
-    org: next,
-  };
-  const ref = hash(domain + canonical(entry));
-  const pending: OrgFact[] = affected.map((id) => ({
-    type: "directory.org_materialized",
-    typeVersion: 1,
-    payload: { ...projectTeam(next, id), revision, journalRef: ref },
-  }));
-  return {
-    entries: [...state.entries, { ...entry, ref }],
-    pending: [...state.pending, ...pending],
-  };
+  const current = last && currentOrg(last.org, state);
+  const ids = new Set([...next.teams, ...(current?.teams ?? [])].map((t) => t.id));
+  const affected: string[] = [],
+    refreshed: string[] = [];
+  for (const id of ids) {
+    const before = current && projectTeam(current, id),
+      after = projectTeam(next, id);
+    if (
+      !before ||
+      canonical(before.projects) !== canonical(after.projects) ||
+      next.teams.some((t) => t.id === id) !== current?.teams.some((t) => t.id === id) ||
+      canonical(sortedGrants(before.grants.map(assignment))) !==
+        canonical(sortedGrants(after.grants.map(assignment)))
+    )
+      affected.push(id);
+    else if (canonical(sortedGrants(before.grants)) !== canonical(sortedGrants(after.grants)))
+      refreshed.push(id);
+  }
+  const freshness: Record<string, Freshness> = {};
+  for (const g of next.grants)
+    if (g.source === "sso")
+      freshness[canonical(assignment(g))] = { checkedAt: g.checkedAt, expiresAt: g.expiresAt };
+  const org = { ...next, grants: next.grants.map(assignment) };
+  const changed =
+    !last ||
+    affected.length > 0 ||
+    canonical(sortedGrants(org.grants)) !==
+      canonical(sortedGrants(last.org.grants.map(assignment)));
+  const entries = [...state.entries];
+  if (changed) {
+    const entry = {
+      at: now,
+      revision: entries.length + 1,
+      previous: last?.ref ?? hash(domain + canonical([next.tenantId, next.orgId])),
+      actor,
+      action,
+      reason,
+      affected: [
+        { kind: "org", id: next.orgId },
+        ...affected.map((id) => ({ kind: "team", id })),
+      ] as ScopeRef[],
+      org,
+    };
+    entries.push({ ...entry, ref: hash(domain + canonical(entry)) });
+  }
+  const pending = [...state.pending];
+  for (const id of [...affected, ...refreshed]) {
+    const revision = teamOrgRevision(entries, id);
+    const entry = revision && entries[revision - 1];
+    if (!entry) throw Error("Missing team org revision");
+    pending.push({
+      type: "directory.org_materialized",
+      typeVersion: 1,
+      payload: { ...projectTeam(next, id), revision: entry.revision, journalRef: entry.ref },
+    });
+  }
+  return { ...state, entries, pending, freshness };
 }
 /** The authoritative per-team revision advances only when that team's grant set or hierarchy changed. */
 export function teamOrgRevision(entries: readonly OrgEntry[], teamId: string) {
@@ -117,7 +185,7 @@ export async function deliverOrgFanout(
   append: (key: string, fact: OrgFact) => Promise<void>,
   ack: (key: string) => Promise<void>,
 ) {
-  const key = canonical([fact.payload.tenantId, fact.payload.teamId, fact.payload.journalRef]);
+  const key = deliveryKey(fact);
   await append(key, fact);
   await ack(key);
 }
@@ -181,17 +249,92 @@ export interface OrgStore {
     fn: (state: OrgJournal, save: (next: OrgJournal) => Promise<void>) => Promise<T>,
   ): Promise<T>;
 }
-/** Local deployments use a dedicated org store, physically separate from each team log.
- * Hosted composition can supply its tenant-scoped control-plane transaction instead. */
+type Delta<T> = { start: number; remove: number; add: T[] };
+type StoredRevision = {
+  entry: Omit<OrgEntry, "org">;
+  orgId: string;
+  teams: Delta<OrgHierarchy["teams"][number]>;
+  grants: Delta<Assignment>;
+};
+function applyDelta<T>(before: T[], delta: Delta<T>) {
+  return before.slice(0, delta.start).concat(delta.add, before.slice(delta.start + delta.remove));
+}
+function arrayDelta<T>(before: T[], after: T[]): Delta<T> {
+  const a = before.map((v) => canonical(v)),
+    b = after.map((v) => canonical(v));
+  let start = 0,
+    tail = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  while (
+    tail < a.length - start &&
+    tail < b.length - start &&
+    a[a.length - 1 - tail] === b[b.length - 1 - tail]
+  )
+    tail++;
+  return { start, remove: a.length - start - tail, add: after.slice(start, after.length - tail) };
+}
+/** Store immutable deltas in the tenant database, retaining compatibility with v1 snapshot journals. */
 export function orgJournalStore(openOrgStore: (tenantId: string) => EventStore): OrgStore {
   return {
     transaction(tenantId, fn) {
       const key = canonical(["org-journal-v1", tenantId]);
       return openOrgStore(tenantId).transaction(async (tx) => {
         const raw = await tx.get("checkpoint", key);
-        const state: OrgJournal =
-          raw === undefined ? { entries: [], pending: [] } : JSON.parse(raw);
-        return fn(state, (next) => tx.put("checkpoint", key, canonical(next)));
+        const head: Omit<OrgJournal, "entries"> & { entries?: OrgEntry[]; count?: number } =
+          raw === undefined ? { count: 0, pending: [] } : JSON.parse(raw);
+        const entries: OrgEntry[] = head.entries ?? [];
+        const rowKey = (revision: number) => canonical([key, revision]);
+        // Rehydrate the original signed snapshots for audit readers. On disk each
+        // immutable revision holds only its metadata and changed array slices.
+        for (let i = 1; i <= (head.count ?? 0); i++) {
+          const rawRow = await tx.get("checkpoint", rowKey(i));
+          if (!rawRow) throw Error("Missing org revision");
+          const row: StoredRevision = JSON.parse(rawRow);
+          const prior = entries.at(-1)?.org;
+          entries.push({
+            ...row.entry,
+            org: {
+              tenantId,
+              orgId: row.orgId,
+              teams: applyDelta(prior?.teams ?? [], row.teams),
+              grants: applyDelta(prior?.grants ?? [], row.grants),
+            },
+          });
+        }
+        return fn(
+          {
+            entries,
+            pending: head.pending,
+            freshness: head.freshness ?? {},
+            lastChecks: head.lastChecks ?? {},
+          },
+          async (next) => {
+            for (let i = head.count ?? 0; i < next.entries.length; i++) {
+              const { org, ...entry } = next.entries[i]!;
+              const previous = next.entries[i - 1]?.org;
+              await tx.put(
+                "checkpoint",
+                rowKey(i + 1),
+                canonical({
+                  entry,
+                  orgId: org.orgId,
+                  teams: arrayDelta(previous?.teams ?? [], org.teams),
+                  grants: arrayDelta(previous?.grants ?? [], org.grants),
+                }),
+              );
+            }
+            await tx.put(
+              "checkpoint",
+              key,
+              canonical({
+                count: next.entries.length,
+                pending: next.pending,
+                freshness: next.freshness ?? {},
+                lastChecks: next.lastChecks ?? {},
+              }),
+            );
+          },
+        );
       });
     },
   };
@@ -220,31 +363,39 @@ export function orgControlPlane(store: OrgStore) {
       return store.transaction(tenantId, async (state, save) => {
         const last = state.entries.at(-1);
         if (!last || last.org.tenantId !== tenantId) throw Error("Missing tenant");
-        const previous = state.entries.findLast(
-          (e) => e.checkedAt !== undefined && e.actor === userId && e.reason === connectionId,
-        );
+        const key = freshnessKey(userId, connectionId);
+        const previous =
+          state.lastChecks?.[key] ??
+          state.entries.findLast(
+            (e) => e.checkedAt !== undefined && e.actor === userId && e.reason === connectionId,
+          )?.checkedAt;
+        const current = currentOrg(last.org, state);
+        const next = syncGroupGrants(current, userId, connectionId, proof, rules);
         if (
-          previous?.checkedAt !== undefined &&
-          (proof.checkedAt < previous.checkedAt ||
-            (proof.checkedAt === previous.checkedAt &&
-              rules.some((r) => proof.groups.includes(r.group))))
+          proof.checkedAt === previous &&
+          canonical(sortedGrants(current.grants)) === canonical(sortedGrants(next.grants))
+        )
+          return;
+        if (
+          previous !== undefined &&
+          (proof.checkedAt < previous ||
+            (proof.checkedAt === previous && rules.some((r) => proof.groups.includes(r.group))))
         )
           throw Error("Superseded group check");
-        const next = syncGroupGrants(last.org, userId, connectionId, proof, rules);
-        await save(
-          recordChange(
+        await save({
+          ...recordChange(
             state,
             {
+              next,
               actor: userId,
               action: "sync_groups",
               reason: connectionId,
               expectedRevision: last.revision,
-              next,
             },
             now,
-            proof.checkedAt,
           ),
-        );
+          lastChecks: { ...state.lastChecks, [key]: proof.checkedAt },
+        });
       });
     },
     async publish(
@@ -266,11 +417,7 @@ export function orgControlPlane(store: OrgStore) {
           store.transaction(tenantId, async (state, save) => {
             await save({
               ...state,
-              pending: state.pending.filter(
-                (p) =>
-                  p.payload.journalRef !== fact.payload.journalRef ||
-                  p.payload.teamId !== fact.payload.teamId,
-              ),
+              pending: state.pending.filter((p) => deliveryKey(p) !== deliveryKey(fact)),
             });
           }),
         );

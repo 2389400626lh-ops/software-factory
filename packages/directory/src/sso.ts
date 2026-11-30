@@ -35,20 +35,36 @@ export function requireSso(value: unknown): asserts value {
 }
 
 // Each configured connection owns a store. A process restart invalidates pending logins.
-export function transactions<T>(now: () => number) {
+const CAPACITY = 4096;
+export function startLimiter(now = Date.now, limit = 32) {
+  const counters = new Map<string, { count: number; until: number }>();
+  return (key: string) => {
+    const time = now();
+    const row = counters.get(key);
+    if (row && row.until > time) return ++row.count <= limit;
+    counters.delete(key);
+    if (counters.size >= CAPACITY) counters.delete(counters.keys().next().value!);
+    counters.set(key, { count: 1, until: time + 60_000 });
+    return true;
+  };
+}
+export class SsoStartLimit extends Error {}
+export function transactions<T extends { context: LoginContext }>(now: () => number) {
+  const allowed = startLimiter(now);
   const pending = new Map<string, { value: T; until: number }>();
   return {
     put(value: T) {
-      for (const [key, row] of pending) if (row.until <= now()) pending.delete(key);
-      requireSso(pending.size < 4096);
+      if (!allowed(value.context.browserId))
+        throw new SsoStartLimit("Browser start limit exceeded");
+      if (pending.size >= CAPACITY) pending.delete(pending.keys().next().value!);
       const key = `_${token()}`;
       pending.set(key, { value, until: now() + 300_000 });
       return key;
     },
-    consume(key: string) {
+    consume(key: string, browserId: string) {
       const row = pending.get(key);
+      requireSso(row && row.until > now() && row.value.context.browserId === browserId);
       pending.delete(key);
-      requireSso(row && row.until > now());
       return row.value;
     },
   };
@@ -83,6 +99,20 @@ const bind = (id: string, identity: SsoIdentity & { connectionId: string }): Hos
   payload: { id, identity, provedBy: identity.kind },
 });
 
+// Older stored projections gave a generated JIT user a permanent viewer role.
+// Fail closed until their next verified login or explicit local role assignment.
+export function jitGrant(snapshot: DirectorySnapshot, id: string) {
+  if (snapshot.jitGrants && Object.hasOwn(snapshot.jitGrants, id)) return snapshot.jitGrants[id];
+  if (
+    /^sso\.[a-f0-9]{48}$/.test(id) &&
+    snapshot.users.some((u) => u.id === id && u.roles.length === 1 && u.roles[0] === "viewer") &&
+    snapshot.bindings.some(
+      (b) => b.id === id && (b.identity.kind === "saml" || b.identity.kind === "oidc"),
+    )
+  )
+    return { checkedAt: 0, expiresAt: 0 };
+}
+
 // Run these decisions while holding the team's directory write transaction.
 export function provisionSso(
   snapshot: DirectorySnapshot,
@@ -92,14 +122,19 @@ export function provisionSso(
 ): { id: string; facts: DirectoryFact[] } {
   requireSso(!result.context.link && admit(result.proof));
   const { identity, id } = authenticated(snapshot, result, now);
-  if (id) return { id, facts: [] };
+  if (id && !jitGrant(snapshot, id)) return { id, facts: [] };
+  const { checkedAt, expiresAt } = result.proof;
   const subject = JSON.stringify([result.context.tenantId, identityPrincipal(identity).id]);
-  const userId = `sso.${createHash("sha256").update(subject).digest("hex").slice(0, 48)}`;
-  requireSso(!snapshot.users.some((u) => u.id === userId));
+  const userId = id ?? `sso.${createHash("sha256").update(subject).digest("hex").slice(0, 48)}`;
+  requireSso(id || !snapshot.users.some((u) => u.id === userId));
   return {
     id: userId,
     facts: [
-      { type: "directory.sso_provisioned", typeVersion: 1, payload: { id: userId, identity } },
+      {
+        type: "directory.sso_provisioned",
+        typeVersion: 1,
+        payload: { id: userId, identity, grant: { checkedAt, expiresAt } },
+      },
     ],
   };
 }

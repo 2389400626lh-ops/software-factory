@@ -89,6 +89,7 @@ function fixture() {
     hostedPool({
       store,
       quota: async () => quota,
+      settleDelayMs: 0,
       accounts,
       now: () => clock,
       authorized: async () => true,
@@ -305,4 +306,31 @@ it("fails over a provider outage discovered before issuing create", async () => 
   const result = await f.pool.reserve(f.request);
   expect(result.placement.provider).toBe("vercel");
   expect(f.a.boxes.size).toBe(0);
+});
+
+it("re-lists an ambiguous create before failover and reports unowned labelled inventory", async () => {
+  const f = fixture();
+  f.a.fail("after");
+  const list = f.a.client.list;
+  let missed = false;
+  f.a.client.list = async (...args) => {
+    if (f.a.boxes.size && !missed) {
+      missed = true;
+      return [];
+    }
+    return list(...args);
+  };
+  const { sandbox } = await f.pool.reserve(f.request);
+  expect(missed).toBe(true);
+  expect(f.a.boxes.size).toBe(0);
+  const active = f.b.boxes.get(sandbox.id)!;
+  f.b.boxes.set("unowned", {
+    ...active,
+    id: "unowned",
+    labels: { ...active.labels, "ar.lease": "unknown" },
+  });
+  expect(await f.pool.reap(f.request)).toEqual([
+    { accountRef: "vercel", provider: "vercel", sandboxId: "unowned" },
+  ]);
+  expect(f.b.boxes.has("unowned")).toBe(true);
 });

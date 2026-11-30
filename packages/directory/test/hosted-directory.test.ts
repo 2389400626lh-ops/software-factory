@@ -24,6 +24,7 @@ import {
   orgJournalStore,
   provisionSso,
   SSO_MAX_STALENESS_MS,
+  scopedRoles,
   type TeamCommand,
   verifyOrgJournal,
 } from "../src/index.ts";
@@ -395,6 +396,140 @@ it("persists group revocation, including an equal-time removal, across org servi
     });
     expect(facts).toHaveLength(3);
     expect(fold(base(), facts).org?.grants).toEqual([]);
+  } finally {
+    await db.close();
+  }
+});
+
+it("expires JIT reads, renews them at login, and respects an explicit local viewer grant", () => {
+  const initial = base(),
+    jit = provisionSso(initial, login, now, () => true);
+  const state = fold(initial, jit.facts);
+  const at = now + SSO_MAX_STALENESS_MS;
+  const canRead = (snapshot: DirectorySnapshot, time: number) =>
+    directoryView(snapshot, undefined, () => time).can(person(jit.id), "read");
+  const { jitGrants: _windows, ...legacy } = state;
+  expect(canRead(legacy, now)).toBe(false);
+  expect(canRead(fold(legacy, provisionSso(legacy, login, now, () => true).facts), now)).toBe(true);
+  expect(canRead(state, now)).toBe(true);
+  expect(canRead(state, at)).toBe(false);
+  const fresh = { ...login, proof: { ...login.proof, checkedAt: at, expiresAt: at + 1000 } };
+  const refreshed = fold(state, provisionSso(state, fresh, at, () => true).facts);
+  expect(canRead(refreshed, at)).toBe(true);
+  expect(canRead(refreshed, at + 1000)).toBe(false);
+  const local = apply(refreshed, { kind: "set_roles", id: jit.id, roles: ["viewer"] });
+  expect(canRead(local, at + 1000)).toBe(true);
+});
+it("refreshes team proofs without advancing the org revision or invalidating a sibling projection", async () => {
+  const db = memoryStore(),
+    store = orgJournalStore(() => db),
+    plane = orgControlPlane(store);
+  try {
+    const org: OrgHierarchy = {
+      tenantId: "t",
+      orgId: "o",
+      teams: [
+        { id: "a", projects: [] },
+        { id: "b", projects: [] },
+      ],
+      grants: [],
+    };
+    await plane.change(
+      "t",
+      { expectedRevision: 0, actor: "team.owner", action: "bootstrap", reason: "test", next: org },
+      now,
+    );
+    const rules = [
+      { group: "reviewers", scope: { kind: "org", id: "o" }, role: "requester" },
+    ] as const;
+    const state = fold(base(), [linkSsoIdentity(base(), linking, session, now)]);
+    await plane.sync("t", "team.owner", "oidc", login.proof, rules, now);
+    const teams = new Map<string, DirectorySnapshot>();
+    const drain = () =>
+      plane.drain("t", async (_, f) => {
+        teams.set(f.payload.teamId, fold(teams.get(f.payload.teamId) ?? state, [f]));
+      });
+    await drain();
+    const sibling = teams.get("b")!;
+    const refreshed = now + 600_000;
+    await plane.sync(
+      "t",
+      "team.owner",
+      "oidc",
+      { ...login.proof, checkedAt: refreshed },
+      rules,
+      refreshed,
+    );
+    await store.transaction("t", async (s) => {
+      expect(s.entries).toHaveLength(2);
+      expect(s.entries[1]?.org.grants[0]).not.toHaveProperty("checkedAt");
+    });
+    const roles = (s: DirectorySnapshot, time: number) =>
+      scopedRoles(s, "team.owner", { tenantId: "t", teamId: "b", revision: 2, now: () => time });
+    expect(roles(sibling, refreshed)).toContain("requester");
+    await drain();
+    expect(roles(teams.get("b")!, now + SSO_MAX_STALENESS_MS)).toContain("requester");
+  } finally {
+    await db.close();
+  }
+});
+
+it("migrates snapshot history to immutable revision rows and preserves its signed checkpoint", async () => {
+  const db = memoryStore(),
+    store = orgJournalStore(() => db),
+    keys = generateKeyPairSync("ed25519");
+  const org: OrgHierarchy = {
+    tenantId: "t",
+    orgId: "o",
+    teams: [
+      { id: "a", projects: ["untouched"] },
+      { id: "b", projects: [] },
+    ],
+    grants: [
+      { source: "admin", scope: { kind: "org", id: "o" }, role: "org_admin", userId: "team.owner" },
+    ],
+  };
+  const change = {
+    next: org,
+    expectedRevision: 0,
+    actor: "team.owner",
+    reason: "seed",
+    action: "bootstrap",
+  };
+  const seed = appendOrgChange({ entries: [], pending: [] }, change, now);
+  const checkpoint = anchorOrgJournal(seed.entries, keys.privateKey);
+  const key = JSON.stringify(["org-journal-v1", "t"]);
+  try {
+    await db.transaction((tx) =>
+      tx.put("checkpoint", key, JSON.stringify({ entries: seed.entries, pending: seed.pending })),
+    );
+    await orgControlPlane(store).change(
+      "t",
+      {
+        ...change,
+        expectedRevision: 1,
+        next: { ...org, teams: [org.teams[0]!, { id: "b", projects: ["new"] }] },
+      },
+      now + 1,
+    );
+    await db.transaction(async (tx) => {
+      const head = JSON.parse((await tx.get("checkpoint", key))!);
+      expect(head.entries).toBeUndefined();
+      expect(head.count).toBe(2);
+      const row = JSON.parse((await tx.get("checkpoint", JSON.stringify([key, 2])))!);
+      expect(row.teams.add).toEqual([{ id: "b", projects: ["new"] }]);
+      expect(row.grants.add).toEqual([]);
+    });
+    await store.transaction("t", async (state) => {
+      expect(verifyOrgJournal(state.entries.slice(0, 1), checkpoint, keys.publicKey)).toBe(true);
+      expect(
+        verifyOrgJournal(
+          state.entries,
+          anchorOrgJournal(state.entries, keys.privateKey),
+          keys.publicKey,
+        ),
+      ).toBe(true);
+    });
   } finally {
     await db.close();
   }

@@ -15,15 +15,18 @@ import {
   type NodeView,
   type Principal,
   type RunActionRequest,
+  type RunDetailResponse,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import {
   type AuthenticatedDirectoryCommand,
+  type AuthorizationScope,
   type DirectorySnapshot,
   type deviceDirectory,
   directoryView,
   permissionTable,
   soloDirectory,
+  type TeamDirectoryView,
 } from "@agentrail/directory";
 import { type NetClient, REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type { ReplicaBlobs } from "@agentrail/sync";
@@ -72,6 +75,10 @@ export interface TeamOptions {
     /** Exact external Host headers, including non-default ports. */
     hosts: readonly string[];
   };
+  /** Resolve tenant, target project/forge and its authoritative team revision from trusted routing. */
+  hostedScope?(
+    request: Request,
+  ): MaybeAsync<AuthorizationScope & { contributors?: readonly (Principal | null)[] }>;
   now?: () => number;
 }
 
@@ -82,6 +89,11 @@ export type Caller = {
   proof: DirectoryAuthentication;
   snapshot: DirectorySnapshot | null;
   view: DirectoryView;
+  hosted?: {
+    view: TeamDirectoryView;
+    request: Request;
+    contributors: readonly (Principal | null)[];
+  };
 };
 export type ServerEnv = {
   Bindings: { listener: Listener };
@@ -175,19 +187,30 @@ export async function authenticate(
   return { via, proof };
 }
 
-export function resolveCaller(
+export async function resolveCaller(
   team: TeamOptions,
   snapshot: DirectorySnapshot | null,
   proof: DirectoryAuthentication,
   via: AuthChannel,
-): Caller | undefined {
+  request?: Request,
+): Promise<Caller | undefined> {
   if (!snapshot) {
     const actor = team.replica?.owner;
     return actor ? { view: soloDirectory(actor), actor, proof, snapshot, via } : undefined;
   }
-  const view = directoryView(snapshot);
+  if (team.hostedScope && !request) return;
+  const scope = request && (await team.hostedScope?.(request));
+  const now = team.now ?? scope?.now ?? Date.now;
+  const view = directoryView(snapshot, scope && { ...scope, now }, now);
   const actor = team.replica?.owner ?? view.authenticatedPrincipal(proof);
-  return { view, actor, proof, snapshot, via };
+  return {
+    view,
+    actor,
+    proof,
+    snapshot,
+    via,
+    ...(scope && request && { hosted: { view, request, contributors: scope.contributors ?? [] } }),
+  };
 }
 
 export function directoryResponse(caller: Caller, snapshot: DirectorySnapshot): DirectoryResponse {
@@ -230,8 +253,9 @@ export function actionRefusal(
   c: Context,
   caller: Caller,
   request: RunActionRequest,
-  requester?: Principal,
+  run?: RunDetailResponse,
 ) {
+  const requester = run?.run.requester;
   let action: AccessAction;
   switch (request.kind) {
     case "waive_gate":
@@ -248,6 +272,19 @@ export function actionRefusal(
         caller.view.can(caller.actor, "runs.act_own", { requester })
       )
         return;
+      if (caller.hosted) {
+        const parties = [
+          ...caller.hosted.contributors,
+          run?.run.requester ?? null,
+          ...(run?.run.initiator ? [run.run.initiator] : []),
+          ...(run?.run.lastPusher ? [run.run.lastPusher] : []),
+          ...(run?.events.flatMap((e) =>
+            e.type === "session.control_taken" ? [e.payload.holder] : [],
+          ) ?? []),
+        ];
+        if (!caller.hosted.view.canVoteOnChange(caller.actor, parties))
+          return denied(c, "role_required", "approvals.decide");
+      }
       action = "approvals.decide";
       break;
     case "revert":
@@ -271,7 +308,13 @@ export async function viewerRights(team: TeamOptions, caller: Caller | undefined
   const snapshot = await team.directory();
   if (!caller) return !snapshot && !team.replica ? { restricted: true } : null;
   if (!snapshot && caller.snapshot) return null;
-  const current = resolveCaller(team, snapshot, caller.proof, caller.via);
+  const current = await resolveCaller(
+    team,
+    snapshot,
+    caller.proof,
+    caller.via,
+    caller.hosted?.request,
+  );
   if (!current || current.actor.id !== caller.actor.id || !current.view.can(current.actor, "read"))
     return null;
   return { restricted: current.view.can(current.actor, "read_restricted") };
