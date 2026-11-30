@@ -49,8 +49,13 @@ export function envdProcess(
 ): TransportProcess {
   const stdout = new PassThrough();
   const stderr = new PassThrough();
-  const ready = Promise.withResolvers<number>();
-  void ready.promise.catch(() => {});
+  let resolveReady!: (pid: number) => void;
+  let rejectReady!: (error: unknown) => void;
+  const readyPromise = new Promise<number>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  void readyPromise.catch(() => {});
   const connection = new AbortController();
   let finished = false;
   const startup = setTimeout(() => connection.abort(), 30000);
@@ -74,7 +79,7 @@ export function envdProcess(
     return res;
   }
   async function input(method: string, data?: Buffer) {
-    const pid = await ready.promise;
+    const pid = await readyPromise;
     if (finished) return;
     const res = await rpc(method, {
       process: { pid },
@@ -115,7 +120,7 @@ export function envdProcess(
       for await (const event of messages(response)) {
         if (Number.isSafeInteger(event?.start?.pid) && event.start.pid > 0) {
           clearTimeout(startup);
-          ready.resolve(event.start.pid);
+          resolveReady(event.start.pid);
         }
         if (event?.data?.stdout) stdout.write(Buffer.from(event.data.stdout, "base64"));
         if (event?.data?.stderr) stderr.write(Buffer.from(event.data.stderr, "base64"));
@@ -127,7 +132,7 @@ export function envdProcess(
     } finally {
       clearTimeout(startup);
       finished = true;
-      ready.reject(unavailable());
+      rejectReady(unavailable());
       stdout.end();
       stderr.end();
       connection.abort();
@@ -140,7 +145,7 @@ export function envdProcess(
     exited,
     kill() {
       if (finished) return;
-      void ready.promise
+      void readyPromise
         .then((pid) => rpc("SendSignal", { process: { pid }, signal: 9 }))
         .catch(() => {})
         .finally(() => connection.abort());
