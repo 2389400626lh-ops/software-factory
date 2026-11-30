@@ -177,3 +177,12 @@ describe("the public directory", () => {
     expect(validateRef(PUBLIC, example).ok).toBe(false);
   });
 });
+
+it("validates hosted identity bindings including their connection and stable subject", () => {
+  const id = (value: unknown) => validateRef("user.schema.json#/$defs/Identity", value).ok;
+  const bitbucket = { kind: "bitbucket", accountUuid: "{00000000-0000-4000-8000-000000000001}" };
+  expect(id(bitbucket)).toBe(true);
+  expect(id({ ...bitbucket, accountUuid: "renamable-handle" })).toBe(false);
+  expect(id({ kind: "oidc", issuer: "https://idp.test", sub: "subject" })).toBe(false);
+  expect(id({ kind: "gitlab", origin: "https://gitlab.test", userId: "alice" })).toBe(false);
+});

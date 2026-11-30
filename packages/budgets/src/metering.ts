@@ -1,5 +1,6 @@
 import {
   type AdjustmentMeterRow,
+  appendMeterRow as appendLedgerMeterRow,
   isMeterDecimal,
   isMeterTimestamp,
   type MeterAttribution,
@@ -7,6 +8,7 @@ import {
   type MeterProduct,
   type MeterResult,
   type MeterRow,
+  type MeterWriteTransaction,
   type ModelMeterRow,
   meterAdjustmentWeight,
   meterDecimal,
@@ -16,9 +18,10 @@ import {
   meterProduct,
   validateMeterRow,
 } from "@agentrail/ledger";
+import type { StoreTransaction, TeamScope } from "@agentrail/store";
+import { importedRow } from "@agentrail/sync";
 
 export {
-  appendMeterRow,
   computeMeterRow,
   METERING_SCHEMA_SQL,
   type MeterRow,
@@ -27,6 +30,52 @@ export {
   storageMeterRow,
   validateMeterRow,
 } from "@agentrail/ledger";
+
+type JournalMeterSource = {
+  kind: Parameters<typeof importedRow>[1];
+  key: string;
+  destination: TeamScope;
+};
+
+/** For journal replay, look up the physical source row in the same team transaction
+ * that inserts the metering fact and its outbox entry. Provider observations can
+ * be appended directly. A migrated fact retains its original billing identity
+ * even if it passes through another installation later. */
+export async function appendMeterRow(
+  tx: MeterWriteTransaction,
+  candidate: unknown,
+): ReturnType<typeof appendLedgerMeterRow>;
+export async function appendMeterRow(
+  tx: MeterWriteTransaction & Pick<StoreTransaction, "get">,
+  candidate: unknown,
+  source: JournalMeterSource,
+): ReturnType<typeof appendLedgerMeterRow>;
+export async function appendMeterRow(
+  tx: MeterWriteTransaction | (MeterWriteTransaction & Pick<StoreTransaction, "get">),
+  candidate: unknown,
+  source?: JournalMeterSource,
+): ReturnType<typeof appendLedgerMeterRow> {
+  if (!source) {
+    if ("get" in tx) return { ok: false, error: "Missing journal source for scoped metering" };
+    return appendLedgerMeterRow(tx, candidate);
+  }
+  if (!("get" in tx)) throw new Error("journal metering requires a scoped transaction");
+  const parsed = validateMeterRow(candidate);
+  if (!parsed.ok) return parsed;
+  const row = parsed.value;
+  if (!(await importedRow(tx, source.kind, source.key))) {
+    if (row.tenantId !== source.destination.tenantId || row.teamId !== source.destination.teamId)
+      return { ok: false, error: "Unmarked metering fact belongs to another scope" };
+    return appendLedgerMeterRow(tx, row);
+  }
+  const { tenantId, teamId, id } = row;
+  return appendLedgerMeterRow(tx, {
+    ...row,
+    ...source.destination,
+    imported: true,
+    sourceBillingIdentity: row.sourceBillingIdentity ?? { tenantId, teamId, id },
+  });
+}
 
 export type ModelProxyObservation = MeterAttribution &
   Readonly<{

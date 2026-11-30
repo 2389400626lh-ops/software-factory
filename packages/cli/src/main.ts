@@ -85,6 +85,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "pack":
     case "apply":
     case "mcp-session":
+    case "import":
+    case "export":
     case "connect":
     case "coordinator":
     case "backup":
@@ -131,6 +133,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
 }
 
 export interface AsyncIo extends Io {
+  /** Installation and state directories for export/import. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
   /** For `replay`: opens a SQLite event store (bin.ts picks the runtime's driver). */
   openStore?: StoreRuntime["openStore"];
   /** For `findings`: the clock behind the default `--until`; for `login`, "expires in". Default: Date.now. */
@@ -176,11 +180,17 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     case "mcp-session":
       return mcpSessionCommand(parsed.args, io.cwd);
     case "coordinator":
+    case "import":
+    case "export":
     case "backup": {
-      const { authorityCommand } = await import("./authority-command.ts");
       const driver = process.versions.bun
         ? await import("@agentrail/store/sqlite-bun")
         : await import("@agentrail/store/sqlite-node");
+      if (parsed.command === "import")
+        return (await import("./import.ts")).runImport(parsed.args, io.cwd, driver.open, io.env);
+      if (parsed.command === "export")
+        return (await import("./export.ts")).runExport(parsed.args, io.cwd, driver.open, io.env);
+      const { authorityCommand } = await import("./authority-command.ts");
       return authorityCommand(parsed, io.cwd, driver.open);
     }
     case "node":

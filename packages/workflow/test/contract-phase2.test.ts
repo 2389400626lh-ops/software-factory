@@ -1,5 +1,6 @@
 import type { Identity, Principal, PrincipalRef, Role, User } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
+import { identityPrincipal as directoryPrincipal } from "@agentrail/directory";
 import { describe, expect, it } from "vitest";
 import type {
   AgentStageRequest,
@@ -358,6 +359,8 @@ describe("DirectoryView", () => {
 
   const identityPrincipal = (identity: Identity): Principal => {
     if (identity.kind === "github") return { kind: "user", id: identity.login.toLowerCase() };
+    if (identity.kind !== "linear" && identity.kind !== "slack" && identity.kind !== "tailnet")
+      return directoryPrincipal(identity);
     const rest =
       identity.kind === "tailnet"
         ? identity.login

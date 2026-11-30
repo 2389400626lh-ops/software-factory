@@ -18,7 +18,7 @@ import { readBytes } from "./body.ts";
 type Connection =
   | { kind: "oidc"; adapter: ReturnType<typeof oidcAdapter> }
   | { kind: "saml"; adapter: ReturnType<typeof samlAdapter> };
-export interface SsoRouteHost {
+export interface SsoOptions {
   /** Derive scope and connection from trusted routing, browserId from a secure browser cookie. */
   context(request: Request): Promise<Omit<LoginContext, "link">>;
   connection(context: LoginContext): Connection;
@@ -28,40 +28,50 @@ export interface SsoRouteHost {
   /** Commit JIT or dual-proof linking atomically. Issue a session only after admission. */
   finish(result: LoginResult, session: LoginSession | undefined): Promise<Response>;
   /** Return only branches visible to this caller. */
-  hierarchy(request: Request): Promise<Pick<OrgHierarchy, "orgId" | "teams"> | undefined>;
-  audit: {
-    scope(request: Request): Promise<AuditScope>;
-    rights(request: Request, scope: AuditScope): Promise<AuditAuthority>;
-    recordRequest(request: Request, scope: AuditScope): Promise<void>;
-    capture(scope: AuditScope): Promise<{
-      commits: Parameters<typeof exportAuditBundle>[2];
-      signing: Parameters<typeof exportAuditBundle>[3];
-    }>;
-    publish(checkpoint: SignedAuditAnchor): Promise<void>;
-  };
+  hierarchy(
+    request: Request,
+  ): Promise<
+    | (Pick<OrgHierarchy, "orgId" | "teams"> & { connection?: { name: string; linked: boolean } })
+    | undefined
+  >;
+  audit?: AuditExportHost;
+}
+export interface SsoRouteHost extends SsoOptions {
+  audit: AuditExportHost;
+}
+export interface AuditExportHost {
+  scope(request: Request): Promise<AuditScope>;
+  rights(request: Request, scope: AuditScope): Promise<AuditAuthority>;
+  recordRequest(request: Request, scope: AuditScope): Promise<void>;
+  capture(scope: AuditScope): Promise<{
+    commits: Parameters<typeof exportAuditBundle>[2];
+    signing: Parameters<typeof exportAuditBundle>[3];
+  }>;
+  publish(checkpoint: SignedAuditAnchor): Promise<void>;
 }
 const refused = (status: number) =>
   new Response(null, { status, headers: { "cache-control": "no-store" } });
-export function ssoRoutes(host: SsoRouteHost) {
+export function ssoRoutes(host: SsoOptions | undefined, audit = host?.audit) {
   return async (request: Request): Promise<Response | undefined> => {
     const { pathname } = new URL(request.url);
-    if (pathname === "/api/v0/org" && request.method === "GET") {
+    if (host && pathname === "/api/v0/org" && request.method === "GET") {
       const view = await host.hierarchy(request);
-      return view
-        ? Response.json(view, { headers: { "cache-control": "no-store" } })
-        : refused(403);
+      if (!view) return refused(403);
+      const canExport = audit
+        ? auditAllowed(await audit.rights(request, await audit.scope(request)))
+        : false;
+      return Response.json({ ...view, canExport }, { headers: { "cache-control": "no-store" } });
     }
-    if (pathname === "/api/v0/audit/export" && request.method === "GET") {
-      const h = host.audit,
-        scope = await h.scope(request);
-      if (!auditAllowed(await h.rights(request, scope))) return refused(403);
-      await h.recordRequest(request, scope);
-      const { commits, signing } = await h.capture(scope);
-      const rights = await h.rights(request, scope);
+    if (audit && pathname === "/api/v0/audit/export" && request.method === "GET") {
+      const scope = await audit.scope(request);
+      if (!auditAllowed(await audit.rights(request, scope))) return refused(403);
+      await audit.recordRequest(request, scope);
+      const { commits, signing } = await audit.capture(scope);
+      const rights = await audit.rights(request, scope);
       if (!auditAllowed(rights)) return refused(403);
       const exported = exportAuditBundle(scope, rights, commits, signing);
-      await h.publish(exported.checkpoint);
-      if (!auditAllowed(await h.rights(request, scope))) return refused(403);
+      await audit.publish(exported.checkpoint);
+      if (!auditAllowed(await audit.rights(request, scope))) return refused(403);
       return new Response(exported.bundle, {
         headers: {
           "content-type": "application/x-ndjson",
@@ -73,7 +83,7 @@ export function ssoRoutes(host: SsoRouteHost) {
     const route = pathname.match(
       /^\/api\/v0\/sso\/(oidc\/start|oidc\/callback|saml\/request|saml\/acs|link)$/,
     )?.[1];
-    if (!route) return;
+    if (!route || !host) return;
     if (request.method !== (route === "oidc/callback" ? "GET" : "POST")) return refused(405);
     try {
       const ctx = await host.context(request),

@@ -9,6 +9,7 @@
  * Also the store helpers `factory gate run` shares: opening the state directory and reading the
  * whole log.
  */
+
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { type EventId, type FactoryEvent, type Principal, validate } from "@agentrail/contracts";
@@ -25,6 +26,7 @@ import {
 import { CoreAppendError, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, SqliteOpenOptions } from "@agentrail/store";
 import type { LedgerImportArgs } from "./ledger-args.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 
 export interface StoreRuntime {
@@ -62,7 +64,7 @@ export async function openLog(
   options: { node?: string; owner?: Principal } = {},
 ): Promise<OpenedLog> {
   if (dir !== undefined) prepareStateDir(dir);
-  const store = await rt.openStore(dir === undefined ? ":memory:" : join(dir, "factory.sqlite"));
+  const store = await rt.openStore(dir === undefined ? ":memory:" : resolveDefaultStorePath(dir));
   try {
     const source = await coreSource(store, {
       readOnly: true,
@@ -195,7 +197,7 @@ export async function ledgerImport(args: LedgerImportArgs, rt: StoreRuntime): Pr
   let store: EventStore;
   try {
     prepareStateDir(dir);
-    store = await rt.openStore(join(dir, "factory.sqlite"));
+    store = await rt.openStore(resolveDefaultStorePath(dir));
   } catch (error) {
     rt.err(`factory: cannot open the event store in ${dir}: ${String(error)}\n`);
     return 1;

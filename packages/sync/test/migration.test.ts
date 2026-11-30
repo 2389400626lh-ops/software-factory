@@ -246,10 +246,27 @@ it.skipIf(!process.env.SF_MIGRATION_APP_URL)(
             : new Response(null, { status: 404 });
         },
       });
+      let inventories = 0;
+      const scopedStore: Pick<TenantScopedStore, "transaction"> = {
+        transaction: (scope, work) =>
+          store.transaction(scope, (tx) =>
+            work({
+              ...tx,
+              queueInventory: async () => {
+                const rows = await tx.queueInventory();
+                expect(rows.map((row) => row.done)).toEqual([0, 1]);
+                expect(rows.every((row) => Number.isSafeInteger(row.ordinal))).toBe(true);
+                inventories++;
+                return rows;
+              },
+            }),
+          ),
+      };
       await roundTrip({
-        storage: { scopedStore: store, target: scope, blobs },
+        storage: { scopedStore, target: scope, blobs },
         bound: store.bind(scope, verifyJournal),
       });
+      expect(inventories).toBeGreaterThan(0);
       const reader = await app.connect();
       try {
         await reader.query("BEGIN");

@@ -10,6 +10,7 @@ import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { RUN_TABS, type RunTab } from "@/screens/run/tabs.ts";
 import { Shell } from "@/shell/Shell";
+import type { OrgAuditProps } from "./screens/OrgAuditScreen.tsx";
 
 // Keep the Inbox eager and load other screens only when their route renders.
 const BudgetsScreen = lazy(() =>
@@ -38,6 +39,9 @@ const NodesScreen = lazy(() =>
 );
 const NotificationsScreen = lazy(() =>
   import("./screens/NotificationsScreen.tsx").then((m) => ({ default: m.NotificationsScreen })),
+);
+const OrgAuditScreen = lazy(() =>
+  import("./screens/OrgAuditScreen.tsx").then((m) => ({ default: m.OrgAuditScreen })),
 );
 const PlanReviewScreen = lazy(() =>
   import("./screens/PlanReviewScreen.tsx").then((m) => ({ default: m.PlanReviewScreen })),
@@ -126,11 +130,30 @@ const connectionsRoute = createRoute({
 const page = <P extends string>(path: P, component: RouteComponent) =>
   createRoute({ getParentRoute: () => rootRoute, path, component });
 
+const orgAuditRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/org/audit",
+  loader: async ({ abortController }): Promise<OrgAuditProps> => {
+    const response = await fetch("/api/v0/org", {
+      signal: abortController.signal,
+      cache: "no-store",
+    });
+    if (!response.ok || !response.headers.get("content-type")?.includes("application/json"))
+      throw Error("Organization audit is unavailable");
+    return response.json();
+  },
+  errorComponent: () => <main className="sf-page">Organization audit is unavailable.</main>,
+  component: function OrgAudit() {
+    return <OrgAuditScreen {...orgAuditRoute.useLoaderData()} />;
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   inboxRoute,
   runsRoute,
   runRoute,
   planRoute,
+  orgAuditRoute,
   page("/work-items", gated(WorkItemsScreen, "workItems", "Work items")),
   page("/work-items/new", gated(NewWorkItemScreen, "workItems", "New work item")),
   page("/workflows", gated(WorkflowsScreen, "workflows", "Workflows")),

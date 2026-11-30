@@ -1520,6 +1520,90 @@
       "then": {
         "$ref": "#/$defs/ArtifactTombstonedV2Event"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.sso_provisioned"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectorySsoProvisionedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.identity_bound"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryIdentityBoundEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.identity_unbound"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryIdentityUnboundEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.users_merged"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryUsersMergedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.forge_group_set"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryForgeGroupSetEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.org_materialized"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryOrgMaterializedEvent"
+      }
     }
   ],
   "$defs": {
@@ -1625,7 +1709,13 @@
         "session.command_dispatched",
         "session.command_incomplete",
         "session.command_acknowledged",
-        "approval.independence_lost"
+        "approval.independence_lost",
+        "directory.sso_provisioned",
+        "directory.identity_bound",
+        "directory.identity_unbound",
+        "directory.users_merged",
+        "directory.forge_group_set",
+        "directory.org_materialized"
       ]
     },
     "TemplatePin": {
@@ -5401,7 +5491,7 @@
         },
         "provedBy": {
           "type": "string",
-          "enum": ["admin", "link", "github_login"]
+          "enum": ["admin", "link", "github_login", "oidc", "saml"]
         }
       }
     },
@@ -8389,6 +8479,467 @@
         },
         "tombstonedAt": {
           "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "DirectorySsoProvisionedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.sso_provisioned"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectorySsoProvisionedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectorySsoProvisionedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "oneOf": [
+            {
+              "$ref": "user.schema.json#/$defs/OidcIdentity"
+            },
+            {
+              "$ref": "user.schema.json#/$defs/SamlIdentity"
+            }
+          ]
+        }
+      }
+    },
+    "DirectoryIdentityBoundEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.identity_bound"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryIdentityBoundPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryIdentityBoundPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity", "provedBy"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/HostedDirectoryIdentity"
+        },
+        "provedBy": {
+          "type": "string",
+          "enum": ["admin", "oidc", "saml"]
+        }
+      }
+    },
+    "DirectoryIdentityUnboundEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.identity_unbound"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryIdentityUnboundPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryIdentityUnboundPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/HostedDirectoryIdentity"
+        }
+      }
+    },
+    "DirectoryUsersMergedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.users_merged"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryUsersMergedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryUsersMergedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "into", "identity"],
+      "properties": {
+        "from": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "into": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/HostedDirectoryIdentity"
+        }
+      }
+    },
+    "DirectoryForgeGroupSetEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.forge_group_set"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryForgeGroupSetPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryForgeGroupSetPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["forge", "handle", "groupId", "repositoryIds"],
+      "properties": {
+        "forge": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["bitbucket", "github"]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "origin"],
+              "properties": {
+                "kind": {
+                  "const": "gitlab"
+                },
+                "origin": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 1
+        },
+        "groupId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repositoryIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "DirectoryOrgMaterializedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.org_materialized"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryOrgMaterializedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryOrgMaterializedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tenantId", "orgId", "teamId", "revision", "journalRef", "projects", "grants"],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "orgId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "teamId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "journalRef": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["userId", "role", "scope", "source"],
+                "properties": {
+                  "userId": {
+                    "$ref": "user.schema.json#/$defs/UserId"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "viewer",
+                      "requester",
+                      "approver",
+                      "maintainer",
+                      "admin",
+                      "org_admin",
+                      "team_admin"
+                    ]
+                  },
+                  "scope": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "id"],
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": ["org", "team", "project"]
+                      },
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  "source": {
+                    "const": "admin"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "userId",
+                  "role",
+                  "scope",
+                  "source",
+                  "subject",
+                  "connectionId",
+                  "checkedAt",
+                  "expiresAt"
+                ],
+                "properties": {
+                  "userId": {
+                    "$ref": "user.schema.json#/$defs/UserId"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "viewer",
+                      "requester",
+                      "approver",
+                      "maintainer",
+                      "admin",
+                      "org_admin",
+                      "team_admin"
+                    ]
+                  },
+                  "scope": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "id"],
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": ["org", "team", "project"]
+                      },
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  },
+                  "source": {
+                    "const": "sso"
+                  },
+                  "subject": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "connectionId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "checkedAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "expiresAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            ]
+          }
         }
       }
     }

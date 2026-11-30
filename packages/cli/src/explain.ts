@@ -27,8 +27,9 @@
  * `factory up` keeps it under its digest). Those are the values the run ran with, whatever the
  * working tree's files say now.
  */
+
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DEFAULT_GATE_TIMEOUT_MS, digestOf } from "@agentrail/gates";
 import { directoryBlobStore, resolveVerifyPlan } from "@agentrail/verify";
 import type { FloorRaise } from "@agentrail/workflow";
@@ -47,6 +48,7 @@ import { loadFactoryConfig } from "./gate-config.ts";
 import { gitTop, readTreeAt, type TreeCopy } from "./git-config.ts";
 import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
 import type { DocumentKind, Seams } from "./seams.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 import { hasTemplate, isRec, type Rec, str } from "./util.ts";
 import { findFactoryDir, loadWorkspace } from "./workspace.ts";
@@ -472,7 +474,10 @@ function floorsOf(config: unknown): FloorRaise[] | null {
 
 /** What the floors raised, from the run's compiled configuration in `factory up`'s blob store. */
 async function runConfigFloors(stateDir: string, digest: string): Promise<FloorRaise[] | null> {
-  const dir = join(stateDir, "evidence");
+  const dir = join(
+    stateDir,
+    basename(resolveDefaultStorePath(stateDir)) === "replica.sqlite" ? "blobs" : "evidence",
+  );
   if (!existsSync(dir)) return null;
   try {
     const blob = await directoryBlobStore(dir).get(digest);
@@ -549,7 +554,7 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
       ? resolve(rt.cwd, args.stateDir)
       : defaultStateDir(resolve(rt.cwd, args.dir ?? "."));
     // Opening a store creates it; a run can only be in one that already exists.
-    if (!existsSync(join(dir, "factory.sqlite"))) {
+    if (!existsSync(resolveDefaultStorePath(dir))) {
       rt.err(
         `factory: no event store in ${dir}; a run is explained from the store \`factory up\` or \`factory gate run --state-dir\` wrote (pass --state-dir)\n`,
       );

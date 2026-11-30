@@ -36,6 +36,12 @@ export const eventDisclosure = [
   { type: "team_policy.set", withoutRestricted: "as_stored" },
   { type: "user.identity_bound", withoutRestricted: "omitted" },
   { type: "user.identity_unbound", withoutRestricted: "omitted" },
+  { type: "directory.identity_bound", withoutRestricted: "omitted" },
+  { type: "directory.identity_unbound", withoutRestricted: "omitted" },
+  { type: "directory.users_merged", withoutRestricted: "omitted" },
+  { type: "directory.sso_provisioned", withoutRestricted: "omitted" },
+  { type: "directory.org_materialized", withoutRestricted: "omitted" },
+  { type: "directory.forge_group_set", withoutRestricted: "omitted" },
   { type: "directory.initialized", withoutRestricted: "identities_removed" },
   { type: "user.added", withoutRestricted: "identities_removed" },
 ] as const satisfies readonly EventDisclosureRule[];
