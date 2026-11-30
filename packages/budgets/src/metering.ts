@@ -19,7 +19,7 @@ import {
   validateMeterRow,
 } from "@agentrail/ledger";
 import type { StoreTransaction, TeamScope } from "@agentrail/store";
-import { importedRow } from "@agentrail/sync";
+import { importedBlobMarker, importedRow } from "@agentrail/sync";
 
 export {
   computeMeterRow,
@@ -39,7 +39,11 @@ type JournalMeterSource = {
   | {
       kind: "blob";
       /** Trusted storage/cutover evidence for this physical generation. */
-      blobGeneration?: { objectVersion: string; manifestDigest?: string };
+      blobGeneration?: {
+        objectVersion: string;
+        manifestDigest?: string;
+        observation?: { generation: number; at: number };
+      };
     }
 );
 
@@ -69,9 +73,9 @@ export async function appendMeterRow(
   const parsed = validateMeterRow(candidate);
   if (!parsed.ok) return parsed;
   const row = parsed.value;
-  const marker = await importedRow(tx, source.kind, source.key);
-  let imported = marker !== undefined;
+  let imported: boolean;
   if (source.kind === "blob") {
+    const marker = await importedBlobMarker(tx, source.key);
     const generation = source.blobGeneration;
     if (
       row.kind !== "storage" ||
@@ -82,7 +86,18 @@ export async function appendMeterRow(
         generation.manifestDigest !== marker?.manifestDigest)
     )
       return { ok: false, error: "Blob metering requires matching physical generation provenance" };
-    imported = generation?.manifestDigest !== undefined;
+    // Storage period charges record the period start in row.at.
+    const observation = generation?.observation;
+    imported =
+      generation?.manifestDigest !== undefined &&
+      marker !== undefined &&
+      (marker.cutoverAt === undefined ||
+        (observation
+          ? observation.generation === marker.importedGeneration &&
+            observation.at < marker.cutoverAt
+          : Date.parse(row.at) < marker.cutoverAt));
+  } else {
+    imported = (await importedRow(tx, source.kind, source.key)) !== undefined;
   }
   if (!imported) {
     if (row.tenantId !== source.destination.tenantId || row.teamId !== source.destination.teamId)

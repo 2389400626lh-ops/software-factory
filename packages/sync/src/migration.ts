@@ -609,15 +609,28 @@ type ImportedRow = {
   importedGeneration?: number;
   cutoverAt?: number;
 };
+async function readImportedMarker(
+  tx: Pick<StoreTransaction, "get">,
+  kind: ImportedRowKind,
+  key: string,
+): Promise<ImportedRow | undefined> {
+  const value = await tx.get("checkpoint", `migration/${kind}/${key}`);
+  return value === undefined ? undefined : JSON.parse(value);
+}
+
+/** Read blob provenance for physical generation validation. Exclusion requires generation evidence. */
+export function importedBlobMarker(tx: Pick<StoreTransaction, "get">, key: string) {
+  return readImportedMarker(tx, "blob", key);
+}
+
 export async function importedRow(
   tx: Pick<StoreTransaction, "get">,
   kind: ImportedRowKind,
   key: string,
   observation?: { generation: number; at: number },
 ): Promise<ImportedRow | undefined> {
-  const value = await tx.get("checkpoint", `migration/${kind}/${key}`);
-  if (value === undefined) return;
-  const row: ImportedRow = JSON.parse(value);
+  const row = await readImportedMarker(tx, kind, key);
+  if (row === undefined) return;
   // A digest can recur after cutover. Exempt only observations from the imported history.
   if (
     kind === "blob" &&
