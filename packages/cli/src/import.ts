@@ -90,7 +90,6 @@ export async function runImport(
     const key = installationKey({ dir: idDir, create: false });
     if (!key.ok) throw Error(key.error);
     const installation = migrationIdentity((await readFile(key.value.file, "utf8")).trim());
-    if (installation.key !== key.value.key) throw Error("installation changed");
     let node = hosted?.node ?? args.node ?? env.FACTORY_NODE;
     if (!node) {
       const book = await readInventory(
@@ -154,6 +153,7 @@ export async function runImport(
             throw Error("unsafe peer staging directory");
         }
       }
+      let discardStage = false;
       try {
         const store = await openMigrationSqlite(open, join(stage, "factory.sqlite"));
         let report: ImportReport;
@@ -169,6 +169,14 @@ export async function runImport(
             stagingParent: stage,
           });
           if (!existing) keepCoordinatorNode(stage, node);
+        } catch (error) {
+          // Check the durable report even when importMigration threw after an ambiguous COMMIT.
+          discardStage =
+            !existing &&
+            (await store
+              .transaction(async (tx) => !(await tx.get("authority", "migration/report/v1")))
+              .catch(() => false));
+          throw error;
         } finally {
           await store.close();
         }
@@ -182,7 +190,7 @@ export async function runImport(
         }
         return { code: 0, stdout: canonical(report) + "\n", stderr: "" };
       } finally {
-        if (!existing) await rm(stage, { recursive: true, force: true });
+        if (discardStage) await rm(stage, { recursive: true, force: true });
       }
     } finally {
       lock.close();

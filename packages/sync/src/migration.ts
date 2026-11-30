@@ -1,4 +1,11 @@
-import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  type KeyObject,
+  sign,
+  verify,
+} from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -25,6 +32,7 @@ import {
   sealHandoff,
   storedRole,
   tombstoneKey,
+  transitionSchema,
   type Views,
   validAuthority,
   verifyJournal,
@@ -304,6 +312,7 @@ async function readBundle(dir: string, pin: Sha256, stage?: string) {
       [3, 4].includes(m.schemaVersion) &&
       validAuthority(m.sourceAuthority) &&
       Array.isArray(m.blobs) &&
+      /^install:[0-9a-f]{64}$/.test(m.targetInstallationKey) &&
       typeof m.sourceTeam === "string" &&
       m.sourceTeam.length > 0 &&
       ["handoff", "recovery"].includes(m.cutover),
@@ -394,6 +403,7 @@ export type MigrationSource = {
     checkpoint: CommitRef,
   ) => Promise<{ revoked: boolean; inFlight: string[] }>;
   recovery?: RecoveryReservation;
+  validateRecovery?: (...args: Parameters<RecoveryReservation>) => Promise<void>;
   reserveHandoff?: (...args: Parameters<RecoveryReservation>) => Promise<void>;
   clock?: () => number;
 };
@@ -411,12 +421,14 @@ async function guard(tx: StoreTransaction) {
     for (const e of archive.tombstones)
       check(dead.has(tombstoneKey(e)), "unreplayed quarantined tombstone");
 }
+const offlineFenceKey = "migration/offline-fence/v1";
+
 export async function exportMigration(o: MigrationSource) {
   const clock = o.clock ?? Date.now;
   const operation = "migration-" + digest(canonical(o.target)).slice(7);
   check(
     o.sourceTeam &&
-      o.target.key &&
+      /^install:[0-9a-f]{64}$/.test(o.target.key) &&
       o.local.key &&
       o.target.key !== o.local.key &&
       /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(o.target.node),
@@ -451,6 +463,7 @@ export async function exportMigration(o: MigrationSource) {
             state.authority.coordinator === o.local.node,
           "source installation mismatch",
         );
+        check(o.recovery || !(await tx.get("authority", offlineFenceKey)), "source is fenced");
         if (state.state === "retired" || o.recovery) return;
         const p = await verifyJournal(tx);
         const req = { operation, epoch: p.authority.epoch, successor: o.target, checkpoint: p.tip };
@@ -473,7 +486,13 @@ export async function exportMigration(o: MigrationSource) {
         const sourceAuthority = { ...role.authority, ...role.identity };
         const p = await verifyJournal(tx);
         same(role.baseline, p.baseline, "stored baseline");
-        if (!o.recovery || p.retired) {
+        const offlineFence = canonical({ tip: p.tip, successor: o.target });
+        const fenced = await tx.get("authority", offlineFenceKey);
+        if (fenced) {
+          check(o.recovery && fenced === offlineFence, "source is fenced for another export");
+          check(role.lifecycle?.state === "retired", "offline source fence is missing");
+          same(role.lifecycle.successor, o.target, "fenced successor");
+        } else if (!o.recovery || p.retired) {
           check(role.lifecycle?.state === "retired", "retired source required");
           same(p.retired, o.target, "retire successor");
           same(role.lifecycle.successor, o.target, "retired role successor");
@@ -487,6 +506,21 @@ export async function exportMigration(o: MigrationSource) {
           await write(join(stage, "blobs", hash.slice(7)), b.content);
           return b;
         });
+        if (o.recovery) await o.validateRecovery?.(sourceAuthority, p.tip, o.target);
+        if (o.recovery && !p.retired && !fenced) {
+          // Keep the verified journal prefix intact for recovery. The retired local role
+          // prevents coordinator writes on restart, even without the operator inventory.
+          await transitionSchema(tx);
+          await tx.put(
+            "authority",
+            "role",
+            canonical({
+              ...role,
+              lifecycle: { state: "retired", successor: o.target },
+            }),
+          );
+          await tx.put("authority", offlineFenceKey, offlineFence);
+        }
         const m: ExportManifest = {
           version: 1,
           format: "agentrail/export/1",
@@ -508,12 +542,13 @@ export async function exportMigration(o: MigrationSource) {
         await readBundle(stage, digest(raw));
         await syncDir(join(stage, "blobs"));
         await syncDir(stage);
-        if (o.recovery) await o.recovery(sourceAuthority, p.tip, o.target);
         return m;
       });
     });
-    if (manifest.cutover === "handoff")
-      await o.reserveHandoff?.(manifest.sourceAuthority, manifest.tip, o.target);
+    // Commit the local fence before the external reservation can activate the successor.
+    // An interrupted reservation can retry the same fenced cut.
+    if (o.recovery) await o.recovery(manifest.sourceAuthority, manifest.tip, o.target);
+    else await o.reserveHandoff?.(manifest.sourceAuthority, manifest.tip, o.target);
     await rename(stage, o.dir);
     await syncDir(dirname(o.dir));
     return manifest;
@@ -522,11 +557,13 @@ export async function exportMigration(o: MigrationSource) {
   }
 }
 
-// The installation fingerprint is the existing coordinator-identity v1 binding. Derive
-// a domain-separated Ed25519 seed locally; neither the seed nor the id enters a bundle.
+const installationCommitment = (key: KeyObject) =>
+  `install:${digest(key.export({ format: "der", type: "spki" })).slice(7)}`;
+
+// Derive a domain-separated Ed25519 seed locally. Only its public key and commitment leave
+// the destination installation.
 export function migrationIdentity(id: string) {
   check(/^[0-9a-f]{64}$/.test(id), "invalid local installation identity");
-  const key = "install:" + digest("agentrail installation key v1\n" + id).slice(7);
   const seed = createHash("sha256")
     .update("agentrail migration report v1\n" + id)
     .digest();
@@ -535,7 +572,9 @@ export function migrationIdentity(id: string) {
     type: "pkcs8",
     key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]),
   });
-  const publicKey = createPublicKey(privateKey).export({ format: "pem", type: "spki" }).toString();
+  const spki = createPublicKey(privateKey);
+  const key = installationCommitment(spki);
+  const publicKey = spki.export({ format: "pem", type: "spki" }).toString();
   return {
     key,
     publicKey,
@@ -546,23 +585,49 @@ export function migrationIdentity(id: string) {
     }),
   };
 }
-export function verifyImportReport(report: ImportReport, trustedPublicKey: string) {
-  const { signature, publicKey, ...body } = report;
-  return (
-    publicKey === trustedPublicKey &&
-    verify(null, Buffer.from(canonical(body)), publicKey, Buffer.from(signature, "base64"))
-  );
+/** Verify against the successor commitment from the independently checked manifest. */
+export function verifyImportReport(report: ImportReport, targetInstallationKey: string) {
+  try {
+    const { signature, publicKey, ...body } = report;
+    const key = createPublicKey(publicKey);
+    return (
+      key.asymmetricKeyType === "ed25519" &&
+      body.targetInstallationKey === targetInstallationKey &&
+      installationCommitment(key) === targetInstallationKey &&
+      verify(null, Buffer.from(canonical(body)), key, Buffer.from(signature, "base64"))
+    );
+  } catch {
+    return false;
+  }
 }
 
 type ImportedRowKind = "commit" | "event" | "receipt" | "effect" | "timer" | "blob";
-type ImportedRow = { imported: true; manifestDigest: Sha256; sourceTeam: string };
+type ImportedRow = {
+  imported: true;
+  manifestDigest: Sha256;
+  sourceTeam: string;
+  importedGeneration?: number;
+  cutoverAt?: number;
+};
 export async function importedRow(
   tx: Pick<StoreTransaction, "get">,
   kind: ImportedRowKind,
   key: string,
+  observation?: { generation: number; at: number },
 ): Promise<ImportedRow | undefined> {
   const value = await tx.get("checkpoint", `migration/${kind}/${key}`);
-  return value === undefined ? undefined : JSON.parse(value);
+  if (value === undefined) return;
+  const row: ImportedRow = JSON.parse(value);
+  // A digest can recur after cutover. Exempt only observations from the imported history.
+  if (
+    kind === "blob" &&
+    (!observation ||
+      observation.generation !== row.importedGeneration ||
+      row.cutoverAt === undefined ||
+      !(observation.at < row.cutoverAt))
+  )
+    return;
+  return row;
 }
 type Storage =
   | {
@@ -744,7 +809,7 @@ export async function importMigration<C extends Json, S extends Views>(
       if (saved) {
         const r: ImportReport = JSON.parse(saved);
         check(
-          verifyImportReport(r, o.installation.publicKey) &&
+          verifyImportReport(r, m.targetInstallationKey) &&
             r.manifestDigest === o.manifestDigest &&
             canonical(s.target) === canonical(r.target),
           "destination already imported",
@@ -815,7 +880,17 @@ export async function importMigration<C extends Json, S extends Views>(
         for (const e of cut.events) await mark("event", e.id);
         for (const r of cut.receipts) await mark("receipt", r.key);
         for (const q of cut.rows) await mark(q.kind, q.key);
-        for (const b of objects) await mark("blob", b.hash);
+        for (const b of objects) {
+          await tx.put(
+            "checkpoint",
+            `migration/blob/${b.hash}`,
+            canonical({
+              ...provenance,
+              importedGeneration: m.sourceAuthority.epoch,
+              cutoverAt: now,
+            } satisfies ImportedRow),
+          );
+        }
         const r = o.installation.sign({
           manifestDigest: o.manifestDigest,
           target: s.target,
@@ -830,7 +905,7 @@ export async function importMigration<C extends Json, S extends Views>(
           imported: true,
           verified: true,
         });
-        check(verifyImportReport(r, o.installation.publicKey), "invalid report signature");
+        check(verifyImportReport(r, m.targetInstallationKey), "invalid report signature");
         await tx.put("authority", reportKey, canonical(r));
         await rm(stage, { recursive: true, force: true });
         await tx.removeProjection(stageKey);

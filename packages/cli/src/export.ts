@@ -4,7 +4,7 @@ import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { canonical, mintWriterId, type OperatorFence, sameTip, storedRole } from "@agentrail/core";
 import { openSqlite, type SqliteOpen } from "@agentrail/store";
-import { exportMigration, type RecoveryReservation } from "@agentrail/sync";
+import { exportMigration, migrationIdentity, type RecoveryReservation } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
 import { hashBytes } from "@agentrail/workflow";
 import {
@@ -97,6 +97,7 @@ async function reserve(
   mode: "handoff" | "recovery",
   params: Parameters<RecoveryReservation>,
   confirmed?: OperatorFence["confirmed"],
+  validateOnly = false,
 ) {
   const [source, tip, target] = params;
   const path = inventoryPath(env),
@@ -138,6 +139,7 @@ async function reserve(
   )
     throw Error("missing or competing recovery reservation");
   const fence = confirmed ? await operatorFence(env, book, source.key, confirmed) : undefined;
+  if (validateOnly) return fence;
   await updateInventory(path, book.revision, (i) => {
     const previous = i.epochs[source.epoch - 1];
     if (!previous || previous.key !== source.key || previous.status !== "active")
@@ -191,8 +193,9 @@ export async function runExport(
     try {
       const role = await store.transaction(storedRole);
       const bound = role?.role === "coordinator" ? (role.identity ?? role.authority) : undefined;
+      const committedKey = migrationIdentity((await readFile(key.value.file, "utf8")).trim()).key;
       const local = coordinatorIdentity(state, {
-        key: () => key.value.key,
+        key: () => (bound?.key === committedKey ? committedKey : key.value.key),
         ...(bound?.key && { node: bound.coordinator }),
       });
       if (!local.ok) throw Error(local.error);
@@ -264,7 +267,12 @@ export async function runExport(
           });
           return { revoked: true, inFlight };
         },
-        ...(args.confirmed && { recovery: recoveryReservation(env, args.confirmed) }),
+        ...(args.confirmed && {
+          recovery: recoveryReservation(env, args.confirmed),
+          validateRecovery: async (...params) => {
+            await reserve(env, "recovery", params, args.confirmed, true);
+          },
+        }),
       });
       return {
         code: 0,
