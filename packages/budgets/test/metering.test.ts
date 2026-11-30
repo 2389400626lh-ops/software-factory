@@ -376,11 +376,11 @@ it("excludes the imported blob generation and meters a new generation of the sam
   const hash = "b".repeat(64);
   const facts: MeterRow[] = [];
   const queued: string[] = [];
+  const provenance = { imported: true, sourceTeam: "old-team", manifestDigest };
+  let marker: typeof provenance & { cutoverAt?: number; importedGeneration?: number } = provenance;
   const writer = {
     get: async (_bucket: string, key: string) =>
-      key === `migration/blob/sha256:${hash}`
-        ? JSON.stringify({ imported: true, sourceTeam: "old-team", manifestDigest })
-        : undefined,
+      key === `migration/blob/sha256:${hash}` ? JSON.stringify(marker) : undefined,
     findFact: async () => undefined,
     insertFact: async (_key: string, row: MeterRow) => {
       facts.push(row);
@@ -432,6 +432,40 @@ it("excludes the imported blob generation and meters a new generation of the sam
       })
     ).ok,
   ).toBe(true);
-  expect(facts.map((fact) => fact.imported)).toEqual([true, undefined]);
-  expect(queued).toHaveLength(1);
+  const cutoverAt = Date.parse(start);
+  const importedGeneration = 1;
+  marker = { ...provenance, cutoverAt, importedGeneration };
+  expect((await appendMeterRow(writer, charge("missing"), source)).ok).toBe(false);
+  expect(
+    (
+      await appendMeterRow(writer, charge("wrong-manifest"), {
+        ...source,
+        blobGeneration: { objectVersion: "wrong-manifest", manifestDigest: hash },
+      })
+    ).ok,
+  ).toBe(false);
+  for (const [objectVersion, observation] of [
+    ["historical", { generation: importedGeneration, at: cutoverAt - 1 }],
+    ["at-cutover", { generation: importedGeneration, at: cutoverAt }],
+    ["different-generation", { generation: importedGeneration + 1, at: cutoverAt - 1 }],
+    ["period-start-at-cutover", undefined],
+  ] as const) {
+    expect(
+      (
+        await appendMeterRow(writer, charge(objectVersion), {
+          ...source,
+          blobGeneration: { objectVersion, manifestDigest, ...(observation && { observation }) },
+        })
+      ).ok,
+    ).toBe(true);
+  }
+  expect(facts.map((fact) => fact.imported)).toEqual([
+    true,
+    undefined,
+    true,
+    undefined,
+    undefined,
+    undefined,
+  ]);
+  expect(queued).toHaveLength(4);
 });
