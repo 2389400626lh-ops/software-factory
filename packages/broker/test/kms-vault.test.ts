@@ -3,14 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalKmsProvider } from "@agentrail/blobs";
 import { expect, it } from "vitest";
+import { grantId, secret } from "../src/index.ts";
 import {
   createFileKmsVaultStorage,
   createKmsVault,
   createMemoryKmsVaultStorage,
-  grantId,
-  secret,
   type VaultAddress,
-} from "../src/index.ts";
+} from "../src/kms-vault.ts";
 
 const scope = { tenantId: "test-tenant", teamId: "test-team" };
 const key = { issuer: "test-issuer", subject: "test-user", resource: "test-resource" };
