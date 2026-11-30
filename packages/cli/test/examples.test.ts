@@ -21,13 +21,14 @@ describe("factory validate examples", () => {
   it("reads every YAML file: config, the overlay, pools, events and read models", () => {
     const out = run(["validate", examples, "--json"], { cwd: examples });
     const { files } = JSON.parse(out.stdout) as ValidationReport;
-    expect(files).toHaveLength(33);
+    expect(files).toHaveLength(34);
     expect(files).toEqual(
       expect.arrayContaining([
         "examples/factory.yaml",
         "examples/overlay/.factory/workflows/web.issue-to-pr.yaml",
         "examples/pools/vpc-prod-readonly.yaml",
         "examples/events/run-lifecycle.yaml",
+        "examples/events/hosted-directory.yaml",
         "examples/read-models/inbox-items.yaml",
       ]),
     );
