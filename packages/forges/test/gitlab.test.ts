@@ -94,3 +94,15 @@ it("finds an existing status by pipeline, ref and run/stage key before posting",
     await fake.close();
   }
 });
+
+it("denies private and loopback origins with the default outbound transport", async () => {
+  for (const host of ["127.0.0.1", "10.0.0.1", "[::1]"]) {
+    const client = createGitLabClient({
+      binding: { ...gitlabBinding, origin: `https://${host}` },
+      credential: () => "test-token-forge",
+    });
+    await expect(client.readChangeState({ repoId: "42", number: 2 })).rejects.toThrow(
+      "Outbound destination refused",
+    );
+  }
+});

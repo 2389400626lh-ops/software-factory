@@ -1,10 +1,11 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createBitbucketClient } from "@agentrail/forges";
 import {
   bitbucketBinding,
   bitbucketPr,
   bitbucketUser,
   fakeForge,
+  head,
   reply,
   repoId,
   revision,
@@ -44,7 +45,7 @@ it("verifies the exact Bitbucket body, binds the repository and shares revision 
     const proof = forge.webhook.verify(delivery, secrets);
     expect(proof).toMatchObject({
       ok: true,
-      delivery: { auth: "signature", eventKey: deliveryId },
+      delivery: { auth: "signature" },
     });
     expect(
       forge.webhook.verify({ ...delivery, body: new TextEncoder().encode("{}") }, secrets),
@@ -53,6 +54,23 @@ it("verifies the exact Bitbucket body, binds the repository and shares revision 
       code: "missing_signature",
     });
     if (!proof.ok) throw Error("Expected authenticated delivery");
+    expect(proof.delivery.eventKey).toContain(
+      createHash("sha256").update(delivery.body).digest("hex"),
+    );
+    const replay = forge.webhook.verify(
+      {
+        ...delivery,
+        headers: {
+          ...delivery.headers,
+          "x-request-uuid": "{eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee}",
+        },
+      },
+      secrets,
+    );
+    expect(replay).toMatchObject({ ok: true, delivery: { eventKey: proof.delivery.eventKey } });
+    const changedEvent = forge.webhook.verify(inbound(event, "pullrequest:updated"), secrets);
+    if (!changedEvent.ok) throw Error("Expected authenticated delivery");
+    expect(changedEvent.delivery.eventKey).not.toBe(proof.delivery.eventKey);
     const result = await forge.webhook.parse(proof.delivery);
     if (!result.ok) throw Error("Expected parsed delivery");
     const polled = await forge.poll();
@@ -73,6 +91,7 @@ it("verifies the exact Bitbucket body, binds the repository and shares revision 
 
 it("maps signed comment commands and reads back approval or change-request state", async () => {
   const fake = await fakeForge((req, res) => {
+    if (req.url?.endsWith(`/commit/${head.slice(0, 12)}`)) return reply(res, { hash: head });
     if (req.url?.endsWith("/pullrequests/2"))
       return reply(
         res,
@@ -87,7 +106,16 @@ it("maps signed comment commands and reads back approval or change-request state
       createBitbucketClient({ ...fake, workspaceId, binding: bitbucketBinding }),
     );
     const checked = webhook.verify(
-      inbound({ ...event, actor: bitbucketUser }, "pullrequest:approved"),
+      inbound(
+        {
+          ...event,
+          pullrequest: bitbucketPr({
+            source: { ...event.pullrequest.source, commit: { hash: head.slice(0, 12) } },
+          }),
+          actor: bitbucketUser,
+        },
+        "pullrequest:approved",
+      ),
       secrets,
     );
     if (!checked.ok) throw Error("Expected authenticated delivery");

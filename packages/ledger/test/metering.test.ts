@@ -1,6 +1,8 @@
+import { hostedSchemaDdl } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
 import {
   appendMeterRow,
+  METERING_SCHEMA_SQL,
   type MeterRow,
   type MeterWriteTransaction,
   storageMeterRow,
@@ -112,4 +114,8 @@ describe("metering ledger", () => {
     expect([...facts.values()]).toEqual([row, imported]);
     expect(queue).toHaveLength(1);
   });
+});
+
+it("keeps the standalone metering SQL aligned with the hosted schema", () => {
+  expect(hostedSchemaDdl).toContain(METERING_SCHEMA_SQL.trim());
 });

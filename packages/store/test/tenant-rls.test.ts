@@ -1,4 +1,5 @@
 import { engine, verifyJournal } from "@agentrail/core";
+import type { PoolClient } from "pg";
 import { describe, expect, it } from "vitest";
 import { credentialDigest, PreScopeLookup } from "../src/pre-scope.ts";
 import { verifyRlsCatalog } from "../src/tenant-catalog.ts";
@@ -19,14 +20,19 @@ const b = { ...a, teamId: "yellow" };
 const c = { ...a, tenantId: "00000000-0000-0000-0000-000000000002" };
 
 it("declares forced, fail-closed RLS for the whole hosted inventory", () => {
-  for (const table of [...teamTables, "org_config"]) {
+  expect(teamTables).toEqual(expect.arrayContaining(["meter_rows", "meter_billing_outbox"]));
+  for (const table of [...teamTables, "org_config", "tenant_placements"]) {
     expect(hostedSchemaDdl).toContain(`ALTER TABLE hosted.${table} ENABLE ROW LEVEL SECURITY`);
     expect(hostedSchemaDdl).toContain(`ALTER TABLE hosted.${table} FORCE ROW LEVEL SECURITY`);
     const policy = hostedSchemaDdl
-      .split("\n")
-      .find((line) => line.startsWith("CREATE POLICY") && line.includes(`ON hosted.${table} `));
+      .split(";")
+      .find(
+        (statement) =>
+          statement.trimStart().startsWith("CREATE POLICY") &&
+          statement.includes(`ON hosted.${table} `),
+      );
     expect(policy).toContain("NULLIF(current_setting('app.tenant_id', true),'')::uuid");
-    if (table !== "org_config")
+    if (teamTables.includes(table))
       expect(policy).toContain("NULLIF(current_setting('app.team_id', true),'')");
   }
 });
@@ -207,6 +213,110 @@ describe.skipIf(!pgUrl)("deployed Postgres policies", () => {
           await expect(verifyRlsCatalog(app)).rejects.toThrow();
           if (repair) await admin.query(repair);
         }
+      }),
+    30000,
+  );
+
+  it(
+    "isolates team metering and shares placements only across teams of the same tenant",
+    () =>
+      withHosted(async ({ admin, app, provision }) => {
+        for (const scope of [a, b, c]) await provisionHostedTeam(provision, scope);
+        const scoped = async (scope: typeof a, work: (conn: PoolClient) => Promise<void>) => {
+          const conn = await app.connect();
+          try {
+            await conn.query("BEGIN");
+            await conn.query(
+              "SELECT set_config('app.tenant_id',$1,true),set_config('app.team_id',$2,true)",
+              [scope.tenantId, scope.teamId],
+            );
+            await work(conn);
+            await conn.query("COMMIT");
+          } finally {
+            await conn.query("ROLLBACK");
+            conn.release();
+          }
+        };
+        for (const [index, scope] of [a, b, c].entries()) {
+          await scoped(scope, async (conn) => {
+            await conn.query(
+              `INSERT INTO hosted.meter_rows
+            (id,org_id,project_id,at,source_ref,kind,provider,account_ref,compute_origin)
+            VALUES ($1,'org','project',now(),'source','compute_byo','worker','customer','byo_worker')`,
+              [String(index)],
+            );
+            await conn.query("INSERT INTO hosted.meter_billing_outbox(id) VALUES ($1)", [
+              String(index),
+            ]);
+            await conn.query("INSERT INTO hosted.tenant_placements(id,value) VALUES ($1,'held')", [
+              String(index),
+            ]);
+          });
+        }
+        for (const [index, scope] of [a, b, c].entries()) {
+          await scoped(scope, async (conn) => {
+            for (const table of ["meter_rows", "meter_billing_outbox"]) {
+              expect((await conn.query(`SELECT id FROM hosted.${table}`)).rows).toEqual([
+                { id: String(index) },
+              ]);
+            }
+            expect(
+              (await conn.query("SELECT id FROM hosted.tenant_placements ORDER BY id")).rows,
+            ).toEqual(index === 2 ? [{ id: "2" }] : [{ id: "0" }, { id: "1" }]);
+          });
+        }
+        for (const table of ["meter_rows", "meter_billing_outbox", "tenant_placements"]) {
+          expect((await app.query(`SELECT id FROM hosted.${table}`)).rows).toEqual([]);
+        }
+        await expect(
+          scoped(a, async (conn) => {
+            await conn.query(
+              "INSERT INTO hosted.meter_billing_outbox(team_id,id) VALUES ($1,'1')",
+              [b.teamId],
+            );
+          }),
+        ).rejects.toThrow(/row-level security/);
+        await expect(
+          scoped(a, async (conn) => {
+            await conn.query(
+              "INSERT INTO hosted.tenant_placements(tenant_id,id,value) VALUES ($1,'x','held')",
+              [c.tenantId],
+            );
+          }),
+        ).rejects.toThrow(/row-level security/);
+        await scoped(a, async (conn) => {
+          await conn.query(`INSERT INTO hosted.meter_rows
+            (id,org_id,project_id,at,source_ref,kind,provider,account_ref,compute_origin,
+             imported,source_tenant_id,source_team_id,source_id)
+            VALUES ('imported','org','project',now(),'source','compute_byo','worker','customer',
+             'byo_worker',true,'source-tenant','source-team','source-row')`);
+        });
+        for (const sql of [
+          "UPDATE hosted.meter_rows SET platform_fee_usd=1 WHERE id='0'",
+          "UPDATE hosted.meter_rows SET kind='model', source='model_proxy', key_origin='byo', provider_cost_usd=1, billed_usd=1 WHERE id='0'",
+          "UPDATE hosted.meter_rows SET kind='storage', bucket_origin='customer', storage_event='period_charge', billed_usd=1 WHERE id='0'",
+          "INSERT INTO hosted.meter_billing_outbox(id,imported) VALUES ('imported',true)",
+        ]) {
+          await expect(
+            scoped(a, async (conn) => {
+              await conn.query(sql);
+            }),
+          ).rejects.toThrow(/check constraint/);
+        }
+        await expect(
+          scoped(a, async (conn) => {
+            await conn.query("INSERT INTO hosted.meter_billing_outbox(id) VALUES ('imported')");
+          }),
+        ).rejects.toThrow(/foreign key constraint/);
+        await admin.query("ALTER TABLE hosted.meter_rows ALTER COLUMN team_id SET DEFAULT 'blue'");
+        await expect(verifyRlsCatalog(app)).rejects.toThrow(/scope column: meter_rows.team_id/);
+        await admin.query(
+          "ALTER TABLE hosted.meter_rows ALTER COLUMN team_id SET DEFAULT NULLIF(current_setting('app.team_id', true),'')",
+        );
+        await admin.query(
+          "ALTER TABLE hosted.tenant_placements ALTER COLUMN tenant_id DROP DEFAULT",
+        );
+        await expect(verifyRlsCatalog(app)).rejects.toThrow(/scope column/);
       }),
     30000,
   );

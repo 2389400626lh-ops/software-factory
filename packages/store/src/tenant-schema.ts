@@ -44,7 +44,12 @@ const dataTables = {
   ),
 };
 
-export const teamTables = Object.freeze([...Object.keys(dataTables), "team_versions"]);
+export const teamTables = Object.freeze([
+  ...Object.keys(dataTables),
+  "team_versions",
+  "meter_rows",
+  "meter_billing_outbox",
+]);
 const force = (name: string) => `ALTER TABLE hosted.${name} ENABLE ROW LEVEL SECURITY;
   ALTER TABLE hosted.${name} FORCE ROW LEVEL SECURITY;`;
 
@@ -85,6 +90,126 @@ CREATE POLICY org_read ON hosted.org_config FOR SELECT TO sf_app USING (${tenant
 CREATE POLICY org_write ON hosted.org_config FOR ALL TO sf_org_writer USING (${tenantPredicate}) WITH CHECK (${tenantPredicate});
 GRANT SELECT ON hosted.org_config TO sf_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.org_config TO sf_org_writer;
+
+CREATE TABLE hosted.tenant_placements (tenant_id uuid NOT NULL DEFAULT ${tenant},
+ id text NOT NULL, value text NOT NULL, PRIMARY KEY (tenant_id,id));
+${force("tenant_placements")}
+CREATE POLICY tenant_rows ON hosted.tenant_placements FOR ALL TO sf_app USING (${tenantPredicate}) WITH CHECK (${tenantPredicate});
+GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.tenant_placements TO sf_app;
+
+-- Keep in sync with the ledger's METERING_SCHEMA_SQL.
+CREATE TABLE hosted.meter_rows (
+  tenant_id uuid NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true),'')::uuid,
+  team_id text NOT NULL DEFAULT NULLIF(current_setting('app.team_id', true),''),
+  id text NOT NULL,
+  org_id text NOT NULL,
+  project_id text NOT NULL,
+  at timestamptz NOT NULL,
+  source_ref text NOT NULL,
+  imported boolean NOT NULL DEFAULT false,
+  source_tenant_id text,
+  source_team_id text,
+  source_id text,
+  kind text NOT NULL CHECK (kind IN ('model', 'compute_hosted', 'compute_byo', 'storage', 'adjustment')),
+  provider text NOT NULL,
+  account_ref text NOT NULL,
+  provider_cost_usd numeric,
+  platform_fee_usd numeric,
+  billed_usd numeric,
+  source text,
+  key_origin text,
+  model text,
+  input_tokens bigint,
+  output_tokens bigint,
+  cache_read_tokens bigint,
+  cache_write_tokens bigint,
+  price_table_version text,
+  compute_origin text,
+  duration_seconds numeric,
+  bucket_origin text,
+  bucket_ref text,
+  object_sha256 text,
+  object_version text,
+  delta_bytes numeric,
+  storage_event text,
+  byte_milliseconds numeric,
+  corrects text,
+  upstream_adjustment_id text,
+  reason text,
+  product text,
+  period_start timestamptz,
+  period_end timestamptz,
+  adjustable boolean GENERATED ALWAYS AS (COALESCE(
+    (kind IN ('model', 'storage') AND billed_usd > 0)
+    OR (kind = 'compute_hosted' AND provider_cost_usd > 0), false
+  )) STORED,
+  target_adjustable boolean GENERATED ALWAYS AS (CASE WHEN kind = 'adjustment' THEN true END) STORED,
+  PRIMARY KEY (tenant_id, team_id, id),
+  FOREIGN KEY (tenant_id, team_id) REFERENCES hosted.team_versions (tenant_id, team_id),
+  UNIQUE (tenant_id, team_id, id, imported),
+  UNIQUE (tenant_id, team_id, id, adjustable),
+  CHECK (
+    (imported AND source_tenant_id IS NOT NULL AND source_team_id IS NOT NULL AND source_id IS NOT NULL)
+    OR (NOT imported AND source_tenant_id IS NULL AND source_team_id IS NULL AND source_id IS NULL)
+  ),
+  CHECK (billed_usd IS NULL OR billed_usd::text NOT IN ('NaN', 'Infinity', '-Infinity')),
+  CHECK (provider_cost_usd IS NULL OR (provider_cost_usd >= 0 AND provider_cost_usd < 'Infinity'::numeric)),
+  CHECK (platform_fee_usd IS NULL OR (platform_fee_usd >= 0 AND platform_fee_usd < 'Infinity'::numeric)),
+  CHECK (kind <> 'compute_byo' OR (
+    compute_origin IS NOT NULL AND compute_origin IN ('byo_worker', 'byo_account')
+    AND provider_cost_usd IS NULL AND platform_fee_usd IS NULL AND billed_usd IS NULL
+  )),
+  CHECK (kind <> 'compute_hosted' OR (
+    compute_origin IS NOT NULL AND compute_origin = 'hosted'
+    AND provider_cost_usd IS NOT NULL AND platform_fee_usd IS NOT NULL
+    AND billed_usd IS NOT NULL AND billed_usd >= 0
+    AND billed_usd = provider_cost_usd + platform_fee_usd
+  )),
+  CHECK (kind = 'compute_hosted' OR platform_fee_usd IS NULL),
+  CHECK (kind <> 'model' OR (
+    source IS NOT NULL AND source = 'model_proxy'
+    AND key_origin IS NOT NULL AND provider_cost_usd IS NOT NULL AND billed_usd IS NOT NULL
+    AND ((key_origin = 'platform' AND billed_usd = provider_cost_usd)
+      OR (key_origin = 'byo' AND billed_usd = 0))
+  )),
+  CHECK (kind <> 'storage' OR (
+    bucket_origin IS NOT NULL AND billed_usd IS NOT NULL AND storage_event IS NOT NULL
+    AND ((storage_event IN ('created', 'deleted') AND billed_usd = 0) OR storage_event = 'period_charge')
+    AND ((bucket_origin = 'platform' AND billed_usd >= 0)
+      OR (bucket_origin = 'customer' AND billed_usd = 0))
+  )),
+  CHECK (kind <> 'adjustment' OR (
+    corrects IS NOT NULL AND upstream_adjustment_id IS NOT NULL AND billed_usd IS NOT NULL AND billed_usd < 0
+  )),
+  FOREIGN KEY (tenant_id, team_id, corrects, target_adjustable)
+    REFERENCES hosted.meter_rows (tenant_id, team_id, id, adjustable)
+);
+
+CREATE TABLE hosted.meter_billing_outbox (
+  tenant_id uuid NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true),'')::uuid,
+  team_id text NOT NULL DEFAULT NULLIF(current_setting('app.team_id', true),''),
+  id text NOT NULL,
+  imported boolean NOT NULL DEFAULT false CHECK (NOT imported),
+  attempted boolean NOT NULL DEFAULT false,
+  receipt text CHECK (receipt IS NULL OR (attempted AND length(btrim(receipt)) > 0)),
+  PRIMARY KEY (tenant_id, team_id, id),
+  FOREIGN KEY (tenant_id, team_id) REFERENCES hosted.team_versions (tenant_id, team_id),
+  FOREIGN KEY (tenant_id, team_id, id, imported) REFERENCES hosted.meter_rows (tenant_id, team_id, id, imported)
+);
+
+ALTER TABLE hosted.meter_rows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hosted.meter_rows FORCE ROW LEVEL SECURITY;
+CREATE POLICY team_rows ON hosted.meter_rows FOR ALL TO sf_app
+  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''))
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''));
+GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.meter_rows TO sf_app;
+
+ALTER TABLE hosted.meter_billing_outbox ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hosted.meter_billing_outbox FORCE ROW LEVEL SECURITY;
+CREATE POLICY team_rows ON hosted.meter_billing_outbox FOR ALL TO sf_app
+  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''))
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true),'')::uuid AND team_id = NULLIF(current_setting('app.team_id', true),''));
+GRANT SELECT,INSERT,UPDATE,DELETE ON hosted.meter_billing_outbox TO sf_app;
 
 CREATE TABLE sf_routing.credentials (kind text NOT NULL CHECK (kind IN
  ('session','device_key','relay_endpoint','sso_connection','enrollment_token')),

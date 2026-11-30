@@ -3,14 +3,18 @@ import { hostedRoles, teamTables } from "./tenant-schema.ts";
 
 // Compare PostgreSQL's deparsed expressions exactly, including the setting names and
 // casts. An additional permissive policy or changed expression requires migration review.
-const tenant =
-  "(tenant_id = (NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid)";
-const team = `(${tenant} AND (team_id = NULLIF(current_setting('app.team_id'::text, true), ''::text)))`;
+const tenantDefault = "(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid";
+const teamDefault = "NULLIF(current_setting('app.team_id'::text, true), ''::text)";
+const tenant = `(tenant_id = ${tenantDefault})`;
+const team = `(${tenant} AND (team_id = ${teamDefault}))`;
+const tenantTables = ["org_config", "tenant_placements"];
 
 function expectedPolicy(table: string, name: string) {
   if (table === "org_config") {
     if (name === "org_read") return ["sf_app", "SELECT", tenant, ""];
     if (name === "org_write") return ["sf_org_writer", "ALL", tenant, tenant];
+  } else if (table === "tenant_placements") {
+    if (name === "tenant_rows") return ["sf_app", "ALL", tenant, tenant];
   } else if (table === "team_versions") {
     if (name === "team_read") return ["sf_app", "SELECT", team, ""];
     if (name === "team_birth") return ["sf_provision", "INSERT", "", team];
@@ -60,7 +64,7 @@ export async function verifyRlsCatalog(pool: pg.Pool) {
       (i.inhparent IN (SELECT oid FROM pg_class WHERE relnamespace='hosted'::regnamespace) AND c.relkind <> 'i') OR
       (c.relkind IN ('v','m') AND n.nspname NOT IN ('pg_catalog','information_schema')
         AND has_schema_privilege(current_user,n.oid,'USAGE') AND (has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE') OR has_table_privilege(current_user,c.oid,'DELETE')))`);
-    const names = new Set([...teamTables, "org_config"]);
+    const names = new Set([...teamTables, ...tenantTables]);
     for (const r of rows) {
       if (r.relkind === "v" && r.invoker) continue;
       if (
@@ -75,10 +79,34 @@ export async function verifyRlsCatalog(pool: pg.Pool) {
         throw new Error(`unsafe hosted relation: ${r.relname}`);
     }
     if (names.size) throw new Error("missing hosted relations");
+    const { rows: columns } = await client.query(`
+      SELECT c.relname, a.attname, a.attnotnull, a.attgenerated,
+        a.atttypid::regtype::text AS type, pg_get_expr(d.adbin,d.adrelid) AS default_expr
+      FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+      LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE c.relnamespace='hosted'::regnamespace AND c.relkind='r'
+        AND a.attnum>0 AND NOT a.attisdropped AND a.attname IN ('tenant_id','team_id')`);
+    const expectedColumns = new Set([
+      ...[...teamTables, ...tenantTables].map((name) => `${name}.tenant_id`),
+      ...teamTables.map((name) => `${name}.team_id`),
+    ]);
+    for (const column of columns) {
+      const key = `${column.relname}.${column.attname}`;
+      const isTenant = column.attname === "tenant_id";
+      if (
+        !expectedColumns.delete(key) ||
+        !column.attnotnull ||
+        column.attgenerated !== "" ||
+        column.type !== (isTenant ? "uuid" : "text") ||
+        column.default_expr !== (isTenant ? tenantDefault : teamDefault)
+      )
+        throw new Error(`unsafe hosted scope column: ${key}`);
+    }
+    if (expectedColumns.size) throw new Error("missing hosted scope column");
     const { rows: policies } =
       await client.query(`SELECT tablename,policyname,roles::text[],cmd,permissive,qual,with_check
       FROM pg_policies WHERE schemaname='hosted'`);
-    if (policies.length !== teamTables.length + 3)
+    if (policies.length !== teamTables.length + 4)
       throw new Error("hosted policy inventory mismatch");
     for (const p of policies) {
       const expected = expectedPolicy(p.tablename, p.policyname);

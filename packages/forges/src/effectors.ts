@@ -216,10 +216,17 @@ export function createForgeEffectors(
         if (!matchRefs(change, headRef, baseRef))
           return failed("change_mismatch", "The source repository or change refs differ");
         if (change.head !== head) return failed("head_moved", "The approved head does not match");
-        if (change.state === "merged")
+        if (change.state === "merged") {
+          if (!change.landed)
+            return failed(
+              "merge_unknown",
+              "The destination has not confirmed the landed commit",
+              true,
+            );
           return change.landed === head
             ? applied(change)
             : failed("merge_conflict", "The forge recorded a different landed commit");
+        }
         if (change.state !== "open" || change.draft || change.autoMerge)
           return failed("not_mergeable", "The change is closed, draft or queued");
         if (change.base !== base) return failed("base_moved", "The approved base does not match");

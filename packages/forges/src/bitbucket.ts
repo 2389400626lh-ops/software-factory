@@ -14,6 +14,7 @@ import {
   bind,
   digest,
   type ForgeConnection,
+  ForgeHttpError,
   http,
   identityKey,
   type JsonObject,
@@ -94,7 +95,14 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
   function participants(pr: JsonObject) {
     return pr.participants == null ? [] : array(pr.participants).map(object);
   }
-  function normalize(pr: JsonObject): ForgeChange {
+  async function resolveCommit(value: unknown, signal?: AbortSignal): Promise<string> {
+    const hash = str(value);
+    if (!/^[a-f0-9]{7,39}$/.test(hash)) return sha(hash);
+    const full = sha((await api.data(`commit/${hash}`, { signal })).hash);
+    if (!full.startsWith(hash)) throw Error("Bitbucket commit hash does not match its prefix");
+    return full;
+  }
+  async function normalize(pr: JsonObject, signal?: AbortSignal): Promise<ForgeChange> {
     assertRepo(pr);
     const source = object(pr.source),
       destination = object(pr.destination);
@@ -102,11 +110,16 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
     if (raw !== "OPEN" && raw !== "MERGED" && raw !== "DECLINED" && raw !== "SUPERSEDED")
       throw Error("Unexpected Bitbucket PR state");
     const revision = normalizedTime(pr.updated_on);
+    const [head, base, landed] = await Promise.all([
+      resolveCommit(object(source.commit).hash, signal),
+      resolveCommit(object(destination.commit).hash, signal),
+      pr.merge_commit == null ? undefined : resolveCommit(object(pr.merge_commit).hash, signal),
+    ]);
     return {
       repoId,
       number: positiveId(pr.id),
-      head: sha(object(source.commit).hash),
-      base: sha(object(destination.commit).hash),
+      head,
+      base,
       headRef: str(object(source.branch).name),
       baseRef: str(object(destination.branch).name),
       sourceRepoId: source.repository == null ? null : uuid(object(source.repository).uuid),
@@ -115,18 +128,18 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
       body: text(pr.description),
       url: html(pr),
       draft: pr.draft === true,
-      autoMerge: pr.queued === true,
+      autoMerge: pr.queued !== false,
       checks: "unknown",
       approvals: participants(pr)
         .filter((p) => p.approved === true)
         .map((p) => identityKey(bitbucketIdentity(p.user))),
       ...(pr.author != null && { author: bitbucketIdentity(pr.author) }),
-      ...(pr.merge_commit != null && { landed: sha(object(pr.merge_commit).hash) }),
+      ...(landed && { landed }),
       ...(revision && { revision }),
     };
   }
   async function readChangeState(key: ChangeKey, signal?: AbortSignal) {
-    return normalize(await rawChange(key, signal));
+    return normalize(await rawChange(key, signal), signal);
   }
   async function sameSnapshot(before: ForgeChange, signal?: AbortSignal) {
     const after = await readChangeState(before, signal);
@@ -141,7 +154,7 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
   async function readBranch(ref: string, signal?: AbortSignal) {
     const branch = await api.data(`refs/branches/${encodeURIComponent(str(ref))}`, { signal });
     if (branch.name !== ref) throw Error("Unexpected Bitbucket branch");
-    return sha(object(branch.target).hash);
+    return resolveCommit(object(branch.target).hash, signal);
   }
   async function readBranchForMerge(change: ForgeChange, signal?: AbortSignal) {
     const branch = await api.data(`refs/branches/${encodeURIComponent(change.baseRef)}`, {
@@ -149,7 +162,7 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
     });
     if (branch.name !== change.baseRef || !array(branch.merge_strategies).includes("fast_forward"))
       throw Error("Bitbucket destination must support fast-forward");
-    const base = sha(object(branch.target).hash);
+    const base = await resolveCommit(object(branch.target).hash, signal);
     return { base, head: await readBranch(change.headRef, signal) };
   }
   function decodeComment(comment: JsonObject): ForgeComment {
@@ -179,13 +192,24 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
           close_source_branch: false,
         },
       }),
+      signal,
     );
   }
   async function publishStatus(status: ForgeStatus, signal?: AbortSignal) {
     const key = statusKey(status.runId, status.stageId);
     const state = { pending: "INPROGRESS", passed: "SUCCESSFUL", failed: "FAILED" }[status.state];
-    // POST is an upsert by key on this commit for the same broker principal.
-    const item = await api.data(`commit/${sha(status.sha)}/statuses/build`, {
+    const path = `commit/${sha(status.sha)}/statuses/build`;
+    // A delayed initial status must not replace a terminal result.
+    if (state === "INPROGRESS") {
+      try {
+        const previous = await api.data(`${path}/${key}`, { signal });
+        if (previous.key !== key) throw Error("Unexpected Bitbucket status receipt");
+        if (["SUCCESSFUL", "FAILED", "STOPPED"].includes(text(previous.state))) return key;
+      } catch (error) {
+        if (!(error instanceof ForgeHttpError) || error.status !== 404) throw error;
+      }
+    }
+    const item = await api.data(path, {
       method: "POST",
       signal,
       body: {
@@ -243,21 +267,20 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
       });
       for (const state of ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"])
         params.append("state", state);
-      return (await api.pages(`${collection}?${params}`, signal))
-        .filter((pr) => {
-          assertRepo(pr);
-          const source = object(pr.source);
-          return (
-            source.repository != null &&
-            uuid(object(source.repository).uuid) === repoId &&
-            object(source.branch).name === ref
-          );
-        })
-        .map(normalize);
+      const changes = (await api.pages(`${collection}?${params}`, signal)).filter((pr) => {
+        assertRepo(pr);
+        const source = object(pr.source);
+        return (
+          source.repository != null &&
+          uuid(object(source.repository).uuid) === repoId &&
+          object(source.branch).name === ref
+        );
+      });
+      return Promise.all(changes.map((pr) => normalize(pr, signal)));
     },
     async reviews(key: ChangeKey, signal?: AbortSignal) {
       const pr = await rawChange(key, signal);
-      const before = normalize(pr);
+      const before = await normalize(pr, signal);
       const comments = await listComments(key, signal);
       await sameSnapshot(before, signal);
       const event = (
@@ -322,10 +345,12 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
           signal,
           body: { merge_strategy: "fast_forward", close_source_branch: false },
         }),
+        signal,
       );
     },
     revert: openChange,
     readRawChange: rawChange,
+    resolveCommit,
     async pollPage(
       resource: "pullrequests" | "issues",
       next?: string,
@@ -345,6 +370,7 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
     readChangeState: typeof readChangeState;
     readBranchForMerge: typeof readBranchForMerge;
     readRawChange: typeof rawChange;
+    resolveCommit: typeof resolveCommit;
     pollPage: unknown;
   };
 }

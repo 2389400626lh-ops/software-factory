@@ -9,6 +9,7 @@
     "./testing": "./test/fixture.ts"
   },
   "dependencies": {
+    "@agentrail/net": "workspace:*",
     "@agentrail/workflow": "workspace:*"
   }
 }

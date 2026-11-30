@@ -44,7 +44,14 @@ const signal = new AbortController().signal;
 const bot = bitbucketIdentity(bitbucketUser);
 
 it("requires Bitbucket durable fencing and the fresh source SHA before an approved fast-forward", async () => {
-  let pr = bitbucketPr();
+  const original = bitbucketPr();
+  const short = (values: Record<string, unknown> = {}) =>
+    bitbucketPr({
+      source: { ...original.source, commit: { hash: head.slice(0, 12) } },
+      destination: { ...original.destination, commit: { hash: base.slice(0, 12) } },
+      ...values,
+    });
+  let pr = short();
   let source = head;
   let target = base;
   let fenced = false;
@@ -52,6 +59,9 @@ it("requires Bitbucket durable fencing and the fresh source SHA before an approv
   const fake = await fakeForge(async (req, res) => {
     const path = req.url?.split("?")[0]?.split("/").slice(5).join("/");
     if (path === "pullrequests/2") return reply(res, pr);
+    for (const hash of [base, head, other]) {
+      if (path === `commit/${hash.slice(0, 12)}`) return reply(res, { hash });
+    }
     if (path === `commit/${head}/statuses`)
       return reply(res, { values: [{ state: "SUCCESSFUL" }] });
     if (path === "refs/branches/main")
@@ -70,7 +80,7 @@ it("requires Bitbucket durable fencing and the fresh source SHA before an approv
       writes++;
       // A compatible base advance after the final check can still land the same approved SHA.
       target = other;
-      pr = bitbucketPr({ state: "MERGED", merge_commit: { hash: head } });
+      pr = short({ state: "MERGED", merge_commit: { hash: head.slice(0, 12) } });
       req.socket.destroy();
       return;
     }
@@ -90,6 +100,11 @@ it("requires Bitbucket durable fencing and the fresh source SHA before an approv
     const effect = request("merge_pull_request");
     expect(await merge.apply(effect, signal)).toMatchObject({ error: { code: "merge_policy" } });
     fenced = true;
+    for (const queued of [true, null, undefined]) {
+      pr = short({ queued });
+      expect(await merge.apply(effect, signal)).toMatchObject({ error: { code: "not_mergeable" } });
+    }
+    pr = short();
     source = other;
     expect(await merge.apply(effect, signal)).toMatchObject({ error: { code: "head_moved" } });
     source = head;
