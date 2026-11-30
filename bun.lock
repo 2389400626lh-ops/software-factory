@@ -216,6 +216,7 @@
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
         "@agentrail/gates": "workspace:*",
+        "@agentrail/net": "workspace:*",
         "@agentrail/store": "workspace:*",
         "@agentrail/workflow": "workspace:*",
         "@xmldom/xmldom": "0.9.12",
@@ -256,6 +257,7 @@
       "name": "@agentrail/forges",
       "version": "0.0.0",
       "dependencies": {
+        "@agentrail/net": "workspace:*",
         "@agentrail/workflow": "workspace:*",
       },
     },
