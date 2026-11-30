@@ -146,6 +146,8 @@ if (parsed.command === "connect") {
   });
 } else if (
   parsed.command === "coordinator" ||
+  parsed.command === "import" ||
+  parsed.command === "export" ||
   parsed.command === "backup" ||
   parsed.command === "node" ||
   parsed.command === "pack" ||

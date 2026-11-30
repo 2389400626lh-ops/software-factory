@@ -11,7 +11,9 @@
     "./docker": "./src/docker.ts",
     "./ssh": "./src/ssh.ts",
     "./gateway": "./src/gateway.ts",
-    "./preview": "./src/preview.ts"
+    "./preview": "./src/preview.ts",
+    "./vercel": "./src/vercel.ts",
+    "./hosted-pool": "./src/hosted-pool.ts"
   },
   "version": "0.0.0",
   "devDependencies": {

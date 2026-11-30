@@ -49,13 +49,29 @@ export type Role = "admin" | "maintainer" | "approver" | "requester" | "viewer";
  */
 export type UserStatus = "active" | "deactivated";
 
-export type IdentityKind = "github" | "tailnet" | "slack" | "linear";
+export type IdentityKind =
+  | "github"
+  | "tailnet"
+  | "slack"
+  | "linear"
+  | "oidc"
+  | "saml"
+  | "gitlab"
+  | "bitbucket";
 
 /**
  * How a person is named on one channel. The coordinator resolves an identity to a directory user
  * before it records any principal, so separation of duties compares one id whatever the channel.
  */
-export type Identity = GithubIdentity | TailnetIdentity | SlackIdentity | LinearIdentity;
+export type Identity =
+  | GithubIdentity
+  | TailnetIdentity
+  | SlackIdentity
+  | LinearIdentity
+  | OidcIdentity
+  | SamlIdentity
+  | GitlabIdentity
+  | BitbucketIdentity;
 
 /**
  * A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken
@@ -220,3 +236,43 @@ export type Directory = {
   users: User[];
   groups: Group[];
 };
+
+export type OidcIdentity = {
+  kind: "oidc";
+  connectionId: string;
+  issuer: string;
+  sub: string;
+};
+
+export type SamlIdentity = {
+  kind: "saml";
+  connectionId: string;
+  issuer: string;
+  spEntityId: string;
+  subject:
+    | {
+      kind: "nameId";
+      format: "persistent";
+      value: string;
+    }
+    | {
+      kind: "attribute";
+      name: string;
+      value: string;
+    };
+};
+
+export type GitlabIdentity = {
+  kind: "gitlab";
+  origin: string;
+  userId: string;
+  login?: string;
+};
+
+export type BitbucketIdentity = {
+  kind: "bitbucket";
+  accountUuid: string;
+  login?: string;
+};
+
+export type HostedDirectoryIdentity = OidcIdentity | SamlIdentity | GitlabIdentity | BitbucketIdentity;

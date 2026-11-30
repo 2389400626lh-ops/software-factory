@@ -12,7 +12,7 @@ import {
   type RunActionRequest,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
-import type { DirectorySnapshot } from "@agentrail/directory";
+import { type DirectorySnapshot, identityPrincipal } from "@agentrail/directory";
 import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "@agentrail/net";
 import { replicaReads } from "@agentrail/sync";
 import type { Coordinator } from "@agentrail/workflow";
@@ -451,6 +451,55 @@ describe("event disclosure", () => {
           digest: `sha256:${"1".repeat(64)}`,
           policy: { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec: {} },
         },
+        "directory.identity_bound": {
+          id: "alice.chen",
+          identity: {
+            kind: "saml",
+            connectionId: "sso",
+            issuer: "test-idp",
+            spEntityId: "factory",
+            subject: { kind: "nameId", format: "persistent", value: "subject-2" },
+          },
+          provedBy: "saml",
+        },
+        "directory.identity_unbound": {
+          id: "alice.chen",
+          identity: { kind: "gitlab", origin: "https://gitlab.example", userId: "123" },
+        },
+        "directory.users_merged": {
+          from: "carol.dev",
+          into: "alice.chen",
+          identity: {
+            kind: "oidc",
+            connectionId: "corp",
+            issuer: "https://idp.example",
+            sub: "subject-1",
+          },
+        },
+        "directory.sso_provisioned": {
+          id: "carol.dev",
+          identity: {
+            kind: "oidc",
+            connectionId: "corp",
+            issuer: "https://idp.example",
+            sub: "subject-1",
+          },
+        },
+        "directory.org_materialized": {
+          tenantId: "tenant",
+          orgId: "org",
+          teamId: "team",
+          projects: ["compiler"],
+          revision: 1,
+          journalRef: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          grants: [],
+        },
+        "directory.forge_group_set": {
+          forge: { kind: "bitbucket" },
+          handle: "build",
+          groupId: "builders",
+          repositoryIds: ["repo"],
+        },
         "user.identity_bound": { id: alice, identity, provedBy: "admin" },
         "user.identity_unbound": { id: alice, identity },
         "user.added": { user },
@@ -814,4 +863,67 @@ it("allows node administration only for admins and keeps the token response unca
   expect(forget.mock.calls).toEqual([[admin, "laptop"]]);
   h.team.nodeAdmin.workerReady = async () => true;
   expect((await h.peer(tokens, "POST", { ...grant, role: "worker" })).status).toBe(200);
+});
+
+it("checks hosted self-approval and SSO grant freshness on the HTTP action", async () => {
+  const h = await setup();
+  let clock = 1_000_000,
+    author = "alice";
+  const sso = {
+    kind: "oidc",
+    issuer: "https://idp.test",
+    sub: "alice",
+    connectionId: "c",
+  } as const;
+  const s = directory();
+  s.bindings.push(
+    { id: alice, identity: sso, from: "test" },
+    { id: alice, identity: { kind: "github", id: 1, login: "alice" }, from: "test" },
+  );
+  s.org = {
+    tenantId: "t",
+    teamId: "a",
+    orgId: "o",
+    revision: 1,
+    journalRef: "0".repeat(64),
+    projects: [],
+    grants: [
+      {
+        source: "sso",
+        subject: identityPrincipal(sso).id,
+        connectionId: "c",
+        checkedAt: clock,
+        expiresAt: clock + 3600_000,
+        userId: alice,
+        role: "approver",
+        scope: { kind: "team", id: "a" },
+      },
+    ],
+  };
+  h.snapshot(s);
+  h.team.now = () => clock;
+  h.team.hostedScope = () => ({
+    tenantId: "t",
+    teamId: "a",
+    revision: 1,
+    forge: { kind: "github" },
+  });
+  const original = h.source.getRun;
+  h.source.getRun = async (...args) => {
+    const detail = await original(...args);
+    return detail && { ...detail, run: { ...detail.run, requester: { kind: "user", id: author } } };
+  };
+  const action = () =>
+    h.peer(API_ROUTES.runActions.replace(":id", "r_demo913"), "POST", {
+      kind: "decide",
+      decision: "approve",
+      approvalId: "approval",
+      bindsTo: [{ name: "change", hash: "sha256:" + "a".repeat(64) }],
+    });
+  expect((await action()).status).toBe(403);
+  author = "other.user";
+  expect((await action()).status).toBe(202);
+  clock += 900_000;
+  expect((await action()).status).toBe(403);
+  expect(h.coordinator.act).toHaveBeenCalledTimes(1);
 });

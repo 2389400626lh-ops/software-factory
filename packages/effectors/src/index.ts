@@ -92,3 +92,6 @@ export function createEffectors(options: EffectorsOptions): Effector[] {
     register("github.revert", false, "lookup", revert),
   ];
 }
+
+export { createBitbucketEffectors } from "./bitbucket.ts";
+export { createGitLabEffectors } from "./gitlab.ts";

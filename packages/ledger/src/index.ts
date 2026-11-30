@@ -8,6 +8,7 @@ export * from "./incremental.ts";
 export * from "./insights.ts";
 export * from "./jsonl.ts";
 export * from "./merge.ts";
+export * from "./metering.ts";
 export * from "./projection.ts";
 export {
   appliesToLedger,

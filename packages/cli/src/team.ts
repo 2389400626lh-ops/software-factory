@@ -26,6 +26,14 @@ const roleList = (roles: readonly string[]) => roles.join(", ");
 function describeIdentity(command: Extract<TeamCommandBody, { identity: unknown }>): string {
   const i = command.identity;
   switch (i.kind) {
+    case "gitlab":
+      return `GitLab ${i.origin}/${i.userId}`;
+    case "bitbucket":
+      return `Bitbucket ${i.accountUuid}`;
+    case "saml":
+      return `SAML ${i.issuer} / ${i.subject.value}`;
+    case "oidc":
+      return `OIDC ${i.issuer} / ${i.sub}`;
     case "github":
       return `GitHub ${i.login}${i.id !== undefined ? ` (${i.id})` : ""}`;
     case "tailnet":

@@ -17,6 +17,14 @@ export {
 export { type GitReaderOptions, type GitTree, openGitTree, type ReadBudget } from "./git.ts";
 export { createGitCatalog, type GitCatalogOptions } from "./git-catalog.ts";
 export {
+  createHostedArrClient,
+  type HostedArrGrant,
+  type HostedArrOptions,
+  type HostedArrRequest,
+  type HostedArrScope,
+  type HostedResources,
+} from "./hosted-arr.ts";
+export {
   type CatalogContent,
   type CatalogLock,
   computeLock,

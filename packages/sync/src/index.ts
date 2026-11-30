@@ -46,6 +46,7 @@ export * from "./filtered-store.ts";
 export { requestOverUnix, serveHttp } from "./http.ts";
 export * from "./https.ts";
 export { fileNodeKeys, memoryNodeKeys, type NodeKeys } from "./keys.ts";
+export * from "./migration.ts";
 export {
   discloseEvent,
   type ReplicaAdmission,

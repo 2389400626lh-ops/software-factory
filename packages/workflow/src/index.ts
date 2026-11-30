@@ -17,6 +17,7 @@ export * from "./memory-store.ts";
 export * from "./observe.ts";
 export * from "./overlay.ts";
 export * from "./partition-overlap.ts";
+export * from "./placement.ts";
 export * from "./replay.ts";
 export * from "./reservations.ts";
 export * from "./reservations-context.ts";

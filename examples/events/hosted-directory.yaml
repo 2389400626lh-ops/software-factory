@@ -1,0 +1,120 @@
+id: hosted:1
+node: hosted
+seq: 1
+hlc: 001795424405000:0001:hosted
+type: directory.identity_bound
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: sso
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: alice.chen
+  identity:
+    kind: saml
+    connectionId: sso
+    issuer: test-idp
+    spEntityId: factory
+    subject:
+      kind: nameId
+      format: persistent
+      value: subject-2
+  provedBy: saml
+---
+id: hosted:2
+node: hosted
+seq: 2
+hlc: 001795424405000:0002:hosted
+type: directory.identity_unbound
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: alice.chen
+  identity:
+    kind: gitlab
+    origin: https://gitlab.example
+    userId: "123"
+---
+id: hosted:3
+node: hosted
+seq: 3
+hlc: 001795424405000:0003:hosted
+type: directory.users_merged
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  from: carol.dev
+  into: alice.chen
+  identity:
+    kind: oidc
+    connectionId: corp
+    issuer: https://idp.example
+    sub: subject-1
+---
+id: hosted:4
+node: hosted
+seq: 4
+hlc: 001795424405000:0004:hosted
+type: directory.sso_provisioned
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: sso
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: carol.dev
+  identity:
+    kind: oidc
+    connectionId: corp
+    issuer: https://idp.example
+    sub: subject-1
+---
+id: hosted:5
+node: hosted
+seq: 5
+hlc: 001795424405000:0005:hosted
+type: directory.org_materialized
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: org-fanout
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  tenantId: tenant
+  orgId: org
+  teamId: team
+  projects:
+    - compiler
+  revision: 1
+  journalRef: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  grants: []
+---
+id: hosted:6
+node: hosted
+seq: 6
+hlc: 001795424405000:0006:hosted
+type: directory.forge_group_set
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  forge:
+    kind: bitbucket
+  handle: build
+  groupId: builders
+  repositoryIds:
+    - repo

@@ -6,6 +6,7 @@
 !apps/web/package.json
 !packages/agent-stage/package.json
 !packages/approvals/package.json
+!packages/blobs/package.json
 !packages/broker/package.json
 !packages/budgets/package.json
 !packages/cel/package.json
@@ -17,6 +18,7 @@
 !packages/directory/package.json
 !packages/effectors/package.json
 !packages/factory-mcp/package.json
+!packages/forges/package.json
 !packages/gates/package.json
 !packages/github-app/package.json
 !packages/github/package.json

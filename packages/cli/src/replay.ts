@@ -15,8 +15,9 @@
  * for, with no stored row, lost its projection: a mismatch. Only the others are listed as
  * unprojected, and don't fail the check.
  */
+
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { EventStore } from "@agentrail/store";
 import {
   memoryBlobStore,
@@ -29,6 +30,7 @@ import {
 import { openStoreReadOnly, refusal, refusalMessage } from "./findings.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { REPLAY_EXIT, type ReplayArgs } from "./simulate-args.ts";
+import { resolveDefaultStorePath } from "./store-path.ts";
 import { defaultStateDir } from "./up.ts";
 import { isRec } from "./util.ts";
 
@@ -186,7 +188,7 @@ export async function replayCommand(args: ReplayArgs, rt: StoreRuntime): Promise
   const dir = args.stateDir
     ? resolve(rt.cwd, args.stateDir)
     : defaultStateDir(resolve(rt.cwd, args.dir ?? "."));
-  const path = join(dir, "factory.sqlite");
+  const path = resolveDefaultStorePath(dir);
   // Opening a store creates it; only one that already exists can be replayed.
   if (!existsSync(path)) {
     rt.err(

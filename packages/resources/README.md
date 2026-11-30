@@ -84,3 +84,29 @@ A skill that isn't text-only, or whose name the run already renders, is reported
 - An HTTP `ArrClient`. ADR-0003 makes ARR optional, on conditions: strict replay of older component versions, and a least-privilege machine identity.
 - The executor's use of resolved skills: `fromResolved` and `combineSkills` in `packages/agent-stage/src/skills.ts` are ready for it.
 - Profile selection in the engine (P2-40), and a `factory` command that writes the lock.
+
+### Private hosted ARR
+
+`createHostedArrClient` requires a deployment-configured broker URL and an
+allowlist keyed by tenant, team, catalog, operation, and release. Without a
+broker URL, hosted ARR is disabled. The broker must authorize the scope in the
+request path and headers against its own access grants. The allowlist may
+provide a scoped broker authorization header and must provide a trusted
+`sha256:<hex>` digest of each immutable lock, export, and skill response.
+Search candidates carry ARR digests and require a separately pinned skill
+fetch before use.
+
+The broker serves JSON under
+`/v1/tenants/{tenant}/teams/{team}/catalogs/{catalog}/` with these suffixes.
+
+- `agents/{namespace}/{name}/versions/{version}/lock` returns the ARR lock.
+- `agents/{namespace}/{name}/versions/{version}/export` returns the lock,
+  bundle files and exported skills.
+- `skills/{namespace}/{name}/versions/{version}` returns the files and
+  `arrDigest` for one skill.
+- `search` takes `q`, `limit`, and repeated `namespace` parameters.
+
+File `content` is standard base64. Compose the client with
+`createArrBackend` to verify component and factory digests and resolve
+against the profile pin. Private ARR resolution uses fresh broker access
+and bypasses the generic resource mirror.

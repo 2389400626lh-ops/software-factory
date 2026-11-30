@@ -44,6 +44,14 @@ import {
 } from "./ledger-args.ts";
 import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
 import { MCP_SESSION_USAGE, type McpSessionArgs, parseMcpSession } from "./mcp-session.ts";
+import {
+  EXPORT_USAGE,
+  type ExportArgs,
+  IMPORT_USAGE,
+  type ImportArgs,
+  parseExportArgs,
+  parseImportArgs,
+} from "./migration-args.ts";
 import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import type { PackArgs } from "./pack.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
@@ -87,6 +95,8 @@ import {
 } from "./worker-args.ts";
 
 export type Parsed =
+  | { command: "export"; args: ExportArgs }
+  | { command: "import"; args: ImportArgs }
   | { command: "apply"; args: ApplyArgs }
   | { command: "pack"; args: PackArgs }
   | { command: "mcp-session"; args: McpSessionArgs }
@@ -176,6 +186,8 @@ export function parseArgs(argv: readonly string[]): Parsed {
   if (command === "mcp") return parseMcpSession(args);
   if (command === "connect") return parseConnect(args);
   if (command === "coordinator") return parseCoordinatorArgs(args);
+  if (command === "import") return parseImportArgs(args);
+  if (command === "export") return parseExportArgs(args);
   if (command === "backup") return parseBackupArgs(args);
   if (command === "node") return parseNodeArgs(args);
   if (command === "github-app")
@@ -344,6 +356,8 @@ Usage:
   factory validate [dir] [--json] [--team-policy <file|->]
   factory validate <file.yaml> [--kind <Kind>] [--json]
   ${COORDINATOR_USAGE}
+  ${IMPORT_USAGE}
+  ${EXPORT_USAGE}
   ${BACKUP_USAGE}
   ${NODE_USAGE}
   ${INIT_USAGE_LINE}

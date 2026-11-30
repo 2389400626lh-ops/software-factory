@@ -30,6 +30,7 @@ import {
   type WorkItemCreated,
 } from "@agentrail/contracts";
 import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
+import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import { BlobUnavailable, isNodeId } from "@agentrail/sync";
 import {
   type BlobStore,
@@ -52,7 +53,9 @@ import { restrictedBlobResponse } from "./restricted-access.ts";
 import { reviewPreviewRoutes } from "./review-preview-routes.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
+import { type AuditExportHost, type SsoOptions, ssoRoutes } from "./sso-routes.ts";
 import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
+import { type StatusRoutesOptions, statusRoutes } from "./status-routes.ts";
 import {
   actionRefusal,
   authenticate,
@@ -81,6 +84,9 @@ export type ActionHandler = (
 
 export interface AppOptions {
   team?: TeamOptions;
+  sso?: SsoOptions;
+  audit?: AuditExportHost;
+  status?: StatusRoutesOptions;
   source: ReadModelSource;
   version: string;
   /** The local owner, returned by GET me. */
@@ -297,13 +303,33 @@ export function createApp(options: AppOptions) {
           (listener === "owner_socket" && host === "localhost");
     if (!allowed) return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
     // CSRF: state-changing requests must come from our own origin.
-    if (!SAFE.has(c.req.method)) {
+    // The SAML assertion consumer receives a cross-site POST from the identity provider.
+    // Its adapter verifies the signed assertion and binds it to the browser request.
+    const samlCallback =
+      options.sso &&
+      !team?.replica &&
+      c.req.path === "/api/v0/sso/saml/acs" &&
+      c.req.method === "POST";
+    if (!SAFE.has(c.req.method) && !samlCallback) {
       const origin = c.req.header("origin");
       if (origin !== `${servesTls(team, listener) ? "https" : "http"}://${host}`)
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
   });
+
+  if (options.status && !team?.replica) statusRoutes(app, options.status);
+  const hosted =
+    (options.sso || options.audit) && !team?.replica
+      ? ssoRoutes(options.sso, options.audit ?? options.sso?.audit)
+      : undefined;
+  if (hosted)
+    app.use("/api/v0/sso/*", async (c, next) => {
+      // factory-net supplies the peer socket address only on the tailnet listener.
+      const addr = c.env?.listener === "tailnet" ? c.req.header(REMOTE_ADDR_HEADER) : undefined;
+      const ip = addr?.match(/^\[([^\]]+)\]:\d+$|^([\d.]+):\d+$/);
+      return (await hosted(c.req.raw, undefined, ip?.[1] ?? ip?.[2] ?? addr)) ?? next();
+    });
 
   for (const [route, handle] of [
     [TEAM_API_ROUTES.factoryMcpSessions, options.factoryMcpSessions],
@@ -394,7 +420,7 @@ export function createApp(options: AppOptions) {
         return c.redirect("/", 303);
       }
       if (!teamMode) {
-        if (listener === "tailnet") return denied(c, "unauthenticated");
+        if (team.hostedScope || listener === "tailnet") return denied(c, "unauthenticated");
         return next();
       }
       const read = c.req.method === "GET" || c.req.method === "HEAD";
@@ -430,7 +456,7 @@ export function createApp(options: AppOptions) {
         if (node.baseline === "copying") return next();
       }
       const current = await team.directory();
-      const caller = resolveCaller(team, current, auth.proof, auth.via);
+      const caller = await resolveCaller(team, current, auth.proof, auth.via, c.req.raw);
       if (!caller?.view.can(caller.actor, "read"))
         return openHealth ? health(c, false) : denied(c, "unauthenticated");
       if (!read && team.authorityView) {
@@ -538,6 +564,15 @@ export function createApp(options: AppOptions) {
     return c.json(snapshot);
   });
 
+  if (hosted) {
+    for (const route of ["/api/v0/org", "/api/v0/audit/export"]) {
+      app.get(route, async (c, next) => {
+        const caller = c.get("caller");
+        if (team && !caller) return denied(c, "unauthenticated");
+        return (await hosted(c.req.raw, caller)) ?? next();
+      });
+    }
+  }
   app.get(API_ROUTES.health, (c) => health(c));
 
   app.get(API_ROUTES.me, async (c) => {
@@ -705,7 +740,7 @@ export function createApp(options: AppOptions) {
     const caller = c.get("caller");
     if (caller) {
       const run = await source.getRun(id, caller.actor);
-      const refused = actionRefusal(c, caller, request, run?.run.requester);
+      const refused = actionRefusal(c, caller, request, run);
       if (refused) return refused;
     }
     if (options.coordinator) {
@@ -869,7 +904,7 @@ export function createApp(options: AppOptions) {
       return false;
     const snapshot = await team.directory();
     if (!snapshot) return false;
-    const now = resolveCaller(team, snapshot, caller.proof, caller.via);
+    const now = await resolveCaller(team, snapshot, caller.proof, caller.via, c.req.raw);
     return Boolean(
       now &&
         now.actor.kind === caller.actor.kind &&

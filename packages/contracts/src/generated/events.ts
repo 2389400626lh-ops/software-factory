@@ -33,8 +33,11 @@ import type {
   BudgetBlock,
   Group,
   GroupId,
+  HostedDirectoryIdentity,
   Identity,
+  OidcIdentity,
   Role,
+  SamlIdentity,
   SpendScope,
   User,
   UserId,
@@ -151,7 +154,13 @@ export type FactoryEvent =
   | ContextRecordRevisedV2Event
   | ContextRecordRetiredV2Event
   | ArtifactRecordedV2Event
-  | ArtifactTombstonedV2Event;
+  | ArtifactTombstonedV2Event
+  | DirectorySsoProvisionedEvent
+  | DirectoryIdentityBoundEvent
+  | DirectoryIdentityUnboundEvent
+  | DirectoryUsersMergedEvent
+  | DirectoryForgeGroupSetEvent
+  | DirectoryOrgMaterializedEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -253,7 +262,13 @@ export type EventType =
   | "session.command_dispatched"
   | "session.command_incomplete"
   | "session.command_acknowledged"
-  | "approval.independence_lost";
+  | "approval.independence_lost"
+  | "directory.sso_provisioned"
+  | "directory.identity_bound"
+  | "directory.identity_unbound"
+  | "directory.users_merged"
+  | "directory.forge_group_set"
+  | "directory.org_materialized";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -1465,7 +1480,7 @@ export type UserRolesSetEvent = EventEnvelope & {
 export type UserIdentityBoundPayload = {
   id: UserId;
   identity: Identity;
-  provedBy: "admin" | "link" | "github_login";
+  provedBy: "admin" | "link" | "github_login" | "oidc" | "saml";
 };
 
 export type UserIdentityBoundEvent = EventEnvelope & {
@@ -2479,4 +2494,150 @@ export type ArtifactTombstonedV2Payload = {
     repoConfigDigest?: Sha256;
   };
   tombstonedAt: Timestamp;
+};
+
+export type DirectorySsoProvisionedEvent = EventEnvelope & {
+  type: "directory.sso_provisioned";
+  typeVersion: 1;
+  payload: DirectorySsoProvisionedPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectorySsoProvisionedPayload = {
+  grant?: {
+    checkedAt: number;
+    expiresAt: number;
+  };
+  id: UserId;
+  identity: OidcIdentity | SamlIdentity;
+};
+
+export type DirectoryIdentityBoundEvent = EventEnvelope & {
+  type: "directory.identity_bound";
+  typeVersion: 1;
+  payload: DirectoryIdentityBoundPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryIdentityBoundPayload = {
+  id: UserId;
+  identity: HostedDirectoryIdentity;
+  provedBy: "admin" | "oidc" | "saml";
+};
+
+export type DirectoryIdentityUnboundEvent = EventEnvelope & {
+  type: "directory.identity_unbound";
+  typeVersion: 1;
+  payload: DirectoryIdentityUnboundPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryIdentityUnboundPayload = {
+  id: UserId;
+  identity: HostedDirectoryIdentity;
+};
+
+export type DirectoryUsersMergedEvent = EventEnvelope & {
+  type: "directory.users_merged";
+  typeVersion: 1;
+  payload: DirectoryUsersMergedPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryUsersMergedPayload = {
+  from: UserId;
+  into: UserId;
+  identity: HostedDirectoryIdentity;
+};
+
+export type DirectoryForgeGroupSetEvent = EventEnvelope & {
+  type: "directory.forge_group_set";
+  typeVersion: 1;
+  payload: DirectoryForgeGroupSetPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryForgeGroupSetPayload = {
+  forge:
+    | {
+      kind: "bitbucket" | "github";
+    }
+    | {
+      kind: "gitlab";
+      origin: string;
+    };
+  handle: string;
+  groupId: string;
+  repositoryIds: string[];
+};
+
+export type DirectoryOrgMaterializedEvent = EventEnvelope & {
+  type: "directory.org_materialized";
+  typeVersion: 1;
+  payload: DirectoryOrgMaterializedPayload;
+  actor: {
+    kind: "user" | "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryOrgMaterializedPayload = {
+  tenantId: string;
+  orgId: string;
+  teamId: string;
+  revision: number;
+  journalRef: string;
+  projects: string[];
+  grants: Array<
+    | {
+      userId: UserId;
+      role:
+        | "viewer"
+        | "requester"
+        | "approver"
+        | "maintainer"
+        | "admin"
+        | "org_admin"
+        | "team_admin";
+      scope: {
+        kind: "org" | "team" | "project";
+        id: string;
+      };
+      source: "admin";
+    }
+    | {
+      userId: UserId;
+      role:
+        | "viewer"
+        | "requester"
+        | "approver"
+        | "maintainer"
+        | "admin"
+        | "org_admin"
+        | "team_admin";
+      scope: {
+        kind: "org" | "team" | "project";
+        id: string;
+      };
+      source: "sso";
+      subject: string;
+      connectionId: string;
+      checkedAt: number;
+      expiresAt: number;
+    }>;
 };
