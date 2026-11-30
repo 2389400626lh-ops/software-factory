@@ -158,8 +158,7 @@ export function samlAdapter(config: SamlConnection, now = Date.now) {
           one(one(response, "Status", protocol), "StatusCode", protocol).getAttribute("Value") ===
             "urn:oasis:names:tc:SAML:2.0:status:Success",
       );
-      const { context, started } = requests.consume(requestId);
-      requireSso(context.browserId === browserId);
+      const { context, started } = requests.consume(requestId, browserId);
       const a = signedAssertion(xml, response, config.publicKey),
         subject = one(a, "Subject"),
         conf = one(subject, "SubjectConfirmation"),
@@ -186,11 +185,11 @@ export function samlAdapter(config: SamlConnection, now = Date.now) {
             : Infinity,
         );
       requireSso(
-        time >= checkedAt &&
+        time + 60_000 >= checkedAt &&
           time >= authenticatedAt &&
           time < expiresAt &&
           [data, conditions].every(
-            (n) => !n.hasAttribute("NotBefore") || time >= instant(n, "NotBefore"),
+            (n) => !n.hasAttribute("NotBefore") || time + 60_000 >= instant(n, "NotBefore"),
           ),
       );
       if (context.link) {
@@ -235,7 +234,7 @@ export function samlAdapter(config: SamlConnection, now = Date.now) {
         proof: {
           identity,
           groups: attrs.get(config.groupsAttribute ?? "") ?? [],
-          checkedAt,
+          checkedAt: Math.min(time, checkedAt),
           expiresAt,
         },
       };

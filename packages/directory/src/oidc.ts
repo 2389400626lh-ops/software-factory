@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, type JsonWebKey, verify } from "node:crypto";
+import { outboundTransport } from "@agentrail/net/outbound-transport";
 import { type LoginContext, type LoginResult, requireSso, token, transactions } from "./sso.ts";
 
 type SigningJwk = JsonWebKey & { kid?: string; alg?: string; use?: string; key_ops?: string[] };
@@ -89,8 +90,7 @@ export function oidcAdapter(config: OidcConnection, now = Date.now) {
         requireSso(v.length === 1 && v[0]);
         return v[0];
       };
-      const { context, nonce, verifier, started } = states.consume(single("state"));
-      requireSso(context.browserId === browserId);
+      const { context, nonce, verifier, started } = states.consume(single("state"), browserId);
       const jwt = await config.exchange({
         code: single("code"),
         verifier,
@@ -133,8 +133,8 @@ export function oidcAdapter(config: OidcConnection, now = Date.now) {
           Number.isFinite(c.exp) &&
           c.exp * 1000 > time &&
           Number.isFinite(c.iat) &&
-          c.iat * 1000 <= time &&
-          (c.nbf === undefined || (Number.isFinite(c.nbf) && c.nbf * 1000 <= time)),
+          c.iat * 1000 <= time + 60_000 &&
+          (c.nbf === undefined || (Number.isFinite(c.nbf) && c.nbf * 1000 <= time + 60_000)),
       );
       if (context.link)
         requireSso(
@@ -154,7 +154,7 @@ export function oidcAdapter(config: OidcConnection, now = Date.now) {
           identity: { kind: "oidc", issuer: c.iss, sub: c.sub },
           groups,
           expiresAt: c.exp * 1000,
-          checkedAt: c.iat * 1000,
+          checkedAt: Math.min(time, c.iat * 1000),
         },
       };
     },
@@ -165,7 +165,8 @@ export function oidcAdapter(config: OidcConnection, now = Date.now) {
  * endpoints for its lifetime. Authorization codes and credentials never follow redirects. */
 export async function discoverOidcConnection(
   settings: Pick<OidcConnection, "issuer" | "clientId" | "redirectUri" | "tenantClaim">,
-  transport: (url: string, init?: RequestInit) => Promise<Response> = fetch,
+  transport: (url: string, init?: RequestInit) => Promise<Response> = (url, init) =>
+    outboundTransport(new URL(url), init ?? {}),
   clientAuthorization?: () => Promise<string>,
 ): Promise<OidcConnection> {
   function https(endpoint: unknown) {

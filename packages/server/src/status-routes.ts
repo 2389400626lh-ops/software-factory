@@ -173,6 +173,7 @@ export type StatusRoutesOptions = {
     queueDepths: Readonly<Record<string, number>>;
     incidents: readonly SignedIncidentRecord[];
   }>;
+  cacheTtlMs?: number;
   minimums?: Partial<Record<SloComponent, number>>;
 };
 
@@ -196,7 +197,19 @@ export function statusRoutes<E extends Env>(app: Hono<E>, options: StatusRoutesO
     };
   }
 
-  app.get(PUBLIC_STATUS_PATH, async (c) => c.json((await snapshot()).publicStatus));
+  const ttl = options.cacheTtlMs ?? 10_000;
+  let cached: { until: number; value: ReturnType<typeof snapshot> } | undefined;
+  app.get(PUBLIC_STATUS_PATH, async (c) => {
+    const time = performance.now();
+    if (!cached || time >= cached.until) cached = { until: time + ttl, value: snapshot() };
+    const current = cached;
+    try {
+      return c.json((await current.value).publicStatus);
+    } catch (error) {
+      if (cached === current) cached = undefined;
+      throw error;
+    }
+  });
   app.get(OPERATOR_STATUS_PATH, async (c) => {
     c.header("Cache-Control", "no-store");
     if (!(await options.authorizeOperator(c.req.raw)))

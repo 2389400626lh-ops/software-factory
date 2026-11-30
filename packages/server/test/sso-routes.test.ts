@@ -4,6 +4,8 @@ import { type LoginSession, oidcAdapter } from "@agentrail/directory";
 import { expect, it } from "vitest";
 import { createApp, memorySource, type SsoRouteHost } from "../src/index.ts";
 
+import { ALICE, teamApp } from "./team-app.ts";
+
 const ctx = {
   tenantId: "tenant",
   teamId: "team",
@@ -154,4 +156,41 @@ it("exports a signed audit bundle with only the audit host configured", async ()
   expect(response.status).toBe(200);
   expect(response.headers.get("content-type")).toBe("application/x-ndjson");
   expect(events).toEqual(["logged", "captured", "published"]);
+});
+
+it("authenticates both hosted read routes and forwards the resolved caller", async () => {
+  const f = fixture(),
+    seen: string[] = [];
+  f.host.hierarchy = async (_, caller) => {
+    seen.push(caller?.actor?.id ?? "missing");
+    return { orgId: "o", teams: [] };
+  };
+  f.host.audit.rights = async (_, caller) => {
+    expect(caller?.tenantId).toBe(ctx.tenantId);
+    seen.push(caller?.actor?.id ?? "missing");
+    return f.rights;
+  };
+  const team = await teamApp({ sso: f.host });
+  for (const route of ["/api/v0/org", "/api/v0/audit/export"]) {
+    const denied = await team.app.fetch(
+      new Request("http://127.0.0.1:7347" + route, { headers: { host: "127.0.0.1:7347" } }),
+    );
+    expect(denied.status).toBe(401);
+    expect(seen).toEqual([]);
+    expect((await team.peer(route)).status).toBe(200);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((id) => id === ALICE)).toBe(true);
+    seen.length = 0;
+  }
+});
+it("limits rotating browser IDs by trusted peer IP while admitting another peer", async () => {
+  const f = fixture();
+  let peer = "test-ip",
+    n = 0;
+  f.host.clientIp = () => peer;
+  f.host.context = async () => ({ ...ctx, browserId: String(++n) });
+  for (let i = 0; i < 120; i++) expect((await f.req("sso/oidc/start", "POST")).status).toBe(303);
+  expect((await f.req("sso/oidc/start", "POST")).status).toBe(429);
+  peer = "second-ip";
+  expect((await f.req("sso/oidc/start", "POST")).status).toBe(303);
 });

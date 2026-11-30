@@ -94,7 +94,11 @@ export type HostedFact =
   | {
       type: "directory.sso_provisioned";
       typeVersion: 1;
-      payload: { id: string; identity: SsoIdentity & { connectionId: string } };
+      payload: {
+        id: string;
+        grant?: { checkedAt: number; expiresAt: number };
+        identity: SsoIdentity & { connectionId: string };
+      };
     }
   | { type: "directory.forge_group_set"; typeVersion: 1; payload: ForgeGroup }
   | HostedBindingFact
@@ -105,6 +109,9 @@ export type HostedFact =
       typeVersion: 1;
       payload: { id: string; identity: HostedIdentity };
     };
+const provisioned = ajv.compile(
+  obj({ id: uid, identity, grant: obj({ checkedAt: time, expiresAt: time }) }, ["id", "identity"]),
+);
 const unbind = ajv.compile(obj({ id: uid, identity }));
 export function validHostedFact(e: {
   type: string;
@@ -114,7 +121,7 @@ export function validHostedFact(e: {
   if (e.typeVersion !== 1) return false;
   switch (e.type) {
     case "directory.sso_provisioned": {
-      if (!unbind(e.payload)) return false;
+      if (!provisioned(e.payload)) return false;
       const { identity } = e.payload as { identity: HostedIdentity };
       return (identity.kind === "oidc" || identity.kind === "saml") && stableSubject(identity);
     }

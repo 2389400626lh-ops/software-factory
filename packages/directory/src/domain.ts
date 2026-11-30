@@ -28,6 +28,7 @@ import { type HostedFact, validHostedFact } from "./hosted-facts.ts";
 import type { DirectoryIdentity, HostedIdentity } from "./identity.ts";
 import type { OrgFact, TeamOrgState } from "./org.ts";
 import {
+  jitGrant,
   type LoginResult,
   type LoginSession,
   linkSsoIdentity,
@@ -38,6 +39,7 @@ import {
 import { directoryView } from "./view.ts";
 
 export type DirectorySnapshot = Directory & {
+  jitGrants?: Record<string, { checkedAt: number; expiresAt: number } | null>;
   nodes?: DeviceRegistration[];
   forgeGroups?: ForgeGroup[];
   org?: TeamOrgState;
@@ -222,6 +224,27 @@ export function decideDirectory(snapshot: DirectorySnapshot | null, cmd: TeamCom
   }
 }
 
+// At a fixed journal revision only the proof window of an existing assignment may advance.
+function refreshMaterialization(old: TeamOrgState, incoming: TeamOrgState) {
+  let changed = false;
+  const grants = old.grants.map((g) => {
+    if (g.source === "admin") return g;
+    const refresh = incoming.grants.find(
+      (n) =>
+        n.source === "sso" &&
+        n.userId === g.userId &&
+        n.connectionId === g.connectionId &&
+        n.subject === g.subject &&
+        n.scope.kind === g.scope.kind &&
+        n.scope.id === g.scope.id &&
+        n.role === g.role,
+    );
+    if (refresh?.source !== "sso" || refresh.checkedAt <= g.checkedAt) return g;
+    changed = true;
+    return { ...g, checkedAt: refresh.checkedAt, expiresAt: refresh.expiresAt };
+  });
+  return changed ? { ...old, grants } : old;
+}
 export function foldDirectory(
   state: DirectorySnapshot | null,
   event: DirectoryFact,
@@ -242,9 +265,14 @@ export function foldDirectory(
     state.users.map((u) => (u.id === id ? update(u) : u));
   switch (event.type) {
     case "directory.sso_provisioned": {
-      const { id, identity } = event.payload;
+      const { id, identity, grant } = event.payload;
+      const prior = jitGrant(state, id);
+      if (prior && (!grant || prior.checkedAt > grant.checkedAt)) return state;
+      const jitGrants = { ...state.jitGrants, [id]: grant ?? { checkedAt: 0, expiresAt: 0 } };
+      if (state.users.some((u) => u.id === id)) return prior ? { ...state, jitGrants } : state;
       return {
         ...state,
+        jitGrants,
         users: [...state.users, { id, status: "active", roles: ["viewer"], identities: [] }],
         bindings: [...state.bindings, { id, identity, from: at }],
       };
@@ -289,7 +317,11 @@ export function foldDirectory(
           (old.revision === p.revision && old.journalRef !== p.journalRef))
       )
         throw Error("Conflicting org journal");
-      return old && old.revision >= p.revision ? state : { ...state, org: p };
+      if (old?.revision === p.revision) {
+        const refreshed = refreshMaterialization(old, p);
+        return refreshed === old ? state : { ...state, org: refreshed };
+      }
+      return old && old.revision > p.revision ? state : { ...state, org: p };
     }
     case "directory.users_merged": {
       const { from, into } = event.payload;
@@ -347,11 +379,14 @@ export function foldDirectory(
         ...state,
         users: patch(event.payload.id, (u) => ({ ...u, displayName: event.payload.displayName })),
       };
-    case "user.roles_set":
+    case "user.roles_set": {
+      const jit = jitGrant(state, event.payload.id);
       return {
         ...state,
+        ...(jit && { jitGrants: { ...state.jitGrants, [event.payload.id]: null } }),
         users: patch(event.payload.id, (u) => ({ ...u, roles: event.payload.roles })),
       };
+    }
     case "user.deactivated":
     case "user.reactivated":
       return {
@@ -465,7 +500,14 @@ export function hostedDirectoryDomain(
             (previous.revision === payload.revision && previous.journalRef !== payload.journalRef))
         )
           throw Error("Conflicting org journal");
-        return previous && previous.revision >= payload.revision ? [] : [body.fact];
+        if (
+          previous &&
+          (previous.revision > payload.revision ||
+            (previous.revision === payload.revision &&
+              refreshMaterialization(previous, payload) === previous))
+        )
+          return [];
+        return [body.fact];
       }
       if (body.kind === "sso_login" || body.kind === "sso_link" || body.kind === "sso_merge") {
         const s = state.directory,

@@ -84,25 +84,31 @@ describe("hosted status", () => {
       queueDepths: { privateTeam: 10 },
       incidents: [incident],
     }));
+    let reads = 0;
     const { app } = createApp({
       port: () => 3000,
       version: "test",
       me: { kind: "user", id: "owner" },
       source: memorySource(),
       status: {
-        readStatus: async () => ({
-          region: "test-region",
-          observedAt: now,
-          observations,
-          outages: ["relayDelivery"],
-          tenantId: "private",
-        }),
+        readStatus: async () => {
+          reads++;
+          return {
+            region: "test-region",
+            observedAt: now,
+            observations,
+            outages: ["relayDelivery"],
+            tenantId: "private",
+          };
+        },
         readOperator,
         authorizeOperator: async (request) =>
           request.headers.get("authorization") === "Bearer test-operator",
       },
     });
     const publicResponse = await app.request("/status", { headers: { host: "localhost:3000" } });
+    await app.request("/status", { headers: { host: "localhost:3000" } });
+    expect(reads).toBe(1);
     expect(await publicResponse.json()).toEqual({
       region: "test-region",
       observedAt: new Date(now).toISOString(),

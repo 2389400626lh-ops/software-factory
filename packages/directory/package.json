@@ -9,6 +9,7 @@
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
     "@agentrail/gates": "workspace:*",
+    "@agentrail/net": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "@xmldom/xmldom": "0.9.12",

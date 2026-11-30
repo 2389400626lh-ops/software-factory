@@ -153,6 +153,8 @@ function tags(p: Placement): Labels {
 export function hostedPool(options: {
   store: PlacementStore;
   accounts: readonly PoolAccount[];
+  settleDelayMs?: number;
+  settleAttempts?: number;
   quota(scope: TeamScope): Promise<PlacementQuota>;
   now?: () => number;
   /** Re-read coordinator fence, budget and account authorization at each handover. */
@@ -162,6 +164,17 @@ export function hostedPool(options: {
 }) {
   const { store } = options,
     now = options.now ?? Date.now;
+  const attempts = options.settleAttempts ?? 4,
+    delay = options.settleDelayMs ?? 250;
+  if (
+    !Number.isSafeInteger(attempts) ||
+    attempts < 2 ||
+    attempts > 100 ||
+    !Number.isSafeInteger(delay) ||
+    delay < 0 ||
+    delay > 60_000
+  )
+    throw new SandboxError("invalid", "Invalid reconciliation window");
   const handles = new Map<string, Sandbox>();
   const key = (p: Placement) => JSON.stringify([p.tenantId, p.teamId, p.leaseId]);
   function bound(a: PoolAccount, p: Pick<Placement, "tenantId" | "teamId" | "computeOrigin">) {
@@ -185,10 +198,15 @@ export function hostedPool(options: {
   }
   async function destroy(p: Placement, client: CloudClient) {
     const labels = tags(p);
-    const rows = await client.list(labels);
-    const matched = rows.filter((r) =>
-      Object.entries(labels).every(([k, v]) => Object.hasOwn(r.labels, k) && r.labels[k] === v),
-    );
+    const lookup = async () =>
+      (await client.list(labels)).filter((r) =>
+        Object.entries(labels).every(([k, v]) => Object.hasOwn(r.labels, k) && r.labels[k] === v),
+      );
+    let matched = await lookup();
+    for (let i = 1; p.reconcileCreate && !matched.length && i < attempts; i++) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      matched = await lookup();
+    }
     if (matched.length > 1 || matched.some((r) => p.sandboxId && r.id !== p.sandboxId))
       throw new SandboxError("invalid", "Ambiguous placement requires operator review");
     if (matched[0]) {
@@ -254,6 +272,35 @@ export function hostedPool(options: {
     const results = await Promise.allSettled(leases.map((id) => release(scope, id)));
     if (results.some((r) => r.status === "rejected"))
       throw new SandboxError("unavailable", "Placement cleanup pending");
+    const review: { accountRef: string; provider: Cloud; sandboxId: string }[] = [];
+    for (const a of options.accounts) {
+      if (a.scope && !sameScope(a.scope, scope)) continue;
+      const client = await a.open(scope);
+      if (client.id !== a.provider) throw new SandboxError("invalid", "Provider binding mismatch");
+      const resources = await client.list({ "ar.tenant": scope.tenantId, "ar.team": scope.teamId });
+      await transaction(scope, async (rows) => {
+        for (const resource of resources) {
+          if (
+            resource.labels["ar.tenant"] !== scope.tenantId ||
+            resource.labels["ar.team"] !== scope.teamId
+          )
+            continue;
+          if (
+            !rows.some(
+              (p) =>
+                sameScope(p, scope) &&
+                p.state !== "released" &&
+                p.accountRef === a.accountRef &&
+                p.provider === a.provider &&
+                (!p.sandboxId || p.sandboxId === resource.id) &&
+                Object.entries(tags(p)).every(([k, v]) => resource.labels[k] === v),
+            )
+          )
+            review.push({ accountRef: a.accountRef, provider: a.provider, sandboxId: resource.id });
+        }
+      });
+    }
+    return review;
   }
   async function reserve(request: CloudRequest) {
     const r = structuredClone(request);
@@ -372,7 +419,7 @@ export function hostedPool(options: {
               p.reconcileCreate = true;
             }
           });
-          await destroy(candidate, client);
+          await destroy({ ...candidate, reconcileCreate: true }, client);
           await transaction(r, async (rows) => {
             const p = rows.find((p) => sameScope(p, r) && p.leaseId === r.leaseId);
             if (p) delete p.reconcileCreate;

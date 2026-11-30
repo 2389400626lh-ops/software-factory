@@ -6,6 +6,7 @@ import type {
   oidcAdapter,
   samlAdapter,
 } from "@agentrail/directory";
+import { SsoStartLimit, startLimiter } from "@agentrail/directory";
 import {
   type AuditAuthority,
   type AuditScope,
@@ -14,6 +15,7 @@ import {
   type SignedAuditAnchor,
 } from "./audit-export.ts";
 import { readBytes } from "./body.ts";
+import type { Caller } from "./team.ts";
 
 type Connection =
   | { kind: "oidc"; adapter: ReturnType<typeof oidcAdapter> }
@@ -21,6 +23,8 @@ type Connection =
 export interface SsoOptions {
   /** Derive scope and connection from trusted routing, browserId from a secure browser cookie. */
   context(request: Request): Promise<Omit<LoginContext, "link">>;
+  /** Peer IP from the trusted listener or ingress. Loopback deployments share a local bucket. */
+  clientIp?(request: Request): string;
   connection(context: LoginContext): Connection;
   session(request: Request): Promise<LoginSession | undefined>;
   /** Enforce CSRF/origin for initiation, including linking. */
@@ -30,6 +34,7 @@ export interface SsoOptions {
   /** Return only branches visible to this caller. */
   hierarchy(
     request: Request,
+    caller?: Caller,
   ): Promise<
     | (Pick<OrgHierarchy, "orgId" | "teams"> & { connection?: { name: string; linked: boolean } })
     | undefined
@@ -41,7 +46,8 @@ export interface SsoRouteHost extends SsoOptions {
 }
 export interface AuditExportHost {
   scope(request: Request): Promise<AuditScope>;
-  rights(request: Request, scope: AuditScope): Promise<AuditAuthority>;
+  /** Includes the authenticated caller in team mode and the original export scope in all modes. */
+  rights(request: Request, caller?: AuditScope & Partial<Caller>): Promise<AuditAuthority>;
   recordRequest(request: Request, scope: AuditScope): Promise<void>;
   capture(scope: AuditScope): Promise<{
     commits: Parameters<typeof exportAuditBundle>[2];
@@ -52,26 +58,36 @@ export interface AuditExportHost {
 const refused = (status: number) =>
   new Response(null, { status, headers: { "cache-control": "no-store" } });
 export function ssoRoutes(host: SsoOptions | undefined, audit = host?.audit) {
-  return async (request: Request): Promise<Response | undefined> => {
+  const allowIp = startLimiter(Date.now, 120);
+  return async (
+    request: Request,
+    caller?: Caller,
+    peerIp = "loopback",
+  ): Promise<Response | undefined> => {
     const { pathname } = new URL(request.url);
+    const authorityContext = ({ tenantId, teamId }: AuditScope) => ({
+      tenantId,
+      teamId,
+      ...caller,
+    });
     if (host && pathname === "/api/v0/org" && request.method === "GET") {
-      const view = await host.hierarchy(request);
+      const view = await host.hierarchy(request, caller);
       if (!view) return refused(403);
       const canExport = audit
-        ? auditAllowed(await audit.rights(request, await audit.scope(request)))
+        ? auditAllowed(await audit.rights(request, authorityContext(await audit.scope(request))))
         : false;
       return Response.json({ ...view, canExport }, { headers: { "cache-control": "no-store" } });
     }
     if (audit && pathname === "/api/v0/audit/export" && request.method === "GET") {
       const scope = await audit.scope(request);
-      if (!auditAllowed(await audit.rights(request, scope))) return refused(403);
+      if (!auditAllowed(await audit.rights(request, authorityContext(scope)))) return refused(403);
       await audit.recordRequest(request, scope);
       const { commits, signing } = await audit.capture(scope);
-      const rights = await audit.rights(request, scope);
+      const rights = await audit.rights(request, authorityContext(scope));
       if (!auditAllowed(rights)) return refused(403);
       const exported = exportAuditBundle(scope, rights, commits, signing);
       await audit.publish(exported.checkpoint);
-      if (!auditAllowed(await audit.rights(request, scope))) return refused(403);
+      if (!auditAllowed(await audit.rights(request, authorityContext(scope)))) return refused(403);
       return new Response(exported.bundle, {
         headers: {
           "content-type": "application/x-ndjson",
@@ -123,6 +139,8 @@ export function ssoRoutes(host: SsoOptions | undefined, audit = host?.audit) {
         return await host.finish(result, session);
       }
       if (!(await host.allowedStart(request))) return refused(403);
+      if (!allowIp(JSON.stringify([ctx.tenantId, host.clientIp?.(request) ?? peerIp])))
+        return refused(429);
       const link = route === "link" ? await host.session(request) : undefined;
       if (
         route === "link" &&
@@ -136,8 +154,8 @@ export function ssoRoutes(host: SsoOptions | undefined, audit = host?.audit) {
           "cache-control": "no-store",
         },
       });
-    } catch {
-      return refused(400);
+    } catch (error) {
+      return refused(error instanceof SsoStartLimit ? 429 : 400);
     }
   };
 }

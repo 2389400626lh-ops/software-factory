@@ -2507,6 +2507,10 @@ export type DirectorySsoProvisionedEvent = EventEnvelope & {
 };
 
 export type DirectorySsoProvisionedPayload = {
+  grant?: {
+    checkedAt: number;
+    expiresAt: number;
+  };
   id: UserId;
   identity: OidcIdentity | SamlIdentity;
 };
