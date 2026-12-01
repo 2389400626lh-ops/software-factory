@@ -118,7 +118,6 @@ export async function createHostedApp(options: HostedOptions = {}) {
   });
   async function route(req: Request, path: string) {
     if (path === "/healthz" && req.method === "GET") {
-      guard.origin(req, false, true);
       return Response.json({ ok: true, version, storageMode: storage.mode, executorMode: mode });
     }
     const hook =

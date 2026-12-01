@@ -88,14 +88,7 @@ export function coordinator(
           const reviewers = w.members
             .filter((m) => m.role !== "viewer")
             .map((m) => ({ kind: "user" as const, id: m.userId }));
-          await review(
-            b,
-            task,
-            blobs,
-            change,
-            reviewers,
-            r.workItem?.requester ?? reviewers[0] ?? { kind: "system", id: "coordinator" },
-          );
+          await review(b, task, blobs, change, reviewers, r.workItem?.requester);
         } else {
           const a = r.approvals?.at(-1),
             binding = a?.bindsTo.find((v) => v.name === "change");
