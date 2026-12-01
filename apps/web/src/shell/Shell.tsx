@@ -27,6 +27,9 @@ import {
   useRuns,
   useViewer,
 } from "@/data/react";
+import { useHosted } from "@/hosted/context";
+import { OnboardingBanner } from "@/hosted/OnboardingBanner";
+import { WorkspaceSwitcher } from "@/hosted/WorkspaceSwitcher";
 import { replicaBanner, type Viewer } from "@/model/access";
 import type { Scope } from "@/model/inbox";
 import { filterScope } from "@/model/inbox";
@@ -50,6 +53,7 @@ function DataSourceBadge() {
   const { client, demoReason, serverVersion } = useFactory();
   const connection = useConnection();
   const node = useNode();
+  const hosted = useHosted();
   if (client.source === "fixtures")
     return (
       <Tooltip content={demoReason ? `Demo data: ${demoReason}` : "Demo data"} side="right">
@@ -61,7 +65,7 @@ function DataSourceBadge() {
   const s = connection === "live" ? "pass" : connection === "offline" ? "fail" : "running";
   return (
     <span className="sf-nav__env sf-muted" data-source="api">
-      {node && node.role !== "solo" ? node.role : "local"}
+      {hosted ? "hosted" : node && node.role !== "solo" ? node.role : "local"}
       {serverVersion ? ` · v${serverVersion}` : ""}
       {client.capabilities.agents ? "" : " · verify-only"} ·{" "}
       <span className="sf-s" data-s={s}>
@@ -108,7 +112,8 @@ export function Shell() {
   const me = useMe();
   const viewer = useViewer();
   const { client } = useFactory();
-  const nav = navItems(client.capabilities, viewer);
+  const hosted = useHosted();
+  const nav = navItems(client.capabilities, viewer, hosted !== null);
   const inbox = useInbox();
   const runs = useRuns();
   const path = useRouterState({ select: (s) => s.location.pathname });
@@ -169,7 +174,7 @@ export function Shell() {
             </li>
           ))}
         </ul>
-        <SignedIn viewer={viewer} />
+        {hosted ? <WorkspaceSwitcher /> : <SignedIn viewer={viewer} />}
         <ActingAs />
       </nav>
       <div className="sf-main">
@@ -205,6 +210,7 @@ export function Shell() {
           </div>
         </header>
         <ReplicaBanner />
+        {hosted && <OnboardingBanner />}
         <main id="main" className="sf-content" tabIndex={-1}>
           <Outlet />
         </main>

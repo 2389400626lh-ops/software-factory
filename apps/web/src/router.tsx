@@ -58,6 +58,7 @@ const RunnersScreen = lazy(() =>
 const RunsScreen = lazy(() =>
   import("./screens/RunsScreen.tsx").then((m) => ({ default: m.RunsScreen })),
 );
+const WorkspaceSetupScreen = lazy(() => import("./hosted/WorkspaceSetupScreen.tsx"));
 const TeamPolicyScreen = lazy(() =>
   import("./screens/TeamPolicyScreen.tsx").then((m) => ({ default: m.TeamPolicyScreen })),
 );
@@ -161,6 +162,7 @@ const routeTree = rootRoute.addChildren([
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),
   connectionsRoute,
+  page("/setup", WorkspaceSetupScreen),
   // Phase 2, team mode (each screen says so in solo mode)
   page("/team", TeamScreen),
   page("/nodes", NodesScreen),

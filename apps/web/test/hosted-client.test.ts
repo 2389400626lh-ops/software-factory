@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import {
+  canStartHostedWork,
+  createHostedClient,
+  missingSetupSteps,
+  probeHostedSession,
+  workspaceSlug,
+} from "../src/hosted/client.ts";
+
+const session = {
+  hosted: true,
+  version: "test",
+  executorMode: "simulated",
+  storageMode: "sqlite",
+  user: null,
+  activeWorkspace: null,
+  workspaces: [],
+  ssoProviders: [],
+} as const;
+
+function fakeServer() {
+  const calls: Array<{ path: string; init?: RequestInit }> = [];
+  const fetch = async (path: string, init?: RequestInit) => {
+    calls.push({ path, init });
+    return Response.json({ received: true });
+  };
+  return { calls, client: createHostedClient(fetch) };
+}
+
+function requests(calls: ReturnType<typeof fakeServer>["calls"]) {
+  return calls.map(({ path, init }) => [
+    init?.method,
+    path,
+    typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+  ]);
+}
+
+describe("hosted session detection", () => {
+  it("skips the probe for explicitly selected fixtures", async () => {
+    let calls = 0;
+    const result = await probeHostedSession("?data=fixtures&team=1", async () => {
+      calls++;
+      return Response.json(session);
+    });
+    expect(result).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it("falls through on 404, transport failure, and non-hosted responses", async () => {
+    expect(
+      await probeHostedSession("", async () => new Response(null, { status: 404 })),
+    ).toBeNull();
+    expect(
+      await probeHostedSession("", async () => {
+        throw new TypeError("offline");
+      }),
+    ).toBeNull();
+    expect(await probeHostedSession("", async () => Response.json({ hosted: false }))).toBeNull();
+    expect(
+      await probeHostedSession("", async () => Response.json(session, { status: 201 })),
+    ).toBeNull();
+    expect(
+      await probeHostedSession("", async () => new Response("<html>Factory</html>")),
+    ).toBeNull();
+  });
+
+  it("recognizes the hosted session at the same origin", async () => {
+    const result = await probeHostedSession("", async (path, init) => {
+      expect(path).toBe("/api/hosted/session");
+      expect(init?.credentials).toBe("same-origin");
+      return Response.json(session);
+    });
+    expect(result).toEqual(session);
+  });
+});
+
+describe("hosted control plane", () => {
+  it("sends auth requests as same-origin JSON and prevents redirecting credentials", async () => {
+    const { calls, client } = fakeServer();
+    const login = { email: "owner@example.test", password: "test-password" };
+    const register = { ...login, name: "Test Owner" };
+    await client.register(register);
+    await client.login(login);
+    await client.logout();
+    expect(requests(calls)).toEqual([
+      ["POST", "/api/hosted/auth/register", register],
+      ["POST", "/api/hosted/auth/login", login],
+      ["POST", "/api/hosted/auth/logout", {}],
+    ]);
+    for (const { init } of calls) {
+      expect(init).toMatchObject({
+        credentials: "same-origin",
+        mode: "same-origin",
+        redirect: "error",
+      });
+      expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
+    }
+  });
+
+  it("lists, creates, selects and adds members to a workspace", async () => {
+    const { calls, client } = fakeServer();
+    const workspace = { name: "Test Workspace", slug: "test-workspace" };
+    const invite = { email: "reviewer@example.test", role: "reviewer" } as const;
+    await client.workspaces();
+    await client.createWorkspace(workspace);
+    await client.selectWorkspace("scope/one");
+    await client.members("scope/one");
+    await client.invite("scope/one", invite);
+    expect(requests(calls)).toEqual([
+      ["GET", "/api/hosted/workspaces", undefined],
+      ["POST", "/api/hosted/workspaces", workspace],
+      ["POST", "/api/hosted/workspaces/scope%2Fone/select", {}],
+      ["GET", "/api/hosted/workspaces/scope%2Fone/members", undefined],
+      ["POST", "/api/hosted/workspaces/scope%2Fone/members", invite],
+    ]);
+  });
+
+  it("lists, saves, verifies and deletes BYO model credentials", async () => {
+    const { calls, client } = fakeServer();
+    const key = {
+      provider: "anthropic",
+      authKind: "subscription",
+      secret: "test-token-model",
+    } as const;
+    await client.modelKeys("w1");
+    await client.putModelKey("w1", key);
+    await client.verifyModelKey("w1", "key/1");
+    await client.removeModelKey("w1", "key/1");
+    expect(requests(calls)).toEqual([
+      ["GET", "/api/hosted/workspaces/w1/model-keys", undefined],
+      ["PUT", "/api/hosted/workspaces/w1/model-keys", key],
+      ["POST", "/api/hosted/workspaces/w1/model-keys/key%2F1/verify", {}],
+      ["DELETE", "/api/hosted/workspaces/w1/model-keys/key%2F1", undefined],
+    ]);
+  });
+
+  it("lists, connects, verifies and disconnects repos", async () => {
+    const { calls, client } = fakeServer();
+    const repo = {
+      forge: "github",
+      fullName: "test/project",
+      authMode: "pat",
+      token: "test-token-repo",
+    } as const;
+    await client.repos("w1");
+    await client.connectRepo("w1", repo);
+    await client.verifyRepo("w1", "repo/1");
+    await client.disconnectRepo("w1", "repo/1");
+    expect(requests(calls)).toEqual([
+      ["GET", "/api/hosted/workspaces/w1/repos", undefined],
+      ["POST", "/api/hosted/workspaces/w1/repos", repo],
+      ["POST", "/api/hosted/workspaces/w1/repos/repo%2F1/verify", {}],
+      ["DELETE", "/api/hosted/workspaces/w1/repos/repo%2F1", undefined],
+    ]);
+  });
+
+  it("explains the hosted server's Origin refusal", async () => {
+    const client = createHostedClient(async () =>
+      Response.json({ error: "Origin not allowed" }, { status: 403 }),
+    );
+    await expect(client.logout()).rejects.toThrow("Reload the page");
+  });
+
+  it("gives actionable errors for forbidden writes and hides raw response bodies", async () => {
+    const client = createHostedClient(async () =>
+      Response.json({ code: "csrf", message: "test-token-do-not-display" }, { status: 403 }),
+    );
+    await expect(client.logout()).rejects.toThrow("Reload the page");
+    const html = createHostedClient(
+      async () => new Response("<html>failure</html>", { status: 502 }),
+    );
+    await expect(html.workspaces()).rejects.toThrow("HTTP 502");
+    const invalid = createHostedClient(async () => new Response("<html>failure</html>"));
+    await expect(invalid.workspaces()).rejects.toThrow("invalid response");
+  });
+});
+
+describe("hosted onboarding readiness", () => {
+  it("reports whichever setup steps remain and accepts configured resources", () => {
+    expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 0 })).toEqual([
+      "model key",
+      "repository",
+    ]);
+    expect(missingSetupSteps({ modelKeyCount: 1, repoCount: 0 })).toEqual(["repository"]);
+    expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 1 })).toEqual(["model key"]);
+    expect(missingSetupSteps({ modelKeyCount: 1, repoCount: 1 })).toEqual([]);
+  });
+
+  it("allows the workspace roles that can start work", () => {
+    expect(canStartHostedWork("owner")).toBe(true);
+    expect(canStartHostedWork("admin")).toBe(true);
+    expect(canStartHostedWork("maintainer")).toBe(true);
+    expect(canStartHostedWork("reviewer")).toBe(false);
+    expect(canStartHostedWork("viewer")).toBe(false);
+  });
+
+  it("suggests a URL-friendly workspace slug", () => {
+    expect(workspaceSlug("  Café & Core Team  ")).toBe("cafe-core-team");
+    expect(workspaceSlug(`${"a".repeat(62)} next`)).toBe("a".repeat(62));
+  });
+});

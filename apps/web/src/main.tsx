@@ -6,6 +6,7 @@ import { type FetchLike, stillCopying } from "@/data/http-client";
 import { FactoryProvider, NodeProvider } from "@/data/react";
 import { fixtureMode, selectClient } from "@/data/select";
 import type { EventSourceFactory } from "@/data/sse";
+import { type HostedSessionResponse, probeHostedSession } from "@/hosted/client";
 import { holdStillWhileHidden } from "@/lib/still";
 import { applyTheme, initialTheme, PrefsProvider } from "@/theme/prefs";
 import { router } from "./router.tsx";
@@ -19,22 +20,39 @@ holdStillWhileHidden(document, window);
 
 const root = document.getElementById("root");
 if (!root) throw new Error("missing #root");
-const mount = root;
+const mount = createRoot(root);
 
 const fetchFn: FetchLike = (input, init) => window.fetch(input, init);
 const askCopying = () => stillCopying(fetchFn);
 const reload = () => window.location.reload();
 
-// Same-origin API v0 when `factory up` (or the dev proxy) answers; the demo fixtures only when
-// no factory answered, never in place of one that refused this browser
-selectClient({
+const env = {
   search: window.location.search,
   fetch: fetchFn,
   EventSource:
     typeof window.EventSource === "function"
       ? (window.EventSource as unknown as EventSourceFactory)
       : undefined,
-}).then(async (selection) => {
+};
+
+async function start() {
+  const hosted = await probeHostedSession(env.search, env.fetch);
+  const tree = hosted ? await hostedTree(hosted) : await factoryTree();
+  mount.render(
+    <StrictMode>
+      <PrefsProvider>{tree}</PrefsProvider>
+    </StrictMode>,
+  );
+}
+
+async function hostedTree(hosted: HostedSessionResponse) {
+  const { HostedGate } = await import("./hosted/HostedGate.tsx");
+  return <HostedGate initial={hosted} env={env} />;
+}
+
+async function factoryTree() {
+  // Same-origin API v0 when factory up answers, and fixtures when no server answered.
+  const selection = await selectClient(env);
   let tree: React.ReactNode;
   if (selection.source === "api") {
     // A session lost while the app is open swaps the whole app for the refused page
@@ -79,9 +97,7 @@ selectClient({
       </FactoryProvider>
     );
   }
-  createRoot(mount).render(
-    <StrictMode>
-      <PrefsProvider>{tree}</PrefsProvider>
-    </StrictMode>,
-  );
-});
+  return tree;
+}
+
+void start();
