@@ -1,0 +1,46 @@
+# Deploy Software Factory on Render
+
+## Try it locally first
+
+Use Bun 1.4.5 or later. From the repository root on a branch with the hosted app and web UI, run:
+
+```sh
+bun install --frozen-lockfile
+bun run web:build
+bun apps/hosted/src/bin.ts
+```
+
+Open [http://127.0.0.1:7347](http://127.0.0.1:7347) and follow the browser walkthrough below.
+
+## Deploy the Blueprint
+
+1. In the [Render Dashboard](https://dashboard.render.com/blueprints), choose **New → Blueprint**, connect your repository, and select the branch containing `render.yaml` and the hosted app.
+2. Click **Deploy Blueprint**. Render builds the Starter web service from `Dockerfile.hosted`, attaches a 10 GB disk at `/var/data`, and provisions a Postgres 16 database for optional use. Render generates the session secret and KMS master key.
+3. The default `HOSTED_STORAGE=sqlite` keeps SQLite data and the relay spool on `/var/data`. Start with the simulated executor and skip optional database and provider credentials. If you use a custom domain, set `HOSTED_PUBLIC_ORIGIN` to its exact HTTPS origin. Once `/healthz` is healthy, open the service's HTTPS URL.
+
+Starter keeps the service running so Server-Sent Events (SSE) and background runs can continue between requests. The persistent disk requires a brief service interruption during redeploys. See [Render persistent disks](https://render.com/docs/disks).
+
+## Browser walkthrough
+
+The host provides infrastructure and never stores shared LLM keys. Each user brings their own Anthropic, OpenAI, or Gemini API key or supported subscription inside their workspace. Credentials are KMS-sealed and model usage has $0 platform markup. Providers bill users directly.
+
+1. Create an account and sign in.
+2. Create a workspace.
+3. Add a model API key or connect a supported subscription in the workspace.
+4. Connect a test repository.
+5. Create a **New work item** and open its run. Watch for live status updates.
+6. Open the review, inspect the proposed result and verification evidence, and approve it. The simulated executor exercises the approval flow with a simulated result.
+
+## Enable live execution and storage
+
+- **Cloud sandboxes.** Wire a hosted pool driver that prepares and applies changes, then set `HOSTED_EXECUTOR=e2b` with `E2B_API_KEY`, or `HOSTED_EXECUTOR=vercel` with `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`. Store credentials in the Render service environment and select the executor in `render.yaml` so the next Blueprint sync preserves it.
+- **Object storage.** Set `BLOB_BUCKET`, `BLOB_ACCESS_KEY_ID`, and `BLOB_SECRET_ACCESS_KEY` in Render. For Cloudflare R2, set `R2_ACCOUNT_ID` and use the account's S3 endpoint for `BLOB_ENDPOINT`. For AWS S3, set `AWS_REGION` to the bucket region and use the regional S3 endpoint.
+- **KMS.** The generated `HOSTED_KMS_MASTER_KEY` backs the default KMS. For AWS KMS, set `AWS_KMS_KEY_ID`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` for an identity with encrypt and decrypt access to the key. For Google Cloud KMS, set `HOSTED_GCP_KMS_KEY` to the key resource name and supply a current `GOOGLE_ACCESS_TOKEN` from an identity authorized to use the key. Keep the original key available when migrating existing sealed credentials.
+- **Your own worker.** Wire a hosted executor to the worker transport and enroll a trusted local `factory worker` before selecting `HOSTED_EXECUTOR=byo_worker`. Run Docker on the worker machine. Render's managed runtime lacks the privileged container access needed for Docker-in-Docker.
+
+### Enable Postgres with forced row-level security
+
+1. Use the Blueprint's `ADMIN_DATABASE_URL` as the database owner connection. From a machine outside Render, use the corresponding external URL while bootstrapping.
+2. Connect to the new database as the owner with `psql`. From the repository root, print the release's SQL with `bun -e 'import { hostedRoleDdl, hostedSchemaDdl } from "@agentrail/store"; console.log(hostedRoleDdl, hostedSchemaDdl)'` and apply it in order. `hostedRoleDdl` creates the restricted roles, including `sf_app` and `sf_provision`. `hostedSchemaDdl` installs the tables, grants, and forced row-level security policies.
+3. Use `\password sf_app` and `\password sf_provision` in `psql` to set separate passwords. In Render, set `HOSTED_DATABASE_URL` to the internal connection URL for `sf_app` and `HOSTED_PROVISION_DATABASE_URL` to the internal URL for `sf_provision`. The app checks RLS at startup using the restricted app role.
+4. Set `HOSTED_STORAGE=postgres` in the Blueprint and redeploy. This starts with the provisioned Postgres database. Existing SQLite workspace data requires a separate migration.
