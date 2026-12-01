@@ -1,0 +1,160 @@
+import type { Sandbox } from "@agentrail/sandbox";
+import { E2BSandboxProvider } from "@agentrail/sandbox/e2b";
+import { hostedPool, type Placement } from "@agentrail/sandbox/hosted-pool";
+import { VercelSandboxProvider } from "@agentrail/sandbox/vercel";
+import type { EventStore, TeamScope } from "@agentrail/store";
+import { choice, id } from "./model.ts";
+export const gates = ["protected_paths", "secret_scan", "tests", "typecheck", "lint"] as const;
+export type Gate = (typeof gates)[number];
+export type Task = TeamScope & {
+  runId: string;
+  title: string;
+  body?: string;
+  repo: string;
+  repoId: string;
+  modelKeyId: string;
+  executorMode: Mode;
+  revision: number;
+  feedback?: string;
+};
+export interface Change {
+  diff: string;
+  summary: string;
+  evidence: Record<Gate, string>;
+}
+export type Applied = { headSha: string; mergeSha: string; url?: string };
+export interface HostedExecutor {
+  prepare(task: Task): Promise<Change>;
+  rerun?(task: Task, hash: string): Promise<Change["evidence"]>;
+  /** The adapter must apply these exact bytes idempotently under runId and hash. */
+  apply(task: Task, hash: string, diff: Uint8Array): Promise<Applied>;
+}
+export function executorMode() {
+  const e = process.env;
+  return choice(
+    e.HOSTED_EXECUTOR ?? (e.E2B_API_KEY ? "e2b" : e.VERCEL_TOKEN ? "vercel" : "simulated"),
+    ["simulated", "e2b", "vercel", "byo_worker"],
+  );
+}
+export type Mode = ReturnType<typeof executorMode>;
+export function simulatedExecutor(): HostedExecutor {
+  return {
+    async prepare(task) {
+      const lines = [
+        task.title,
+        ...(task.feedback ? [task.feedback] : []),
+        `Run ${task.runId}, revision ${task.revision}`,
+      ]
+        .join("\n")
+        .split(/\r?\n/);
+      const diff = [
+        "diff --git a/factory-task.md b/factory-task.md",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/factory-task.md",
+        `@@ -0,0 +1,${lines.length} @@`,
+        ...lines.map((s) => `+${s}`),
+        "",
+      ].join("\n");
+      return {
+        diff,
+        summary: [
+          `Record the requested change for ${task.repo}.`,
+          task.title,
+          task.body,
+          task.feedback,
+          `Revision ${task.revision}.`,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        evidence: Object.fromEntries(
+          gates.map((g) => [g, `Simulated ${g} passed for revision ${task.revision}.`]),
+        ) as Change["evidence"],
+      };
+    },
+    async rerun(task, hash) {
+      return Object.fromEntries(
+        gates.map((g) => [g, `Simulated ${g} rerun passed on ${hash} in ${task.repo}.`]),
+      ) as Change["evidence"];
+    },
+    async apply(_task, hash) {
+      return { headSha: hash.slice(7, 47), mergeSha: hash.slice(-40) };
+    },
+  };
+}
+export type PoolDriver = {
+  prepare(task: Task, sandbox: Sandbox): Promise<Change>;
+  apply: HostedExecutor["apply"];
+};
+export function pooledExecutor(
+  mode: "e2b" | "vercel",
+  store: EventStore,
+  scope: TeamScope,
+  driver: PoolDriver,
+): HostedExecutor {
+  const e = process.env,
+    accountRef = `platform-${mode}`;
+  const pool = hostedPool({
+    store: {
+      transaction: (tenant, work) =>
+        store.transaction(async (tx) => {
+          if (tenant !== scope.tenantId) throw Error("Invalid placement scope");
+          const rows: Placement[] = JSON.parse(
+            (await tx.get("checkpoint", "hosted-placements")) ?? "[]",
+          );
+          const result = await work(rows);
+          await tx.put("checkpoint", "hosted-placements", JSON.stringify(rows));
+          return result;
+        }),
+    },
+    accounts: [
+      {
+        accountRef,
+        provider: mode,
+        computeOrigin: "hosted",
+        pools: ["default"],
+        priority: 1,
+        region: "default",
+        allowedImages: [],
+        open: async () =>
+          mode === "e2b"
+            ? new E2BSandboxProvider({ apiKey: e.E2B_API_KEY ?? "" })
+            : new VercelSandboxProvider({
+                token: e.VERCEL_TOKEN ?? "",
+                teamId: e.VERCEL_TEAM_ID ?? "",
+                projectId: e.VERCEL_PROJECT_ID ?? "",
+              }),
+      },
+    ],
+    quota: async () => ({
+      tenantConcurrent: 4,
+      teamConcurrent: 4,
+      maxTtlMs: 300000,
+      remainingSeconds: 1200,
+    }),
+    authorized: async (p) => p.tenantId === scope.tenantId && p.teamId === scope.teamId,
+    settle: async () => {},
+  });
+  return {
+    apply: driver.apply,
+    async prepare(task) {
+      await pool.reap(scope);
+      const leaseId = id();
+      const { sandbox } = await pool.reserve({
+        ...scope,
+        leaseId,
+        attemptId: `${task.runId}-${task.revision}`,
+        epoch: 1,
+        pool: "default",
+        computeOrigin: "hosted",
+        providers: [mode],
+        spec: { ttlMs: 300000, network: { mode: "deny-all" } },
+      });
+      try {
+        return await driver.prepare(task, sandbox);
+      } finally {
+        await pool.release(scope, leaseId);
+      }
+    },
+  };
+}

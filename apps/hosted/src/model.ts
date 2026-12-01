@@ -1,0 +1,92 @@
+import { randomUUID } from "node:crypto";
+import { readLimited } from "@agentrail/server";
+export const id = () => randomUUID();
+export const now = () => new Date().toISOString();
+export const roles = ["owner", "admin", "maintainer", "reviewer", "viewer"] as const;
+export type Role = (typeof roles)[number];
+export const providers = ["anthropic", "openai", "gemini"] as const;
+export const forges = ["github", "gitlab", "bitbucket"] as const;
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  createdAt: string;
+  passwordHash?: string;
+}
+export function publicUser({ id, email, name, createdAt }: User) {
+  return { id, email, name, createdAt };
+}
+export interface ModelKey {
+  id: string;
+  provider: (typeof providers)[number];
+  authKind: "api_key" | "subscription";
+  label: string;
+  maskedKey: string;
+  billingOrigin: "byo";
+  status: "active" | "verified";
+  updatedAt: string;
+  verifiedAt?: string;
+}
+export interface Repo {
+  id: string;
+  forge: (typeof forges)[number];
+  fullName: string;
+  defaultBranch: string;
+  authMode: "pat" | "github_app" | "oauth";
+  maskedToken?: string;
+  installationId?: string;
+  webhookUrl: string;
+  status: "connected" | "verified";
+  connectedAt: string;
+}
+export interface Workspace {
+  id: string;
+  tenantId: string;
+  teamId: string;
+  name: string;
+  slug: string;
+  createdAt: string;
+  members: { userId: string; role: Role; joinedAt: string }[];
+  keys: ModelKey[];
+  repos: Repo[];
+}
+export interface Catalog {
+  users: User[];
+  workspaces: Workspace[];
+}
+export function summary({ members, keys, repos, ...info }: Workspace, role: Role) {
+  return { ...info, role, modelKeyCount: keys.length, repoCount: repos.length };
+}
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+export function fail(status: number, message: string): never {
+  throw new HttpError(status, message);
+}
+export async function body(req: Request): Promise<Record<string, unknown>> {
+  const text = await readLimited(req, 65536);
+  if (text === undefined) fail(413, "Request too large");
+  try {
+    const v = JSON.parse(text);
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {}
+  return fail(400, "Expected a JSON object");
+}
+export function field(b: Record<string, unknown>, k: string, max = 256) {
+  const v = b[k];
+  if (typeof v !== "string" || !v.trim() || v.length > max) fail(400, `Invalid ${k}`);
+  return v;
+}
+export function choice<const T extends string>(v: unknown, options: readonly T[]): T {
+  if (!options.includes(v as T)) fail(400, "Unsupported option");
+  return v as T;
+}
+export function emailOf(b: Record<string, unknown>) {
+  const email = field(b, "email").trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Invalid email");
+  return email;
+}
