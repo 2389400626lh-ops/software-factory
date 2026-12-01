@@ -146,7 +146,7 @@ export async function review(
   blobs: BlobStore,
   change: Change,
   reviewers: Principal[],
-  owner: Principal,
+  requester: Principal | undefined,
 ) {
   const { runId, revision } = task,
     impl = stage("implement", revision),
@@ -181,14 +181,16 @@ export async function review(
   b.add("stage.started", { runId, stage: verify, kind: "gate" });
   await gatePass(b, task, blobs, bindsTo[0]!.hash, change.evidence, `${runId}-pass-${revision}`);
   b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
+  const barred = reviewers.length > 1 && requester?.kind === "user" ? requester : undefined;
+  const eligible = barred ? reviewers.filter((r) => r.id !== barred.id) : reviewers;
   b.add("approval.requested", {
     runId,
     stage: stage("review", revision),
     approvalId: `${runId}-review-${revision}`,
     policy: "review",
     bindsTo,
-    quorum: [{ group: "reviewers", required: 1, eligible: reviewers }],
-    excluded: [],
+    quorum: [{ group: "reviewers", required: 1, eligible }],
+    excluded: barred ? [barred] : [],
     expiresAt: deadline,
   });
   b.add("run.status_changed", {
@@ -197,7 +199,7 @@ export async function review(
     to: "awaiting_approval",
     stage: stage("review", revision),
     reason: "approval_required",
-    waiting: { owner, deadline },
+    waiting: { owner: eligible[0] ?? requester ?? { kind: "system", id: "coordinator" }, deadline },
     detail: "Review the plan and verified diff.",
   });
 }

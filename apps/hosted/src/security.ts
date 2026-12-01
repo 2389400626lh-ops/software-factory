@@ -1,5 +1,4 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
 import { fail } from "./model.ts";
 export const sessionName = "sf_hosted_session",
   workspaceName = "sf_hosted_workspace";
@@ -34,15 +33,11 @@ export function security() {
   const sign = (name: string, value: string) =>
     createHmac("sha256", secret).update(`${name}=${value}`).digest("base64url");
   return {
-    origin(req: Request, externalCallback = false, probe = false) {
+    origin(req: Request, externalCallback = false) {
       const url = new URL(req.url),
         host = req.headers.get("host") ?? url.host;
       const local = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host);
-      const ip = host.replace(/:\d+$/, "");
-      const internalProbe =
-        probe &&
-        (local || (isIP(ip) === 4 && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip)));
-      if (!internalProbe && (origin ? host !== origin.host : !local)) fail(403, "Host not allowed");
+      if (origin ? host !== origin.host : !local) fail(403, "Host not allowed");
       const proto =
         e.TRUST_PROXY === "1" && req.headers.get("x-forwarded-proto") === "https"
           ? "https:"

@@ -82,9 +82,17 @@ it("uses Render's public origin and trusts internal hosts only for the probe", a
         ...(data !== undefined && { body: JSON.stringify(data) }),
       }),
     );
-  expect((await req("/healthz", "GET", { host: "10.10.20.5:7347" })).status).toBe(200);
-  expect((await req("/api/hosted/session", "GET", { host: "untrusted.example" })).status).toBe(403);
-  expect((await req("/healthz", "GET", { host: "untrusted.example" })).status).toBe(403);
+  for (const host of [
+    "10.10.20.5:7347",
+    "100.64.1.20:7347",
+    "software-factory-hosted:7347",
+    "untrusted.example",
+  ]) {
+    expect((await req("/healthz", "GET", { host })).status).toBe(200);
+    expect((await req("/healthz", "POST", { host })).status).toBe(403);
+    expect((await req("/status", "GET", { host })).status).toBe(403);
+    expect((await req("/api/hosted/session", "GET", { host })).status).toBe(403);
+  }
   const prior = process.env.TRUST_PROXY;
   try {
     process.env.TRUST_PROXY = "1";
