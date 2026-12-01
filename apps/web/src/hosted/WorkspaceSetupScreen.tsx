@@ -127,6 +127,7 @@ function ModelKeys() {
         ...(label ? { label } : {}),
         secret,
       });
+      form.reset();
       const saved = upsert(keys, key, byId);
       query.setData(saved);
       updateCount("modelKeyCount", saved.length);
@@ -413,7 +414,7 @@ function ConnectedRepos() {
                 <TextField
                   name="installationId"
                   label="Installation ID"
-                  optional
+                  required
                   disabled={action.busy}
                 />
               ) : (
@@ -423,7 +424,7 @@ function ConnectedRepos() {
                   label={authMode === "pat" ? "Personal access token" : "OAuth token"}
                   type="password"
                   autoComplete="new-password"
-                  optional
+                  required
                   disabled={action.busy}
                 />
               )}
