@@ -19,7 +19,8 @@ export type NavPath =
   | "/team"
   | "/policy"
   | "/budgets"
-  | "/nodes";
+  | "/nodes"
+  | "/setup";
 
 type NavItem = {
   to: NavPath;
@@ -32,6 +33,7 @@ type NavItem = {
   team?: "member" | "nodes";
   /** Shown in team mode too, even without `needs` */
   orTeam?: boolean;
+  hosted?: boolean;
 };
 
 const NAV: NavItem[] = [
@@ -42,6 +44,7 @@ const NAV: NavItem[] = [
   { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
   { to: "/insights", label: "Insights", needs: "ledger" },
   { to: "/context", label: "Context", team: "member" },
+  { to: "/setup", label: "Setup", section: "settings", hosted: true },
   { to: "/runners", label: "Runners", section: "settings", needs: "catalog" },
   {
     to: "/connections",
@@ -61,9 +64,10 @@ const NAV: NavItem[] = [
 ];
 
 /** The nav entries this client can serve, and in team mode those this viewer may open. */
-export const navItems = (caps: Capabilities, viewer?: Viewer): NavItem[] =>
+export const navItems = (caps: Capabilities, viewer?: Viewer, hosted = false): NavItem[] =>
   NAV.filter(
     (n) =>
+      (!n.hosted || hosted) &&
       (n.needs === undefined || caps[n.needs] || (n.orTeam === true && viewer?.mode === "team")) &&
       (n.team === undefined ||
         (viewer?.mode === "team" && (n.team === "member" || maySeeNodes(viewer)))),

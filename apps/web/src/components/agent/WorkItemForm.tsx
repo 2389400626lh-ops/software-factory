@@ -22,6 +22,8 @@ export type WorkItemFormProps = {
   estimate: EstimateState;
   /** Workflow names the person may pick; the first is the default */
   workflows: readonly string[];
+  /** Hosted work starts in a connected repository. */
+  repositories?: readonly string[];
   /** Show field errors (after the first try) */
   showErrors?: boolean;
   busy?: boolean;
@@ -34,6 +36,7 @@ export function WorkItemForm({
   onChange,
   estimate,
   workflows,
+  repositories,
   showErrors = false,
   busy = false,
   onEstimate,
@@ -71,14 +74,25 @@ export function WorkItemForm({
         optional
       />
       <div className="sf-form__row">
-        <TextField
-          label="Repository"
-          hint="owner/name. Leave empty when the factory has one repository"
-          value={draft.repo}
-          onChange={set("repo")}
-          error={errors.repo}
-          optional
-        />
+        {repositories ? (
+          <label className="sf-form__select">
+            <span>Repository</span>
+            <select value={draft.repo} onChange={set("repo")}>
+              {repositories.map((repo) => (
+                <option key={repo}>{repo}</option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <TextField
+            label="Repository"
+            hint="owner/name. Leave empty when the factory has one repository"
+            value={draft.repo}
+            onChange={set("repo")}
+            error={errors.repo}
+            optional
+          />
+        )}
         <TextField
           label="Labels"
           hint="Separated by commas"
