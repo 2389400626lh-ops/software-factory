@@ -1,0 +1,67 @@
+services:
+  - type: web
+    name: software-factory-hosted
+    runtime: docker
+    dockerfilePath: ./Dockerfile.hosted
+    plan: starter
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:
+      name: factory-hosted-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: HOST
+        value: "0.0.0.0"
+      - key: HOSTED_DATA_DIR
+        value: /var/data
+      - key: HOSTED_WEB_DIR
+        value: /app/apps/web/dist
+      # SQLite boots without database role provisioning.
+      - key: HOSTED_STORAGE
+        value: sqlite
+      # Switch to e2b or vercel once the hosted sandbox driver and credentials
+      # are configured, or to byo_worker once a worker executor is wired.
+      - key: HOSTED_EXECUTOR
+        value: simulated
+      # Use this owner connection only to install the schema and roles.
+      - key: ADMIN_DATABASE_URL
+        fromDatabase:
+          name: software-factory-db
+          property: connectionString
+      # Required for HOSTED_STORAGE=postgres.
+      - key: HOSTED_DATABASE_URL # sf_app
+        sync: false
+      - key: HOSTED_PROVISION_DATABASE_URL # sf_provision
+        sync: false
+      - key: HOSTED_SESSION_SECRET
+        generateValue: true
+      - key: HOSTED_KMS_MASTER_KEY
+        generateValue: true
+      - key: HOSTED_PUBLIC_ORIGIN
+        sync: false
+      - key: E2B_API_KEY
+        sync: false
+      - key: VERCEL_TOKEN
+        sync: false
+      - key: BLOB_BUCKET
+        sync: false
+      - key: BLOB_ENDPOINT
+        sync: false
+      - key: BLOB_ACCESS_KEY_ID
+        sync: false
+      - key: BLOB_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_KMS_KEY_ID
+        sync: false
+
+databases:
+  - name: software-factory-db
+    databaseName: factory_hosted
+    user: factory_admin
+    plan: basic-256mb
+    postgresMajorVersion: "16"
