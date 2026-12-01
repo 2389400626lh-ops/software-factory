@@ -1,0 +1,205 @@
+import type {
+  Actor,
+  CostEstimate,
+  FactoryEvent,
+  Principal,
+  WorkflowsResponse,
+} from "@agentrail/contracts";
+import type { CatalogFact } from "@agentrail/server";
+import type { BlobStore, WorkItemRequest } from "@agentrail/workflow";
+import { type Change, gates, type Task } from "./executor.ts";
+import { type ModelKey, now } from "./model.ts";
+import { digest } from "./storage.ts";
+export const config = JSON.stringify({
+  approvals: {
+    review: {
+      count: 1,
+      decisions: ["approve", "reject", "request_changes"],
+      channels: ["web"],
+      exclude: ["agent"],
+    },
+  },
+});
+const stages = [
+  { id: "triage", kind: "agent" },
+  { id: "implement", kind: "agent" },
+  { id: "verify", kind: "gate", gates: [...gates] },
+  { id: "review", kind: "approval", approval: "review" },
+  { id: "apply", kind: "effect" },
+];
+export const workflows: WorkflowsResponse = ["dev.issue-to-pr", "verify.pull-request"].map(
+  (name) => ({
+    name,
+    version: 1,
+    digest: digest(config),
+    source: { path: `workflows/${name}.yaml` },
+    stages,
+    intake: [{ source: "web" }],
+  }),
+);
+export const stage = (id: string, attempt = 1) => ({ id, attempt });
+export function estimate(key: ModelKey): CostEstimate {
+  const usd = key.authKind === "subscription" ? 0 : 0.16;
+  return {
+    usd: { low: usd / 4, expected: usd, high: usd * 4 },
+    minutes: { low: 1, expected: 4, high: 9 },
+    basis: {
+      kind: "prices",
+      note: `Planning estimate for ${key.provider} (${key.label}, ${key.authKind}). Provider billing is direct. Platform markup $0.`,
+    },
+    byStage: [{ stage: "implement", usd, minutes: 4 }],
+  };
+}
+export function batch(runId: string) {
+  const facts: CatalogFact[] = [];
+  const add = <T extends FactoryEvent["type"]>(
+    type: T,
+    payload: Extract<FactoryEvent, { type: T }>["payload"],
+    actor: Actor = { kind: "system", component: "coordinator" },
+  ) => {
+    facts.push({ stream: `run:${runId}`, type, typeVersion: 1, actor, payload });
+  };
+  return { facts, add };
+}
+export type Batch = ReturnType<typeof batch>;
+export function intake(b: Batch, task: Task, wi: string, req: WorkItemRequest, cost: CostEstimate) {
+  const runId = task.runId;
+  b.add("work_item.created", {
+    workItem: {
+      id: wi,
+      title: req.title,
+      ...(req.body && { body: req.body }),
+      source: { type: req.source.type },
+      requester: req.requester,
+      repo: task.repo,
+      domain: "software",
+      createdAt: now(),
+      dedupeKey: req.dedupeKey,
+      ...(req.labels && { labels: req.labels }),
+    },
+  });
+  b.facts[0]!.stream = `work_item:${wi}`;
+  b.add("run.created", {
+    runId,
+    workItemId: wi,
+    template: { name: req.workflow ?? "dev.issue-to-pr", version: 1, digest: digest(config) },
+    configDigest: digest(config),
+    initiator: req.requester,
+    params: {
+      estimate: cost,
+      executorMode: task.executorMode,
+      modelKeyId: task.modelKeyId,
+      repoId: task.repoId,
+    },
+  });
+  b.add("run.status_changed", { runId, from: "queued", to: "running", stage: stage("triage") });
+  b.add("stage.started", { runId, stage: stage("triage"), kind: "agent" });
+  b.add("stage.completed", { runId, stage: stage("triage"), outcome: "succeeded" });
+}
+export async function gatePass(
+  b: Batch,
+  task: Task,
+  blobs: BlobStore,
+  hash: string,
+  evidence: Change["evidence"],
+  passId: string,
+) {
+  const base = {
+    runId: task.runId,
+    stage: stage("verify", task.revision),
+    artifactHash: hash,
+    passId,
+  };
+  const plan = gates.map((gate) => ({
+    gate,
+    kind: "command" as const,
+    enforcement: "hard_mandatory" as const,
+    tier: "execution" as const,
+  }));
+  b.add("gate.pass_started", { ...base, trigger: "submit", gates: [...gates], plan });
+  for (const gate of gates) {
+    const log = evidence[gate];
+    if (!log) throw Error("Missing gate evidence");
+    const hash = await blobs.put(log, "text/plain");
+    b.add(
+      "gate.result_recorded",
+      {
+        ...base,
+        gate,
+        kind: "command",
+        enforcement: "hard_mandatory",
+        result: "pass",
+        definitionDigest: digest(gate),
+        cached: false,
+        execution: 1,
+        summary: log.split("\n")[0]?.slice(0, 256) ?? gate,
+        evidence: [{ hash, kind: "log", label: `${gate} log` }],
+      },
+      { kind: "system", component: "verifier" },
+    );
+  }
+  b.add("gate.pass_completed", { ...base, outcome: "satisfied" });
+}
+export async function review(
+  b: Batch,
+  task: Task,
+  blobs: BlobStore,
+  change: Change,
+  reviewers: Principal[],
+  requester: Principal | undefined,
+) {
+  const { runId, revision } = task,
+    impl = stage("implement", revision),
+    verify = stage("verify", revision),
+    deadline = new Date(Date.now() + 7 * 86400000).toISOString();
+  b.add("stage.started", { runId, stage: impl, kind: "agent" });
+  const bindsTo = [];
+  for (const [name, type, text, mediaType] of [
+    ["change", "text/diff", change.diff, "text/plain"],
+    ["spec", "text/spec", change.summary, "text/markdown"],
+  ] as const) {
+    const hash = await blobs.put(text, mediaType);
+    b.add("artifact.recorded", {
+      manifest: {
+        name,
+        type,
+        hash,
+        mediaType,
+        createdAt: now(),
+        schemaVersion: 1,
+        sensitivity: "normal",
+        derivedFrom: [],
+        producedBy: { runId, stage: impl },
+        sizeBytes: Buffer.byteLength(text),
+      },
+    });
+    bindsTo.push({ name, hash });
+  }
+  b.add("stage.submitted", { runId, stage: impl, artifacts: bindsTo });
+  b.add("stage.completed", { runId, stage: impl, outcome: "succeeded" });
+  b.add("run.status_changed", { runId, from: "running", to: "verifying", stage: verify });
+  b.add("stage.started", { runId, stage: verify, kind: "gate" });
+  await gatePass(b, task, blobs, bindsTo[0]!.hash, change.evidence, `${runId}-pass-${revision}`);
+  b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
+  const barred = reviewers.length > 1 && requester?.kind === "user" ? requester : undefined;
+  const eligible = barred ? reviewers.filter((r) => r.id !== barred.id) : reviewers;
+  b.add("approval.requested", {
+    runId,
+    stage: stage("review", revision),
+    approvalId: `${runId}-review-${revision}`,
+    policy: "review",
+    bindsTo,
+    quorum: [{ group: "reviewers", required: 1, eligible }],
+    excluded: barred ? [barred] : [],
+    expiresAt: deadline,
+  });
+  b.add("run.status_changed", {
+    runId,
+    from: "verifying",
+    to: "awaiting_approval",
+    stage: stage("review", revision),
+    reason: "approval_required",
+    waiting: { owner: eligible[0] ?? requester ?? { kind: "system", id: "coordinator" }, deadline },
+    detail: "Review the plan and verified diff.",
+  });
+}

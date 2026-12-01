@@ -2,6 +2,7 @@
 **
 !bun.lock
 !package.json
+!apps/hosted/package.json
 !apps/mac/package.json
 !apps/web/package.json
 !packages/agent-stage/package.json

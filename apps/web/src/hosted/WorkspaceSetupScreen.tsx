@@ -1,0 +1,545 @@
+import { Link } from "@tanstack/react-router";
+import { type FormEvent, type ReactNode, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { TextField } from "@/components/ui/text-field";
+import { toast } from "@/components/ui/toaster";
+import { NotAvailableYet } from "@/screens/Gated";
+import {
+  canStartHostedWork,
+  type HostedClient,
+  type ModelKeyInput,
+  missingSetupSteps,
+  type RepoInput,
+  type WorkspaceRole,
+} from "./client.ts";
+import {
+  modelProviders,
+  readModelKeys,
+  readRepos,
+  useHosted,
+  useHostedAction,
+  useHostedWorkspace,
+  useWorkspaceQuery,
+} from "./context.tsx";
+
+export default function WorkspaceSetupScreen() {
+  const hosted = useHosted();
+  if (!hosted)
+    return (
+      <NotAvailableYet
+        title="Workspace setup"
+        text="Workspace setup is available on a hosted factory."
+      />
+    );
+  return (
+    <div className="sf-page sf-page--narrow sf-hosted-setup">
+      <header className="sf-page__head">
+        <h1>Workspace setup</h1>
+        <p className="sf-muted">{hosted.workspace.name}</p>
+      </header>
+      <ModelKeys />
+      <ConnectedRepos />
+      <Members />
+      {canStartHostedWork(hosted.workspace.role) &&
+        missingSetupSteps(hosted.workspace).length === 0 && (
+          <div className="sf-hosted-actions">
+            <Link className="sf-linkbutton" to="/work-items/new">
+              Run your first task →
+            </Link>
+          </div>
+        )}
+    </div>
+  );
+}
+
+function Section({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Card as="section" className="sf-card">
+      <CardHeader title={title} titleAs="h2" description={description} />
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
+
+function ErrorText({ message }: { message: string }) {
+  return message ? (
+    <p className="sf-hosted-error" role="alert">
+      {message}
+    </p>
+  ) : null;
+}
+
+function LoadStatus({ error, retry }: { error: string; retry: () => void }) {
+  return error ? (
+    <div className="sf-hosted-actions">
+      <ErrorText message={error} />
+      <Button size="sm" variant="secondary" onClick={retry}>
+        Retry
+      </Button>
+    </div>
+  ) : (
+    <p className="sf-muted" role="status">
+      Loading…
+    </p>
+  );
+}
+
+function upsert<T>(rows: T[], row: T, id: (row: T) => string): T[] {
+  return rows.some((item) => id(item) === id(row))
+    ? rows.map((item) => (id(item) === id(row) ? row : item))
+    : [...rows, row];
+}
+const byId = (row: { id: string }) => row.id;
+
+function ModelKeys() {
+  const { client, workspace, updateCount } = useHostedWorkspace();
+  const { id } = workspace;
+  const query = useWorkspaceQuery(client, id, readModelKeys);
+  const action = useHostedAction();
+  const keys = query.data;
+  const canManage = workspace.role === "owner" || workspace.role === "admin";
+  const [modelAttempt, setModelAttempt] = useState(0);
+  const [authKind, setAuthKind] = useState<ModelKeyInput["authKind"]>("api_key");
+
+  const add = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!keys || action.busy) return;
+    const form = e.currentTarget;
+    const data = new FormData(form);
+    const label = String(data.get("label")).trim();
+    const secret = String(data.get("secret")).trim();
+    setModelAttempt((count) => count + 1);
+    void action.run(async () => {
+      if (!secret) throw Error("Enter your credential.");
+      const { key } = await client.putModelKey(id, {
+        provider: data.get("provider") as ModelKeyInput["provider"],
+        authKind,
+        ...(label ? { label } : {}),
+        secret,
+      });
+      form.reset();
+      const saved = upsert(keys, key, byId);
+      query.setData(saved);
+      updateCount("modelKeyCount", saved.length);
+      toast.success("Model credential saved");
+    });
+  };
+
+  return (
+    <Section
+      title="Model keys & subscriptions"
+      description="Use your own provider account for model usage."
+    >
+      {keys ? (
+        <>
+          {keys.length === 0 && <p className="sf-muted">No model credentials added yet.</p>}
+          {keys.length > 0 && (
+            <ul className="sf-hosted-list">
+              {keys.map((key) => (
+                <li key={key.id}>
+                  <div className="sf-hosted-actions">
+                    <strong>{key.label || modelProviders[key.provider]}</strong>
+                    <Badge tone={key.status === "verified" ? "success" : "neutral"}>
+                      {key.status}
+                    </Badge>
+                    <Badge tone="info">$0 markup · BYO</Badge>
+                  </div>
+                  <span className="sf-muted">
+                    {modelProviders[key.provider]} ·{" "}
+                    {key.authKind === "api_key" ? "API key" : "Subscription"} ·{" "}
+                    <code>{key.maskedKey}</code>
+                  </span>
+                  {canManage && (
+                    <div className="sf-hosted-actions">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={action.busy}
+                        aria-label={`Verify ${key.label || key.maskedKey}`}
+                        onClick={() =>
+                          void action.run(async () => {
+                            const result = await client.verifyModelKey(id, key.id);
+                            query.setData(upsert(keys, result.key, byId));
+                            toast.success("Model credential verified");
+                          })
+                        }
+                      >
+                        Verify
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={action.busy}
+                        aria-label={`Remove ${key.label || key.maskedKey}`}
+                        onClick={() =>
+                          void action.run(async () => {
+                            await client.removeModelKey(id, key.id);
+                            const remaining = keys.filter((item) => item.id !== key.id);
+                            query.setData(remaining);
+                            updateCount("modelKeyCount", remaining.length);
+                            toast.success("Model credential removed");
+                          })
+                        }
+                      >
+                        Remove
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManage && (
+            <form className="sf-form" onSubmit={add}>
+              <div className="sf-form__row">
+                <label className="sf-form__select">
+                  <span>Provider</span>
+                  <select name="provider" disabled={action.busy}>
+                    {Object.entries(modelProviders).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="sf-form__select">
+                  <span>Credential type</span>
+                  <select
+                    value={authKind}
+                    disabled={action.busy}
+                    onChange={(e) => setAuthKind(e.target.value as ModelKeyInput["authKind"])}
+                  >
+                    <option value="api_key">API key</option>
+                    <option value="subscription">Subscription token</option>
+                  </select>
+                </label>
+              </div>
+              <TextField name="label" label="Label" disabled={action.busy} optional />
+              <TextField
+                key={`${authKind}-${modelAttempt}`}
+                name="secret"
+                minLength={8}
+                label={authKind === "api_key" ? "API key" : "Subscription token"}
+                type="password"
+                autoComplete="new-password"
+                disabled={action.busy}
+                required
+              />
+              <div className="sf-hosted-actions">
+                <Button type="submit" disabled={action.busy}>
+                  Add model credential
+                </Button>
+              </div>
+            </form>
+          )}
+          <ErrorText message={action.error} />
+        </>
+      ) : (
+        <LoadStatus {...query} />
+      )}
+    </Section>
+  );
+}
+
+const forges = { github: "GitHub", gitlab: "GitLab", bitbucket: "Bitbucket" };
+const authModes = { pat: "Personal access token (PAT)", github_app: "GitHub App", oauth: "OAuth" };
+
+function ConnectedRepos() {
+  const { client, workspace, updateCount } = useHostedWorkspace();
+  const { id } = workspace;
+  const query = useWorkspaceQuery(client, id, readRepos);
+  const action = useHostedAction();
+  const repos = query.data;
+  const canManage = canStartHostedWork(workspace.role);
+  const [repoAttempt, setRepoAttempt] = useState(0);
+  const [forge, setForge] = useState<RepoInput["forge"]>("github");
+  const [authMode, setAuthMode] = useState<RepoInput["authMode"]>("pat");
+
+  const connect = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!repos || action.busy) return;
+    const form = e.currentTarget;
+    const data = new FormData(form);
+    const read = (field: string) => String(data.get(field) ?? "").trim();
+    const body = {
+      forge,
+      authMode,
+      fullName: read("fullName"),
+      defaultBranch: read("defaultBranch") || "main",
+      ...(read("token") ? { token: read("token") } : {}),
+      ...(read("installationId") ? { installationId: read("installationId") } : {}),
+      ...(read("webhookSecret") ? { webhookSecret: read("webhookSecret") } : {}),
+    };
+    setRepoAttempt((count) => count + 1);
+    void action.run(async () => {
+      const { repo } = await client.connectRepo(id, body);
+      const saved = upsert(repos, repo, byId);
+      query.setData(saved);
+      updateCount("repoCount", saved.length);
+      form.reset();
+      toast.success("Repository connected");
+    });
+  };
+
+  return (
+    <Section title="Connected repos">
+      {repos ? (
+        <>
+          {repos.length === 0 && <p className="sf-muted">No repositories connected yet.</p>}
+          {repos.length > 0 && (
+            <ul className="sf-hosted-list">
+              {repos.map((repo) => (
+                <li key={repo.id}>
+                  <div className="sf-hosted-actions">
+                    <strong>{repo.fullName}</strong>
+                    <Badge tone={repo.status === "verified" ? "success" : "neutral"}>
+                      {repo.status}
+                    </Badge>
+                  </div>
+                  <span className="sf-muted">
+                    {forges[repo.forge]} · {repo.defaultBranch} · {authModes[repo.authMode]}
+                  </span>
+                  <TextField
+                    label={`Webhook URL for ${repo.fullName}`}
+                    value={repo.webhookUrl}
+                    readOnly
+                    copyable
+                  />
+                  {canManage && (
+                    <div className="sf-hosted-actions">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={action.busy}
+                        aria-label={`Verify ${repo.fullName}`}
+                        onClick={() =>
+                          void action.run(async () => {
+                            const result = await client.verifyRepo(id, repo.id);
+                            query.setData(upsert(repos, result.repo, byId));
+                            toast.success("Repository verified");
+                          })
+                        }
+                      >
+                        Verify
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={action.busy}
+                        aria-label={`Disconnect ${repo.fullName}`}
+                        onClick={() =>
+                          void action.run(async () => {
+                            await client.disconnectRepo(id, repo.id);
+                            const remaining = repos.filter((item) => item.id !== repo.id);
+                            query.setData(remaining);
+                            updateCount("repoCount", remaining.length);
+                            toast.success("Repository disconnected");
+                          })
+                        }
+                      >
+                        Disconnect
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManage && (
+            <form className="sf-form" onSubmit={connect}>
+              <div className="sf-form__row">
+                <label className="sf-form__select">
+                  <span>Forge</span>
+                  <select
+                    value={forge}
+                    disabled={action.busy}
+                    onChange={(e) => {
+                      const next = e.target.value as RepoInput["forge"];
+                      setForge(next);
+                      if (next !== "github" && authMode === "github_app") setAuthMode("pat");
+                    }}
+                  >
+                    {Object.entries(forges).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="sf-form__select">
+                  <span>Auth mode</span>
+                  <select
+                    value={authMode}
+                    disabled={action.busy}
+                    onChange={(e) => setAuthMode(e.target.value as RepoInput["authMode"])}
+                  >
+                    {Object.entries(authModes)
+                      .filter(([value]) => forge === "github" || value !== "github_app")
+                      .map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              </div>
+              <div className="sf-form__row">
+                <TextField
+                  name="fullName"
+                  label="Repository"
+                  placeholder="owner/repo"
+                  pattern="[a-zA-Z0-9_.\\-]+/[a-zA-Z0-9_.\\-]+"
+                  required
+                  disabled={action.busy}
+                />
+                <TextField
+                  name="defaultBranch"
+                  label="Default branch"
+                  defaultValue="main"
+                  optional
+                  disabled={action.busy}
+                />
+              </div>
+              {authMode === "github_app" ? (
+                <TextField
+                  name="installationId"
+                  label="Installation ID"
+                  required
+                  disabled={action.busy}
+                />
+              ) : (
+                <TextField
+                  key={`${authMode}-${repoAttempt}`}
+                  name="token"
+                  label={authMode === "pat" ? "Personal access token" : "OAuth token"}
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  disabled={action.busy}
+                />
+              )}
+              <TextField
+                key={repoAttempt}
+                name="webhookSecret"
+                label="Webhook secret"
+                type="password"
+                autoComplete="new-password"
+                optional
+                disabled={action.busy}
+              />
+              <div className="sf-hosted-actions">
+                <Button type="submit" disabled={action.busy}>
+                  Connect repository
+                </Button>
+              </div>
+            </form>
+          )}
+          <ErrorText message={action.error} />
+        </>
+      ) : (
+        <LoadStatus {...query} />
+      )}
+    </Section>
+  );
+}
+
+const readMembers = async (client: HostedClient, id: string) => (await client.members(id)).members;
+const roles = ["admin", "maintainer", "reviewer", "viewer"] as const;
+
+function Members() {
+  const { client, workspace, executorMode } = useHostedWorkspace();
+  const query = useWorkspaceQuery(client, workspace.id, readMembers);
+  const action = useHostedAction();
+  const members = query.data;
+  const canInvite = workspace.role === "owner" || workspace.role === "admin";
+
+  return (
+    <Section title="Workspace & members">
+      <dl className="sf-hosted-scope">
+        <dt>Tenant ID</dt>
+        <dd>
+          <code>{workspace.tenantId}</code>
+        </dd>
+        <dt>Team ID</dt>
+        <dd>
+          <code>{workspace.teamId}</code>
+        </dd>
+        <dt>Executor</dt>
+        <dd>
+          <Badge>{executorMode}</Badge>
+        </dd>
+      </dl>
+      {members ? (
+        <>
+          <ul className="sf-hosted-list">
+            {members.map((member) => (
+              <li key={member.userId}>
+                <div className="sf-hosted-actions">
+                  <strong>{member.name}</strong>
+                  <Badge>{member.role}</Badge>
+                </div>
+                <span className="sf-muted">{member.email}</span>
+              </li>
+            ))}
+          </ul>
+          {canInvite && (
+            <form
+              className="sf-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (action.busy) return;
+                const form = e.currentTarget;
+                const data = new FormData(form);
+                void action.run(async () => {
+                  const { member } = await client.invite(workspace.id, {
+                    email: String(data.get("email")).trim(),
+                    role: data.get("role") as WorkspaceRole,
+                  });
+                  query.setData(upsert(members, member, (row) => row.userId));
+                  form.reset();
+                  toast.success("Member added");
+                });
+              }}
+            >
+              <div className="sf-form__row">
+                <TextField
+                  name="email"
+                  label="Invite by email"
+                  type="email"
+                  required
+                  disabled={action.busy}
+                />
+                <label className="sf-form__select">
+                  <span>Workspace role</span>
+                  <select name="role" defaultValue="viewer" disabled={action.busy}>
+                    {roles.map((role) => (
+                      <option key={role}>{role}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="sf-hosted-actions">
+                <Button type="submit" disabled={action.busy}>
+                  Invite member
+                </Button>
+              </div>
+            </form>
+          )}
+          <ErrorText message={action.error} />
+        </>
+      ) : (
+        <LoadStatus {...query} />
+      )}
+    </Section>
+  );
+}

@@ -5,9 +5,20 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { WorkItemForm } from "@/components/agent/WorkItemForm";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useNode, useViewer, useWorkflows } from "@/data/react";
+import { canStartHostedWork, type ModelKeyView, missingSetupSteps } from "@/hosted/client";
+import {
+  modelProviders,
+  readModelKeys,
+  readRepos,
+  useHosted,
+  useHostedWorkspace,
+  useWorkspaceQuery,
+} from "@/hosted/context";
 import { isReplica, mayCreateWork, replicaText, roleNeeded } from "@/model/access";
 import {
   canSubmit,
@@ -25,25 +36,97 @@ import {
 export function NewWorkItemScreen() {
   const viewer = useViewer();
   const node = useNode();
-  if (!mayCreateWork(viewer, node))
+  const hosted = useHosted();
+  const hostedReadOnly = hosted !== null && !canStartHostedWork(hosted.workspace.role);
+  if (hostedReadOnly || !mayCreateWork(viewer, node))
     return (
       <div className="sf-page sf-page--narrow">
         <EmptyState
           title="You can't start work here"
-          text={isReplica(node) ? replicaText(node) : roleNeeded("work_items.create")}
+          text={
+            hostedReadOnly
+              ? "Workspace owners, admins and maintainers can start work."
+              : isReplica(node)
+                ? replicaText(node)
+                : roleNeeded("work_items.create")
+          }
           action={<Link to="/work-items">Back to the work items</Link>}
           tall
         />
       </div>
     );
-  return <NewWorkItemForm />;
+  return hosted ? <HostedWorkItemForm /> : <NewWorkItemForm />;
 }
 
-function NewWorkItemForm() {
+function HostedWorkItemForm() {
+  const { client, workspace } = useHostedWorkspace();
+  const keys = useWorkspaceQuery(client, workspace.id, readModelKeys);
+  const repos = useWorkspaceQuery(client, workspace.id, readRepos);
+  const missing = missingSetupSteps({
+    modelKeyCount: keys.data?.length ?? workspace.modelKeyCount,
+    repoCount: repos.data?.length ?? workspace.repoCount,
+  });
+  if (missing.length > 0) {
+    return (
+      <div className="sf-page sf-page--narrow">
+        <h1>New work item</h1>
+        <EmptyState
+          title="Finish workspace setup"
+          text={`${missing[0] === "repository" ? "Connect a repository" : "Add a model key"}${missing.length === 2 ? " and connect a repository" : ""} before starting a run.`}
+          action={
+            <Link className="sf-linkbutton" to="/setup">
+              Open workspace setup
+            </Link>
+          }
+        />
+      </div>
+    );
+  }
+  const error = keys.error || repos.error;
+  if (!keys.data || !repos.data) {
+    return (
+      <div className="sf-page sf-page--narrow">
+        <h1>New work item</h1>
+        {error ? (
+          <div className="sf-hosted-actions">
+            <p role="alert">{error}</p>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                if (keys.error) keys.retry();
+                if (repos.error) repos.retry();
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <p role="status" className="sf-muted">
+            Loading workspace credentials and repositories…
+          </p>
+        )}
+      </div>
+    );
+  }
+  const repositories = [...new Set(repos.data.map((repo) => repo.fullName))];
+  // The hosted coordinator estimates and runs with the first workspace model credential.
+  return <NewWorkItemForm repositories={repositories} modelKey={keys.data[0]} />;
+}
+
+function NewWorkItemForm({
+  repositories,
+  modelKey,
+}: {
+  repositories?: readonly string[];
+  modelKey?: ModelKeyView;
+}) {
   const { client } = useFactory();
   const navigate = useNavigate();
   const flows = useWorkflows();
-  const [draft, setDraft] = useState<WorkItemDraft>(EMPTY_DRAFT);
+  const [draft, setDraft] = useState<WorkItemDraft>(() => ({
+    ...EMPTY_DRAFT,
+    repo: repositories?.[0] ?? "",
+  }));
   const [estimate, setEstimate] = useState<EstimateState>({ status: "none" });
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -94,11 +177,20 @@ function NewWorkItemForm() {
         An agent triages it, plans it when it isn't small, and implements it in a sandbox. Gates
         check the result, and nothing is merged without an approval.
       </p>
+      {modelKey && (
+        <div className="sf-hosted-actions">
+          <span className="sf-muted">Model credential</span>
+          <Badge tone="info">
+            BYO · {modelKey.label || modelProviders[modelKey.provider]} · {modelKey.maskedKey}
+          </Badge>
+        </div>
+      )}
       <WorkItemForm
         draft={draft}
         onChange={setDraft}
         estimate={estimate}
         workflows={names}
+        repositories={repositories}
         showErrors={tried}
         busy={busy}
         onEstimate={ask}

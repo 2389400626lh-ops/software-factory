@@ -12,6 +12,25 @@
         "vitest": "^5.1.1",
       },
     },
+    "apps/hosted": {
+      "name": "@agentrail/hosted",
+      "version": "0.1.0",
+      "dependencies": {
+        "@agentrail/blobs": "workspace:*",
+        "@agentrail/broker": "workspace:*",
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+        "hono": "4.13.21",
+        "pg": "^8.16.3",
+      },
+      "devDependencies": {
+        "@types/pg": "^8.15.5",
+      },
+    },
     "apps/mac": {
       "name": "@agentrail/mac",
       "version": "0.0.0",
@@ -666,6 +685,8 @@
     "@agentrail/github-app": ["@agentrail/github-app@workspace:packages/github-app"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/hosted": ["@agentrail/hosted@workspace:apps/hosted"],
 
     "@agentrail/intake": ["@agentrail/intake@workspace:packages/intake"],
 
