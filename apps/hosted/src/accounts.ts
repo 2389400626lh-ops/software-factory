@@ -1,0 +1,161 @@
+import type { StoreTransaction } from "@agentrail/store";
+import {
+  type Catalog,
+  choice,
+  emailOf,
+  fail,
+  field,
+  id,
+  now,
+  publicUser,
+  roles,
+  summary,
+  type User,
+  type Workspace,
+} from "./model.ts";
+import { matchesPassword, passwordHash, sessionName, workspaceName } from "./security.ts";
+import { digest } from "./storage.ts";
+export type Identity = { user?: User; activeId?: string };
+export type Session = (state: Catalog, identity: Identity) => unknown;
+export type Cookie = (name: string, value: string) => void;
+export async function identify(
+  state: Catalog,
+  tx: StoreTransaction,
+  token: string | undefined,
+  selected: string | undefined,
+): Promise<Identity> {
+  if (!token) return {};
+  const record = JSON.parse((await tx.get("checkpoint", `session/${digest(token)}`)) ?? "null");
+  const user =
+    record && record.until > Date.now()
+      ? state.users.find((u) => u.id === record.userId)
+      : undefined;
+  if (!user) return {};
+  return {
+    user,
+    ...(selected &&
+      state.workspaces.some(
+        (w) => w.id === selected && w.members.some((m) => m.userId === user.id),
+      ) && { activeId: selected }),
+  };
+}
+export async function auth(
+  route: string,
+  b: Record<string, unknown>,
+  state: Catalog,
+  tx: StoreTransaction,
+  token: string | undefined,
+  cookie: Cookie,
+  session: Session,
+) {
+  if (route === "logout") {
+    if (token) await tx.put("checkpoint", `session/${digest(token)}`, "null");
+    cookie(sessionName, "");
+    cookie(workspaceName, "");
+    return Response.json({ ok: true });
+  }
+  if (route !== "register" && route !== "login") return fail(404, "Unknown auth route");
+  const email = emailOf(b),
+    password = field(b, "password", 1024);
+  let user = state.users.find((u) => u.email === email && u.passwordHash);
+  if (route === "register") {
+    if (password.length < 8) fail(400, "Password needs at least 8 characters");
+    if (user) fail(409, "Email already registered");
+    user = {
+      id: id(),
+      email,
+      name: field(b, "name", 120).trim(),
+      createdAt: now(),
+      passwordHash: passwordHash(password),
+    };
+    state.users.push(user);
+  } else if (!user?.passwordHash || !matchesPassword(password, user.passwordHash))
+    fail(401, "Invalid credentials");
+  const nonce = id(),
+    active = state.workspaces.find((w) => w.members.some((m) => m.userId === user.id));
+  await tx.put(
+    "checkpoint",
+    `session/${digest(nonce)}`,
+    JSON.stringify({ userId: user.id, until: Date.now() + 604800000 }),
+  );
+  cookie(sessionName, nonce);
+  cookie(workspaceName, active?.id ?? "");
+  return Response.json(
+    {
+      user: publicUser(user),
+      session: session(state, { user, ...(active && { activeId: active.id }) }),
+    },
+    { status: route === "register" ? 201 : 200 },
+  );
+}
+export async function createWorkspace(
+  state: Catalog,
+  u: User,
+  b: Record<string, unknown>,
+  cookie: Cookie,
+  provision: (w: Workspace) => Promise<void>,
+) {
+  const name = field(b, "name", 120).trim(),
+    slug =
+      b.slug === undefined
+        ? name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 63)
+        : field(b, "slug", 63);
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)) fail(400, "Invalid workspace slug");
+  const w: Workspace = {
+    id: id(),
+    tenantId: id(),
+    teamId: slug,
+    name,
+    slug,
+    createdAt: now(),
+    members: [{ userId: u.id, role: "owner", joinedAt: now() }],
+    keys: [],
+    repos: [],
+  };
+  await provision(w);
+  state.workspaces.push(w);
+  cookie(workspaceName, w.id);
+  return Response.json({ workspace: summary(w, "owner") }, { status: 201 });
+}
+export function members(
+  state: Catalog,
+  w: Workspace,
+  b: Record<string, unknown>,
+  method: string,
+  admin: boolean,
+) {
+  function view(m: Workspace["members"][number]) {
+    const u = state.users.find((i) => i.id === m.userId)!;
+    return { ...m, email: u.email, name: u.name };
+  }
+  if (method === "GET") return Response.json({ members: w.members.map(view) });
+  if (method !== "POST") return fail(405, "Unsupported method");
+  if (!admin) fail(403, "Admin role required");
+  const email = emailOf(b),
+    role = choice(b.role, roles);
+  // A public registration cannot claim another person's invitation by guessing the email.
+  // The inviter links the registered account by adding it again after sign-up.
+  let user =
+    state.users.find((u) => u.email === email && u.passwordHash) ??
+    state.users.find((u) => u.email === email);
+  if (!user) {
+    user = {
+      id: id(),
+      email,
+      name: b.name === undefined ? email : field(b, "name", 120),
+      createdAt: now(),
+    };
+    state.users.push(user);
+  }
+  if (w.members.some((m) => m.userId === user.id)) fail(409, "Already a member");
+  w.members = w.members.filter(
+    (m) => !state.users.some((u) => u.id === m.userId && !u.passwordHash && u.email === email),
+  );
+  const member = { userId: user.id, role, joinedAt: now() };
+  w.members.push(member);
+  return Response.json({ member: view(member) }, { status: 201 });
+}

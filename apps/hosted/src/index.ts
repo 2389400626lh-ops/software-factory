@@ -1,0 +1,263 @@
+import { mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { KmsProvider } from "@agentrail/blobs";
+import { SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
+import { readBytes } from "@agentrail/server/body";
+import type { StoreTransaction } from "@agentrail/store";
+import { Hono } from "hono";
+import { auth, createWorkspace, type Identity, identify, members } from "./accounts.ts";
+import { credentials, type Verifier, vaultFor } from "./credentials.ts";
+import { executorMode, type HostedExecutor, type Mode, type PoolDriver } from "./executor.ts";
+import { authenticateDelivery } from "./ingress.ts";
+import { sessionStream } from "./live-session.ts";
+import {
+  body,
+  type Catalog,
+  fail,
+  HttpError,
+  publicUser,
+  summary,
+  type Workspace,
+} from "./model.ts";
+import { runtime } from "./runtime.ts";
+import { security, sessionName, workspaceName } from "./security.ts";
+import { kmsProvider, openStorage } from "./storage.ts";
+
+export type { HostedExecutor, PoolDriver } from "./executor.ts";
+export interface HostedOptions {
+  dataDir?: string;
+  webDir?: string;
+  delayMs?: number;
+  executorMode?: Mode;
+  executor?: HostedExecutor;
+  poolDriver?: PoolDriver;
+  kms?: KmsProvider;
+  verifyCredential?: Verifier;
+}
+export async function createHostedApp(options: HostedOptions = {}) {
+  const version = "0.1.0",
+    dir = resolve(options.dataDir ?? process.env.HOSTED_DATA_DIR ?? ".factory-local/hosted"),
+    webDir =
+      options.webDir ??
+      process.env.HOSTED_WEB_DIR ??
+      fileURLToPath(new URL("../../web/dist/", import.meta.url));
+  const guard = security(),
+    mode = options.executorMode ?? executorMode();
+  if (
+    (mode === "e2b" && !process.env.E2B_API_KEY) ||
+    (mode === "vercel" &&
+      !(process.env.VERCEL_TOKEN && process.env.VERCEL_PROJECT_ID && process.env.VERCEL_TEAM_ID))
+  )
+    throw Error("Missing credentials for hosted executor");
+  const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
+  if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const kms = options.kms ?? kmsProvider(dir);
+  const storage = await openStorage(dir);
+  async function catalog<T>(write: boolean, fn: (s: Catalog, tx: StoreTransaction) => Promise<T>) {
+    return storage.catalog.transaction(async (tx) => {
+      const raw = await tx.get("checkpoint", "hosted-catalog"),
+        s: Catalog = raw ? JSON.parse(raw) : { users: [], workspaces: [] };
+      const result = await fn(s, tx);
+      if (write) {
+        const next = JSON.stringify(s);
+        if (raw !== next) await tx.put("checkpoint", "hosted-catalog", next);
+      }
+      return result;
+    });
+  }
+  const session = (s: Catalog, who: Identity) => {
+    const workspaces = s.workspaces.flatMap((w) => {
+      const m = w.members.find((m) => m.userId === who.user?.id);
+      return m ? [summary(w, m.role)] : [];
+    });
+    return {
+      hosted: true,
+      version,
+      executorMode: mode,
+      storageMode: storage.mode,
+      user: who.user ? publicUser(who.user) : null,
+      activeWorkspace: workspaces.find((w) => w.id === who.activeId) ?? null,
+      workspaces,
+      ssoProviders: [],
+    };
+  };
+  const runtimes = new Map<string, ReturnType<typeof runtime>>();
+  function activeRuntime(w: Workspace) {
+    let value = runtimes.get(w.id);
+    if (!value) {
+      value = runtime(
+        w,
+        storage,
+        () =>
+          catalog(false, async (s) => {
+            const current = s.workspaces.find((row) => row.id === w.id);
+            if (!current) fail(404, "Workspace unavailable");
+            return current;
+          }),
+        options,
+        mode,
+        delay,
+        version,
+      );
+      runtimes.set(w.id, value);
+      value.catch(() => runtimes.delete(w.id));
+    }
+    return value;
+  }
+  const status = new Hono();
+  statusRoutes(status, {
+    readStatus: async () => ({
+      region: process.env.RENDER_REGION ?? "local",
+      observedAt: Date.now(),
+      observations: [],
+    }),
+    authorizeOperator: async () => false,
+    readOperator: async () => ({ queueDepths: {}, incidents: [] }),
+  });
+  async function route(req: Request, path: string) {
+    if (path === "/healthz" && req.method === "GET") {
+      guard.origin(req, false, true);
+      return Response.json({ ok: true, version, storageMode: storage.mode, executorMode: mode });
+    }
+    const hook =
+      req.method === "POST"
+        ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
+        : null;
+    const origin = guard.origin(req, Boolean(hook) || path === "/api/v0/sso/saml/acs");
+    if (hook) {
+      const bytes = await readBytes(req, 1024 * 1024);
+      if (!bytes) fail(413, "Webhook too large");
+      const { workspace, forge, deliveryId } = await catalog(false, async (s, tx) => {
+        const workspace = s.workspaces.find((w) => w.id === hook[1]),
+          repo = workspace?.repos.find((r) => r.id === hook[2]);
+        if (!workspace || !repo) fail(404, "Unknown webhook");
+        return {
+          workspace,
+          forge: repo.forge,
+          deliveryId: await authenticateDelivery(
+            req.headers,
+            bytes,
+            repo,
+            vaultFor(workspace, kms, tx),
+          ),
+        };
+      });
+      await (await activeRuntime(workspace)).receipt(forge, deliveryId);
+      return Response.json({ ok: true }, { status: 202 });
+    }
+    if (path === "/status" && req.method === "GET") return status.fetch(req);
+    if (!path.startsWith("/api/")) {
+      if (!["GET", "HEAD"].includes(req.method)) fail(405, "Unsupported method");
+      const file = await serveStatic(webDir, path);
+      return new Response(req.method === "HEAD" ? null : (file.body as Uint8Array<ArrayBuffer>), {
+        status: file.status,
+        headers: file.headers,
+      });
+    }
+    const token = guard.read(req, sessionName),
+      selected = guard.read(req, workspaceName);
+    const who = (s: Catalog, tx: StoreTransaction) => identify(s, tx, token, selected);
+    if (path.startsWith("/api/v0/")) {
+      const { user, w, role } = await catalog(false, async (s, tx) => {
+        const { user, activeId } = await who(s, tx);
+        if (!user) fail(401, "Sign in first");
+        const w = s.workspaces.find((v) => v.id === activeId),
+          role = w?.members.find((m) => m.userId === user.id)?.role;
+        return { user, w, role };
+      });
+      if (!w || !role)
+        return Response.json(
+          { code: "no_workspace", error: "Create or select a workspace first" },
+          { status: 409 },
+        );
+      if (
+        !["GET", "HEAD"].includes(req.method) &&
+        !(
+          req.method === "POST" &&
+          role !== "viewer" &&
+          ((role !== "reviewer" && ["/api/v0/work-items", "/api/v0/estimate"].includes(path)) ||
+            /^\/api\/v0\/runs\/r_\w+\/actions$/.test(path))
+        )
+      )
+        fail(403, "Workspace role cannot perform this action");
+      const response = await (await activeRuntime(w)).forward(req, user);
+      if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        return sessionStream(response, () =>
+          catalog(false, async (s, tx) => (await who(s, tx)).activeId === w.id),
+        );
+      }
+      return response;
+    }
+    if (!path.startsWith("/api/hosted/")) fail(404, "Unknown API route");
+    const p = path.slice("/api/hosted/".length).split("/"),
+      method = req.method;
+    const b = ["POST", "PUT", "PATCH"].includes(method) ? await body(req) : {};
+    const cookies: string[] = [],
+      cookie = (name: string, v: string) => cookies.push(guard.cookie(name, v, origin));
+    const response = await catalog(method !== "GET", async (s, tx) => {
+      const whoAmI = await who(s, tx);
+      if (path === "/api/hosted/session" && method === "GET")
+        return Response.json(session(s, whoAmI));
+      if (p[0] === "auth" && p.length === 2 && method === "POST")
+        return auth(p[1]!, b, s, tx, token, cookie, session);
+      const u = whoAmI.user;
+      if (!u) fail(401, "Sign in first");
+      if (p[0] !== "workspaces") fail(404, "Unknown route");
+      if (p.length === 1) {
+        if (method === "POST") return createWorkspace(s, u, b, cookie, storage.provision);
+        if (method === "GET")
+          return Response.json({
+            workspaces: session(s, whoAmI).workspaces,
+            activeWorkspaceId: whoAmI.activeId ?? null,
+          });
+      }
+      const w = s.workspaces.find((v) => v.id === p[1]),
+        member = w?.members.find((m) => m.userId === u.id);
+      if (!w || !member) fail(404, "Workspace unavailable");
+      if (p.length === 3 && p[2] === "select" && method === "POST") {
+        cookie(workspaceName, w.id);
+        return Response.json({ workspace: summary(w, member.role) });
+      }
+      if (p.length === 3 && p[2] === "members")
+        return members(s, w, b, method, ["owner", "admin"].includes(member.role));
+      return credentials(
+        w,
+        member.role,
+        tx,
+        kms,
+        p.slice(2),
+        method,
+        b,
+        origin,
+        options.verifyCredential,
+      );
+    });
+    for (const cookie of cookies) response.headers.append("set-cookie", cookie);
+    return response;
+  }
+  return {
+    async fetch(req: Request) {
+      const path = new URL(req.url).pathname;
+      let res: Response;
+      try {
+        res = await route(req, path);
+      } catch (err) {
+        res = Response.json(
+          { error: err instanceof HttpError ? err.message : "Internal error" },
+          { status: err instanceof HttpError ? err.status : 500 },
+        );
+      }
+      for (const [k, v] of Object.entries(SECURITY_HEADERS))
+        if (!res.headers.has(k)) res.headers.set(k, v);
+      if (path.startsWith("/api/")) res.headers.set("cache-control", "no-store");
+      return res;
+    },
+    async close() {
+      for (const r of runtimes.values()) await (await r).close();
+      await storage.catalog.close();
+      await storage.close();
+    },
+  };
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@agentrail/hosted",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "start": "bun src/bin.ts"
+  },
+  "dependencies": {
+    "@agentrail/blobs": "workspace:*",
+    "@agentrail/broker": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/core": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "@agentrail/workflow": "workspace:*",
+    "hono": "4.13.21",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.15.5"
+  }
+}
