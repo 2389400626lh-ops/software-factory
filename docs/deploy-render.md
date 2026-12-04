@@ -15,7 +15,7 @@ Open [http://127.0.0.1:7347](http://127.0.0.1:7347) and follow the browser walkt
 ## Deploy the Blueprint
 
 1. In the [Render Dashboard](https://dashboard.render.com/blueprints), choose **New → Blueprint**, connect your repository, and select the branch containing `render.yaml` and the hosted app.
-2. Click **Deploy Blueprint**. Render builds the Starter web service from `Dockerfile.hosted`, attaches a 10 GB disk at `/var/data`, and provisions a Postgres 16 database for optional use. Render generates the session secret and KMS master key.
+2. Click **Deploy Blueprint**. Render builds the Starter web service from `Dockerfile`, attaches a 10 GB disk at `/var/data`, and provisions a Postgres 16 database for optional use. Render generates the session secret and KMS master key.
 3. The default `HOSTED_STORAGE=sqlite` keeps SQLite data and the relay spool on `/var/data`. Start with the simulated executor and skip optional database and provider credentials. If you use a custom domain, set `HOSTED_PUBLIC_ORIGIN` to its exact HTTPS origin. Once `/healthz` is healthy, open the service's HTTPS URL.
 
 Starter keeps the service running so Server-Sent Events (SSE) and background runs can continue between requests. The persistent disk requires a brief service interruption during redeploys. See [Render persistent disks](https://render.com/docs/disks).

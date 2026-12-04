@@ -79,3 +79,25 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+.sf-hosted-setup-help {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.sf-hosted-setup-help p {
+  margin: 0;
+}
+
+.sf-hosted-setup-help a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.sf-hosted-simulated {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--aui-radius-lg, 16px);
+  background: var(--aui-subtle, #f0f0f0);
+}
