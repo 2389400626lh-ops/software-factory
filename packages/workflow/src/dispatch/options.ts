@@ -10,6 +10,7 @@ import type {
 } from "../contract.ts";
 import type { AttemptRequestOptions, RepoInfo } from "../dispatch-request.ts";
 import type { WorkflowEngine } from "../engine.ts";
+import type { ProxyReservation } from "../loop-reservation.ts";
 import type { SessionEventRing } from "../worker-session.ts";
 
 /**
@@ -123,6 +124,18 @@ export type LeaseAccess = {
    * revocation mints nothing.
    */
   model?: {
+    /** Mint only when each upstream call atomically reserves its worst-case cost against this shared grant. */
+    mintReserved?(
+      lease: {
+        id: string;
+        runId: string;
+        leaseId: LeaseId;
+        stage: StageInstance;
+        expiresAt: number;
+        cap: number;
+      },
+      reservation: ProxyReservation,
+    ): Promise<Result<{ token: string; expiresAt: number }>>;
     mint(lease: {
       id: string;
       runId: string;

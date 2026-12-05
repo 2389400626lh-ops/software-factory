@@ -2,6 +2,7 @@ import { sha256Hex } from "../canonical.ts";
 import type { Result } from "../contract.ts";
 import { type AccessRecord, updateIn } from "../dispatch-records.ts";
 import { errorText } from "../dispatch-request.ts";
+import { remainingLoopBudget } from "../loop-reservation.ts";
 import type { DispatchContext } from "./context.ts";
 import type { Handover } from "./handover.ts";
 import { confirmCapped } from "./lease.ts";
@@ -103,6 +104,7 @@ export async function openAccess(
             stage: request.stage,
             repo: request.repo.slug,
             upstream: request.repo.cloneUrl,
+            ...(request.loopBranch && { loopBranch: request.loopBranch }),
             pushRefs: request.pushRef ? [request.pushRef] : [],
             credential: (signal) => g.credential(request.repo.slug, signal),
             expiresAt: Math.min(h.expires + ttl, cap),
@@ -132,13 +134,37 @@ export async function openAccess(
         }
       }
     }
+    if (request.stage.iteration !== undefined && access.model && !access.model.mintReserved)
+      return failed("reserve model spend", {
+        code: "budget_unavailable",
+        message: "Loop model tokens require a reservation-aware proxy.",
+      });
     if (access.model) {
       const m = access.model;
       const id = `mt:${leaseId}`;
+      const view =
+        request.stage.iteration === undefined
+          ? undefined
+          : await context.engine.view(request.runId);
+      const config = view && context.engine.config(view.configDigest);
+      const grant =
+        view && config && remainingLoopBudget(view, config, context.clock())?.reservation;
+      if (
+        request.stage.iteration !== undefined &&
+        (!grant ||
+          view?.loop?.iteration !== request.stage.iteration ||
+          grant.expiresAt <= context.clock())
+      )
+        return failed("reserve model spend", {
+          code: "budget_exceeded",
+          message: "Iteration reservation expired.",
+        });
+      const mint = (args: Parameters<typeof m.mint>[0]) =>
+        grant && m.mintReserved ? m.mintReserved(args, grant) : m.mint(args);
       if (!(await before(context, h, record, (r) => ({ ...r, model: { id } })))) return undefined;
       const step = await h.step(
         () =>
-          m.mint({
+          mint({
             id,
             runId: request.runId,
             leaseId,

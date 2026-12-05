@@ -25,6 +25,7 @@ import type { ContextReservationHolder, StageInstance } from "@agentrail/contrac
 import type { CompiledWorkflow } from "./compile.ts";
 import type { PathReservationConflict } from "./contract.ts";
 import { fanoutOf } from "./fanout.ts";
+import { loopBranch } from "./loop.ts";
 import type { RunView } from "./state.ts";
 
 /** What a lease holds of the context domain's paths, as its record keeps it. */
@@ -56,16 +57,22 @@ export function pathsToReserve(
   const repository = view.workItem.repo;
   const f = view.fanout;
   if (!config || repository === undefined || stage.branch === undefined) return undefined;
-  if (!f || f.stage.id !== stage.id) return undefined;
+  if (!f || f.stage.id !== stage.id || f.stage.iteration !== stage.iteration) return undefined;
   const partition = f.branches.find((b) => b.branch === stage.branch)?.partition;
   if (partition === undefined) return undefined;
   const def = fanoutOf(config.definition.spec.stages, stage.id);
   const paths = def?.partitions?.find((p) => p.id === partition)?.paths ?? [];
   if (paths.length === 0) return undefined;
+  const identity = loopBranch(view.runId, stage);
   return {
     repository,
     paths: [...paths],
-    holder: { kind: "run", runId: view.runId, branch: stage.branch },
+    holder: {
+      kind: "run",
+      runId: view.runId,
+      branch: stage.branch,
+      ...(identity && { loopBranch: identity }),
+    },
     partition,
   };
 }

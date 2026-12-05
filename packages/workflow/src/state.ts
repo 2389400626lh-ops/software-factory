@@ -1,3 +1,6 @@
+import type { LoopCompletedPayload } from "@agentrail/contracts";
+import { iterationPath } from "./loop.ts";
+import { type ActiveLoop, foldLoop } from "./loop-state.ts";
 /**
  * The run projection: one row per run stream, folded from the run's catalog events and nothing
  * else, so `replay` rebuilds it exactly. The run domain decides against it, and decides *through*
@@ -247,7 +250,7 @@ export type FanoutRecord = {
   partitioned: boolean;
   /** In branch order, `b1` first. */
   branches: BranchRecord[];
-  selected?: { strategy: string; kept: string[] };
+  selected?: { strategy: string; kept: string[]; objectives?: string[] };
   integrated?: { outcome: "merged" | "conflict"; artifactHash?: string; conflictPaths?: string[] };
   /** The latest merge asked of the outbox: its timer, and how many were asked. */
   integration?: { timer: string; n: number };
@@ -408,6 +411,9 @@ export type Current =
   | { kind: "none" };
 
 export type RunView = {
+  loop?: ActiveLoop;
+  loopResults?: Record<string, LoopCompletedPayload>;
+  iterationBoards?: Record<string, NonNullable<RunView["blackboard"]>>;
   approvalRecheck?: { approvalStage: string; effectStage: string };
   closedReviewHead?: string;
   contributors?: Principal[];
@@ -581,7 +587,7 @@ export const revertKeyOf = (runId: string) => `${runId}:revert:1:github.revert`;
 /** The timer that closes a `verify_live` pass's window. */
 export const windowTimerOf = (passId: string) => `${passId}:window`;
 
-export const stageKey = (s: StageInstance) => `${s.id}#${s.attempt}`;
+export const stageKey = (s: StageInstance) => `${iterationPath(s)}#${s.attempt}`;
 /** `stageKey`, and the fanout branch when there is one: one key per attempt of one branch. */
 export const attemptKey = (s: StageInstance) =>
   s.branch === undefined ? stageKey(s) : `${stageKey(s)}#${s.branch}`;
@@ -590,25 +596,32 @@ export const sameStageInstance = (a: StageInstance | undefined, b: StageInstance
   a !== undefined &&
   b !== undefined &&
   a.id === b.id &&
+  a.iteration === b.iteration &&
   a.attempt === b.attempt &&
   a.branch === b.branch;
 const same = sameStageInstance;
 
 export function passIdFor(runId: string, stage: StageInstance, n: number): string {
-  const id = stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`;
+  const id =
+    stage.branch === undefined ? iterationPath(stage) : `${iterationPath(stage)}.${stage.branch}`;
   return `${runId}:${id}:${stage.attempt}:pass${n}`;
 }
 
 /** A fanout branch's stage instance. */
 export const branchStage = (f: FanoutRecord, b: BranchRecord): StageInstance => ({
-  id: f.stage.id,
+  ...f.stage,
   attempt: b.attempt,
   branch: b.branch,
 });
 
 /** The run's fanout branch an event's stage names (any attempt of it). */
 function branchOf(s: RunView, stage: StageInstance | undefined): BranchRecord | undefined {
-  if (stage?.branch === undefined || s.fanout?.stage.id !== stage.id) return undefined;
+  if (
+    stage?.branch === undefined ||
+    s.fanout?.stage.id !== stage.id ||
+    s.fanout.stage.iteration !== stage.iteration
+  )
+    return undefined;
   return s.fanout.branches.find((b) => b.branch === stage.branch);
 }
 
@@ -1398,7 +1411,14 @@ export function reduceRun(
         if (s.fanout && same(s.fanout.stage, merge.stage))
           s.fanout.integration = { timer: p.timerId, n: merge.n };
       } else if (p.purpose === "wait" || p.purpose === "input_expiry") {
-        if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
+        if (
+          p.approvalId === undefined &&
+          !p.timerId.includes(":retry:") &&
+          !p.timerId.includes(":loop:") &&
+          !p.timerId.includes(":loop-finish:") &&
+          !p.timerId.includes(":loop-expiry:")
+        )
+          s.waitTimer = p.timerId;
       }
       if (p.purpose === "revert_watch")
         s.revertWatch = {
@@ -1455,7 +1475,11 @@ export function reduceRun(
       const p = e.payload;
       const f = s.fanout;
       if (!f || !same(f.stage, p.stage)) break;
-      f.selected = { strategy: p.strategy, kept: p.kept.map((k) => k.branch) };
+      f.selected = {
+        strategy: p.strategy,
+        kept: p.kept.map((k) => k.branch),
+        ...(f.stage.iteration !== undefined && p.objectives && { objectives: p.objectives }),
+      };
       for (const k of p.kept) {
         const b = f.branches.find((x) => x.branch === k.branch);
         if (b) b.kept = true;
@@ -1575,6 +1599,7 @@ export function reduceRun(
     default:
       break;
   }
+  foldLoop(s, e);
   return s;
 }
 

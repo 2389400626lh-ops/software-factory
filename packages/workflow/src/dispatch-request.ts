@@ -31,7 +31,9 @@ import {
   partitionBrief,
   renderBlackboard,
 } from "./fanout.ts";
-import { outputOf } from "./spawn.ts";
+import { branchResources, loopBranch, loopOutput } from "./loop.ts";
+import { remainingLoopBudget } from "./loop-reservation.ts";
+
 import type { Current, RunView } from "./state.ts";
 
 export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
@@ -166,7 +168,7 @@ export async function buildRequest(
   const decls = config.definition.spec.artifacts ?? {};
   const inputs: ProducedArtifact[] = [];
   for (const ref of stage.inputs ?? []) {
-    const a = outputOf(v, ref);
+    const a = loopOutput(v, ref);
     if (!a) continue;
     const change = a.type === "git/change" ? gitChangeOf(v, a.hash, a) : undefined;
     inputs.push(
@@ -179,6 +181,14 @@ export async function buildRequest(
       },
     );
   }
+  for (const hash of v.loop?.inputHashes ?? []) {
+    if (inputs.some((i) => i.hash === hash)) continue;
+    const a = v.loop?.keptArtifacts[hash] ?? v.versions.find((a) => a.hash === hash);
+    if (a && (v.loop?.iteration ?? 1) > 1)
+      inputs.push(
+        gitChangeOf(v, hash, a) ?? { name: a.name, type: a.type, hash, sizeBytes: a.sizeBytes },
+      );
+  }
   const outputs = stage.outputs.map((name) => ({
     name,
     type: decls[name]?.type ?? "unknown/unknown",
@@ -186,11 +196,15 @@ export async function buildRequest(
   // A branch answers no review: its outputs become the run's only once it is selected.
   const response = branch === undefined ? reviewOutput(v, stage, config) : undefined;
   if (response && !stage.outputs.includes(response.name)) outputs.push(response);
+  const identity = loopBranch(v.runId, cur.stage);
+  const resources = branchResources(v.runId, cur.stage);
   const pushRef =
     outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
       ? branch === undefined
         ? `refs/heads/factory/${v.runId}/${stage.id}`
-        : branchPushRef(v.runId, branch)
+        : resources
+          ? `refs/heads/${resources.gitBranch}`
+          : branchPushRef(v.runId, branch)
       : undefined;
   if (branch !== undefined) inputs.push(...(await branchInputs(engine, v, cur, signal)));
   let feedback: AgentStageRequest["feedback"];
@@ -221,12 +235,19 @@ export async function buildRequest(
     a === undefined ? b : b === undefined ? a : Math.min(a, b);
   const ownMinutes =
     own?.max_minutes ?? (own?.max_hours === undefined ? undefined : own.max_hours * 60);
-  const maxCostUsd = cap(remaining.maxCostUsd, own?.max_cost_usd);
-  const maxMinutes = cap(remaining.maxMinutes, ownMinutes);
+  const reservation = remainingLoopBudget(v, config, engine.clock());
+  if (reservation && (reservation.maxCostUsd <= 0 || reservation.maxMinutes <= 0))
+    return {
+      ok: false,
+      error: { code: "budget_exceeded", message: "Loop reservation exhausted." },
+    };
+  const maxCostUsd = cap(cap(remaining.maxCostUsd, own?.max_cost_usd), reservation?.maxCostUsd);
+  const maxMinutes = cap(cap(remaining.maxMinutes, ownMinutes), reservation?.maxMinutes);
   const profileSpec = r.profile === undefined ? undefined : config.profiles[r.profile];
   const request: AgentStageRequest = {
     runId: v.runId,
     stage: cur.stage,
+    ...(identity && { loopBranch: identity }),
     agent,
     harness: r.harness,
     // The model the decider checked (P2-R1 H4): the stage's, else the harness default the run's
@@ -308,7 +329,7 @@ async function branchInputs(
     await store(
       "fanout_partition",
       "fanout/partition",
-      partitionBrief(v.runId, fanout, partition, branch.branch),
+      partitionBrief(v.runId, fanout, partition, branch.branch, branch.gitBranch),
     );
   if (fanout.share === "blackboard")
     await store(

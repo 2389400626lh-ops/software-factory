@@ -11,12 +11,12 @@
  *
  * Errors are values that name the file and the JSON Pointer of the offending value.
  *
- * Phase 2 (P2-37): `fanout` stages compile (fanout.ts). A workflow has at most one, since every
+ * Phase 2 (P2-37): `fanout` stages compile (fanout.ts). The top level has at most one, since its
  * fanout's branches push to `factory/<run>/b<n>`, and no other stage may be named like a branch.
  * Its branches are checked as an agent stage is; its gates, its selection's metrics and judge,
  * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
  * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
- * `loop` and `wait` are still refused.
+ * Each bounded loop body may have one additional fanout, scoped to its iteration.
  *
  * Wave 4 (P2-40b): `spawn` stages compile (spawn.ts). The workflow a stage spawns must be one of
  * this factory's, its `from` an earlier agent stage's `factory/tasks` output, and its `params`
@@ -38,6 +38,7 @@ import {
   type ApprovalPolicySpec,
   type ArtifactDecl,
   type Budgets,
+  boundedLoop,
   type Defaults,
   type Factory,
   type FanoutStage,
@@ -63,6 +64,7 @@ import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
 import { applyFloors, type FloorRaise } from "./floors.ts";
+import { loopBody, loopLimits, loopScope, splitOutputRef } from "./loop.ts";
 import { type Retention, validRetention, withinRetentionCeiling } from "./retention.ts";
 
 // The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
@@ -581,7 +583,8 @@ function expandStages(stages: Stage[]): Stage[] {
         policy: approval,
         ...(stage.when === undefined ? {} : { when: stage.when }),
       });
-    } else out.push(stage);
+    } else if (stage.kind === "loop") out.push({ ...stage, body: expandStages(stage.body) });
+    else out.push(stage);
   }
   return out;
 }
@@ -592,8 +595,13 @@ async function compileOne(
   ctx: Context,
 ): Promise<CompiledWorkflow | undefined> {
   const spec = raw.spec;
-  const stages = expandStages(spec.stages);
-  const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages } };
+  const top = expandStages(spec.stages);
+  const entries = top.flatMap((s, i) => [
+    { stage: s, path: [i] as (string | number)[] },
+    ...(s.kind === "loop" ? loopBody(s).map((stage, j) => ({ stage, path: [i, "body", j] })) : []),
+  ]);
+  const stages = entries.map((e) => e.stage);
+  const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages: top } };
   const artifacts: Record<string, ArtifactDecl> = spec.artifacts ?? {};
   const gates: Record<string, GateSpec> = {};
   const approvals: Record<string, ApprovalPolicySpec> = {};
@@ -602,20 +610,40 @@ async function compileOne(
   const runners: Record<string, RunnerSpec> = {};
   const pools: Record<string, PoolSpec> = Object.fromEntries(ctx.pools);
   const spawns: NonNullable<RunConfig["spawns"]> = {};
-  const at = (i: number, ...rest: Array<string | number>) => ["spec", "stages", i, ...rest];
+  const at = (i: number, ...rest: Array<string | number>) => [
+    "spec",
+    "stages",
+    ...(entries[i]?.path ?? [i]),
+    ...rest,
+  ];
 
   // Stage ids are unique (expanded approval stages included).
   const seen = new Set<string>();
-  const fanouts = stages.filter((s) => s.kind === "fanout").length;
+  const fanouts = top.filter((s) => s.kind === "fanout").length;
   let fanoutsSeen = 0;
   stages.forEach((s, i) => {
-    if (["loop", "wait"].includes(s.kind))
+    if (s.kind === "loop") {
+      if (!boundedLoop(s))
+        ctx.err(
+          at(i, "max_iterations"),
+          "loop-bound",
+          "A loop requires a positive max_iterations.",
+        );
+      if (entries[i]?.path.length !== 1)
+        ctx.err(at(i, "kind"), "nested-loop", "Nested loops cannot be dispatched.");
+      if (s.body.filter((b) => b.kind === "fanout").length > 1)
+        ctx.err(at(i, "body"), "one-fanout", "A loop body may contain one fanout.");
+      const limits = loopLimits(s, { ...ctx.factoryDefaults.limits, ...spec.defaults?.limits });
+      if (!Object.values(limits).every((n) => Number.isFinite(n) && n > 0))
+        ctx.err(at(i), "loop-budget", "A loop requires finite positive cost and time limits.");
+    }
+    if (s.kind === "wait")
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
         `stage kind ${s.kind} isn't supported by the 1b engine yet`,
       );
-    if (s.kind === "fanout" && ++fanoutsSeen > 1)
+    if (s.kind === "fanout" && entries[i]?.path.length === 1 && ++fanoutsSeen > 1)
       ctx.err(
         at(i, "kind"),
         "one-fanout",
@@ -700,7 +728,13 @@ async function compileOne(
           `output ${out} isn't declared in spec.artifacts`,
         );
     for (const [j, input] of (stage.inputs ?? []).entries()) {
-      const { name, producer } = taskSource(input);
+      const { name, producer } = splitOutputRef(input);
+      if (
+        name === "best" &&
+        producer &&
+        stages.slice(0, stageIndex).some((s) => s.kind === "loop" && s.id === producer)
+      )
+        continue;
       if (!(name in artifacts)) {
         ctx.err(
           path("inputs", j),
@@ -873,6 +907,8 @@ async function compileOne(
       );
       checkFanout(stage, (...rest) => at(i, ...rest));
     } else if (stage.kind === "gate") {
+      const gateRunner = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
+      if (stage.runner || gateRunner === "bench") runner(gateRunner, at(i, "runner"));
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
     } else if (stage.kind === "spawn") {
       const target = resolveWorkflow(ctx.workflows, stage.template);
@@ -937,7 +973,11 @@ async function compileOne(
           "unknown-effector",
           `effector ${stage.effector} isn't installed`,
         );
-      if (stage.input !== undefined && !(stage.input in artifacts))
+      if (
+        stage.input !== undefined &&
+        !(stage.input in artifacts) &&
+        !stages.slice(0, i).some((s) => s.kind === "loop" && stage.input === s.id + ".best")
+      )
         ctx.err(
           at(i, "input"),
           "unknown-artifact",
@@ -995,8 +1035,13 @@ async function compileOne(
     if (!c.ok) ctx.err(["spec", "risk", "classify", i, "when"], "cel", c.error);
   }
   for (const [i, stage] of stages.entries()) {
+    if (stage.kind === "loop") {
+      const c = checkCel(stage.until, loopScope(scope, stage.id, 1, 0));
+      if (!c.ok) ctx.err(at(i, "until"), "cel", c.error);
+    }
     if (stage.when !== undefined) {
-      const c = checkCel(stage.when, scope);
+      const parent = entries[i]?.path.length === 3 ? stage.id.split(".")[0] : undefined;
+      const c = checkCel(stage.when, parent ? loopScope(scope, parent, 1, 0) : scope);
       if (!c.ok) ctx.err(at(i, "when"), "cel", c.error);
     }
   }

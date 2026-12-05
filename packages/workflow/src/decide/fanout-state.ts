@@ -1,5 +1,6 @@
 import type { FanoutStage, StageInstance } from "@agentrail/contracts";
 import { branchGitBranch, branchName, type Candidate, fanoutOf, widthOf } from "../fanout.ts";
+import { branchResources } from "../loop.ts";
 import { type BranchRecord, type FanoutRecord, TERMINAL } from "../state.ts";
 import { type DecisionContext, emit, sameStage, stages } from "./context.ts";
 import { status } from "./status.ts";
@@ -20,7 +21,13 @@ export function branchIn(
   stage: StageInstance,
 ): { f: FanoutRecord; def: FanoutStage; b: BranchRecord } | undefined {
   const live = liveFanout(m);
-  if (!live || stage.branch === undefined || live.f.stage.id !== stage.id) return undefined;
+  if (
+    !live ||
+    stage.branch === undefined ||
+    live.f.stage.iteration !== stage.iteration ||
+    live.f.stage.id !== stage.id
+  )
+    return undefined;
   const b = live.f.branches.find((x) => x.branch === stage.branch);
   return b && b.attempt === stage.attempt ? { ...live, b } : undefined;
 }
@@ -41,7 +48,9 @@ export function beginBranches(m: DecisionContext, stage: FanoutStage, instance: 
       const partition = stage.partitions?.[i];
       return {
         branch: branchName(i),
-        gitBranch: branchGitBranch(m.s.runId, branchName(i)),
+        gitBranch:
+          branchResources(m.s.runId, { ...instance, branch: branchName(i) })?.gitBranch ??
+          branchGitBranch(m.s.runId, branchName(i)),
         ...(partition ? { partition: partition.id } : {}),
       };
     }),

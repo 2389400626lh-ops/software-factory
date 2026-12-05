@@ -219,7 +219,7 @@ export function openApproval(
       );
     bindsTo.push({ name: b, hash: a.hash });
   }
-  const approvalId = `${m.s.runId}:${stage.id}:${cmd.stage.attempt}:approval`;
+  const approvalId = `${m.s.runId}:${stage.id}${cmd.stage.iteration ? ".i" + cmd.stage.iteration : ""}:${cmd.stage.attempt}:approval`;
   const autonomy = m.config.definition.spec.autonomy;
   const opened = m.approvals.open({
     runId: m.s.runId,
