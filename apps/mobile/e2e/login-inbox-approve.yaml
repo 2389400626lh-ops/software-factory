@@ -1,0 +1,46 @@
+appId: dev.agentrail.factory.staging
+name: Review and approve the seeded low-risk change
+---
+- launchApp
+- tapOn:
+    text: "Server URL|https://.*"
+    below: "Staging"
+- eraseText: 200
+- inputText: ${APP_SERVER_ORIGIN}
+- hideKeyboard
+- tapOn:
+    text: "Email"
+    below: "Email"
+- inputText: ${TEST_EMAIL}
+- hideKeyboard
+- tapOn:
+    text: "Password"
+    below: "Password"
+- inputText: ${TEST_PASSWORD}
+- hideKeyboard
+- tapOn:
+    text: "Sign in"
+    below: "Password"
+- extendedWaitUntil:
+    visible: "Needs your review"
+    timeout: 20000
+- assertVisible: "Decision Inbox"
+- scrollUntilVisible:
+    element: "(?s).*Maestro low risk.*"
+    direction: DOWN
+- tapOn: "(?s).*Maestro low risk.*"
+- assertVisible: "(?i)low risk"
+- assertVisible: "(?i)awaiting approval"
+- scrollUntilVisible:
+    element: "(?s).*Open diff · change.*"
+    direction: DOWN
+- tapOn: "(?s).*Open diff · change.*"
+- scrollUntilVisible:
+    element: "Wrap lines.*"
+    direction: DOWN
+- assertVisible: "Wrap lines.*"
+- tapOn: "Approve"
+- scrollUntilVisible:
+    element: "(?i)succeeded"
+    direction: UP
+    timeout: 30000
