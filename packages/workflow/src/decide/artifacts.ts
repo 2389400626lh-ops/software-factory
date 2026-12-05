@@ -271,7 +271,7 @@ export function inputHashes(m: DecisionContext, stage: AgentStage): string[] {
     const a = loopOutput(m.s, ref);
     if (a) out.push(a.hash);
   }
-  return out;
+  return [...new Set(out)];
 }
 
 /** The pull request the run opened, from its effects. */

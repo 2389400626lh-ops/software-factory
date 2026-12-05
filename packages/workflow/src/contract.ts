@@ -569,6 +569,7 @@ export interface ConnectionPreflight {
 
 /** One gate pass over a submitted change, run by the 1a gate engine in a fresh verifier box. */
 export type GatePassRequest = {
+  artifact?: ProducedArtifact;
   fresh?: true;
   artifacts?: DomainArtifactReader;
   benchLease?: BenchLease;
@@ -590,7 +591,13 @@ export type GatePassResult = {
   feedback?: { hash: Sha256; text: string };
 };
 
+export type ArtifactPassRequest = Omit<GatePassRequest, "change"> & {
+  artifact: ProducedArtifact;
+  change?: undefined;
+};
+
 export interface GatePassRunner {
+  runArtifact?(request: ArtifactPassRequest, signal: AbortSignal): Promise<Result<GatePassResult>>;
   /**
    * Runs the pass and records its gate.* events in the run's stream as it goes, so the web app
    * shows results live. Resolves after `gate.pass_completed` is recorded.
@@ -750,6 +757,7 @@ export interface EffectSubmissionFence {
 }
 
 export type EffectRequest = {
+  artifactHash?: Sha256;
   authority?: DecisionAuthoritySnapshot;
   /** Resolve from team floors, re-observe at dispatch and consume an override only once.
    * Verify the grant actor independently of requester/contributors and exclude it from quorum. */

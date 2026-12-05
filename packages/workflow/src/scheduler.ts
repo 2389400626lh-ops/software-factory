@@ -47,10 +47,11 @@ import type { Delivered, Json } from "@agentrail/core";
 import type { BenchPlacement } from "@agentrail/gates";
 import type { StoreTransaction } from "@agentrail/store";
 import { dispatchGatePass } from "./bench-dispatch.ts";
-import { gitChangeHash } from "./canonical.ts";
+import { digestOf, gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
   AgentStageExecutor,
+  ArtifactPassRequest,
   BranchIntegrator,
   Effector,
   EffectRequest,
@@ -81,10 +82,15 @@ import {
 } from "./fanout.ts";
 import type { ForgeObserver } from "./observe.ts";
 import {
+  dispatchRestrictedPublication,
+  type RestrictedPublication,
+} from "./restricted-publication.ts";
+import {
   agentAttempt,
   currentChange,
   isIssueStatus,
   isReviewResponse,
+  latestAppliedEffect,
   type PassRecord,
   REVIEW_RESPONSE_BYTES,
   type RunView,
@@ -119,6 +125,7 @@ export type SchedulerOptions = {
     stage: StageInstance,
   ): Promise<DecisionAuthoritySnapshot | undefined>;
   submissionFence?: EffectSubmissionFence;
+  restrictedPublication?: RestrictedPublication;
   /** What approval resolvers look up (CODEOWNERS, teams). Changed paths are filled in here. */
   resolverInputs?(
     run: RunView,
@@ -352,6 +359,7 @@ export function createScheduler(options: SchedulerOptions) {
         ? { approval: { approvalId: approval.approvalId, bindsTo: approval.bindsTo } }
         : {}),
       ...(change ? { change } : {}),
+      ...(fx.artifactHash && { artifactHash: fx.artifactHash }),
       workItem: after.workItem,
       params: fx.params ?? {},
     };
@@ -366,6 +374,15 @@ export function createScheduler(options: SchedulerOptions) {
         request.params = { number: fx.params?.number, body };
       }
       const signal = new AbortController().signal;
+      const publication = await dispatchRestrictedPublication(
+        options.restrictedPublication,
+        after,
+        fx,
+        request,
+        !!approval?.auto,
+        signal,
+      );
+      if (publication) return JSON.parse(JSON.stringify(publication)) as Json;
       if (approval?.auto) {
         if (!options.submissionFence || !approval.authority || !fx.artifactHash)
           throw Error("Automatic submission requires a recorded grant and a submission fence.");
@@ -373,15 +390,31 @@ export function createScheduler(options: SchedulerOptions) {
           { ...request, authority: approval.authority, artifactHash: fx.artifactHash },
           signal,
         );
-        if (!submitted.ok) return { ok: false, error: submitted.error, retryable: false };
+        if (!submitted.ok) {
+          if (["missing_authority_or_binding", "human_required"].includes(submitted.error.code))
+            return {
+              status: "awaiting_human",
+              artifactHash: fx.artifactHash,
+              revokedApprovalId: approval.approvalId,
+              humanApprovalId: "human-" + digestOf([fx.key, approval.approvalId]).slice(7, 39),
+            };
+          return {
+            ok: false,
+            error: { code: "outcome_unknown", message: submitted.error.message },
+            retryable: true,
+          };
+        }
         return JSON.parse(JSON.stringify(submitted.value)) as Json;
       }
       result = await effector.apply(request, signal);
     } catch (error) {
       result = {
         ok: false,
-        error: { code: "effector_threw", message: errorText(error) },
-        retryable: false,
+        error: {
+          code: approval?.auto ? "outcome_unknown" : "effector_threw",
+          message: errorText(error),
+        },
+        retryable: !!approval?.auto,
       };
     }
     return JSON.parse(JSON.stringify(result)) as Json;
@@ -580,6 +613,7 @@ export function createScheduler(options: SchedulerOptions) {
       const pass = v.passes[cur.passId];
       const config = engine.config(v.configDigest);
       const merged = v.merged;
+      const applied = merged ? undefined : latestAppliedEffect(v);
       const change = gitChangeOf(v, merged?.changeHash) ?? gitChangeOf(v);
       const window = v.timers[windowTimerOf(cur.passId)];
       if (!pass) return false;
@@ -596,7 +630,7 @@ export function createScheduler(options: SchedulerOptions) {
           });
         did =
           look(`live:${cur.passId}:${gate}`, async () => {
-            if (!observer || !spec || !merged || !change) {
+            if (!observer || !spec || (!applied && !(merged && change))) {
               await record(
                 "error",
                 !observer
@@ -611,10 +645,11 @@ export function createScheduler(options: SchedulerOptions) {
                 stage: pass.stage,
                 gate,
                 spec,
-                repo: change.git.repo,
-                baseRef: change.git.baseRef,
-                sha: merged.sha,
-                since: Date.parse(merged.at),
+                repo: change?.git.repo ?? v.workItem.repo ?? "",
+                baseRef: change?.git.baseRef ?? "",
+                sha: merged?.sha ?? pass.artifactHash,
+                ...(applied && { artifactHash: pass.artifactHash, effect: applied.effect }),
+                since: Date.parse(merged?.at ?? applied?.succeededAt ?? v.createdAt),
                 until: window ? Date.parse(window.fireAt) : engine.clock(),
               },
               signal,
@@ -692,7 +727,8 @@ export function createScheduler(options: SchedulerOptions) {
     if (pass?.outcome !== undefined) return settlePass(v, pass);
     const config = engine.config(v.configDigest);
     const change = gitChangeOf(v, pass?.artifactHash);
-    if (!pass || !config || !change) return false;
+    if (!pass || !config) return false;
+    const subject = v.versions.find((a) => a.hash === pass.artifactHash);
     // A fanout's branch runs the fanout's gates (and its judge); its merge, the merge's.
     const gates = passGatesOf(config.definition.spec.stages, pass.stage);
     const controller = new AbortController();
@@ -701,23 +737,47 @@ export function createScheduler(options: SchedulerOptions) {
     const inputs = options.gatePassInputs?.(v, pass.stage);
     const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
     const done = (async () => {
-      const result = await dispatchGatePass(
-        config,
-        options.gates,
-        options.benchPlacement,
-        {
-          runId: v.runId,
-          stage: pass.stage,
-          passId,
-          change,
-          gates,
-          workItem: v.workItem,
-          ...(extra ? { rerun: extra } : {}),
-          ...(inputs?.artifacts && { artifacts: inputs.artifacts }),
-          ...((inputs?.fresh || extra?.length === 0) && { fresh: true }),
-        },
-        controller.signal,
-      );
+      const common = {
+        runId: v.runId,
+        stage: pass.stage,
+        passId,
+        gates,
+        workItem: v.workItem,
+        ...(extra ? { rerun: extra } : {}),
+        ...(inputs?.artifacts && { artifacts: inputs.artifacts }),
+        ...((inputs?.fresh || extra?.length === 0) && { fresh: true as const }),
+      };
+      const request: GatePassRequest | ArtifactPassRequest | undefined = change
+        ? { ...common, change, artifact: change }
+        : subject && {
+            ...common,
+            artifact: { name: subject.name, type: subject.type, hash: subject.hash },
+            artifacts: inputs?.artifacts ?? {
+              read: async (binding) => {
+                if (
+                  binding.hash !== subject.hash ||
+                  binding.name !== subject.name ||
+                  binding.type !== subject.type
+                )
+                  return null;
+                const pin = config.definition.spec.artifacts?.[subject.name]?.schema_digest;
+                if (pin && binding.schemaDigest !== pin) return null;
+                return (await engine.options.blobs.get(subject.hash))?.content ?? null;
+              },
+            },
+          };
+      const result = request
+        ? await dispatchGatePass(
+            config,
+            options.gates,
+            options.benchPlacement,
+            request,
+            controller.signal,
+          )
+        : {
+            ok: false as const,
+            error: { code: "missing_gate_subject", message: "Gate subject is missing." },
+          };
       if (controller.signal.aborted) return;
       let feedback: string | undefined;
       if (result.ok && result.value.feedback)

@@ -299,3 +299,57 @@ it("resumes a fenced effect once, only under a new human approval on every origi
   expect((await restarted.view(id)).status).toBe("succeeded");
   expect((await restarted.checkLog()).matches).toBe(true);
 });
+
+it("reopens one same-hash approval when the fence lacks a binding", async () => {
+  const t = await harness(
+    {},
+    {
+      submissionFence: {
+        submit: async () => ({
+          ok: false,
+          error: { code: "missing_authority_or_binding", message: "Missing binding" },
+        }),
+      },
+    },
+  );
+  const id = await submit(t);
+  await t.drain();
+  const events = await t.events(id);
+  const grant = events.find((e) => e.type === "approval.auto_approved");
+  const human = events
+    .filter((e) => e.type === "approval.requested")
+    .filter((e) => e.payload.reopensFencedApprovalId === grant?.payload.approvalId);
+  expect(human).toHaveLength(1);
+  expect(human[0]?.payload.bindsTo).toEqual(grant?.payload.bindsTo);
+  expect((await t.view(id)).status).toBe("awaiting_approval");
+});
+
+it("reconciles an ambiguous submission under its original key", async () => {
+  const keys: string[] = [];
+  const t = await harness(
+    {},
+    {
+      submissionFence: {
+        submit: async (req) => {
+          keys.push(req.idempotencyKey);
+          if (keys.length === 1) throw Error("response lost");
+          return { ok: true, value: { ok: true, result: {} } };
+        },
+      },
+    },
+  );
+  const id = await submit(t);
+  await t.drain();
+  expect(
+    (await t.events(id)).filter((e) => e.type === "effect.failed").map((e) => e.payload),
+  ).toContainEqual(
+    expect.objectContaining({
+      retryable: true,
+      error: expect.objectContaining({ code: "outcome_unknown" }),
+    }),
+  );
+  t.clock.now += 600_000;
+  await t.drain();
+  expect(keys).toEqual([keys[0], keys[0]]);
+  expect((await t.view(id)).status).toBe("succeeded");
+});

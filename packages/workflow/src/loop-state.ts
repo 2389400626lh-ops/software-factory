@@ -159,6 +159,12 @@ export function foldLoop(view: RunView, event: FactoryEvent) {
       if (!loop) break;
       if (loop.outerBoard) view.blackboard = loop.outerBoard;
       else delete view.blackboard;
+      const best = event.payload.best;
+      const winner =
+        best &&
+        (loop.keptArtifacts[best.hash] ??
+          view.versions.find((v) => v.hash === best.hash && v.name === best.name));
+      if (best && winner) view.artifacts[best.name] = { ...winner, name: best.name };
       view.loopResults ??= {};
       view.loopResults[event.payload.stage.id] = event.payload;
       delete view.loop;

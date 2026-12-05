@@ -40,7 +40,7 @@ export interface PerfProvider {
   /** Verify signature, pinned environment, current exclusive lease and approved harness/oracle. */
   verify(proof: SignedBenchProof, ctx: GateContext): Promise<boolean>;
   /** Globally atomic across runs and retries. Must survive worker restarts. */
-  claim(version: string): Promise<boolean>;
+  claim(version: string, datasetHash: string): Promise<boolean>;
   /** Trusted runner, called after charging a confirmation. Returns paired observations from
    * this pass in manifest order, with canonical output digests from the pinned oracle. */
   measure(proof: SignedBenchProof, signal: AbortSignal): Promise<readonly PerfPair[]>;
@@ -94,6 +94,7 @@ export function differentialOracle(plan: PerfPlan, pairs: readonly PerfPair[]): 
 }
 
 function checkGuards(plan: PerfPlan, pairs: readonly PerfPair[]): GateOutcome {
+  if (!Object.keys(plan.guards).length) return fail("Missing benchmark guards");
   for (const [name, max] of Object.entries(plan.guards)) {
     if (!allowance(max)) return fail("Invalid guard tolerance");
     let base = 0n;
@@ -164,7 +165,10 @@ export function createPerfEvaluator(plan: PerfPlan, provider: PerfProvider): Cac
   let batchProof: string | undefined;
   let measured: ReturnType<typeof measure> | undefined;
   const measure = async (proof: SignedBenchProof, ctx: GateContext) => {
-    if (plan.mode === "confirm" && (!plan.holdout || !(await provider.claim(plan.holdout.version))))
+    if (
+      plan.mode === "confirm" &&
+      (!plan.holdout || !(await provider.claim(plan.holdout.version, plan.datasetHash)))
+    )
       return null;
     ctx.signal.throwIfAborted();
     const pairs = await provider.measure(proof, ctx.signal);

@@ -99,6 +99,7 @@ export type Feedback = {
 };
 
 export type ArtifactRecord = {
+  sensitivity?: "normal" | "restricted";
   name: string;
   type: string;
   hash: string;
@@ -176,6 +177,7 @@ export type EffectRecord = {
    * delivering it died counts twice, and the first may have landed (ADR-0018).
    */
   starts?: number;
+  succeededAt?: string;
   /**
    * `tries` when its outcome was last found unknown (`outcome_unknown`, ADR-0018), so the tries
    * after a person's retry count from there.
@@ -794,10 +796,10 @@ export function reduceRun(
         // The change the stage produced; for a `gate` stage, the input it names (P2-R1 H1), or
         // with none named, the run's current one.
         const change =
+          gateInputOf(s, p.stage.id) ??
           Object.values(s.artifacts).find(
             (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
           ) ??
-          gateInputOf(s, p.stage.id) ??
           currentChange(s);
         s.passes[passId] = {
           passId,
@@ -851,7 +853,10 @@ export function reduceRun(
         s.passes[passId] = {
           passId,
           stage: p.stage,
-          artifactHash: s.merged?.changeHash ?? currentChange(s)?.hash ?? "",
+          artifactHash:
+            (s.merged
+              ? (s.merged.changeHash ?? currentChange(s)?.hash)
+              : latestAppliedEffect(s)?.artifactHash) ?? "",
           trigger: p.reason ?? "stage_started",
           results: {},
         };
@@ -1089,12 +1094,16 @@ export function reduceRun(
       }
       if (s.reviewFeedback) delete s.reviewFeedback[p.stage.id];
       // A gate stage submits the input it checks (P2-R1 H1): its passes bind to that version.
-      const input = p.artifacts[0];
-      if (s.kinds[p.stage.id] === "gate" && input !== undefined)
+      const input =
+        p.artifacts.find((a) => s.artifacts[a.name]?.type === "git/change") ?? p.artifacts[0];
+      if (
+        input !== undefined &&
+        (s.kinds[p.stage.id] === "gate" || s.kinds[p.stage.id] === "agent")
+      )
         s.gateInputs = { ...s.gateInputs, [p.stage.id]: { name: input.name, hash: input.hash } };
       // An agent stage's submission names every output it produced, including one whose content
       // the run already had (no version recorded): it is that output's producer (P2-R1b 5).
-      else if (s.kinds[p.stage.id] === "agent")
+      if (s.kinds[p.stage.id] === "agent")
         for (const a of p.artifacts) bindProduced(s, p.stage.id, a.name, a.hash);
       break;
     }
@@ -1118,6 +1127,7 @@ export function reduceRun(
       const m: ArtifactManifest = e.payload.manifest;
       const record: ArtifactRecord = {
         name: m.name,
+        sensitivity: m.sensitivity,
         type: m.type,
         hash: m.hash,
         sizeBytes: m.sizeBytes,
@@ -1399,6 +1409,7 @@ export function reduceRun(
       const fx = s.effects[e.payload.idempotencyKey];
       if (fx) {
         fx.status = "succeeded";
+        fx.succeededAt = e.occurredAt;
         if (e.payload.result !== undefined) fx.result = e.payload.result;
         if (e.payload.externalUrl !== undefined) fx.externalUrl = e.payload.externalUrl;
         if (fx.effect === "github.merge_pull_request") merge(s, fx, e.occurredAt);
@@ -1705,6 +1716,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
 
 /** The full fold: what the `run` projection's reducer does. */
 function bindRestrictedOutput(s: RunView, record: ArtifactRecord) {
+  record.sensitivity = "restricted";
   if (record.stage.branch !== undefined) {
     const branch = branchOf(s, record.stage);
     if (branch) branch.artifacts[record.name] = record;
@@ -1769,7 +1781,17 @@ export function gateInputOf(view: RunView, stageId: string): ArtifactRecord | un
   const bound = view.gateInputs?.[stageId];
   return bound === undefined
     ? undefined
-    : view.versions.find((v) => v.hash === bound.hash && v.type === "git/change");
+    : view.versions.find((v) => v.hash === bound.hash && v.name === bound.name);
+}
+
+export function latestAppliedEffect(view: RunView) {
+  return Object.values(view.effects).findLast(
+    (fx) =>
+      fx.kind === "effector" &&
+      fx.status === "succeeded" &&
+      fx.artifactHash &&
+      view.versions.some((v) => v.hash === fx.artifactHash && v.type !== "git/change"),
+  );
 }
 
 /** The current change artifact (the newest `git/change`), if any. */

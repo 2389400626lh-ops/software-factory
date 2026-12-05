@@ -239,3 +239,19 @@ it("rechecks the proof after measuring and spends the attempt even on failure", 
   expect((await evaluator.evaluate(context())).result).toBe("fail");
   expect(claim).toHaveBeenCalledTimes(1);
 });
+
+it("rejects a confirmation with no guard metrics", () => {
+  expect(comparePerf({ ...spec, guards: {} }, pairs).result).toBe("fail");
+});
+
+it("spends both the dataset and version across claims", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sf-perf-"));
+  try {
+    const claim = holdoutClaims(dir);
+    expect(await claim("one", hash("a"))).toBe(true);
+    expect(await claim("one", hash("b"))).toBe(false);
+    expect(await claim("renamed", hash("a"))).toBe(false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

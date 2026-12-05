@@ -5,6 +5,7 @@ import { durationMs } from "../simple.ts";
 import {
   type Current,
   type EffectRecord,
+  latestAppliedEffect,
   type PassRecord,
   revertKeyOf,
   windowTimerOf,
@@ -29,16 +30,16 @@ export function startLive(
   attempt: number,
 ): "started" | "blocked" {
   const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
-  const merged = m.s.merged;
-  if (!merged) {
-    block(m, "policy_denied", `Stage ${stage.id} watches a merged change, and nothing merged.`, {
+  const subject = m.s.merged?.sha ?? latestAppliedEffect(m.s)?.artifactHash;
+  if (!subject) {
+    block(m, "policy_denied", `Stage ${stage.id} has no applied effect to verify.`, {
       stage: instance,
     });
     return "blocked";
   }
   status(m, "verifying_live", {
     reason: "stage_started",
-    detail: `Watching ${stage.gates.join(", ")} on ${merged.sha.slice(0, 12)}.`,
+    detail: `Watching ${stage.gates.join(", ")} on ${subject.slice(0, 12)}.`,
     stage: instance,
   });
   emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "verify_live" });
