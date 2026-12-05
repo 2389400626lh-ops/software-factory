@@ -44,8 +44,13 @@ function verify(registry: PlacementReader, input: Verification): PlacementDecisi
   return { ok: true, placement, fence: { tenantId, cellId, region, generation } };
 }
 
-export function createPlacementGuard(registry: PlacementReader): PlacementChecker {
+export function createPlacementGuard(
+  registry: PlacementReader,
+): PlacementChecker & Pick<PlacementRegistry, "lookup"> {
   return {
+    lookup(scope) {
+      return registry.lookup(scope);
+    },
     async resolve(scope) {
       return registry.lookup(scope);
     },
