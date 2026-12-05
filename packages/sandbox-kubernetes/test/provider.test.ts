@@ -1,7 +1,8 @@
 import { noCapabilities } from "@agentrail/sandbox";
 import { sandboxConformance } from "@agentrail/sandbox/testkit";
 import { afterEach, describe, expect, it } from "vitest";
-import { type InMemoryKubernetesApi, KubernetesSandboxProvider } from "../src/index.ts";
+import { KubernetesSandboxProvider } from "../src/index.ts";
+import type { InMemoryKubernetesApi } from "../src/simulator.ts";
 import { fixture, spec, template } from "./fixture.ts";
 
 const clusters: InMemoryKubernetesApi[] = [];

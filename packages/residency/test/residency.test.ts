@@ -31,6 +31,11 @@ const push = { v: 1, workspaceId: "ws-1", runId: "r_test123", kind: "approval" }
 const sinks = {
   database: true,
   blob_store: true,
+  temporal_history: true,
+  backup_store: true,
+  log_sink: true,
+  dead_letter: true,
+  snapshot_store: true,
   kms: true,
   queue: true,
   worker: true,

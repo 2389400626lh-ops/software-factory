@@ -45,6 +45,37 @@ export interface NoticeStream {
   readonly subjects: readonly string[];
 }
 
+// Accept only local stream settings. A new broker capability requires review.
+const disabledStreamFeatures = [
+  "allow_direct",
+  "mirror_direct",
+  "allow_rollup_hdrs",
+  "no_ack",
+] as const;
+const allowedStreamFields = new Set([
+  ...disabledStreamFeatures,
+  "compression",
+  "sealed",
+  "deny_delete",
+  "deny_purge",
+  "consumer_limits",
+  "name",
+  "description",
+  "subjects",
+  "discard",
+  "sources",
+  "storage",
+  "retention",
+  "max_age",
+  "max_msgs",
+  "max_bytes",
+  "max_consumers",
+  "max_msgs_per_subject",
+  "max_msg_size",
+  "num_replicas",
+  "duplicate_window",
+]);
+
 export function validateNoticeStream(scope: NoticeScope, config: unknown): NoticeStream {
   const subjects = [
     noticeSubject(scope, "event_committed"),
@@ -52,13 +83,20 @@ export function validateNoticeStream(scope: NoticeScope, config: unknown): Notic
   ];
   if (!config || typeof config !== "object") throw new Error("Missing notice stream");
   const stream = config as Record<string, unknown>;
+  for (const field of Object.keys(stream))
+    if (!allowedStreamFields.has(field)) throw new Error(`Unsafe notice stream field: ${field}`);
+  if (disabledStreamFeatures.some((field) => field in stream && stream[field] !== false))
+    throw new Error("Unsafe notice stream feature");
   if (
-    "mirror" in stream ||
-    ("sources" in stream && !(Array.isArray(stream.sources) && stream.sources.length === 0))
-  ) {
-    throw new Error("Tenant notice streams cannot import sources or mirrors");
-  }
+    "consumer_limits" in stream &&
+    (!stream.consumer_limits ||
+      typeof stream.consumer_limits !== "object" ||
+      Array.isArray(stream.consumer_limits) ||
+      Object.keys(stream.consumer_limits).length !== 0)
+  )
+    throw new Error("Unsupported notice stream consumer limits");
   if (
+    ("sources" in stream && !(Array.isArray(stream.sources) && stream.sources.length === 0)) ||
     stream.discard !== "new" ||
     !Array.isArray(stream.subjects) ||
     stream.subjects.length !== 2 ||

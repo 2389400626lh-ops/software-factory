@@ -45,7 +45,7 @@ function fixture(scope = home, client = new Loopback(), binding = scope) {
       scope,
       stream: config(scope),
       placement,
-      client: client.connectAccount(binding),
+      client: client.connectAccount(binding, config(scope)),
     });
   const receipts = new Set<string>();
   const advance = vi.fn();
@@ -131,6 +131,10 @@ describe("scoped outbox notices", () => {
       expect(() => config({ ...home, teamId })).toThrow();
   });
   for (const overrides of [
+    { republish: { dest: "foreign" } },
+    { subject_transform: { dest: "foreign" } },
+    { no_ack: true },
+    { mirror_direct: true },
     { discard: "old" },
     { sources: [{ name: "other-cell" }] },
     { mirror: { name: "foreign" } },
@@ -139,6 +143,33 @@ describe("scoped outbox notices", () => {
   ]) {
     it("refuses unsafe stream " + JSON.stringify(overrides), () => {
       expect(() => validateNoticeStream(home, { ...config(home), ...overrides })).toThrow();
+    });
+  }
+  it("accepts local server defaults on stream readback", async () => {
+    const f = fixture();
+    f.client.streamOverrides = {
+      name: "team-notices",
+      storage: "file",
+      compression: "none",
+      sealed: false,
+      deny_delete: false,
+      deny_purge: false,
+      allow_rollup_hdrs: false,
+      allow_direct: false,
+      mirror_direct: false,
+      consumer_limits: {},
+      sources: [],
+    };
+    expect(await f.publish()).toBe("stored");
+    expect(await f.consume()).toBe("processed");
+  });
+  for (const field of ["republish", "subject_transform", "unknown_field"]) {
+    it("rejects broker readback containing " + field + " before publish or pull", async () => {
+      const f = fixture();
+      f.client.streamOverrides = { [field]: { dest: "foreign" } };
+      await expect(f.publish()).rejects.toThrow(field);
+      await expect(f.consume()).rejects.toThrow(field);
+      expect(f.client.calls).toBe(0);
     });
   }
   for (const p of [

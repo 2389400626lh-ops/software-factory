@@ -1,4 +1,4 @@
-import { globSync, realpathSync } from "node:fs";
+import { globSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,23 +29,44 @@ function specifier(node: Node) {
     (node.expression.kind === SyntaxKind.ImportKeyword ||
       (isIdentifier(node.expression) && node.expression.text === "require"))
   )
-    return node.arguments[0];
+    return node.arguments[0] ?? node;
 }
 it("keeps enterprise transport, cluster and orchestration imports outside the solo graph", async () => {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const pending = new Set(
-    globSync("packages/{cli,core}/src/**/*.{ts,tsx}", { cwd: root }).map((file) =>
-      resolve(root, file),
+    globSync("packages/{cli,core}/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}", { cwd: root }).map(
+      (file) => resolve(root, file),
     ),
   );
   expect(pending.size).toBeGreaterThan(0);
   const forbidden =
     /^(?:nats(?:\/|$)|@(?:nats-io|temporalio)\/|@kubernetes\/client-node(?:\/|$)|@agentrail\/(?:transport-nats|sandbox-kubernetes|orchestrator-temporal)(?:\/|$))/;
+  const manifests = new Map<string, Record<string, string>>();
+  for (const path of globSync("{packages,apps,spikes}/*/package.json", { cwd: root })) {
+    const manifest = JSON.parse(readFileSync(resolve(root, path), "utf8"));
+    manifests.set(manifest.name, {
+      ...manifest.dependencies,
+      ...manifest.optionalDependencies,
+      ...manifest.peerDependencies,
+    });
+  }
+  const violations: string[] = [];
+  const packages = new Set(["@agentrail/cli", "@agentrail/core"]);
+  for (const name of packages) {
+    for (const [dependency, version] of Object.entries(manifests.get(name)!)) {
+      const target = version.startsWith("npm:")
+        ? version.slice(4).replace(/@[^@/]*$/, "")
+        : dependency;
+      if (forbidden.test(dependency) || forbidden.test(target))
+        violations.push(name + " depends on " + target);
+      if (manifests.has(target)) packages.add(target);
+    }
+  }
+  const entryFiles = new Set(pending);
   const api = new API();
   try {
     const snapshot = await api.updateSnapshot({ openProjects: [resolve(root, "tsconfig.json")] });
     const project = snapshot.getProjects()[0]!;
-    const violations: string[] = [];
     for (const file of pending) {
       const source = await project.program.getSourceFile(file);
       if (!source) throw Error("Missing source: " + file);
@@ -61,6 +82,8 @@ it("keeps enterprise transport, cluster and orchestration imports outside the so
             );
             if (/\.[cm]?[jt]sx?$/.test(target)) pending.add(target);
           }
+        } else if (value && isCallExpression(node) && entryFiles.has(file)) {
+          violations.push(file + " uses a non-literal module specifier");
         }
         return visitEachChild(node, visit);
       }

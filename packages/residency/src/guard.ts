@@ -72,6 +72,8 @@ type SinkResult<T> =
   | { ok: true; value: T };
 
 /** Supply the actual adapter endpoint/claim fence and a separately authenticated scope.
+ * Deferred writes (including history, backups, logs, dead letters and snapshots)
+ * must verify the storage destination when they actually write.
  * Start the effect in the callback. A deferred retry or heartbeat must re-enter this guard.
  */
 export async function guardSinkCall<T>(

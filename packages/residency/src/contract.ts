@@ -10,6 +10,11 @@ export type PlacementGeneration = number;
 export type ResidencySinkKind =
   | "database"
   | "blob_store"
+  | "temporal_history"
+  | "backup_store"
+  | "log_sink"
+  | "dead_letter"
+  | "snapshot_store"
   | "kms"
   | "queue"
   | "worker"

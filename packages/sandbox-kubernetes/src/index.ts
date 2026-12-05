@@ -3,4 +3,3 @@ export * from "./api.ts";
 export * from "./policy.ts";
 export * from "./provider.ts";
 export * from "./relay.ts";
-export * from "./simulator.ts";
