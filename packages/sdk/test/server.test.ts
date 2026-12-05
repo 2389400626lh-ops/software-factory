@@ -5,9 +5,10 @@ import { expect, it } from "vitest";
 import { createClient } from "../src/index.ts";
 
 it("reads, submits, acts, resumes and aborts over the local server socket", async () => {
-  const seed = toEvents(demoData(Date.parse("2026-11-24T12:00:00Z"), LOCAL_OWNER).seed);
+  const NOW = Date.parse("2026-11-24T12:00:00Z");
+  const seed = toEvents(demoData(NOW, LOCAL_OWNER).seed);
   const actions: RunActionRequest[] = [];
-  const source = memorySource(seed);
+  const source = memorySource(seed, { now: () => NOW });
   const server = await startServer({
     port: 0,
     serve: process.versions.bun

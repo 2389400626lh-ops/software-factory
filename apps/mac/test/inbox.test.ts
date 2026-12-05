@@ -62,7 +62,7 @@ describe("watchInbox over API v0", () => {
       "demo",
       first.length + 1,
     );
-    const source = memorySource(first, { owner: OWNER });
+    const source = memorySource(first, { owner: OWNER, now: () => NOW });
     const api = createApp({
       source,
       version: "0.0.0-test",

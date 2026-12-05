@@ -2,7 +2,7 @@ services:
   - type: web
     name: software-factory-hosted
     runtime: docker
-    dockerfilePath: ./Dockerfile.hosted
+    dockerfilePath: ./Dockerfile
     plan: starter
     healthCheckPath: /healthz
     autoDeploy: true

@@ -56,16 +56,22 @@ export default function WorkspaceSetupScreen() {
 
 function Section({
   title,
-  description,
+  step,
+  status,
   children,
 }: {
   title: string;
-  description?: string;
+  step: number;
+  status: "Done ✓" | "Required" | "Optional";
   children: ReactNode;
 }) {
   return (
     <Card as="section" className="sf-card">
-      <CardHeader title={title} titleAs="h2" description={description} />
+      <CardHeader
+        title={`Step ${step} · ${title}`}
+        titleAs="h2"
+        action={<Badge tone={status === "Done ✓" ? "success" : "neutral"}>{status}</Badge>}
+      />
       <CardContent>{children}</CardContent>
     </Card>
   );
@@ -138,8 +144,31 @@ function ModelKeys() {
   return (
     <Section
       title="Model keys & subscriptions"
-      description="Use your own provider account for model usage."
+      step={1}
+      status={keys?.length ? "Done ✓" : "Required"}
     >
+      <div className="sf-hosted-setup-help sf-muted">
+        <p>
+          Use an API key from{" "}
+          <a
+            href="https://console.anthropic.com/settings/keys"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Anthropic Console
+          </a>{" "}
+          (<code>sk-ant-…</code>),{" "}
+          <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">
+            OpenAI API Keys
+          </a>{" "}
+          (<code>sk-…</code>), or{" "}
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+            Google AI Studio
+          </a>{" "}
+          (<code>AIza…</code>), or use a Claude or Codex subscription token.
+        </p>
+        <p>Keys are KMS-sealed at rest and never enter sandboxes. Platform markup is $0.</p>
+      </div>
       {keys ? (
         <>
           {keys.length === 0 && <p className="sf-muted">No model credentials added yet.</p>}
@@ -292,7 +321,15 @@ function ConnectedRepos() {
   };
 
   return (
-    <Section title="Connected repos">
+    <Section title="Connected repos" step={2} status={repos?.length ? "Done ✓" : "Required"}>
+      <div className="sf-hosted-setup-help sf-muted">
+        <p>
+          For GitHub, use a classic PAT with <code>repo</code> scope or a fine-grained PAT with read
+          and write access to Contents, Pull requests, and Checks. For GitLab, use <code>api</code>{" "}
+          scope. For Bitbucket, grant repository and pull request write access.
+        </p>
+        <p>Paste the generated Webhook URL in your repository under Settings → Webhooks.</p>
+      </div>
       {repos ? (
         <>
           {repos.length === 0 && <p className="sf-muted">No repositories connected yet.</p>}
@@ -464,7 +501,13 @@ function Members() {
   const canInvite = workspace.role === "owner" || workspace.role === "admin";
 
   return (
-    <Section title="Workspace & members">
+    <Section title="Workspace & members" step={3} status="Optional">
+      {executorMode === "simulated" && (
+        <p className="sf-hosted-simulated">
+          Runs use simulated E2E verification with an instant preview of diffs, gates, and approvals
+          until live E2B or Vercel sandboxes are configured on the host.
+        </p>
+      )}
       <dl className="sf-hosted-scope">
         <dt>Tenant ID</dt>
         <dd>
