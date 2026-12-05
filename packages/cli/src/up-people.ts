@@ -10,6 +10,7 @@ import {
   createVapidSigner,
   createWebhookSender,
   createWebPushNotifier,
+  type NotificationChannel,
   type NotificationRoute,
   type NotificationTransport,
   type PushSubscriptions,
@@ -159,7 +160,7 @@ export async function wirePeople(options: PeopleOptions) {
     };
   }
   const channel = slack && slackApp(slack);
-  const channels = [
+  const channels: NotificationChannel[] = [
     ...(channel ? ["slack" as const] : []),
     ...(notifier ? ["web_push" as const] : []),
   ];

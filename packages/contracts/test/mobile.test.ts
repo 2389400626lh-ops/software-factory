@@ -1,0 +1,203 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildMobileWebHandoffUrl,
+  HOSTED_MOBILE_ROUTES,
+  MOBILE_PUSH_ALERT_TEXT,
+  MOBILE_RUN_ID_PATTERN,
+  MOBILE_URL_SCHEME,
+  MOBILE_WEB_HANDOFF_PREFIX,
+  MOBILE_WORKSPACE_HEADER,
+  type OpaqueMobilePushPayload,
+  parseMobileLoginRequest,
+  parseMobilePushDeviceRegistrationRequest,
+  parseMobileRefreshRequest,
+  parseMobileRunLink,
+  parseOpaqueMobilePushPayload,
+} from "../src/index.ts";
+
+const payload = {
+  v: 1,
+  workspaceId: "ws-1",
+  runId: "r_test123",
+  kind: "approval",
+} satisfies OpaqueMobilePushPayload;
+
+describe("hosted mobile contract", () => {
+  it("publishes the auth, session and push registration routes and constants", () => {
+    expect(HOSTED_MOBILE_ROUTES).toEqual({
+      login: "/api/hosted/mobile/auth/login",
+      refresh: "/api/hosted/mobile/auth/refresh",
+      logout: "/api/hosted/mobile/auth/logout",
+      sessions: "/api/hosted/mobile/sessions",
+      session: "/api/hosted/mobile/sessions/:id",
+      pushDevices: "/api/hosted/mobile/push/devices",
+      pushDevice: "/api/hosted/mobile/push/devices/:deviceId",
+    });
+    expect(MOBILE_WORKSPACE_HEADER).toBe("x-factory-workspace");
+    expect(MOBILE_URL_SCHEME).toBe("dev.agentrail.factory");
+    expect(MOBILE_WEB_HANDOFF_PREFIX).toBe("/web");
+    expect(MOBILE_RUN_ID_PATTERN.test("r_0123456789abcdef0123456789abcdef")).toBe(true);
+    expect(MOBILE_RUN_ID_PATTERN.test("bad-run-id")).toBe(false);
+    expect(MOBILE_PUSH_ALERT_TEXT.approval.body).toBe("Approval requested");
+    expect(MOBILE_PUSH_ALERT_TEXT.blocked.body).not.toBe("Approval requested");
+  });
+
+  it("accepts decoded notifications with and without an approval ID", () => {
+    for (const kind of [
+      "approval",
+      "stale_approval",
+      "question",
+      "override_request",
+      "inconclusive",
+      "blocked",
+      "returned",
+    ] as const) {
+      const data = { ...payload, kind };
+      expect(parseOpaqueMobilePushPayload(data)).toStrictEqual(data);
+    }
+    const withApproval = { ...payload, approvalId: "r_test123-review-1" };
+    expect(parseOpaqueMobilePushPayload(withApproval)).toStrictEqual(withApproval);
+  });
+
+  it("requires a flat, closed object of the supported version and kind", () => {
+    for (const value of [
+      null,
+      undefined,
+      [],
+      false,
+      1,
+      JSON.stringify(payload),
+      {},
+      Object.create(payload),
+      { ...payload, v: "1" },
+      { ...payload, v: 2 },
+      { ...payload, kind: "failed" },
+      { ...payload, kind: "constructor" },
+      { ...payload, filename: "example.txt" },
+      { ...payload, approvalId: undefined },
+    ])
+      expect(parseOpaqueMobilePushPayload(value)).toBeUndefined();
+    for (const key of Object.keys(payload)) {
+      const partial: Record<string, unknown> = { ...payload };
+      delete partial[key];
+      expect(parseOpaqueMobilePushPayload(partial)).toBeUndefined();
+    }
+  });
+
+  it("rejects malformed and oversized identifiers in every ID field", () => {
+    for (const key of ["workspaceId", "runId", "approvalId"]) {
+      for (const id of ["", " ", "\n", "../r_test", "a".repeat(129), 123, null, {}]) {
+        expect(parseOpaqueMobilePushPayload({ ...payload, [key]: id })).toBeUndefined();
+      }
+    }
+    expect(parseOpaqueMobilePushPayload({ ...payload, runId: "not_a_run_id" })).toBeUndefined();
+  });
+
+  it("validates mobile auth and push registration DTOs at the edge", () => {
+    expect(
+      parseMobileLoginRequest({
+        email: " Reviewer@Example.com ",
+        password: "test-password-123",
+        deviceId: "dev-iphone-1",
+        deviceName: " iPhone 16 ",
+        platform: "ios",
+      }),
+    ).toEqual({
+      email: "reviewer@example.com",
+      password: "test-password-123",
+      deviceId: "dev-iphone-1",
+      deviceName: "iPhone 16",
+      platform: "ios",
+    });
+    expect(
+      parseMobileLoginRequest({
+        email: "not-an-email",
+        password: "test-password-123",
+        deviceId: "dev-1",
+        deviceName: "Phone",
+        platform: "ios",
+      }),
+    ).toBeUndefined();
+    expect(
+      parseMobileLoginRequest({
+        email: "a@b.com",
+        password: "test-password-123",
+        deviceId: "dev-1",
+        deviceName: "Phone",
+        platform: "ios",
+        extra: true,
+      }),
+    ).toBeUndefined();
+
+    expect(parseMobileRefreshRequest({ refreshToken: "test-token-1234567890" })).toEqual({
+      refreshToken: "test-token-1234567890",
+    });
+    expect(parseMobileRefreshRequest({ refreshToken: "short" })).toBeUndefined();
+
+    expect(
+      parseMobilePushDeviceRegistrationRequest({
+        deviceId: "dev-android-1",
+        platform: "android",
+        environment: "production",
+        token: "fcm:test-token-0123456789abcdef",
+      }),
+    ).toEqual({
+      deviceId: "dev-android-1",
+      platform: "android",
+      environment: "production",
+      token: "fcm:test-token-0123456789abcdef",
+    });
+    expect(
+      parseMobilePushDeviceRegistrationRequest({
+        deviceId: "dev-1",
+        platform: "web",
+        environment: "production",
+        token: "test-token-0123456789abcdef",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("parses strict mobile run links and constructs non-looping web handoff URLs", () => {
+    const origin = "https://factory.example.com";
+    expect(
+      parseMobileRunLink("dev.agentrail.factory://workspaces/ws-1/runs/r_abc123", origin),
+    ).toEqual({
+      workspaceId: "ws-1",
+      runId: "r_abc123",
+    });
+    expect(parseMobileRunLink("dev.agentrail.factory://runs/r_abc123", origin)).toEqual({
+      runId: "r_abc123",
+    });
+    expect(parseMobileRunLink(`${origin}/workspaces/ws-1/runs/r_abc123`, origin)).toEqual({
+      workspaceId: "ws-1",
+      runId: "r_abc123",
+    });
+    expect(parseMobileRunLink(`${origin}/runs/r_abc123`, origin)).toEqual({
+      runId: "r_abc123",
+    });
+
+    for (const bad of [
+      "dev.agentrail.factory:///runs/r_abc123",
+      "dev.agentrail.factory://RUNS/r_abc123",
+      "dev.agentrail.factory://user@runs/r_abc123",
+      "dev.agentrail.factory://runs/r_abc123?foo=bar",
+      "dev.agentrail.factory://runs/r_abc123#frag",
+      "dev.agentrail.factory://runs/r_abc123%2Fextra",
+      "dev.agentrail.factory://workspaces/../runs/r_abc123",
+      "https://evil.example.com/runs/r_abc123",
+      "https://factory.example.com:8443/runs/r_abc123",
+      "https://factory.example.com/web/runs/r_abc123",
+      "https://factory.example.com/runs/not_valid",
+      "http://factory.example.com/runs/r_abc123",
+    ]) {
+      expect(parseMobileRunLink(bad, origin)).toBeUndefined();
+    }
+
+    expect(buildMobileWebHandoffUrl(origin, { workspaceId: "ws-1", runId: "r_abc123" })).toBe(
+      "https://factory.example.com/web/workspaces/ws-1/runs/r_abc123",
+    );
+    expect(buildMobileWebHandoffUrl(origin, { runId: "r_abc123" })).toBe(
+      "https://factory.example.com/web/runs/r_abc123",
+    );
+  });
+});

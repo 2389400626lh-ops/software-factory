@@ -2,15 +2,35 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KmsProvider } from "@agentrail/blobs";
+import {
+  HOSTED_MOBILE_ROUTES,
+  MOBILE_WORKSPACE_HEADER,
+  parseMobileLoginRequest,
+} from "@agentrail/contracts";
 import { SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
 import { readBytes } from "@agentrail/server/body";
 import type { StoreTransaction } from "@agentrail/store";
 import { Hono } from "hono";
 import { auth, createWorkspace, type Identity, identify, members } from "./accounts.ts";
 import { credentials, type Verifier, vaultFor } from "./credentials.ts";
-import { executorMode, type HostedExecutor, type Mode, type PoolDriver } from "./executor.ts";
+import type { ReviewChange } from "./events.ts";
+import {
+  type HostedExecutor as BaseExecutor,
+  executorMode,
+  type Mode,
+  type PoolDriver,
+  type Task,
+} from "./executor.ts";
 import { authenticateDelivery } from "./ingress.ts";
 import { sessionStream } from "./live-session.ts";
+import {
+  bearerAllowed,
+  createMobileLoginThrottle,
+  credentialExchange,
+  mobileAuth,
+  mobileIdentity,
+  verifyMobileLoginPassword,
+} from "./mobile-auth.ts";
 import {
   body,
   type Catalog,
@@ -21,15 +41,29 @@ import {
   summary,
   type Workspace,
 } from "./model.ts";
+import { hostedPush, type MobilePushOptions } from "./push.ts";
 import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
-import { security, sessionName, workspaceName } from "./security.ts";
+import {
+  bearerCredential,
+  clientIp,
+  security,
+  sessionName,
+  type TransportPeer,
+  workspaceName,
+} from "./security.ts";
 import { kmsProvider, openStorage } from "./storage.ts";
+import { type MobileLinks, wellKnown } from "./well-known.ts";
 
-export type { HostedExecutor, PoolDriver } from "./executor.ts";
+export type { PoolDriver } from "./executor.ts";
+export interface HostedExecutor extends BaseExecutor {
+  prepare(task: Task): Promise<ReviewChange>;
+}
 export interface HostedOptions {
   dataDir?: string;
   webDir?: string;
+  mobileLinks?: MobileLinks;
+  mobilePush?: MobilePushOptions;
   delayMs?: number;
   executorMode?: Mode;
   executor?: HostedExecutor;
@@ -55,6 +89,24 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const loginThrottle = createMobileLoginThrottle();
+  const push = hostedPush(dir, options.mobilePush, (device) =>
+    catalog(
+      false,
+      async (s) =>
+        !!s.deviceFamilies?.some(
+          (f) =>
+            f.userId === device.userId &&
+            f.device.deviceSessionId === device.deviceSessionId &&
+            f.until > Date.now(),
+        ) &&
+        s.workspaces.some(
+          (w) =>
+            w.id === device.workspaceId &&
+            w.members.some((m) => m.userId === device.userId && m.role !== "viewer"),
+        ),
+    ),
+  );
   const kms = options.kms ?? kmsProvider(dir);
   const storage = await openStorage(dir);
   async function catalog<T>(write: boolean, fn: (s: Catalog, tx: StoreTransaction) => Promise<T>) {
@@ -102,6 +154,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         mode,
         delay,
         version,
+        push.notifier,
       );
       runtimes.set(w.id, value);
       value.catch(() => runtimes.delete(w.id));
@@ -118,18 +171,21 @@ export async function createHostedApp(options: HostedOptions = {}) {
     authorizeOperator: async () => false,
     readOperator: async () => ({ queueDepths: {}, incidents: [] }),
   });
-  async function route(req: Request, path: string) {
+  async function route(req: Request, path: string, peer?: TransportPeer) {
     if (path === "/healthz" && req.method === "GET") {
       return Response.json({ ok: true, version, storageMode: storage.mode, executorMode: mode });
     }
+
     const hook =
       req.method === "POST"
         ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
         : null;
     const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|report)$/.exec(path)?.[1];
+    const exchange = credentialExchange(req.method, path);
+    const hasAuth = req.headers.has("authorization");
     const origin = guard.origin(
       req,
-      Boolean(protocol) || Boolean(hook) || path === "/api/v0/sso/saml/acs",
+      Boolean(protocol) || hasAuth || exchange || Boolean(hook) || path === "/api/v0/sso/saml/acs",
     );
     if (protocol) {
       const auth = req.headers.get("authorization");
@@ -156,6 +212,14 @@ export async function createHostedApp(options: HostedOptions = {}) {
       await rt.report(w, runner.id, b);
       return Response.json({ ok: true });
     }
+    const bearer = bearerCredential(req, peer);
+    if (
+      (bearer || exchange) &&
+      /(?:^|[;,])\s*sf_hosted_[^=;,\s]*\s*=/.test(req.headers.get("cookie") ?? "")
+    )
+      fail(400, "Hosted cookies and mobile credentials cannot be combined");
+    if (bearer && !bearerAllowed(req.method, path))
+      fail(403, "Route unavailable to device sessions");
     if (hook) {
       const bytes = await readBytes(req, 1024 * 1024);
       if (!bytes) fail(413, "Webhook too large");
@@ -180,6 +244,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
     if (path === "/status" && req.method === "GET") return status.fetch(req);
     if (!path.startsWith("/api/")) {
       if (!["GET", "HEAD"].includes(req.method)) fail(405, "Unsupported method");
+      const association = wellKnown(path, options.mobileLinks);
+      if (association) return req.method === "HEAD" ? new Response(null, association) : association;
       const file = await serveStatic(webDir, path);
       return new Response(req.method === "HEAD" ? null : (file.body as Uint8Array<ArrayBuffer>), {
         status: file.status,
@@ -188,7 +254,48 @@ export async function createHostedApp(options: HostedOptions = {}) {
     }
     const token = guard.read(req, sessionName),
       selected = guard.read(req, workspaceName);
-    const who = (s: Catalog, tx: StoreTransaction) => identify(s, tx, token, selected);
+    const workspaceHeader = req.headers.get(MOBILE_WORKSPACE_HEADER);
+    const who = (s: Catalog, tx: StoreTransaction) =>
+      bearer ? mobileIdentity(s, bearer, workspaceHeader) : identify(s, tx, token, selected);
+    if (path.startsWith("/api/hosted/mobile/")) {
+      if (!exchange && !bearer) fail(401, "Device session required");
+      const pushRoute =
+        path === HOSTED_MOBILE_ROUTES.pushDevices ||
+        path.startsWith(`${HOSTED_MOBILE_ROUTES.pushDevices}/`);
+      const input = exchange || (pushRoute && req.method === "POST") ? await body(req) : undefined;
+      let verifiedLogin: ReturnType<typeof verifyMobileLoginPassword>;
+      if (path === HOSTED_MOBILE_ROUTES.login && req.method === "POST") {
+        const parsedLogin = parseMobileLoginRequest(input);
+        if (!parsedLogin) fail(400, "Invalid login request");
+        if (loginThrottle.checkAndCount(parsedLogin.email, clientIp(req, peer))) {
+          return Response.json({ error: "Too many login attempts" }, { status: 429 });
+        }
+        const users = await catalog(false, async (s) => s.users);
+        verifiedLogin = verifyMobileLoginPassword(parsedLogin, users);
+        if (!verifiedLogin) return Response.json({ error: "Invalid credentials" }, { status: 401 });
+      }
+      return catalog(req.method !== "GET", async (s, tx) => {
+        const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
+        if (bearer && !identity?.user) fail(401, "Invalid device session");
+        if (pushRoute) {
+          if (!identity?.family) fail(401, "Device session required");
+          if (!identity.activeId) fail(403, "Workspace membership required");
+          return push.device(req.method, path, input, identity.family, identity.activeId);
+        }
+        return mobileAuth(
+          s,
+          tx,
+          req,
+          path,
+          input,
+          clientIp(req, peer),
+          push.tokens,
+          loginThrottle,
+          identity?.family,
+          verifiedLogin,
+        );
+      });
+    }
     if (path.startsWith("/api/v0/")) {
       const { user, w, role } = await catalog(false, async (s, tx) => {
         const { user, activeId } = await who(s, tx);
@@ -197,6 +304,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
           role = w?.members.find((m) => m.userId === user.id)?.role;
         return { user, w, role };
       });
+      if (bearer && workspaceHeader && !role) fail(403, "Workspace membership required");
       if (!w || !role)
         return Response.json(
           { code: "no_workspace", error: "Create or select a workspace first" },
@@ -212,7 +320,23 @@ export async function createHostedApp(options: HostedOptions = {}) {
         )
       )
         fail(403, "Workspace role cannot perform this action");
-      const response = await (await activeRuntime(w)).forward(req, user);
+      if (bearer && req.method === "POST") {
+        const action = await body(req);
+        if (action.kind !== "decide") fail(403, "Device sessions can only decide approvals");
+        const headers = new Headers(req.headers);
+        headers.delete("content-length");
+        req = new Request(req.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(action),
+          signal: req.signal,
+        });
+      }
+      const response = await (await activeRuntime(w)).forward(
+        req,
+        user,
+        bearer ? "mobile_push" : "web",
+      );
       if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
         return sessionStream(response, () =>
           catalog(false, async (s, tx) => (await who(s, tx)).activeId === w.id),
@@ -228,6 +352,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       cookie = (name: string, v: string) => cookies.push(guard.cookie(name, v, origin));
     const response = await catalog(method !== "GET", async (s, tx) => {
       const whoAmI = await who(s, tx);
+      if (bearer && !whoAmI.user) fail(401, "Invalid device session");
       if (path === "/api/hosted/session" && method === "GET")
         return Response.json(session(s, whoAmI));
       if (p[0] === "auth" && p.length === 2 && method === "POST")
@@ -269,11 +394,11 @@ export async function createHostedApp(options: HostedOptions = {}) {
     return response;
   }
   return {
-    async fetch(req: Request) {
+    async fetch(req: Request, peer?: TransportPeer) {
       const path = new URL(req.url).pathname;
       let res: Response;
       try {
-        res = await route(req, path);
+        res = await route(req, path, peer);
       } catch (err) {
         res = Response.json(
           { error: err instanceof HttpError ? err.message : "Internal error" },

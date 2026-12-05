@@ -1,0 +1,58 @@
+name: Mobile CI
+
+on:
+  pull_request:
+    paths:
+      - "apps/mobile/**"
+      - "packages/contracts/**"
+      - "packages/sdk/**"
+      - ".github/workflows/mobile-ci.yml"
+  push:
+    paths:
+      - "apps/mobile/**"
+      - "packages/contracts/**"
+      - "packages/sdk/**"
+      - ".github/workflows/mobile-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mobile:
+    name: Mobile checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Lint and check workspace imports
+        shell: bash
+        run: |
+          bun run lint
+          bun run workspace-imports:check
+
+      - name: Typecheck mobile
+        shell: bash
+        run: bun run tsc -p apps/mobile/tsconfig.json
+
+      - name: Test mobile on Node 24 and Bun
+        shell: bash
+        run: |
+          bun run test apps/mobile/test
+          bun test apps/mobile/test
+
+      - name: Export iOS and Android bundles offline
+        working-directory: apps/mobile
+        shell: bash
+        run: EXPO_OFFLINE=1 CI=1 bunx --no-install expo export --platform ios --platform android --output-dir dist --max-workers 2

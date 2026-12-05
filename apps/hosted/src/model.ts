@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readLimited } from "@agentrail/server";
+import type { DeviceFamily } from "./mobile-auth.ts";
 export const id = () => randomUUID();
 export const now = () => new Date().toISOString();
 export const roles = ["owner", "admin", "maintainer", "reviewer", "viewer"] as const;
@@ -66,6 +67,9 @@ export interface Workspace {
   repos: Repo[];
 }
 export interface Catalog {
+  deviceFamilies?: DeviceFamily[];
+  pendingPushRemovals?: string[];
+  mobileLoginAttempts?: Record<string, { count: number; until: number }>;
   users: User[];
   workspaces: Workspace[];
 }

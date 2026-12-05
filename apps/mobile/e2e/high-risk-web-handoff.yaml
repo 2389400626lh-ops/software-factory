@@ -1,0 +1,17 @@
+appId: dev.agentrail.factory.staging
+name: High-risk review requires the browser
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Needs your review"
+    timeout: 20000
+- scrollUntilVisible:
+    element: "(?s).*Maestro high risk.*"
+    direction: DOWN
+- tapOn: "(?s).*Maestro high risk.*"
+- assertVisible: "(?i)high risk"
+- assertVisible: "High-risk reviews require the web app."
+- assertVisible:
+    text: "Review & Approve in Web App"
+    enabled: true
+- assertNotVisible: "^Approve$"

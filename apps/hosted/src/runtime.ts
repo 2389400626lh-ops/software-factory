@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import type { ApprovalChannel } from "@agentrail/contracts";
+import type { Notifier } from "@agentrail/notify";
 import { coreSource, createApp } from "@agentrail/server";
 import { coordinator } from "./coordinator.ts";
 import { workflows } from "./events.ts";
@@ -14,6 +16,7 @@ export async function runtime(
   mode: Mode,
   delay: number,
   version: string,
+  notifier?: Notifier,
 ) {
   const scope = { tenantId: w.tenantId, teamId: w.teamId },
     store = await storage.open(scope);
@@ -27,7 +30,7 @@ export async function runtime(
         : (mode === "e2b" || mode === "vercel") && options.poolDriver
           ? pooledExecutor(mode, storage.catalog, scope, options.poolDriver)
           : undefined);
-    const worker = coordinator(store, source, blobs, getWorkspace, adapter, mode, delay);
+    const worker = coordinator(store, source, blobs, getWorkspace, adapter, mode, delay, notifier);
     const clients = new Map<string, ReturnType<typeof createApp>>();
     await worker.resume();
     return {
@@ -50,11 +53,13 @@ export async function runtime(
           },
         ]);
       },
-      forward(req: Request, u: User) {
-        let app = clients.get(u.id);
+      forward(req: Request, u: User, channel: ApprovalChannel = "web") {
+        const key = `${u.id}:${channel}`;
+        let app = clients.get(key);
         if (!app) {
           app = createApp({
             version,
+            actionChannel: channel,
             port: () => 7347,
             source,
             me: { kind: "user", id: u.id, displayName: u.name },
@@ -62,7 +67,7 @@ export async function runtime(
             coordinator: worker.api,
             workflows: () => workflows,
           });
-          clients.set(u.id, app);
+          clients.set(key, app);
         }
         const internal = "http://127.0.0.1:7347",
           url = new URL(req.url),

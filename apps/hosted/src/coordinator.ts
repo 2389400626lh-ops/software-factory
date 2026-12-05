@@ -1,11 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import type { RunDetailResponse } from "@agentrail/contracts";
-import { type AppOptions, type CoreSource, coreSource } from "@agentrail/server";
+import type { Notifier } from "@agentrail/notify";
+import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
 import { type Change, gates, type HostedExecutor, type Mode, type Task } from "./executor.ts";
 import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
+import { dispatchRunPush } from "./push.ts";
 import { feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
 import { digest } from "./storage.ts";
 
@@ -22,7 +24,9 @@ export function coordinator(
   executor: HostedExecutor | undefined,
   mode: Mode,
   delay: number,
+  notifier?: Notifier,
 ) {
+  const policies = blobPolicies(blobs);
   const queueLocal = (w: Workspace) =>
     mode === "byo_worker" || w.runners?.some((r) => runnerStatus(r) === "online");
   const queueKey = (runId: string) => `local-runner/${runId}`;
@@ -34,7 +38,7 @@ export function coordinator(
     const result = await store.transaction(async (tx) => {
       const writer = await coreSource(
         { transaction: (fn) => fn(tx), close: async () => {} },
-        { readOnly: true },
+        { readOnly: true, policies },
       );
       try {
         return await work(writer, tx);
@@ -82,7 +86,7 @@ export function coordinator(
   }
   async function advance(runId: string) {
     const w = await workspace();
-    await command(async (writer, tx) => {
+    const committed = await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
       if (!r) return;
       const status = r.run.status;
@@ -158,8 +162,17 @@ export function coordinator(
         });
       }
       await append(writer, b);
+      return { facts: b.facts, previous: r };
     });
+    if (committed && notifier) {
+      try {
+        await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
+      } catch {
+        console.error("Hosted mobile push dispatch unavailable");
+      }
+    }
   }
+
   function schedule(runId: string) {
     if (closing) return;
     const job = (async () => {
@@ -239,7 +252,10 @@ export function coordinator(
       if (!result.duplicate) schedule(result.runId);
       return ok(result);
     },
-    async act(runId, action, caller, key) {
+    async act(runId, action, caller, key, context) {
+      const channel = context?.channel ?? "web";
+      if (channel === "mobile_push" && action.kind !== "decide")
+        return refuse("channel_not_allowed", "Mobile sessions may only submit approval decisions.");
       const w = await workspace(),
         member = w.members.find((m) => m.userId === caller.id);
       if (
@@ -249,9 +265,17 @@ export function coordinator(
       )
         return refuse("not_eligible", "Workspace role cannot perform this action.");
       const result = await command(async (writer, tx) => {
-        const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
+        const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, channel, key]))}`,
           sig = digest(JSON.stringify(action));
-        const seen = await tx.get("checkpoint", receipt);
+        // Before channel attribution all hosted receipts came from the web.
+        const seen =
+          (await tx.get("checkpoint", receipt)) ??
+          (channel === "web"
+            ? await tx.get(
+                "checkpoint",
+                `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
+              )
+            : undefined);
         if (seen)
           return seen === sig ? ok(undefined) : refuse("stale_binding", "Action key already used.");
         const r = await writer.getRun(runId, caller);
@@ -261,6 +285,21 @@ export function coordinator(
           status = r.run.status;
         if (action.kind === "decide") {
           const a = r.approvals?.at(-1);
+          if (channel === "mobile_push" && (!r.run.riskTier || r.run.riskTier === "high"))
+            return refuse(
+              "channel_not_allowed",
+              "High-risk or unclassified runs must be decided on the web.",
+            );
+          const channels = a?.rules?.channels;
+          if (
+            (channels && !channels.includes(channel)) ||
+            (channel === "mobile_push" && !a?.rules) ||
+            (channel === "mobile_push" && r.run.riskTier === "medium" && !channels)
+          )
+            return refuse(
+              "channel_not_allowed",
+              "This approval cannot be decided on this channel.",
+            );
           if (
             !a ||
             a.approvalId !== action.approvalId ||
@@ -278,11 +317,7 @@ export function coordinator(
           if (action.decision === "request_changes")
             await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
           const { kind: _, ...decision } = action;
-          b.add(
-            "approval.decided",
-            { runId, ...decision, group: "reviewers", channel: "web" },
-            actor,
-          );
+          b.add("approval.decided", { runId, ...decision, group: "reviewers", channel }, actor);
           if (action.decision === "approve")
             b.add("approval.satisfied", { runId, approvalId: a.approvalId, bindsTo: a.bindsTo });
           b.add("run.status_changed", {
@@ -387,7 +422,7 @@ export function coordinator(
     },
     async report(w: Workspace, runnerId: string, input: Record<string, unknown>) {
       const runId = field(input, "runId");
-      await command(async (writer, tx) => {
+      const committed = await command(async (writer, tx) => {
         const lease = JSON.parse((await tx.get("checkpoint", queueKey(runId))) || "{}");
         const r = await writer.getRun(runId);
         if (
@@ -413,7 +448,15 @@ export function coordinator(
         } else fail(400, "Invalid outcome");
         await append(writer, b);
         await tx.put("checkpoint", queueKey(runId), "");
+        return { facts: b.facts, previous: r };
       });
+      if (committed && notifier) {
+        try {
+          await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
+        } catch {
+          console.error("Hosted mobile push dispatch unavailable");
+        }
+      }
     },
     async resume() {
       for (const r of await source.listRuns())
