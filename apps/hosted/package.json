@@ -13,6 +13,7 @@
     "@agentrail/broker": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
+    "@agentrail/notify": "workspace:*",
     "@agentrail/sandbox": "workspace:*",
     "@agentrail/server": "workspace:*",
     "@agentrail/store": "workspace:*",
