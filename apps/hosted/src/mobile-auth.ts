@@ -141,10 +141,14 @@ function tokens(
   refreshToken: string,
   s: Catalog,
   user: User,
+  directory?: HostedDirectory,
 ) {
-  const workspaces = s.workspaces.flatMap(({ id, name, slug, members }) => {
+  const workspaces = s.workspaces.flatMap((w) => {
+    const { id, name, slug, members } = w;
     const member = members.find((m) => m.userId === user.id);
-    return member ? [{ id, name, slug, role: member.role }] : [];
+    return member
+      ? [{ id, name, slug, role: directory?.role(w, user.id, member.role) ?? member.role }]
+      : [];
   });
   return Response.json({
     deviceSessionId: f.device.deviceSessionId,
@@ -185,7 +189,7 @@ export function issueMobileSession(
   };
   s.deviceFamilies ??= [];
   s.deviceFamilies.push(f);
-  return tokens(f, access, refresh, s, user);
+  return tokens(f, access, refresh, s, user, directory);
 }
 
 export type VerifiedMobileLogin = { userId: string; passwordHash: string };
@@ -297,7 +301,7 @@ export async function mobileAuth(
       const user = verified
         ? s.users.find((u) => u.id === verified.userId && u.passwordHash === verified.passwordHash)
         : undefined;
-      if (!user) return unauthorized();
+      if (!user || (directory && !directory.active(user.id))) return unauthorized();
       throttle.clearEmail(login.email);
       return issueMobileSession(s, user, login, now, directory);
     }
@@ -336,7 +340,7 @@ export async function mobileAuth(
       const next = successor(refresh.refreshToken, f.rotationNonce!, "refresh");
       f.access = digest(access);
       f.refresh = digest(next);
-      return tokens(f, access, next, s, user);
+      return tokens(f, access, next, s, user, directory);
     }
     if (!family) fail(401, "Device session required");
     let target = family;

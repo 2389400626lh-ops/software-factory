@@ -1,11 +1,10 @@
-import { join } from "node:path";
 import { blobPolicies, coreSource } from "@agentrail/server";
 import type { StoreTransaction } from "@agentrail/store";
 import { batch, config, estimate, intake, review } from "./events.ts";
 import { simulatedExecutor } from "./executor.ts";
 import { type Catalog, emailOf, field, id, now, type Workspace } from "./model.ts";
 import { matchesPassword, passwordHash } from "./security.ts";
-import { type openStorage, workspaceBlobs } from "./storage.ts";
+import type { openStorage } from "./storage.ts";
 
 export interface DemoOptions {
   reviewerEmail: string;
@@ -116,7 +115,7 @@ export async function seedAppReviewDemo(
 async function stageReviews(storage: SeedContext["storage"], w: Workspace) {
   const scope = { tenantId: w.tenantId, teamId: w.teamId };
   const store = await storage.open(scope);
-  const blobs = workspaceBlobs(join(storage.path(scope), "blobs"), scope);
+  const blobs = storage.blobs(scope);
   try {
     await store.transaction(async (tx) => {
       if (await tx.get("checkpoint", "app-review-demo-seeded")) return;

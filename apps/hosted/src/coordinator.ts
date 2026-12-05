@@ -5,7 +5,15 @@ import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@age
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
-import { type Change, gates, type HostedExecutor, type Mode, type Task } from "./executor.ts";
+import {
+  type Applied,
+  ApplyRefused,
+  type Change,
+  gates,
+  type HostedExecutor,
+  type Mode,
+  type Task,
+} from "./executor.ts";
 import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
 import { dispatchRunPush } from "./push.ts";
@@ -31,7 +39,8 @@ export function coordinator(
 ) {
   const policies = blobPolicies(blobs);
   const queueLocal = (w: Workspace) =>
-    mode === "byo_worker" || w.runners?.some((r) => runnerStatus(r) === "online");
+    mode === "byo_worker" ||
+    w.runners?.some((r) => runnerStatus(r) === "online" && runnerEligible(r, directory));
   const queueKey = (runId: string) => `local-runner/${runId}`;
   const jobs = new Set<Promise<void>>();
   let closing = false;
@@ -121,6 +130,15 @@ export function coordinator(
           (!directory || directory.active(principal.id)) &&
           w.members.some((member) => member.userId === principal.id && member.role !== "viewer"),
       );
+    const stale = previous.payload.bindsTo.find((binding) => binding.name === "change");
+    if (!stale) throw Error("Missing approval binding");
+    b.add("approval.invalidated", {
+      runId: r.run.id,
+      approvalId: previous.payload.approvalId,
+      cause: "approver_ineligible",
+      stale,
+      currentHash: stale.hash,
+    });
     b.add("approval.requested", {
       ...previous.payload,
       expiresAt: deadline,
@@ -277,29 +295,11 @@ export function coordinator(
       else if (!approvalEligible(directory, approval, currentWorkspace, approverStamp))
         requestFresh(b, applying, currentWorkspace);
       else {
-        try {
-          const applied = await executor!.apply(task, binding.hash, blob.content);
-          await settleApplied(runId, binding.hash, applied, "action");
-          return;
-        } catch {
-          // A lost response can mean the write landed. Recovery performs only a receipt lookup.
-          if (directory || executor?.reconcile) await reconcile(runId);
-          else
-            await command(async (writer) => {
-              const failed = batch(runId);
-              failed.add("run.status_changed", {
-                runId,
-                from: "applying",
-                to: "failed",
-                reason: "executor_failed",
-                detail: "The executor could not complete this stage.",
-              });
-              await append(writer, failed);
-            });
-          return;
-        }
+        await dispatchApply(task, binding.hash, blob.content);
+        return;
       }
       await command(async (writer) => append(writer, b));
+      committed.facts = b.facts;
     }
     if (committed && notifier) {
       try {
@@ -318,7 +318,7 @@ export function coordinator(
   ) {
     await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (r?.run.status !== "applying") return;
+      if (r?.run.status !== "applying" && r?.run.status !== "stalled") return;
       const stamp = await tx.get("checkpoint", "owner/" + runId);
       const b = batch(runId);
       b.add("stage.completed", { runId, stage: stage("apply"), outcome: "succeeded" });
@@ -331,7 +331,7 @@ export function coordinator(
       });
       b.add("run.status_changed", {
         runId,
-        from: "applying",
+        from: r.run.status,
         to: "succeeded",
         reason: runOwnerEligible(directory, r, stamp)
           ? "completed"
@@ -340,19 +340,186 @@ export function coordinator(
       await append(writer, b);
     });
   }
-  async function reconcile(runId: string) {
-    if (!executor?.reconcile) return;
-    const w = await workspace();
-    const r = await source.getRun(runId);
-    if (r?.run.status !== "applying") return;
-    const binding = r.approvals?.at(-1)?.bindsTo.find((value) => value.name === "change");
-    if (!binding) return;
-    const task = taskOf(w, r);
-    const applied = await executor.reconcile(
-      { ...task, revision: task.revision - 1 },
-      binding.hash,
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const attempts = new Map<string, number>();
+  const receipts = new Map<string, Applied>();
+  const inFlight = new Set<string>();
+
+  function retry(runId: string) {
+    if (closing || retryTimers.has(runId)) return;
+    const attempt = attempts.get(runId) ?? 0;
+    attempts.set(runId, attempt + 1);
+    retryTimers.set(
+      runId,
+      setTimeout(
+        () => {
+          retryTimers.delete(runId);
+          const job = recover(runId).catch(() => retry(runId));
+          jobs.add(job);
+          void job.finally(() => jobs.delete(job));
+        },
+        Math.min(60_000, 100 * 2 ** Math.min(attempt, 10)),
+      ),
     );
-    if (applied) await settleApplied(runId, binding.hash, applied, "poll");
+  }
+
+  async function pending(runId: string) {
+    await command(async (writer) => {
+      const r = await writer.getRun(runId);
+      if (r?.run.status !== "applying") return;
+      const b = batch(runId);
+      b.add("run.status_changed", {
+        runId,
+        from: "applying",
+        to: "stalled",
+        reason: "apply_outcome_unknown",
+        detail:
+          "Awaiting confirmation from the executor. An operator can cancel recovery after checking the forge.",
+        waiting: {
+          owner: { kind: "system", id: "coordinator" },
+          deadline: new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+      await append(writer, b);
+    });
+  }
+
+  async function recordApplied(
+    runId: string,
+    hash: string,
+    applied: Applied,
+    via: "action" | "poll",
+  ) {
+    receipts.set(runId, applied);
+    await store.transaction((tx) =>
+      tx.put("checkpoint", "applied/" + runId, JSON.stringify(applied)),
+    );
+    await settleApplied(runId, hash, applied, via);
+    receipts.delete(runId);
+    attempts.delete(runId);
+  }
+
+  async function dispatchApply(task: Task, hash: string, content: Uint8Array) {
+    const { runId } = task;
+    inFlight.add(runId);
+    try {
+      let applied: Applied;
+      try {
+        applied = await executor!.apply(task, hash, content);
+      } catch (error) {
+        if (!(error instanceof ApplyRefused)) {
+          await pending(runId);
+          retry(runId);
+          return;
+        }
+        await command(async (writer) => {
+          const r = await writer.getRun(runId);
+          if (r?.run.status !== "applying") return;
+          const b = batch(runId);
+          b.add("run.status_changed", {
+            runId,
+            from: "applying",
+            to: "failed",
+            reason: "executor_failed",
+            detail: "The executor refused the approved change.",
+          });
+          await append(writer, b);
+        });
+        return;
+      }
+      await recordApplied(runId, hash, applied, "action");
+    } catch {
+      retry(runId);
+    } finally {
+      inFlight.delete(runId);
+    }
+  }
+
+  async function recover(runId: string) {
+    if (inFlight.has(runId)) return;
+    await pending(runId);
+    const w = await workspace();
+    const recovery = await command(async (writer, tx) => {
+      const r = await writer.getRun(runId);
+      if (r?.run.status !== "applying" && r?.run.status !== "stalled") return;
+      const approval = r.approvals?.at(-1);
+      const binding = approval?.bindsTo.find((b) => b.name === "change");
+      if (!approval || !binding) throw Error("Missing apply binding");
+      const { hash } = binding;
+      const raw = await tx.get("checkpoint", "applied/" + runId);
+      const applied: Applied | undefined = receipts.get(runId) ?? (raw && JSON.parse(raw));
+      if (applied) return { hash, applied };
+      const task = taskOf(w, r);
+      task.revision--;
+      if (executor?.reconcile) return { task, hash };
+      if (
+        !executor ||
+        !runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)) ||
+        !approvalEligible(
+          directory,
+          approval,
+          w,
+          await tx.get("checkpoint", "approver/" + approval.approvalId),
+        )
+      )
+        return { hash };
+      if (!w.members.some((m) => m.userId === r.workItem?.requester.id && m.role !== "viewer"))
+        return { hash };
+      const blob = await blobs.get(hash);
+      if (!blob || digest(blob.content) !== hash) return { hash };
+      if (r.run.status === "stalled") {
+        const b = batch(runId);
+        b.add("run.status_changed", {
+          runId,
+          from: "stalled",
+          to: "approved",
+          reason: "approval_rechecked",
+        });
+        b.add(
+          "run.status_changed",
+          {
+            runId,
+            from: "approved",
+            to: "applying",
+            reason: "effect_retry",
+            stage: stage("apply"),
+          },
+          { kind: "effector", name: "hosted.apply", approvalId: approval.approvalId },
+        );
+        await append(writer, b);
+      }
+      return {
+        task,
+        hash,
+        blob,
+        r,
+        approval,
+        ownerStamp: await tx.get("checkpoint", "owner/" + runId),
+        approverStamp: await tx.get("checkpoint", "approver/" + approval.approvalId),
+      };
+    });
+    if (!recovery) {
+      attempts.delete(runId);
+      return;
+    }
+    const { hash, applied, task, blob } = recovery;
+    if (applied) return recordApplied(runId, hash, applied, "poll");
+    if (task && blob && recovery.r) {
+      const current = await workspace();
+      if (
+        current.members.some(
+          (m) => m.userId === recovery.r.workItem?.requester.id && m.role !== "viewer",
+        ) &&
+        runOwnerEligible(directory, recovery.r, recovery.ownerStamp) &&
+        approvalEligible(directory, recovery.approval, current, recovery.approverStamp)
+      )
+        return dispatchApply(task, hash, blob.content);
+    } else if (task && executor?.reconcile) {
+      const found = await executor.reconcile(task, hash);
+      if (found) return recordApplied(runId, hash, found, "poll");
+    }
+    await pending(runId);
+    retry(runId);
   }
   function schedule(runId: string) {
     if (closing) return;
@@ -360,6 +527,7 @@ export function coordinator(
       await new Promise((r) => setTimeout(r, delay));
       await advance(runId);
     })().catch(() => {
+      retry(runId);
       console.error("Hosted run transition could not be recorded");
     });
     jobs.add(job);
@@ -368,14 +536,14 @@ export function coordinator(
   const api: NonNullable<AppOptions["coordinator"]> = {
     async estimate() {
       const w = await workspace(),
-        key = modelFor(w);
+        key = modelFor(w, directory);
       return key
         ? ok(estimate(key))
         : refuse("needs_connection", "Add a model key or subscription in /setup.");
     },
     async submitWorkItem(req) {
       const w = await workspace(),
-        key = modelFor(w),
+        key = modelFor(w, directory),
         repo = req.repo
           ? w.repos.find((v) => v.fullName.toLowerCase() === req.repo?.toLowerCase())
           : w.repos[0];
@@ -503,7 +671,12 @@ export function coordinator(
             await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
           if (directory && action.decision === "approve") {
             const stamp = directory.capture(caller.id);
-            if (stamp) await tx.put("checkpoint", "approver/" + a.approvalId, stamp);
+            if (stamp) {
+              const key = "approver/" + a.approvalId;
+              const raw = await tx.get("checkpoint", key);
+              const stamps = raw?.startsWith("{") ? JSON.parse(raw) : {};
+              await tx.put("checkpoint", key, JSON.stringify({ ...stamps, [caller.id]: stamp }));
+            }
           }
           const { kind: _, ...decision } = action;
           b.add("approval.decided", { runId, ...decision, group: "reviewers", channel }, actor);
@@ -520,7 +693,16 @@ export function coordinator(
                   : "running",
             stage: stage(action.decision === "approve" ? "apply" : "review"),
           });
-        } else if (status === "running" || status === "awaiting_approval") {
+        } else if (
+          status === "running" ||
+          status === "awaiting_approval" ||
+          (status === "stalled" && action.kind === "cancel")
+        ) {
+          if (
+            status === "stalled" &&
+            (receipts.has(runId) || (await tx.get("checkpoint", "applied/" + runId)))
+          )
+            return refuse("not_applicable", "The change landed and its receipt is being recorded.");
           if (action.kind === "cancel")
             b.add("run.status_changed", {
               runId,
@@ -562,14 +744,36 @@ export function coordinator(
     },
   };
   async function resume(event?: import("@agentrail/directory").Revocation) {
-    for (const r of await source.listRuns()) {
+    const runs = await source.listRuns();
+    if (event && directory) {
+      const { runners } = await workspace();
+      const revoked = new Set(
+        runners
+          ?.filter(
+            (r) =>
+              r.ownerId && directory.matches(r.ownerId, event) && !runnerEligible(r, directory),
+          )
+          .map((r) => r.id),
+      );
+      if (revoked.size)
+        await store.transaction(async (tx) => {
+          for (const r of runs) {
+            if (r.status !== "running") continue;
+            const key = queueKey(r.id);
+            const lease = await tx.get("checkpoint", key);
+            if (lease && revoked.has(JSON.parse(lease).owner))
+              await tx.put("checkpoint", key, "{}");
+          }
+        });
+    }
+    for (const r of runs) {
       if (event) {
         if (!["running", "approved", "awaiting_approval", "applying", "queued"].includes(r.status))
           continue;
         const owner = (await source.getRun(r.id))?.workItem?.requester;
         if (owner?.kind !== "user" || !directory?.matches(owner.id, event)) continue;
       }
-      if (r.status === "applying") await reconcile(r.id);
+      if (r.status === "applying" || r.status === "stalled") retry(r.id);
       else if (
         r.status === "running" ||
         r.status === "approved" ||
@@ -579,9 +783,13 @@ export function coordinator(
     }
   }
   const unsubscribe = directory?.subscribe((event) => {
-    const job = resume(event).catch(() => console.error("Hosted revocation sweep failed"));
+    const job = resume(event);
     jobs.add(job);
-    void job.finally(() => jobs.delete(job));
+    void job.then(
+      () => jobs.delete(job),
+      () => jobs.delete(job),
+    );
+    return job;
   });
   return {
     api,
@@ -593,7 +801,11 @@ export function coordinator(
             raw = await tx.get("checkpoint", key);
           if (!raw) continue;
           const lease = JSON.parse(raw);
-          if (lease.until > Date.now() && w.runners?.some((r) => r.id === lease.owner)) continue;
+          if (
+            lease.until > Date.now() &&
+            w.runners?.some((r) => r.id === lease.owner && runnerEligible(r, directory))
+          )
+            continue;
           const detail = await writer.getRun(run.id);
           if (
             !detail ||
@@ -682,6 +894,7 @@ export function coordinator(
     async close() {
       unsubscribe?.();
       closing = true;
+      for (const timer of retryTimers.values()) clearTimeout(timer);
       await Promise.all(jobs);
     },
   };

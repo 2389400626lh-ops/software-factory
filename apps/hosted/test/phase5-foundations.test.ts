@@ -91,7 +91,7 @@ async function setup(options: HostedOptions = {}) {
           : undefined,
     principalFor: (id: string) => links.get(id),
   };
-  const f = await fixture({ ...options, scim });
+  const f = await fixture({ ...options, scim: { ...scim, ...options.scim } });
   contexts.push(f);
   const directory = f.app.directory!;
   const c = f.client(),
@@ -989,7 +989,17 @@ it("integrates an Azure subscription webhook, canonical read, iteration status a
   const result = await intake.parse(verified.delivery);
   if (!result.ok) throw Error(result.message);
   expect(result.observations[0]?.title).toBe("Canonical");
+  const reservations = new Set<string>();
+  const mergeJournal = {
+    has: async ({ key }: { key: string }) => reservations.has(key),
+    reserve: async ({ key }: { key: string }) => {
+      if (reservations.has(key)) return false;
+      reservations.add(key);
+      return true;
+    },
+  };
   const effects = createAzureDevOpsEffectors(adapter, {
+    ...{ mergeJournal },
     bot: { kind: "azure_devops", origin: binding.origin, userId: publisherId, login: "factory" },
     authorizeMerge: async () => ({
       base: "provider_fenced",
@@ -1036,4 +1046,382 @@ it("aborts an active preparation and fences its late result", async () => {
     0,
   );
   expect((await c.request("GET", path)).status).toBe(401);
+});
+
+it("fails a definite refusal with SCIM enabled and no receipt lookup", async () => {
+  const { ApplyRefused } = await import("../src/executor.ts");
+  const apply = vi.fn(async () => {
+    throw new ApplyRefused("Merge conflict");
+  });
+  const { c, connect, member, submit } = await setup({
+    executor: { ...simulatedExecutor(), apply },
+  });
+  const reviewer = await member("refusal@example.test");
+  await connect();
+  const path = await submit("Refused apply");
+  await approve(reviewer.client, path, await waitRun(c, path, "awaiting_approval"));
+  await waitRun(c, path, "failed");
+  expect(apply).toHaveBeenCalledTimes(1);
+});
+
+it("reconciles after a pending lookup with scheduled backoff", async () => {
+  let calls = 0;
+  const apply = vi.fn(async () => {
+    throw Error("Reply unavailable");
+  });
+  const reconcile = vi.fn(async () =>
+    ++calls === 1 ? undefined : { headSha: "a".repeat(40), mergeSha: "b".repeat(40) },
+  );
+  const { c, connect, member, submit } = await setup({
+    executor: { ...simulatedExecutor(), apply, reconcile },
+  });
+  const reviewer = await member("retry@example.test");
+  await connect();
+  const path = await submit("Unknown apply");
+  await approve(reviewer.client, path, await waitRun(c, path, "awaiting_approval"));
+  const result = await waitRun(c, path, "succeeded");
+  expect(
+    result.events.some(
+      (e) => e.type === "run.status_changed" && e.payload.reason === "apply_outcome_unknown",
+    ),
+  ).toBe(true);
+  expect(reconcile).toHaveBeenCalledTimes(2);
+  expect(apply).toHaveBeenCalledTimes(1);
+});
+
+it("resumes a crash snapshot at applying with no lookup and SCIM disabled", async () => {
+  const started = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const base = simulatedExecutor();
+  const apply: typeof base.apply = async (...args) => {
+    started.resolve();
+    await release.promise;
+    return base.apply(...args);
+  };
+  const f = await fixture({ executor: { ...base, apply } });
+  contexts.push(f);
+  const c = f.client(),
+    reviewer = f.client();
+  await c.register();
+  await reviewer.register("crash@example.test");
+  const w = await c.workspace(),
+    root = "/api/hosted/workspaces/" + w.id;
+  await c.json("POST", root + "/members", { email: "crash@example.test", role: "reviewer" }, 201);
+  await reviewer.json("POST", root + "/select", {});
+  await c.json("PUT", root + "/model-keys", model);
+  await c.json("POST", root + "/repos", repo, 201);
+  const { runId } = await c.json<{ runId: string }>(
+    "POST",
+    "/api/v0/work-items",
+    { title: "Crash snapshot" },
+    202,
+  );
+  const path = "/api/v0/runs/" + runId;
+  const copy = await mkdtemp(join(tmpdir(), "sf-crash-"));
+  try {
+    await approve(reviewer, path, await waitRun(c, path, "awaiting_approval"));
+    await started.promise;
+    await cp(f.dir, copy, { recursive: true });
+    const replay = vi.fn(base.apply);
+    const restarted = await fixture({ dataDir: copy, executor: { ...base, apply: replay } });
+    try {
+      const fresh = restarted.client();
+      await fresh.json("POST", "/api/hosted/auth/login", { email, password });
+      await waitRun(fresh, path, "succeeded");
+      expect(replay).toHaveBeenCalledTimes(1);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    release.resolve();
+    await rm(copy, { recursive: true, force: true });
+  }
+});
+
+it("retries settlement from the landed receipt when recording change.resolved throws", async () => {
+  const base = simulatedExecutor(),
+    apply = vi.fn(base.apply);
+  const { c, f, member, submit, connect } = await setup({ executor: { ...base, apply } });
+  const reviewer = await member("settlement@example.test");
+  await connect();
+  const { activeWorkspace: w } = await c.json<{
+    activeWorkspace: { tenantId: string; teamId: string };
+  }>("GET", "/api/hosted/session");
+  const { open } = process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node");
+  const file = join(f.dir, "workspaces", w.tenantId, w.teamId, "factory.sqlite");
+  const before = open(file);
+  try {
+    before
+      .prepare(
+        "CREATE TRIGGER fail_settlement BEFORE INSERT ON sf_event WHEN json_extract(NEW.body,'$.type')='change.resolved' BEGIN SELECT RAISE(ABORT,'temporary write failure'); END",
+      )
+      .run([]);
+  } finally {
+    before.close();
+  }
+  const path = await submit("Settlement interrupted");
+  const detail = await waitRun(c, path, "awaiting_approval");
+  await approve(reviewer.client, path, detail);
+  await waitRun(c, path, "applying");
+  await f.stop();
+  const db = open(file);
+  try {
+    expect(
+      db.prepare("SELECT value FROM sf_state WHERE key=?").all(["applied/" + detail.run.id]),
+    ).toHaveLength(1);
+    db.prepare("DROP TRIGGER fail_settlement").run([]);
+  } finally {
+    db.close();
+  }
+  const restarted = await fixture({ dataDir: f.dir, executor: { ...base, apply } });
+  try {
+    const fresh = restarted.client();
+    await fresh.json("POST", "/api/hosted/auth/login", { email, password });
+    const done = await waitRun(fresh, path, "succeeded");
+    expect(
+      done.events.some((e) => e.type === "run.status_changed" && e.payload.to === "failed"),
+    ).toBe(false);
+    expect(apply).toHaveBeenCalledTimes(1);
+  } finally {
+    await restarted.close();
+  }
+});
+
+it("drains a durable revocation on IdP retry after a listener fails and the app restarts", async () => {
+  const scim = {
+    authenticate: (t: string) =>
+      t === token ? { tenantId: "one", connectionId: "idp" } : undefined,
+    principalFor: () => undefined,
+  };
+  const f = await fixture({ scim });
+  contexts.push(f);
+  const idp = f.client();
+  const created = await idp.request("POST", prefix + "/Users", { userName: "durable" }, headers);
+  const { id } = (await created.json()) as { id: string };
+  const path = prefix + "/Users/" + id;
+  const disable = { userName: "durable", active: false };
+  f.app.directory!.subscribe(() => {
+    throw Error("temporarily unavailable");
+  });
+  expect((await idp.request("PUT", path, disable, headers)).status).toBe(500);
+  await f.stop();
+  const restarted = await fixture({ dataDir: f.dir, scim });
+  try {
+    const listener = vi.fn();
+    restarted.app.directory!.subscribe(listener);
+    const retry = restarted.client();
+    for (let i = 0; i < 2; i++)
+      expect((await retry.request("PUT", path, disable, headers)).status).toBe(200);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[0]).toMatchObject({ userId: id, revocationGeneration: 1 });
+  } finally {
+    await restarted.close();
+  }
+});
+
+it("checks hosted database, blob, KMS and push adapters before starting a sink call", async () => {
+  const { hostedSinks } = await import("../src/placement.ts");
+  const { hostedPush } = await import("../src/push.ts");
+  const scope = { tenantId: "tenant", teamId: "team" };
+  const registry = createPlacementRegistry();
+  const checker = createPlacementGuard(registry);
+  const sinks = hostedSinks({ checker, cellId: "home", region: "west" });
+  const io = vi.fn(async (): Promise<never> => {
+    throw Error("Unexpected I/O");
+  });
+  const db = sinks.store(scope, { transaction: io, close: async () => {} });
+  const blobs = sinks.blobs(scope, { get: io, put: io });
+  const kms = sinks.kms(() => ({
+    wrap: io,
+    unwrap: io,
+    rewrap: io,
+    generateDataKey: io,
+    decryptDataKey: io,
+  }));
+  const notifier = hostedPush(
+    db,
+    { notifier: { channel: "mobile_push", guarantee: "at_least_once", deliver: io } },
+    async () => true,
+    undefined,
+    (payload, send) => sinks.call(scope, { sink: "push_delivery", payload }, send),
+  ).notifier!;
+  for (const [generation, cellId, status, reason] of [
+    [1, "foreign", "active", "cell_mismatch"],
+    [2, "home", "suspended", "cell_suspended"],
+  ] as const) {
+    registry.set({
+      ...scope,
+      cellId,
+      status,
+      region: "west",
+      allowedRegions: ["west"],
+      generation,
+      updatedAt: new Date().toISOString(),
+    });
+    await expect(db.transaction(io)).rejects.toThrow(reason);
+    await expect(blobs.put("some bytes", "text/plain")).rejects.toThrow(reason);
+    await expect(
+      kms.generateDataKey({ ...scope, keyId: "key", purpose: "vault", revision: 1 }),
+    ).rejects.toThrow(reason);
+    await expect(
+      notifier.deliver({
+        workspaceId: "ws",
+        runId: "r_test",
+        kind: "approval",
+        itemId: "item",
+        userId: "user",
+      }),
+    ).rejects.toThrow(reason);
+  }
+  expect(io).not.toHaveBeenCalled();
+});
+
+it("derives a hosted member's role from a live group without persisting the grant", async () => {
+  const links = new Map<string, { tenantId: string; scimId: string }>();
+  const bindings = new Map<string, "admin">();
+  const f = await fixture({
+    scim: {
+      authenticate: (t) => (t === token ? { tenantId: "one", connectionId: "idp" } : undefined),
+      principalFor: (id) => links.get(id),
+      groupBindings: () => bindings,
+    },
+  });
+  contexts.push(f);
+  const owner = f.client(),
+    user = f.client(),
+    idp = f.client();
+  await owner.register();
+  const { user: account } = (await user.register("group@example.test")) as { user: { id: string } };
+  const w = await owner.workspace(),
+    root = "/api/hosted/workspaces/" + w.id;
+  await owner.json("POST", root + "/members", { email: "group@example.test", role: "viewer" }, 201);
+  const provisioned = await idp.request("POST", prefix + "/Users", { userName: "group" }, headers);
+  const { id } = (await provisioned.json()) as { id: string };
+  links.set(account.id, { tenantId: "one", scimId: id });
+  await user.json("POST", "/api/hosted/auth/login", { email: "group@example.test", password });
+  const group = await idp.request(
+    "POST",
+    prefix + "/Groups",
+    { displayName: "admins", members: [{ value: id }] },
+    headers,
+  );
+  const { id: groupId } = (await group.json()) as { id: string };
+  bindings.set(groupId, "admin");
+  await user.json("PUT", root + "/model-keys", model);
+  const session = () =>
+    user.json<{ activeWorkspace: { role: string } }>("GET", "/api/hosted/session");
+  expect((await session()).activeWorkspace.role).toBe("admin");
+  await idp.request(
+    "PUT",
+    prefix + "/Groups/" + groupId,
+    { displayName: "admins", members: [] },
+    headers,
+  );
+  expect((await session()).activeWorkspace.role).toBe("viewer");
+  expect((await user.request("PUT", root + "/model-keys", model)).status).toBe(403);
+});
+
+it("lets the operator cancel recovery after checking an unknown apply outcome", async () => {
+  const apply = vi.fn(async () => {
+    throw Error("Reply lost");
+  });
+  const { c, connect, member, submit } = await setup({
+    executor: { ...simulatedExecutor(), apply, reconcile: async () => undefined },
+  });
+  const reviewer = await member("operator-retry@example.test");
+  await connect();
+  const path = await submit("Cancel recovery");
+  await approve(reviewer.client, path, await waitRun(c, path, "awaiting_approval"));
+  await waitRun(c, path, "stalled");
+  await c.json(
+    "POST",
+    path + "/actions",
+    { kind: "cancel", reason: "Forge checked by operator" },
+    202,
+  );
+  await waitRun(c, path, "canceled");
+  expect(apply).toHaveBeenCalledTimes(1);
+});
+
+it("rejects an unavailable catalog placement before creating hosted storage", async () => {
+  const { createHostedApp } = await import("../src/index.ts");
+  const { catalogScope } = await import("../src/storage.ts");
+  const { readdir } = await import("node:fs/promises");
+  const root = await mkdtemp(join(tmpdir(), "sf-placement-"));
+  try {
+    const registry = createPlacementRegistry();
+    for (const [generation, cellId, status, reason] of [
+      [1, "foreign", "active", "cell_mismatch"],
+      [2, "home", "suspended", "cell_suspended"],
+    ] as const) {
+      registry.set({
+        ...catalogScope,
+        cellId,
+        status,
+        region: "west",
+        allowedRegions: ["west"],
+        generation,
+        updatedAt: new Date().toISOString(),
+      });
+      await expect(
+        createHostedApp({
+          dataDir: join(root, "data"),
+          placement: { checker: createPlacementGuard(registry), cellId: "home", region: "west" },
+        }),
+      ).rejects.toThrow(reason);
+      expect(await readdir(root)).toEqual([]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("delivers a custom notification to an active reviewer without any registered device", async () => {
+  const deliver = vi.fn(async () => ({ ok: true as const }));
+  const { f, c, member, connect, submit } = await setup({
+    mobilePush: { notifier: { channel: "mobile_push", guarantee: "at_least_once", deliver } },
+  });
+  const reviewer = await member("custom@example.test");
+  await connect();
+  const path = await submit("Custom notifier");
+  await waitRun(c, path, "awaiting_approval");
+  await f.stop();
+  expect(deliver.mock.calls).toContainEqual([
+    expect.objectContaining({ userId: reviewer.userId }),
+    undefined,
+  ]);
+});
+
+it("rechecks a live placement if the cell suspends after asynchronous verification", async () => {
+  const { hostedSinks } = await import("../src/placement.ts");
+  const registry = createPlacementRegistry(),
+    scope = { tenantId: "tenant", teamId: "team" };
+  registry.set({
+    ...scope,
+    cellId: "home",
+    status: "active",
+    region: "west",
+    allowedRegions: ["west"],
+    generation: 1,
+    updatedAt: new Date().toISOString(),
+  });
+  const guard = createPlacementGuard(registry);
+  const sinks = hostedSinks({
+    cellId: "home",
+    region: "west",
+    checker: {
+      ...guard,
+      lookup: registry.lookup,
+      async verify(input) {
+        const decision = await guard.verify(input);
+        registry.suspendCell("home");
+        return decision;
+      },
+    },
+  });
+  const send = vi.fn(async () => {});
+  await expect(sinks.call(scope, { sink: "database" }, send)).rejects.toThrow("cell_suspended");
+  expect(send).not.toHaveBeenCalled();
 });

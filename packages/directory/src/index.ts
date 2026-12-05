@@ -6,6 +6,11 @@ export * from "./org-journal.ts";
 export { type PolicyCommand, PolicyError, policyDomain, validatePolicyPut } from "./policy.ts";
 export * from "./saml.ts";
 export {
+  type AsyncScimStore,
+  createAsyncScimEngine,
+  type ScimTenantState,
+} from "./scim/async-store.ts";
+export {
   createScimEngine,
   memoryScimStore,
   type Revocation,

@@ -72,7 +72,11 @@ export async function auth(
       passwordHash: passwordHash(password),
     };
     state.users.push(user);
-  } else if (!user?.passwordHash || !matchesPassword(password, user.passwordHash))
+  } else if (
+    !user?.passwordHash ||
+    !matchesPassword(password, user.passwordHash) ||
+    (directory && !directory.active(user.id))
+  )
     fail(401, "Invalid credentials");
   const nonce = id(),
     active = state.workspaces.find((w) => w.members.some((m) => m.userId === user.id));
