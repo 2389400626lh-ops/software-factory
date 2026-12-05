@@ -37,10 +37,16 @@ import {
 } from "@agentrail/judge";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
 import {
+  citationsResolveEvaluator,
   createCommandEvaluator,
   createFailToPassEvaluator,
+  createPerfEvaluator,
   createVerifierProvider,
   DEFAULT_VERIFIER_IMAGE,
+  type HandoffScanner,
+  handoffSecretScanEvaluator,
+  type IncidentEvidence,
+  runbookDryRunEvaluator,
   secretScanEvaluator,
 } from "@agentrail/verifier";
 import type { GitAuth } from "./git-tree.ts";
@@ -143,12 +149,44 @@ function checkPassWhenFirst(judge: GateEvaluator): GateEvaluator {
 /** Never another run for the same work item: one PR is one work item and one verify run. */
 export const ONE_RUN_PER_PULL_REQUEST: DedupeLookup = async () => [];
 
+export interface DomainEvaluatorsInput {
+  perf?: {
+    plan: Parameters<typeof createPerfEvaluator>[0];
+    provider: Parameters<typeof createPerfEvaluator>[1];
+  };
+  sre?: {
+    citations?: IncidentEvidence;
+    runbookDryRun?: Parameters<typeof runbookDryRunEvaluator>[0];
+    handoffScan?: { schemaDigest: string; scanner: HandoffScanner };
+  };
+  /** Additional pack-supplied evaluators (for example DevOps gates or future Wave 3 packs). */
+  extra?: readonly GateEvaluator[];
+}
+
 export function buildEvaluators(input: {
   github: GitHubClient;
   githubPollMs?: number;
   dedupe?: DedupeLookup;
   judge?: JudgeAccess;
+  domains?: DomainEvaluatorsInput;
 }): GateEvaluator[] {
+  const domainEvaluators: GateEvaluator[] = [];
+  if (input.domains?.perf)
+    domainEvaluators.push(
+      createPerfEvaluator(input.domains.perf.plan, input.domains.perf.provider),
+    );
+  if (input.domains?.sre?.citations)
+    domainEvaluators.push(citationsResolveEvaluator(input.domains.sre.citations));
+  if (input.domains?.sre?.runbookDryRun)
+    domainEvaluators.push(runbookDryRunEvaluator(input.domains.sre.runbookDryRun));
+  if (input.domains?.sre?.handoffScan)
+    domainEvaluators.push(
+      handoffSecretScanEvaluator(
+        input.domains.sre.handoffScan.schemaDigest,
+        input.domains.sre.handoffScan.scanner,
+      ),
+    );
+  if (input.domains?.extra) domainEvaluators.push(...input.domains.extra);
   return [
     ...createStaticBuiltins({ dedupe: input.dedupe ?? ONE_RUN_PER_PULL_REQUEST }),
     createCommandEvaluator(),
@@ -156,6 +194,7 @@ export function buildEvaluators(input: {
     secretScanEvaluator,
     githubGateEvaluator(input.github, input.githubPollMs),
     input.judge ? judgeEvaluator(input.judge) : UNCONFIGURED_JUDGE,
+    ...domainEvaluators,
   ];
 }
 

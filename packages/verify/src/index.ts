@@ -21,6 +21,7 @@ export {
   buildEvaluators,
   buildVerifier,
   celPassWhen,
+  type DomainEvaluatorsInput,
   type JudgeAccess,
   ONE_RUN_PER_PULL_REQUEST,
   UNCONFIGURED_JUDGE,
