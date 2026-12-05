@@ -1,10 +1,20 @@
 import type * as Api from "@agentrail/contracts";
-import { API_ROUTES as routes } from "@agentrail/contracts";
-import { envelopes } from "./sse.ts";
+import { MOBILE_WORKSPACE_HEADER, API_ROUTES as routes } from "@agentrail/contracts";
+import { decodeResponse, readHttpResult } from "./hosted.ts";
+import { envelopes, untilAbort } from "./sse.ts";
+
+export { buildMobileWebHandoffUrl, parseMobileRunLink } from "@agentrail/contracts";
+export { HostedMobileClient, type HostedMobileClientOptions } from "./hosted.ts";
+export { type ReconnectOptions, type StreamStatus, streamEventsWithReconnect } from "./sse.ts";
 
 export interface ClientOptions {
   baseUrl?: string;
   bearer?: string;
+  workspaceId?: string | (() => string | undefined);
+  getBearer?: () => string | undefined | Promise<string | undefined>;
+  onUnauthorized?: () => Promise<boolean>;
+  /** Defaults to sending Origin on JSON writes unless configured for cookie-free Bearer auth. */
+  sendOriginHeader?: boolean;
   /** Full Cookie header for a factory login session. */
   cookie?: string;
   headers?: RequestInit["headers"];
@@ -33,6 +43,8 @@ export interface StreamOptions {
   runId?: string;
   lastEventId?: string;
   signal?: AbortSignal;
+  /** Called when the server sends an explicit SSE end event. */
+  onEnd?: () => void;
 }
 export type LedgerQuery = { from?: string; to?: string; group?: string | readonly string[] };
 type Decision = Extract<Api.RunActionRequest, { kind: "decide" }>;
@@ -51,39 +63,74 @@ const record = (x: unknown): x is Record<string, unknown> => !!x && typeof x ===
 export class FactoryClient {
   private readonly origin: string;
   private readonly options: ClientOptions;
+  private refreshing: Promise<boolean> | undefined;
+  private refreshVersion = 0;
   constructor(options: ClientOptions = {}) {
     this.origin = new URL(options.baseUrl ?? "http://127.0.0.1:7347").origin;
     this.options = options;
   }
+  private bearer() {
+    return this.options.getBearer ? this.options.getBearer() : this.options.bearer;
+  }
+  private refreshOnce(callback: () => Promise<boolean>) {
+    this.refreshing ??= Promise.resolve()
+      .then(callback)
+      .catch(() => false)
+      .then((refreshed) => {
+        if (refreshed) this.refreshVersion++;
+        return refreshed;
+      })
+      .finally(() => {
+        this.refreshing = undefined;
+      });
+    return this.refreshing;
+  }
   private async request(path: string, init: RequestInit = {}): Promise<Result<Response>> {
     try {
+      const { workspaceId, sendOriginHeader, onUnauthorized } = this.options;
       const headers = new Headers(this.options.headers);
-      if (this.options.bearer) headers.set("authorization", `Bearer ${this.options.bearer}`);
       if (this.options.cookie) headers.set("cookie", this.options.cookie);
+      const cookieFreeBearer =
+        !!(this.options.bearer || this.options.getBearer) && !headers.has("cookie");
+      const workspace = typeof workspaceId === "function" ? workspaceId() : workspaceId;
+      if (workspace) headers.set(MOBILE_WORKSPACE_HEADER, workspace);
+      if (!(sendOriginHeader ?? !cookieFreeBearer)) headers.delete("origin");
       if (init.body !== undefined) {
-        headers.set("origin", this.origin);
+        if (sendOriginHeader ?? !cookieFreeBearer) headers.set("origin", this.origin);
         headers.set("content-type", "application/json");
       }
       for (const [key, value] of new Headers(init.headers)) headers.set(key, value);
-      const response = await (this.options.fetch ?? fetch)(this.origin + path, {
-        ...init,
-        redirect: "error",
-        headers,
-      });
-      if (response.ok) return { ok: true, value: response };
-      const details: unknown = await response.json().catch(() => undefined);
-      return {
-        ok: false,
-        error: {
-          status: response.status,
-          message:
-            record(details) && typeof details.error === "string"
-              ? details.error
-              : `HTTP ${response.status}`,
-          ...(record(details) && typeof details.code === "string" ? { code: details.code } : {}),
-          details,
-        },
+      const send = (bearer: string | undefined) => {
+        if (init.signal?.aborted) throw new Error("Request aborted");
+        const attemptHeaders = new Headers(headers);
+        if (bearer) attemptHeaders.set("authorization", `Bearer ${bearer}`);
+        return (this.options.fetch ?? fetch)(this.origin + path, {
+          ...init,
+          ...(cookieFreeBearer ? { credentials: "omit" } : {}),
+          redirect: "error",
+          headers: attemptHeaders,
+        });
       };
+      const bearer = await this.bearer();
+      const version = this.refreshVersion;
+      let response = await send(bearer);
+      if (response.status === 401 && onUnauthorized && !init.signal?.aborted) {
+        const current = await this.bearer();
+        const refreshed =
+          !init.signal?.aborted &&
+          ((current ? current !== bearer : false) ||
+            version !== this.refreshVersion ||
+            (await this.refreshOnce(onUnauthorized)));
+        if (refreshed && !init.signal?.aborted) {
+          await response.body?.cancel().catch(() => {});
+          response = await send(await this.bearer());
+        }
+      }
+      if (init.signal?.aborted) {
+        await response.body?.cancel().catch(() => {});
+        return failed("Request aborted", "transport_error");
+      }
+      return await readHttpResult(response);
     } catch (error) {
       return failed(String(error), "transport_error");
     }
@@ -93,15 +140,7 @@ export class FactoryClient {
       path,
       body === undefined ? {} : { method, body: JSON.stringify(body) },
     );
-    return this.decode<T>(result);
-  }
-  private async decode<T>(response: Result<Response>): Promise<Result<T>> {
-    if (!response.ok) return response;
-    try {
-      return { ok: true, value: (await response.value.json()) as T };
-    } catch (error) {
-      return failed(String(error), "invalid_response", response.value.status);
-    }
+    return decodeResponse<T>(result);
   }
   health() {
     return this.json<Api.HealthResponse>(routes.health);
@@ -122,12 +161,20 @@ export class FactoryClient {
   getRunPreviews(id: string) {
     return this.json<Api.RunPreviewsResponse>(byId(routes.runPreviews, id));
   }
-  actOnRun(id: string, action: RunAction) {
+  async actOnRun(id: string, action: RunAction, options?: { idempotencyKey?: string }) {
     const body =
       action.kind === "approve" || action.kind === "reject" || action.kind === "request_changes"
         ? { ...action, kind: "decide", decision: action.kind }
         : action;
-    return this.json<{ ok: true }>(byId(routes.runActions, id), body);
+    return decodeResponse<{ ok: true }>(
+      await this.request(byId(routes.runActions, id), {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(options
+          ? { headers: { "idempotency-key": options.idempotencyKey ?? crypto.randomUUID() } }
+          : {}),
+      }),
+    );
   }
   listWorkItems() {
     return this.json<Api.WorkItemsResponse>(routes.workItems);
@@ -213,7 +260,7 @@ export class FactoryClient {
       "dry_run_unsupported",
     );
     if (capability.value.headers.get("x-factory-dry-run") !== "1") return unsupported;
-    const result = await this.decode<PolicyPreview>(
+    const result = await decodeResponse<PolicyPreview>(
       await this.request(`${routes.teamPolicy}?dryRun=true`, {
         method: "PUT",
         headers: { "x-factory-dry-run": "1" },
@@ -245,9 +292,9 @@ export class FactoryClient {
     }
   }
   async *streamEvents(options: StreamOptions = {}): AsyncGenerator<Api.EventEnvelope> {
-    const { signal, runId, lastEventId } = options;
+    const { signal, runId, lastEventId, onEnd } = options;
     if (signal?.aborted) return;
-    const result = await this.request(
+    const opening = this.request(
       runId === undefined ? routes.events : byId(routes.runEvents, runId),
       {
         headers: {
@@ -257,8 +304,11 @@ export class FactoryClient {
         ...(signal ? { signal } : {}),
       },
     );
-    if (signal?.aborted) {
-      if (result.ok) await result.value.body?.cancel();
+    const result = await untilAbort(opening, signal);
+    if (!result || signal?.aborted) {
+      void opening.then(async (late) => {
+        if (late.ok) await late.value.body?.cancel().catch(() => {});
+      });
       return;
     }
     if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
@@ -271,7 +321,7 @@ export class FactoryClient {
       throw new Error("Expected an event stream");
     }
     try {
-      yield* envelopes(response.body, signal);
+      yield* envelopes(response.body, signal, onEnd);
     } catch (error) {
       if (!signal?.aborted) throw error;
     }

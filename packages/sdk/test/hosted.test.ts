@@ -1,0 +1,226 @@
+import {
+  API_ROUTES,
+  MOBILE_WORKSPACE_HEADER,
+  type MobileAuthResponse,
+  type MobileAuthTokens,
+  HOSTED_MOBILE_ROUTES as routes,
+} from "@agentrail/contracts";
+import { expect, it, vi } from "vitest";
+import { type ClientOptions, HostedMobileClient } from "../src/index.ts";
+
+const baseUrl = "https://factory.test";
+const auth: MobileAuthResponse = {
+  accessToken: "test-token-access",
+  refreshToken: "test-token-refresh",
+  expiresAt: "2099-01-01T00:00:00Z",
+  deviceSessionId: "ds_test",
+  user: {
+    id: "u_test",
+    email: "test@example.test",
+    name: "Test",
+    createdAt: "2026-12-04T00:00:00Z",
+  },
+  workspaces: [],
+  activeWorkspace: null,
+};
+const rotated = { ...auth, accessToken: "test-token-rotated", refreshToken: "test-token-next" };
+const login = {
+  email: auth.user.email,
+  password: "test-password",
+  deviceId: "device_test",
+  deviceName: "Test phone",
+  platform: "ios",
+} as const;
+
+function fixture(fetch: NonNullable<ClientOptions["fetch"]>, initial?: MobileAuthTokens) {
+  let tokens = initial;
+  const setTokens = vi.fn((value: MobileAuthTokens) => {
+    tokens = value;
+  });
+  const clearTokens = vi.fn(() => {
+    tokens = undefined;
+  });
+  const onSessionRevoked = vi.fn();
+  const getTokens = () => tokens;
+  const client = new HostedMobileClient({
+    baseUrl,
+    fetch,
+    setTokens,
+    clearTokens,
+    onSessionRevoked,
+    getTokens,
+  });
+  return { client, setTokens, clearTokens, onSessionRevoked, getTokens };
+}
+
+it("logs in without ambient credentials and persists the token pair", async () => {
+  const { client, setTokens } = fixture(async (url, init) => {
+    expect(url).toBe(baseUrl + routes.login);
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("omit");
+    expect(new Headers(init.headers).get("origin")).toBeNull();
+    expect(JSON.parse(String(init.body))).toEqual(login);
+    return Response.json(auth);
+  });
+  expect(await client.login(login)).toEqual({ ok: true, value: auth });
+  expect(setTokens).toHaveBeenCalledTimes(1);
+  expect(setTokens).toHaveBeenCalledWith(
+    expect.objectContaining({
+      accessToken: auth.accessToken,
+      refreshToken: auth.refreshToken,
+    }),
+  );
+});
+
+it("shares refresh across workspace requests and preserves each action's idempotency key", async () => {
+  const refreshing = Promise.withResolvers<void>();
+  const bothUnauthorized = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const calls: { workspace: string | null; key: string | null; token: string | null }[] = [];
+  let refreshes = 0;
+  const { client, setTokens } = fixture(async (url, init) => {
+    const headers = new Headers(init.headers);
+    if (url === baseUrl + routes.refresh) {
+      refreshes++;
+      expect(headers.get("authorization")).toBeNull();
+      expect(JSON.parse(String(init.body))).toEqual({ refreshToken: auth.refreshToken });
+      refreshing.resolve();
+      await release.promise;
+      return Response.json(rotated);
+    }
+    expect(url).toBe(baseUrl + API_ROUTES.runActions.replace(":id", "r_demo"));
+    expect(headers.get("origin")).toBeNull();
+    expect(init.credentials).toBe("omit");
+    const token = headers.get("authorization");
+    calls.push({
+      workspace: headers.get(MOBILE_WORKSPACE_HEADER),
+      key: headers.get("idempotency-key"),
+      token,
+    });
+    if (calls.length === 2) bothUnauthorized.resolve();
+    return token === `Bearer ${rotated.accessToken}`
+      ? Response.json({ ok: true })
+      : new Response(null, { status: 401 });
+  }, auth);
+  const first = client
+    .forWorkspace("ws_one")
+    .actOnRun("r_demo", { kind: "retry" }, { idempotencyKey: "test-key" });
+  const second = client.forWorkspace("ws_two").actOnRun("r_demo", { kind: "retry" }, {});
+  await bothUnauthorized.promise;
+  await refreshing.promise;
+  const proactive = client.refresh();
+  release.resolve();
+
+  expect((await Promise.all([first, second, proactive])).every((result) => result.ok)).toBe(true);
+  expect(refreshes).toBe(1);
+  expect(setTokens).toHaveBeenCalledTimes(1);
+  for (const [workspace, key] of [
+    ["ws_one", "test-key"],
+    ["ws_two", expect.stringMatching(/^[a-f0-9-]{36}$/)],
+  ] as const) {
+    expect(calls.filter((call) => call.workspace === workspace)).toEqual([
+      { workspace, key, token: `Bearer ${auth.accessToken}` },
+      { workspace, key, token: `Bearer ${rotated.accessToken}` },
+    ]);
+  }
+});
+
+it.each([401, 403])(
+  "clears revoked tokens and notifies once on refresh HTTP %i",
+  async (status) => {
+    const { client, clearTokens, onSessionRevoked, getTokens } = fixture(
+      async () => new Response(null, { status }),
+      auth,
+    );
+    const result = client.refresh();
+    expect(client.refresh()).toBe(result);
+    expect(await result).toMatchObject({ ok: false, error: { status } });
+    expect(clearTokens).toHaveBeenCalledTimes(1);
+    expect(onSessionRevoked).toHaveBeenCalledTimes(1);
+    expect(getTokens()).toBeUndefined();
+  },
+);
+
+it.each([401, 500])("clears tokens on logout HTTP %i", async (status) => {
+  const { client, clearTokens, getTokens } = fixture(
+    async (url, init) => {
+      expect(url).toBe(baseUrl + routes.logout);
+      expect(init.method).toBe("POST");
+      return new Response(null, { status });
+    },
+    { ...auth, expiresAt: "2020-01-01T00:00:00Z" },
+  );
+  expect(await client.logout()).toMatchObject({ ok: false, error: { status } });
+  expect(clearTokens).toHaveBeenCalledTimes(1);
+  expect(getTokens()).toBeUndefined();
+});
+
+it("uses the hosted session, workspace and push routes", async () => {
+  const requests: unknown[] = [];
+  const { client } = fixture(async (url, init) => {
+    const headers = new Headers(init.headers);
+    expect(headers.get("authorization")).toBe(`Bearer ${auth.accessToken}`);
+    requests.push([
+      url.slice(baseUrl.length),
+      init.method,
+      headers.get(MOBILE_WORKSPACE_HEADER),
+      init.body,
+    ]);
+    if (url.endsWith(routes.sessions)) return Response.json({ sessions: [] });
+    if (url.endsWith("/workspaces"))
+      return Response.json({ workspaces: [], activeWorkspaceId: null });
+    if (url.endsWith(routes.pushDevices)) return Response.json({ deviceId: login.deviceId });
+    return Response.json({ ok: true });
+  }, auth);
+  const registration = {
+    deviceId: login.deviceId,
+    platform: "ios",
+    environment: "sandbox",
+    token: "test-token-push",
+  } as const;
+  expect(await client.listSessions()).toEqual({ ok: true, value: { sessions: [] } });
+  expect((await client.revokeSession("ds/test")).ok).toBe(true);
+  expect(await client.listWorkspaces()).toEqual({
+    ok: true,
+    value: { workspaces: [], activeWorkspaceId: null },
+  });
+  expect(await client.registerPushDevice("ws_one", registration)).toEqual({
+    ok: true,
+    value: { deviceId: login.deviceId },
+  });
+  expect((await client.unregisterPushDevice("ws_one", "device/test")).ok).toBe(true);
+  expect(requests).toEqual([
+    [routes.sessions, "GET", null, undefined],
+    [routes.session.replace(":id", "ds%2Ftest"), "DELETE", null, undefined],
+    ["/api/hosted/workspaces", "GET", null, undefined],
+    [routes.pushDevices, "POST", "ws_one", JSON.stringify(registration)],
+    [routes.pushDevice.replace(":deviceId", "device%2Ftest"), "DELETE", "ws_one", undefined],
+  ]);
+});
+
+it("reuses rotated tokens when another workspace's stale 401 arrives after refresh", async () => {
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let refreshes = 0;
+  const { client } = fixture(async (url, init) => {
+    if (url.endsWith(routes.refresh)) {
+      refreshes++;
+      return Response.json(rotated);
+    }
+    const headers = new Headers(init.headers);
+    if (headers.get("authorization") === `Bearer ${rotated.accessToken}`) {
+      return Response.json([]);
+    }
+    if (headers.get(MOBILE_WORKSPACE_HEADER) === "ws_slow") {
+      held.resolve();
+      await release.promise;
+    }
+    return new Response(null, { status: 401 });
+  }, auth);
+  const slow = client.forWorkspace("ws_slow").listRuns();
+  await held.promise;
+  expect((await client.forWorkspace("ws_fast").listRuns()).ok).toBe(true);
+  release.resolve();
+  expect((await slow).ok).toBe(true);
+  expect(refreshes).toBe(1);
+});
