@@ -11,6 +11,7 @@ import { startLive } from "./live-effects.ts";
 import { iterationFinished, startIteration, stopLoopForBudget } from "./loop.ts";
 import { startSpawn } from "./spawn.ts";
 import { block, status } from "./status.ts";
+import { startWait } from "./wait.ts";
 
 /** Stages before `before` (exclusive) that were skipped and whose `when` holds now. */
 function owed(
@@ -105,6 +106,9 @@ export function enter(
     }
   }
   switch (stage.kind) {
+    case "wait":
+      startWait(m, stage, instance);
+      return "started";
     case "loop":
       emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "loop" });
       startIteration(m, stage, instance, 1);
@@ -149,7 +153,7 @@ export function enter(
     case "spawn":
       return startSpawn(m, stage, attempt);
     default:
-      block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
+      block(m, "policy_denied", "Unsupported stage kind.", {
         stage: instance,
       });
       return "blocked";

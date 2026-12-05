@@ -54,11 +54,12 @@ import {
   type TeamPolicyPin,
   type TeamPolicySpec,
   type TemplatePin,
+  unguardedCalendarEffects,
   validate,
   type WorkflowDefinition,
   type WorkItem,
 } from "@agentrail/contracts";
-import { parseGlobs } from "@agentrail/gates";
+import { parseDuration, parseGlobs } from "@agentrail/gates";
 import { canonical, digestOf, hashBytes } from "./canonical.ts";
 import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
@@ -74,6 +75,7 @@ import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.
 import { globsMayOverlap } from "./partition-overlap.ts";
 import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE, taskSource } from "./spawn.ts";
 import { builtinTemplates } from "./templates.ts";
+import { waitScope } from "./wait.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
 export type FactoryDocument = { file: string; data: unknown };
@@ -121,6 +123,8 @@ export type RunConfig = {
    * that need an approval, and the team budget admission checks. Present with `teamPolicy`.
    */
   policy?: TeamPolicySpec;
+  /** Registry classifications pinned for calendar-protected dispatch. */
+  effectClasses?: Record<string, string>;
   /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
   floors?: FloorRaise[];
   /**
@@ -178,6 +182,7 @@ export type CompileOptions = {
   loadAgent: LoadAgent;
   /** Effector names the factory has. When given, an effect stage naming another is an error. */
   effectors?: readonly string[];
+  effectClass?: (effector: string) => string | undefined;
   /** Include the built-in templates (dev.issue-to-pr) as bases and as workflows. Default true. */
   builtins?: boolean;
   /**
@@ -637,12 +642,28 @@ async function compileOne(
       if (!Object.values(limits).every((n) => Number.isFinite(n) && n > 0))
         ctx.err(at(i), "loop-budget", "A loop requires finite positive cost and time limits.");
     }
-    if (s.kind === "wait")
-      ctx.err(
-        at(i, "kind"),
-        "unsupported-stage",
-        `stage kind ${s.kind} isn't supported by the 1b engine yet`,
-      );
+    if (s.kind === "wait") {
+      if (
+        (s.calendar || s.until === "calendar.in_window") &&
+        !(s.calendar && s.until === "calendar.in_window")
+      )
+        ctx.err(
+          at(i, "until"),
+          "calendar-binding",
+          "A calendar wait requires a named calendar and until: calendar.in_window.",
+        );
+      if (s.calendar && s.on_timeout === "continue")
+        ctx.err(
+          at(i, "on_timeout"),
+          "calendar-timeout",
+          "A calendar wait cannot continue outside its window.",
+        );
+      for (const field of ["for", "timeout"] as const) {
+        const duration = s[field];
+        if (duration && (parseDuration(duration) ?? Infinity) > 8e15)
+          ctx.err(at(i, field), "wait-duration", "The wait deadline must fit in a UTC timestamp.");
+      }
+    }
     if (s.kind === "fanout" && entries[i]?.path.length === 1 && ++fanoutsSeen > 1)
       ctx.err(
         at(i, "kind"),
@@ -1039,6 +1060,16 @@ async function compileOne(
       const c = checkCel(stage.until, loopScope(scope, stage.id, 1, 0));
       if (!c.ok) ctx.err(at(i, "until"), "cel", c.error);
     }
+    if (stage.kind === "wait" && !stage.calendar) {
+      const parent = entries[i]?.path.length === 3 ? stage.id.split(".")[0] : undefined;
+      const base = parent ? loopScope(scope, parent, 1, 0) : scope;
+      const expression = stage.until ?? stage.event?.when;
+      if (expression) {
+        const checked = checkCel(expression, waitScope(base, stage.event ? {} : undefined));
+        if (!checked.ok)
+          ctx.err(at(i, ...(stage.event ? ["event", "when"] : ["until"])), "cel", checked.error);
+      }
+    }
     if (stage.when !== undefined) {
       const parent = entries[i]?.path.length === 3 ? stage.id.split(".")[0] : undefined;
       const c = checkCel(stage.when, parent ? loopScope(scope, parent, 1, 0) : scope);
@@ -1127,7 +1158,22 @@ async function compileOne(
       ...(out.harnessModels === undefined ? {} : { harnessModels: out.harnessModels }),
     };
   }
+  const classes: Record<string, string> = Object.create(null);
+  const floors = floored.policy?.floors;
+  if (floors?.calendar_protection) {
+    for (const id of unguardedCalendarEffects(top, floors, (effector) => {
+      const classification = ctx.options.effectClass?.(effector);
+      if (classification) classes[effector] = classification;
+      return classification;
+    }))
+      ctx.err(
+        ["spec", "stages"],
+        "team_policy_calendar",
+        `Effect stage ${id} needs a trusted classification and a preceding unconditional wait on its required calendar.`,
+      );
+  }
   const config: RunConfig = {
+    ...(Object.keys(classes).length > 0 && { effectClasses: classes }),
     pin,
     source: {
       file: entry.file,

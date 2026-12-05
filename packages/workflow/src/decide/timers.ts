@@ -26,10 +26,12 @@ import {
   stopLoopForBudget,
 } from "./loop.ts";
 import { status, WAITING } from "./status.ts";
+import { waitTimerFired } from "./wait.ts";
 
 export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   const t = m.s.timers[cmd.timerId];
   if (!t) return;
+  if (t.timerId.includes(":stage-wait:")) return waitTimerFired(m, t);
   const loop = m.s.loop;
   if (loop && cmd.timerId === expiryTimer(m.s.runId, loop.stage, loop.iteration)) {
     if (

@@ -290,7 +290,7 @@ export function createScheduler(options: SchedulerOptions) {
       };
     const actor = effectActor(fx);
     // One start per delivery attempt (ADR-0018): a redelivery is recorded too, under its own key.
-    await engine.handle({
+    const receipt = await engine.handle({
       key: `effect-start:${effect.key}:${effect.attempt.n}`,
       stream: runStream(job.runId),
       actor,
@@ -298,7 +298,15 @@ export function createScheduler(options: SchedulerOptions) {
     });
     const after = await engine.view(job.runId);
     const started = after?.effects[job.idempotencyKey];
-    if (!after || started?.status !== "started") return { skipped: true };
+    if (
+      !receipt.ok ||
+      !receipt.ids.length ||
+      !after ||
+      started?.status !== "started" ||
+      (started.calendarStartId && !receipt.ids.some((id) => id === started.calendarStartId)) ||
+      (fx.status === "started" && started.starts === fx.starts)
+    )
+      return { skipped: true };
     // A run that ended (a cancel accepted) makes no new write, even for an effect started before;
     // only its revert runs after the end.
     if (
@@ -313,6 +321,14 @@ export function createScheduler(options: SchedulerOptions) {
       runId: job.runId,
       stage: fx.stage,
       idempotencyKey: job.idempotencyKey,
+      ...(started.calendar && {
+        calendar: {
+          scope: started.calendar.scope,
+          ...(started.calendar.consumedOverrideId && {
+            overrideId: started.calendar.consumedOverrideId,
+          }),
+        },
+      }),
       effect: fx.effect,
       ...(approval
         ? { approval: { approvalId: approval.approvalId, bindsTo: approval.bindsTo } }

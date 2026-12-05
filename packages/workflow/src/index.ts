@@ -33,6 +33,7 @@ export * from "./simulate.ts";
 export * from "./spawn.ts";
 export * from "./state.ts";
 export * from "./templates.ts";
+export type { ChangeCalendars, WaitCommand } from "./wait.ts";
 export * from "./worker.ts";
 export * from "./worker-deadline.ts";
 export * from "./worker-outbox.ts";

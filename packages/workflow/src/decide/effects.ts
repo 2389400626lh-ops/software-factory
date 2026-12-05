@@ -12,6 +12,7 @@ import {
 } from "../state.ts";
 import { independentApproval, reopenForIndependence, satisfiedFor } from "./approvals.ts";
 import { stageCompleted } from "./artifacts.ts";
+import { dispatchCalendar } from "./calendar-dispatch.ts";
 import type { DomainDeps, EffectResultBody, RunCommand } from "./commands.ts";
 import { DAY, type DecisionContext, emit, refuse, scope } from "./context.ts";
 import { uncheckedKind } from "./gates.ts";
@@ -133,7 +134,31 @@ export function effectStarted(m: DecisionContext, key: string) {
     if (approval.status === "satisfied") reopenForIndependence(m, approval, fx.stage.id);
     return;
   }
+  const calendar = dispatchCalendar(m, fx);
+  if (calendar === false) {
+    if (m.s.current.kind !== "effect" || m.s.current.key !== key) return;
+    // A previous submission may already have landed. Keep its provider idempotency key
+    // when the person retries after reconciling it or when the window next opens.
+    if (fx.status === "started" || fx.unknownAfter !== undefined) {
+      const message = `Calendar protection refused redelivery of ${fx.effect}. Reconcile the previous submission before retrying.`;
+      emit(m, "effect.failed", {
+        runId: m.s.runId,
+        idempotencyKey: key,
+        effect: fx.effect,
+        kind: fx.kind,
+        error: { code: OUTCOME_UNKNOWN, message },
+        retryable: false,
+      });
+      block(m, OUTCOME_UNKNOWN, message, { stage: fx.stage, blocked: { effect: key } });
+      return;
+    }
+    block(m, "policy_denied", `Calendar protection refused dispatch of ${fx.effect}.`, {
+      stage: fx.stage,
+    });
+    return;
+  }
   emit(m, "effect.started", {
+    ...(calendar && { calendar }),
     runId: m.s.runId,
     idempotencyKey: key,
     effect: fx.effect,

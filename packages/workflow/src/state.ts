@@ -1,6 +1,7 @@
 import type { LoopCompletedPayload } from "@agentrail/contracts";
 import { iterationPath } from "./loop.ts";
 import { type ActiveLoop, foldLoop } from "./loop-state.ts";
+import { foldWait, type WaitJournal } from "./wait.ts";
 /**
  * The run projection: one row per run stream, folded from the run's catalog events and nothing
  * else, so `replay` rebuilds it exactly. The run domain decides against it, and decides *through*
@@ -156,6 +157,8 @@ export type ApprovalRecord = {
 };
 
 export type EffectRecord = {
+  calendar?: import("@agentrail/contracts").DispatchCalendarProof;
+  calendarStartId?: string;
   key: string;
   stage: StageInstance;
   effect: string;
@@ -257,6 +260,7 @@ export type FanoutRecord = {
 };
 
 export type TimerRecord = {
+  waitFiredId?: string;
   timerId: string;
   purpose: TimerPurpose;
   fireAt: string;
@@ -346,6 +350,7 @@ export type SpawnPlan = {
 export type Answer = { questionId: string; text: string; question?: string };
 
 export type Current =
+  | { kind: "wait"; stage: StageInstance }
   | {
       kind: "agent";
       stage: StageInstance;
@@ -410,7 +415,7 @@ export type Current =
     }
   | { kind: "none" };
 
-export type RunView = {
+export type RunView = WaitJournal & {
   loop?: ActiveLoop;
   loopResults?: Record<string, LoopCompletedPayload>;
   iterationBoards?: Record<string, NonNullable<RunView["blackboard"]>>;
@@ -927,7 +932,8 @@ export function reduceRun(
           ...(pending.answer ? { answer: pending.answer } : {}),
           ...(resume === undefined ? {} : { resume }),
         };
-      } else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
+      } else if (p.kind === "wait") s.current = { kind: "wait", stage: p.stage };
+      else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
       else if (p.kind === "effect") s.current = { kind: "effect", stage: p.stage };
       else if (p.kind === "fanout") s.current = { kind: "fanout", stage: p.stage };
       else if (p.kind === "spawn") s.current = { kind: "spawn", stage: p.stage };
@@ -1346,6 +1352,10 @@ export function reduceRun(
     case "effect.started": {
       const fx = s.effects[e.payload.idempotencyKey];
       if (fx) {
+        if (e.payload.calendar) {
+          fx.calendar = e.payload.calendar;
+          fx.calendarStartId = e.id;
+        }
         fx.status = "started";
         fx.starts = (fx.starts ?? 0) + 1;
       }
@@ -1414,6 +1424,7 @@ export function reduceRun(
         if (
           p.approvalId === undefined &&
           !p.timerId.includes(":retry:") &&
+          !p.timerId.includes(":stage-wait:") &&
           !p.timerId.includes(":loop:") &&
           !p.timerId.includes(":loop-finish:") &&
           !p.timerId.includes(":loop-expiry:")
@@ -1587,7 +1598,11 @@ export function reduceRun(
     case "timer.fired":
     case "timer.canceled": {
       const t = s.timers[e.payload.timerId];
-      if (t) t.open = false;
+      if (t) {
+        t.open = false;
+        if (e.type === "timer.fired" && t.timerId.startsWith("wait:stage-wait:"))
+          t.waitFiredId = e.id;
+      }
       if (s.waitTimer === e.payload.timerId) delete s.waitTimer;
       // The reservation in a branch's way has ended, or a person retried: it is offered again.
       const waited = s.fanout?.branches.find(
@@ -1599,6 +1614,7 @@ export function reduceRun(
     default:
       break;
   }
+  foldWait(s, e);
   foldLoop(s, e);
   return s;
 }
