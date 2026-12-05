@@ -11,6 +11,7 @@ import {
   string,
 } from "./model.ts";
 
+const enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 const names = [
   "formatted",
   "familyName",
@@ -47,17 +48,29 @@ function kind(c: Collection) {
 }
 export function attributes(raw: unknown, collection: Collection): Attributes {
   const out: Attributes = {};
-  for (const [k, v] of fields(raw, [...allowed(collection), "schemas", "meta", "id"])) {
+  for (const [k, v] of fields(raw, [
+    ...allowed(collection),
+    ...(collection === "Users" ? [enterprise] : []),
+    "schemas",
+    "meta",
+    "id",
+  ])) {
     switch (k) {
       case "schemas":
-        if (!Array.isArray(v) || v.length !== 1 || v[0] !== core + kind(collection))
+        if (
+          !Array.isArray(v) ||
+          !v.includes(core + kind(collection)) ||
+          v.some(
+            (s) => s !== core + kind(collection) && !(collection === "Users" && s === enterprise),
+          )
+        )
           invalid("Unsupported resource schema");
         break;
       case "meta":
       case "id":
         break;
       case "active":
-        out.active = boolean(v);
+        out.active = v === "true" || (v !== "false" && boolean(v));
         break;
       case "name":
         out.name = Object.fromEntries(fields(v, names).map(([n, s]) => [n, string(s)]));
@@ -155,6 +168,14 @@ function edit(
       );
     } else draft[key] = result;
   } else if (op === "remove") {
+    if (key === "members" && value !== undefined) {
+      if (!Array.isArray(value)) invalid("Expected member array");
+      const removed = new Set(value.map((m) => string(object(m).value)));
+      draft.members = (Array.isArray(draft.members) ? draft.members : []).filter(
+        (m) => !removed.has(string(object(m).value)),
+      );
+      return;
+    }
     if (draft[key] === undefined) invalid("Path has no target", "noTarget");
     delete draft[key];
   } else if (op === "add" && (key === "members" || key === "emails")) {

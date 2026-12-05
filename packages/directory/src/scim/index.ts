@@ -113,6 +113,26 @@ export function createScimEngine(options: {
 }) {
   const { store } = options;
   const subscribers = new Set<(event: Revocation) => void>();
+  const pending = new Map<
+    string,
+    { event: Revocation; listeners: Set<(event: Revocation) => void> }
+  >();
+  function notify(tenantId: string) {
+    const notification = pending.get(tenantId);
+    if (!notification) return;
+    const failures: unknown[] = [];
+    for (const listener of notification.listeners) {
+      try {
+        if (subscribers.has(listener)) listener({ ...notification.event });
+        notification.listeners.delete(listener);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length)
+      throw new AggregateError(failures, "SCIM revocation committed, notification failed");
+    pending.delete(tenantId);
+  }
   function execute(scope: ScimScope, req: ScimRequest): ScimResponse {
     const { tenantId, connectionId } = scope;
     const snapshot = store.read(tenantId);
@@ -175,6 +195,7 @@ export function createScimEngine(options: {
     if (
       snapshot.entries.some(
         (e) =>
+          !e.deleted &&
           e !== prior &&
           e.connectionId === connectionId &&
           e.resource.meta.resourceType === kind &&
@@ -238,16 +259,8 @@ export function createScimEngine(options: {
       throw new ScimError(409, "Concurrent tenant update. Retry the request.");
     }
     if (revoke) {
-      const failures: unknown[] = [];
-      for (const subscriber of [...subscribers]) {
-        try {
-          subscriber({ ...event });
-        } catch (error) {
-          failures.push(error);
-        }
-      }
-      if (failures.length)
-        throw new AggregateError(failures, "SCIM revocation committed, notification failed");
+      pending.set(tenantId, { event, listeners: new Set(subscribers) });
+      notify(tenantId);
     }
     return deleted ? { status: 204 } : response(r, old ? 200 : 201);
   }
@@ -270,6 +283,7 @@ export function createScimEngine(options: {
         const scope = bearer && options.authenticate(bearer);
         if (!scope || !scope.tenantId || !scope.connectionId)
           throw new ScimError(401, "Invalid provisioning credential");
+        notify(scope.tenantId);
         return execute({ tenantId: scope.tenantId, connectionId: scope.connectionId }, request);
       } catch (e) {
         if (!(e instanceof ScimError)) throw e;

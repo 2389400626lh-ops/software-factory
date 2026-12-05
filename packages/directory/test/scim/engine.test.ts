@@ -240,7 +240,7 @@ describe("SCIM provisioning", () => {
     expect(observed).toEqual([1, 2, 3]);
     expect(reader.revocationGenerationFor("a", a.id)).toBe(3);
     expect(users("GET", { id: a.id }).status).toBe(404);
-    expect(users("POST", { body: { userName: "another", externalId: "lee" } }).status).toBe(409);
+
     expect(batches.at(-1)?.map((f) => f.type)).toEqual([
       "directory.scim_synced",
       "directory.user_tombstoned",
@@ -260,6 +260,9 @@ describe("SCIM provisioning", () => {
         }).ok,
       ).toBe(true);
     unsubscribe();
+    expect(
+      resource(users("POST", { body: { userName: "another", externalId: "lee" } }), 201).id,
+    ).not.toBe(a.id);
   });
   it("deletes a user's group memberships and updates affected ETags in the same commit", () => {
     const { users, groups, person, batches } = setup(),
@@ -369,4 +372,44 @@ it("rolls back even when a later PATCH operation would hide an invalid member re
   );
   expect(groups("PATCH", { id: g.id, body }).status).toBe(404);
   expect(resource(groups("GET", { id: g.id }), 200)).toEqual(g);
+});
+
+it("accepts enterprise schemas, string active values and named member removals", () => {
+  const { users, groups, person } = setup();
+  const enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+  const a = resource(
+    users("POST", {
+      body: {
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:User", enterprise],
+        userName: "enterprise",
+        active: "true",
+        [enterprise]: { department: "Engineering" },
+      },
+    }),
+    201,
+  );
+  const b = person();
+  expect(a.active).toBe(true);
+  expect(
+    resource(
+      users("PATCH", {
+        id: a.id,
+        body: operations({ op: "replace", path: "active", value: "false" }),
+      }),
+      200,
+    ).active,
+  ).toBe(false);
+  const g = resource(
+    groups("POST", { body: { displayName: "Team", members: [{ value: a.id }, { value: b.id }] } }),
+    201,
+  );
+  expect(
+    resource(
+      groups("PATCH", {
+        id: g.id,
+        body: operations({ op: "remove", path: "members", value: [{ value: a.id }] }),
+      }),
+      200,
+    ).members,
+  ).toEqual([{ value: b.id }]);
 });

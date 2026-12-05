@@ -84,11 +84,17 @@ export function approvalEligible(
   workspace: Workspace,
   stamp?: string,
 ) {
-  const approver = a.decisions.find((decision) => decision.decision === "approve")?.actor;
+  const approvals = a.decisions.filter((d) => d.decision === "approve");
+  const stamps: Record<string, string> | undefined = stamp?.startsWith("{")
+    ? JSON.parse(stamp)
+    : undefined;
   return (
-    !directory ||
-    (approver?.kind === "user" &&
-      directory.eligible(approver.id, stamp) &&
-      workspace.members.some((m) => m.userId === approver.id && m.role !== "viewer"))
+    approvals.length > 0 &&
+    approvals.every(
+      ({ actor }) =>
+        actor.kind === "user" &&
+        (!directory || directory.eligible(actor.id, stamps ? stamps[actor.id] : stamp)) &&
+        workspace.members.some((m) => m.userId === actor.id && m.role !== "viewer"),
+    )
   );
 }

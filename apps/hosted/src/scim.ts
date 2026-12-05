@@ -1,7 +1,24 @@
-import { createScimEngine, type ScimRequest, type ScimResource } from "@agentrail/directory";
-import { body, fail, HttpError } from "./model.ts";
+import {
+  type AsyncScimStore,
+  createAsyncScimEngine,
+  createScimEngine,
+  type ScimRequest,
+  type ScimResource,
+  type ScimResponse,
+  type ScimSnapshot,
+  type ScimTenantState,
+} from "@agentrail/directory";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
+import { body, fail, HttpError, type Role, roles, type Workspace } from "./model.ts";
+import { hostedSinks } from "./placement.ts";
 
-export type HostedScimOptions = Parameters<typeof createScimEngine>[0] & {
+export type HostedScimOptions = Omit<Parameters<typeof createScimEngine>[0], "store"> & {
+  store?: Parameters<typeof createScimEngine>[0]["store"];
+  /** Trusted group bindings for this workspace and provisioning tenant. */
+  groupBindings?: (
+    workspace: Workspace,
+    tenantId: string,
+  ) => ReadonlyMap<string, Exclude<Role, "owner">>;
   /** Trusted, persistent account link. Never derive this from email or a request header. */
   principalFor(userId: string): { tenantId: string; scimId: string } | undefined;
 };
@@ -18,8 +35,52 @@ function problem(status: number, detail: string) {
     },
   );
 }
-export function hostedDirectory(options: HostedScimOptions) {
-  const engine = createScimEngine(options);
+export function catalogScimStore(catalog: EventStore, sinks = hostedSinks()) {
+  const snapshots = new Map<string, ScimSnapshot>();
+  const key = (id: string) => "scim/tenant/" + id;
+  function observe(id: string, state: ScimSnapshot) {
+    if ((snapshots.get(id)?.revision ?? -1) <= state.revision)
+      snapshots.set(id, { revision: state.revision, entries: state.entries });
+  }
+  async function load(tx: StoreTransaction, id: string): Promise<ScimTenantState> {
+    const raw = await tx.get("checkpoint", key(id));
+    return raw ? JSON.parse(raw) : { revision: 0, entries: [], facts: [], outbox: [] };
+  }
+  const store: AsyncScimStore = {
+    async transaction(id, work) {
+      const { result, state } = await sinks
+        .store({ tenantId: id }, catalog)
+        .transaction(async (tx) => {
+          const state = await load(tx, id);
+          const { revision } = state,
+            pending = state.outbox.length;
+          const result = work(state);
+          if (revision !== state.revision || pending !== state.outbox.length)
+            await tx.put("checkpoint", key(id), JSON.stringify(state));
+          return { result, state };
+        });
+      observe(id, state);
+      return result;
+    },
+  };
+  return {
+    store,
+    read: (id: string) => snapshots.get(id) ?? { revision: 0, entries: [] },
+    async refresh(tx: StoreTransaction, ids: Set<string>) {
+      for (const id of ids) observe(id, await load(sinks.transaction({ tenantId: id }, tx), id));
+    },
+  };
+}
+export function hostedDirectory(
+  options: HostedScimOptions,
+  durable?: ReturnType<typeof catalogScimStore>,
+) {
+  const read = options.store ? (id: string) => options.store!.read(id) : durable?.read;
+  if (!read) throw Error("SCIM store required");
+  const snapshot = read;
+  const engine = options.store
+    ? createScimEngine({ ...options, store: options.store })
+    : createAsyncScimEngine({ ...options, store: durable!.store });
   function matches(userId: string, event: { tenantId: string; userId: string }) {
     const principal = options.principalFor(userId);
     return principal?.tenantId === event.tenantId && principal.scimId === event.userId;
@@ -28,9 +89,9 @@ export function hostedDirectory(options: HostedScimOptions) {
     const principal = options.principalFor(userId);
     if (!principal) return undefined;
     const { tenantId, scimId } = principal;
-    const entry = options.store
-      .read(tenantId)
-      .entries.find((e) => e.resource.id === scimId && e.resource.meta.resourceType === "User");
+    const entry = snapshot(tenantId).entries.find(
+      (e) => e.resource.id === scimId && e.resource.meta.resourceType === "User",
+    );
     if (!entry || entry.deleted || !entry.resource.active) return null;
     return JSON.stringify([tenantId, scimId, entry.generation]);
   }
@@ -38,6 +99,28 @@ export function hostedDirectory(options: HostedScimOptions) {
     resource.meta.location = "/api/hosted" + resource.meta.location;
   }
   return {
+    async refresh(tx: StoreTransaction, users: { id: string }[]) {
+      if (!options.store && durable)
+        await durable.refresh(
+          tx,
+          new Set(users.flatMap((u) => options.principalFor(u.id)?.tenantId ?? [])),
+        );
+    },
+    role(w: Workspace, userId: string, base: Role): Role {
+      const principal = options.principalFor(userId);
+      if (!principal || !options.groupBindings || stamp(userId) === null) return base;
+      const bindings = options.groupBindings(w, principal.tenantId);
+      let role = base;
+      for (const e of snapshot(principal.tenantId).entries) {
+        if (e.deleted || !e.resource.members?.some((m) => m.value === principal.scimId)) continue;
+        const derived = bindings.get(e.resource.id);
+        if (derived === undefined) continue;
+        if (!(roles.slice(1) as readonly string[]).includes(derived))
+          throw Error("Invalid SCIM role binding");
+        if (roles.indexOf(derived) < roles.indexOf(role)) role = derived;
+      }
+      return role;
+    },
     capture(userId: string) {
       const generation = stamp(userId);
       if (generation === null) fail(401, "Directory identity inactive");
@@ -85,13 +168,13 @@ export function hostedDirectory(options: HostedScimOptions) {
       };
       if (method === "POST" || method === "PUT" || method === "PATCH") {
         try {
-          request.body = await body(req);
+          request.body = await body(req, 1024 * 1024);
         } catch (error) {
           if (error instanceof HttpError) return problem(error.status, error.message);
           throw error;
         }
       }
-      const result = engine.handle(bearer, request);
+      const result: ScimResponse = await engine.handle(bearer, request);
       const data = result.body;
       if (data && "meta" in data) location(data);
       if (data && "Resources" in data) data.Resources.forEach(location);

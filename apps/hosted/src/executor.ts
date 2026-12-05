@@ -23,12 +23,13 @@ export interface Change {
   evidence: Record<Gate, string>;
 }
 export type Applied = { headSha: string; mergeSha: string; url?: string };
+export class ApplyRefused extends Error {}
 export interface HostedExecutor {
   prepare(task: Task, signal?: AbortSignal): Promise<Change>;
   rerun?(task: Task, hash: string): Promise<Change["evidence"]>;
-  /** The adapter must apply these exact bytes idempotently under runId and hash. */
   /** Read-only lookup after an ambiguous dispatch. Undefined leaves the effect pending. */
   reconcile?(task: Task, hash: string): Promise<Applied | undefined>;
+  /** Apply exact bytes idempotently under runId and hash. Throw ApplyRefused only for a known refusal. */
   apply(task: Task, hash: string, diff: Uint8Array): Promise<Applied>;
 }
 export function executorMode() {

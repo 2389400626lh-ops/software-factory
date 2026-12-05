@@ -1,14 +1,20 @@
 import type { RunDetailResponse } from "@agentrail/contracts";
 import { type Change, gates } from "./executor.ts";
 import { fail, field, type ModelKey, runnerStatus, type Workspace } from "./model.ts";
+import { runnerEligible } from "./runners.ts";
+import type { HostedDirectory } from "./scim.ts";
 
 export const localKeyId = "local-runner-subscription";
 export function modelFor(
   w: Workspace,
+  directory?: HostedDirectory,
 ): Pick<ModelKey, "provider" | "label" | "authKind" | "id"> | undefined {
   if (w.keys[0]) return w.keys[0];
   const r = w.runners?.find(
-    (r) => runnerStatus(r) === "online" && (r.capabilities.claude || r.capabilities.codex),
+    (r) =>
+      runnerEligible(r, directory) &&
+      runnerStatus(r) === "online" &&
+      (r.capabilities.claude || r.capabilities.codex),
   );
   if (r)
     return {
