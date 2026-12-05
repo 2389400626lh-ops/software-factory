@@ -281,6 +281,7 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
             return engine.config(run.configDigest);
           },
           blobs: engine.options.blobs,
+          ...(engine.options.handoffs && { handoffs: engine.options.handoffs }),
         },
         parent as NonNullable<typeof parent>,
         origin.value,

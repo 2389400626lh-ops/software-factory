@@ -161,7 +161,14 @@ export function evaluate(
   }
 }
 
-type CelSite = "risk-classify" | "stage-when" | "condition" | "template";
+type CelSite =
+  | "risk-classify"
+  | "stage-when"
+  | "condition"
+  | "template"
+  | "loop-until"
+  | "wait-until"
+  | "spawn-input";
 type CheckRequest = {
   expression: string;
   site: CelSite;
@@ -173,6 +180,9 @@ type CheckRequest = {
 const { work, change, risk, run } = factoryVariables;
 const siteVariables = {
   "risk-classify": { work, change },
+  "loop-until": factoryVariables,
+  "wait-until": { ...factoryVariables, calendar: { in_window: "bool" } },
+  "spawn-input": {},
   "stage-when": { work, change, risk, run },
   condition: factoryVariables,
   template: {

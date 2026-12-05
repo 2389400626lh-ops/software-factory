@@ -1,5 +1,6 @@
 import type { WorkItem } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
+import { admitSpawnInputs } from "../spawn-inputs.ts";
 import { foldRun, type RunView } from "../state.ts";
 import { admitRun, admits, groupsField, holdFor, limitsOf } from "./budget.ts";
 import { type Decision, type RunCommand, STALE_POLICY } from "./commands.ts";
@@ -26,6 +27,20 @@ export function submitRun(
         },
       };
   }
+  if (body.spawn?.inputs) {
+    const admission = admitSpawnInputs(
+      m.deps.handoffs,
+      {
+        caller: body.workItem.requester,
+        parentRunId: body.spawn.parentRunId,
+        childRunId: body.runId,
+        workflow: `${config.pin.name}@${config.pin.version}`,
+      },
+      config.definition.spec.inputs,
+      body.spawn.inputs,
+    );
+    if (!admission.ok) return { refusal: admission.error };
+  }
   const workItem: WorkItem = { ...body.workItem, createdAt: m.iso };
   m.facts.push({
     type: "work_item.created",
@@ -45,6 +60,7 @@ export function submitRun(
     ...(config.teamPolicy === undefined ? {} : { teamPolicy: config.teamPolicy }),
     // A spawned child: the run that planned it, and the tier it starts no lower than.
     ...(body.spawn === undefined ? {} : { parentRunId: body.spawn.parentRunId }),
+    ...(body.spawn?.inputs && { inputs: body.spawn.inputs }),
     ...(body.spawn?.riskFloor === undefined ? {} : { riskFloor: body.spawn.riskFloor }),
     // The groups owning the repository now: the same groups admission checks.
     ...groupsField(m),

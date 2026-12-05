@@ -22,8 +22,7 @@
  * this factory's, its `from` an earlier agent stage's `factory/tasks` output, and its `params`
  * ones the child workflow declares; the child's declared params are pinned in `RunConfig.spawns`,
  * so a task list's params are checked before any child is created. Workflows that spawn each other
- * in a cycle don't compile, whichever of them is asked for. A spawn's `inputs` are refused: no
- * contract hands an artifact to a child yet.
+ * in a cycle don't compile, whichever of them is asked for. Typed inputs pin the child declaration and producer output reference.
  *
  * Wave 4 (P2-40a, ADR-0019): compiled on the coordinator under a team policy
  * (`CompileOptions.teamPolicy`), each workflow is brought up to the policy's floors (floors.ts):
@@ -74,6 +73,7 @@ export * from "./floors.ts";
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
 import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE, taskSource } from "./spawn.ts";
+import { compileSpawnInputs, type SpawnInput, scopedSpawnStage } from "./spawn-inputs.ts";
 import { builtinTemplates } from "./templates.ts";
 import { waitScope } from "./wait.ts";
 
@@ -139,7 +139,7 @@ export type RunConfig = {
    * it (`name@version`), and the JSON type of each param that workflow declares, so a task list's
    * params are checked whole before any child is created. Absent without a spawn stage.
    */
-  spawns?: Record<string, { workflow: string; params: ParamTypes }>;
+  spawns?: Record<string, { workflow: string; params: ParamTypes; inputs?: SpawnInput[] }>;
 };
 
 export type CompiledWorkflow = RunConfig & { configDigest: string };
@@ -518,15 +518,21 @@ function checkSpawnCycles(
   defined: readonly Defined[],
   err: (file: string, path: ReadonlyArray<string | number>, code: string, message: string) => void,
 ) {
-  const edges = new Map<Defined, { to: Defined; index: number; id: string }[]>();
-  for (const d of defined)
-    edges.set(
-      d,
-      expandStages(d.definition.spec.stages).flatMap((s, index) => {
-        const to = s.kind === "spawn" ? resolveWorkflow(defined, s.template) : undefined;
-        return to ? [{ to, index, id: s.id }] : [];
-      }),
-    );
+  const edges = new Map<Defined, { to: Defined; path: (string | number)[]; id: string }[]>();
+  for (const d of defined) {
+    const links: { to: Defined; path: (string | number)[]; id: string }[] = [];
+    const visit = (stages: Stage[], prefix: (string | number)[]) => {
+      for (const [i, s] of stages.entries()) {
+        const path = [...prefix, i];
+        if (s.kind === "loop") visit(s.body, [...path, "body"]);
+        if (s.kind !== "spawn") continue;
+        const to = resolveWorkflow(defined, s.template);
+        if (to) links.push({ to, path, id: s.id });
+      }
+    };
+    visit(d.definition.spec.stages, ["spec", "stages"]);
+    edges.set(d, links);
+  }
   /** The way from `from` back to `target`, when there is one. */
   const wayBack = (from: Defined, target: Defined, seen: Set<Defined>): Defined[] | undefined => {
     if (from === target) return [from];
@@ -544,7 +550,7 @@ function checkSpawnCycles(
       if (!back) continue;
       err(
         d.entry.file,
-        ["spec", "stages", edge.index, "template"],
+        [...edge.path, "template"],
         "spawn-cycle",
         `stage ${edge.id} spawns ${refOf(edge.to)}, which leads back to this workflow: ${[d, ...back].map(refOf).join(" → ")}`,
       );
@@ -605,7 +611,9 @@ async function compileOne(
     { stage: s, path: [i] as (string | number)[] },
     ...(s.kind === "loop" ? loopBody(s).map((stage, j) => ({ stage, path: [i, "body", j] })) : []),
   ]);
-  const stages = entries.map((e) => e.stage);
+  const stages = entries.map(({ stage }) =>
+    stage.kind === "spawn" ? scopedSpawnStage(stage, top) : stage,
+  );
   const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages: top } };
   const artifacts: Record<string, ArtifactDecl> = spec.artifacts ?? {};
   const gates: Record<string, GateSpec> = {};
@@ -948,7 +956,18 @@ async function compileOne(
             "spawn-params",
             `${refOf(target)} is spawned with params: ${bad}`,
           );
-        spawns[stage.id] = { workflow: refOf(target), params };
+        const inputs = compileSpawnInputs(
+          stage.inputs ?? [],
+          artifacts,
+          stages.slice(0, i),
+          target.definition.spec.inputs,
+        );
+        if (!inputs.ok) ctx.err(at(i, "inputs"), "unsupported-spawn-inputs", inputs.error.message);
+        spawns[stage.id] = {
+          workflow: refOf(target),
+          params,
+          ...(inputs.ok && inputs.value.length ? { inputs: inputs.value } : {}),
+        };
       }
       if (stage.from !== undefined) {
         // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits. Read as
@@ -975,12 +994,6 @@ async function compileOne(
             `stage ${stage.id} spawns from ${stage.from}, which no earlier agent stage outputs`,
           );
       }
-      if (stage.inputs !== undefined)
-        ctx.err(
-          at(i, "inputs"),
-          "unsupported-spawn-inputs",
-          `stage ${stage.id}'s inputs can't be handed to its children yet; put what a child needs in its task`,
-        );
     } else if (stage.kind === "approval") {
       if (isTemplate(stage.policy)) {
         // Any policy the template can name: every policy the workflow and .factory/ define.
