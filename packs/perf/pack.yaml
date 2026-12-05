@@ -1,0 +1,22 @@
+name: perf
+version: "1"
+description: Bounded performance search with fresh holdout confirmation.
+files:
+  - path: profiles/perf-frame.yaml
+    sha256: c3e4f4f3e4242b438eaf50e9f2df6227a1bbd27800c409de8ac671237a659146
+  - path: profiles/perf-optimize.yaml
+    sha256: 1bc498ed7e2cd3e3560d2d0310fc2ea0d42d39aced28b7a29cf5d1111bf20ca8
+  - path: runners/bench.yaml
+    sha256: 4b6494fc3ed2e836ff2274d7cf7f5dc5a37497bd3b16c1fbe75bbb50d95765a2
+  - path: skills/perf/README.md
+    sha256: f4438d5ac99796d36295750a8a7d969b6625be20db439fee1b39d91a770acba4
+  - path: skills/perf/agents/perf-frame.md
+    sha256: cb026cc4e1f03fe2272bf3d7b207e3a9c6b27e629121e8643e758e39d683bdfe
+  - path: skills/perf/agents/perf-optimize.md
+    sha256: f727e8d5cd749206559f2ba9d24a1e1ba3848f45e443c56cbcb9287423ca2f1e
+  - path: skills/perf/schemas/bench-evidence.schema.json
+    sha256: 8c484685e8ae045d5a59946f76361a6b336cd5c37d1ac8a762ba4808f2c398fa
+  - path: skills/perf/schemas/bench-spec.schema.json
+    sha256: de7ecfd5102e69aa8ca3918910d2abd2da4a1383109d0edc2e16f1704cfde327
+  - path: workflows/perf.optimize.yaml
+    sha256: 9e08d127c1a25e1821c7f63f5baaca2bf81a5b27eec2811723d96784337c39d6

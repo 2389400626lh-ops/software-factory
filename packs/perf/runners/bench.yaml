@@ -1,0 +1,15 @@
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: bench, description: Exclusive performance measurements with pinned CPUs. }
+spec:
+  environment: { devcontainer: .devcontainer/bench/devcontainer.json }
+  resources: { cpu: 8, memory_gb: 16 }
+  isolation: [vm]
+  pool: office-mac-mini
+  exclusive: true
+  cpu_pinning: true
+  cpu_governor: performance
+  verify_commands:
+    build: make build
+  egress: { allow: [] }
+  lifetime: { ttl: 1h, idle_timeout: 2m }

@@ -1,0 +1,7 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  name: perf-frame
+  description: Propose a reproducible benchmark harness, oracle, and public selection corpus.
+spec:
+  context: { budget_tokens: 12000, include: [decisions, conventions] }
