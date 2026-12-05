@@ -13,17 +13,19 @@ const finalStatuses = new Set<RunStatus>([
 
 export function groupInbox(inbox: readonly InboxItem[], runs: readonly RunSummary[]) {
   const needsReview: InboxItem[] = [];
+  const waitingOnOthers: InboxItem[] = [];
   const blocked: InboxItem[] = [];
   const attentionRunIds = new Set<string>();
   for (const item of inbox) {
     attentionRunIds.add(item.run.id);
     if (item.kind === "blocked" || item.kind === "returned") blocked.push(item);
+    else if ("mine" in item && item.mine === false) waitingOnOthers.push(item);
     else needsReview.push(item);
   }
   const running = runs.filter(
     ({ id, status }) => !attentionRunIds.has(id) && !finalStatuses.has(status),
   );
-  return { needsReview, blocked, running };
+  return { needsReview, waitingOnOthers, blocked, running };
 }
 
 type InboxClient = Pick<FactoryClient, "listInbox" | "listRuns" | "streamEvents">;
@@ -114,7 +116,9 @@ export function createMobileInboxController({ debounceMs = 250 } = {}) {
       ...(lastEventId === undefined ? {} : { lastEventId }),
       onEvent(event) {
         if (stream !== active) return;
-        publish({ ...state, connection: "live", lastEventId: event.id });
+        const wasLive = state.connection === "live";
+        state = { ...state, connection: "live", lastEventId: event.id };
+        if (!wasLive) publish(state);
         if (affectsInbox(event)) scheduleRefresh();
       },
       onStatus(status) {

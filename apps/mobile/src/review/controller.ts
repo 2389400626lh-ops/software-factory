@@ -1,8 +1,9 @@
-import type {
-  ApprovalAsk,
-  ApprovalView,
-  EventEnvelope,
-  RunDetailResponse,
+import {
+  type ApprovalAsk,
+  type ApprovalView,
+  buildMobileWebHandoffUrl,
+  type EventEnvelope,
+  type RunDetailResponse,
 } from "@agentrail/contracts";
 import {
   type ClientError,
@@ -15,7 +16,12 @@ import {
   evaluateMobileApproval,
   type MobileApprovalState,
 } from "../model/approval.ts";
-import { type DiffPreview, decodePreview, parseDiffBlob, type TextPreview } from "./diff-parser.ts";
+import {
+  type DiffPreview,
+  decodeTailPreview,
+  parseArtifactBlob,
+  type TextPreview,
+} from "./diff-parser.ts";
 
 export type ReviewClient = Pick<
   FactoryClient,
@@ -127,6 +133,8 @@ export function createRunReviewController(
   const { client, runId, newIdempotencyKey = newAttemptKey } = options;
   const diffViews = createDiffViewTracker();
   const loaded = new Set<string>();
+  const truncatedHashes = new Set<string>();
+  const bufferedEvents: EventEnvelope[] = [];
   const listeners = new Set<() => void>();
   let ask: ApprovalAsk | undefined;
   let attempt: { signature: string; key: string } | undefined;
@@ -150,13 +158,13 @@ export function createRunReviewController(
     approval: ApprovalView,
     current: ApprovalAsk,
     refusal?: ClientError,
-  ) {
+  ): MobileApprovalState {
     const code = refusal?.code;
     const excluded = code === "separation_of_duties" || code === "already_decided";
     // The action API can acknowledge a decision before the read model projects it.
     const submitted = acceptedBinding === bindingKey(approval);
     const { channels, viewArtifact } = current.friction;
-    return evaluateMobileApproval({
+    const evaluated = evaluateMobileApproval({
       ...options,
       run: detail.run,
       approval:
@@ -181,13 +189,32 @@ export function createRunReviewController(
       diffViews,
       ...(code === "stale_binding" ? { refusal: code } : {}),
     });
+    const hasTruncated =
+      (evaluated.mode === "require_diff" || evaluated.mode === "approve_ready") &&
+      approval.bindsTo.some(({ hash }) => truncatedHashes.has(hash));
+    if (hasTruncated) {
+      const webHandoffUrl = buildMobileWebHandoffUrl(options.serverOrigin, {
+        runId: detail.run.id,
+        ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+      });
+      return {
+        mode: "web_only",
+        canApprove: false,
+        canReject: evaluated.canReject,
+        canRequestChanges: evaluated.canRequestChanges,
+        reason: "This artifact was truncated on mobile. Review the full diff in the web app before approving.",
+        ...(webHandoffUrl ? { webHandoffUrl } : {}),
+      };
+    }
+    return evaluated;
   }
 
-  function stale(error: ClientError = staleError) {
+  function stale(error: ClientError = staleError, clearAttempt = false) {
     const { detail, approval } = snapshot;
     diffViews.clear();
     loaded.clear();
-    attempt = undefined;
+    truncatedHashes.clear();
+    if (clearAttempt) attempt = undefined;
     reviewAfterUpdate = true;
     update({
       approvalState:
@@ -208,6 +235,8 @@ export function createRunReviewController(
     // Clear previews when the user asks to review a fresh snapshot.
     diffViews.clear();
     loaded.clear();
+    truncatedHashes.clear();
+    bufferedEvents.length = 0;
     ask = undefined;
     update({
       revision,
@@ -242,11 +271,31 @@ export function createRunReviewController(
             )?.approval
         : undefined;
     if (previousBinding !== bindingKey(approval)) attempt = undefined;
+    const unavailableOpenState = (): MobileApprovalState => {
+      const highOrUnclassified =
+        detail.run.riskTier === undefined || detail.run.riskTier === "high";
+      const webHandoffUrl = highOrUnclassified
+        ? buildMobileWebHandoffUrl(options.serverOrigin, {
+            runId: detail.run.id,
+            ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+          })
+        : undefined;
+      return {
+        mode: highOrUnclassified ? "web_only" : "not_eligible",
+        canApprove: false,
+        canReject: false,
+        canRequestChanges: false,
+        reason: highOrUnclassified
+          ? "Decisions for this run require the web app."
+          : "Decisions are currently unavailable on mobile for this run.",
+        ...(webHandoffUrl ? { webHandoffUrl } : {}),
+      };
+    };
     const approvalState =
       open && ask
         ? evaluate(detail, open, ask)
         : inbox.ok && open
-          ? staleState
+          ? unavailableOpenState()
           : inbox.ok
             ? undefined
             : previousStale;
@@ -267,18 +316,26 @@ export function createRunReviewController(
   }
 
   async function loadDiff(hash: string): Promise<Result<DiffPreview>> {
-    if (
-      snapshot.loading ||
-      snapshot.approvalState?.mode === "stale" ||
-      !snapshot.artifacts.some((artifact) => artifact.hash === hash)
-    )
+    const artifact = snapshot.artifacts.find((item) => item.hash === hash);
+    if (snapshot.loading || snapshot.approvalState?.mode === "stale" || !artifact)
       return refuse({ message: "This artifact is unavailable in the current review." });
     const revision = snapshot.revision;
     const blob = await client.getBlob(hash);
     if (revision !== snapshot.revision) return refuse(staleError);
     if (!blob.ok) return blob;
-    loaded.add(hash);
-    return { ok: true, value: parseDiffBlob(blob.value) };
+    const preview = parseArtifactBlob(blob.value, artifact.type);
+    if (preview.truncated) {
+      truncatedHashes.add(hash);
+      loaded.delete(hash);
+      const { detail, approval, refusal } = snapshot;
+      if (detail && approval && ask) {
+        update({ approvalState: evaluate(detail, approval, ask, refusal) });
+      }
+    } else {
+      truncatedHashes.delete(hash);
+      loaded.add(hash);
+    }
+    return { ok: true, value: preview };
   }
 
   function markDiffViewed(approvalId: string, hash: string) {
@@ -289,6 +346,7 @@ export function createRunReviewController(
       !approval ||
       approval.approvalId !== approvalId ||
       approvalState?.mode === "stale" ||
+      truncatedHashes.has(hash) ||
       !loaded.has(hash) ||
       !approval.bindsTo.some((binding) => binding.hash === hash)
     )
@@ -310,7 +368,7 @@ export function createRunReviewController(
     const blob = await client.getBlob(hash);
     if (revision !== snapshot.revision) return refuse(staleError);
     return blob.ok
-      ? { ok: true, value: decodePreview(blob.value, { maxBytes: 64 * 1024, maxLines: 500 }) }
+      ? { ok: true, value: decodeTailPreview(blob.value, { maxBytes: 64 * 1024, maxLines: 500 }) }
       : blob;
   }
 
@@ -334,7 +392,9 @@ export function createRunReviewController(
     const signature = JSON.stringify([bindingKey(approval), decision, reason]);
     if (attempt?.signature !== signature) attempt = { signature, key: newIdempotencyKey() };
     const idempotencyKey = attempt.key;
+    bufferedEvents.length = 0;
     update({ submitting: true, refusal: undefined });
+    let replayEvents: EventEnvelope[] = [];
     try {
       const result = await client.actOnRun(
         runId,
@@ -351,10 +411,13 @@ export function createRunReviewController(
       if (revision !== snapshot.revision) return result;
       if (result.ok) {
         attempt = undefined;
+        bufferedEvents.length = 0;
         await reload();
       } else if (result.error.code === "stale_binding") {
-        stale(result.error);
+        bufferedEvents.length = 0;
+        stale(result.error, true);
       } else {
+        replayEvents = bufferedEvents.splice(0);
         const error = result.error;
         update({
           refusal: error,
@@ -367,6 +430,7 @@ export function createRunReviewController(
       return result;
     } finally {
       update({ submitting: false });
+      for (const pending of replayEvents) handleEvent(pending);
     }
   }
 
@@ -378,6 +442,10 @@ export function createRunReviewController(
       snapshot.detail?.events.some(({ id }) => id === event.id)
     )
       return;
+    if (snapshot.submitting) {
+      bufferedEvents.push(event);
+      return;
+    }
     stale();
   }
 

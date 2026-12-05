@@ -36,6 +36,7 @@ const config: ExpoConfig = {
   version: "0.0.0",
   platforms: ["ios", "android"],
   scheme: MOBILE_URL_SCHEME,
+  userInterfaceStyle: "automatic",
   ios: {
     bundleIdentifier: applicationId,
     associatedDomains: [`applinks:${serverOrigin.hostname}`],

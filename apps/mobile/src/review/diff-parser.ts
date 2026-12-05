@@ -17,6 +17,7 @@ export interface DiffFile {
   path: string;
   additions: number;
   deletions: number;
+  meta?: string[];
   hunks: DiffHunk[];
 }
 
@@ -63,6 +64,20 @@ export function decodePreview(bytes: Uint8Array, limits: PreviewLimits = {}): Te
   const text = new TextDecoder().decode(prefix, { stream: clipped });
   const preview = truncatePreview(text, limits);
   return { ...preview, truncated: clipped || preview.truncated };
+}
+
+/** Decode the tail of a log blob so failures at the end remain visible. */
+export function decodeTailPreview(bytes: Uint8Array, limits: PreviewLimits = {}): TextPreview {
+  const maxBytes = cap(limits.maxBytes, MAX_BYTES);
+  const maxLines = cap(limits.maxLines, MAX_LINES);
+  const clippedBytes = bytes.length > maxBytes;
+  let start = clippedBytes ? bytes.length - maxBytes : 0;
+  // Advance past any UTF-8 continuation bytes (10xxxxxx) after slicing from the tail.
+  while (start < bytes.length && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++;
+  const text = new TextDecoder().decode(bytes.subarray(start));
+  const lines = text.split("\n");
+  if (lines.length <= maxLines) return { text, truncated: clippedBytes };
+  return { text: lines.slice(lines.length - maxLines).join("\n"), truncated: true };
 }
 
 function decodeGitPath(raw: string) {
@@ -147,7 +162,21 @@ function parsePreview({ text, truncated }: TextPreview): DiffPreview {
       const current = file && !hasFileHeaders ? file : startFile(path);
       current.path = path;
       hasFileHeaders = true;
+    } else if (
+      file &&
+      (line.startsWith("old mode ") ||
+        line.startsWith("new mode ") ||
+        line.startsWith("new file mode ") ||
+        line.startsWith("deleted file mode ") ||
+        line.startsWith("rename from ") ||
+        line.startsWith("copy from ") ||
+        line.startsWith("Binary files "))
+    ) {
+      file.meta ??= [];
+      file.meta.push(line);
     } else if (file && (line.startsWith("rename to ") || line.startsWith("copy to "))) {
+      file.meta ??= [];
+      file.meta.push(line);
       file.path = decodeGitPath(line.slice(line.indexOf(" to ") + 4));
     } else if (file && line.startsWith("@@ ")) {
       const counts = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
@@ -168,4 +197,15 @@ export function parseUnifiedDiff(text: string, limits?: PreviewLimits): DiffPrev
 
 export function parseDiffBlob(bytes: Uint8Array): DiffPreview {
   return parsePreview(decodePreview(bytes));
+}
+
+const DIFF_ARTIFACT_TYPES = new Set(["text/diff", "git/change"]);
+
+/** Parses diff artifacts as unified diffs and preserves non-diff artifacts (specs, docs, JSON) as full text. */
+export function parseArtifactBlob(bytes: Uint8Array, artifactType?: string): DiffPreview {
+  const preview = decodePreview(bytes);
+  if (artifactType && !DIFF_ARTIFACT_TYPES.has(artifactType)) {
+    return { files: [], text: preview.text, truncated: preview.truncated };
+  }
+  return parsePreview(preview);
 }

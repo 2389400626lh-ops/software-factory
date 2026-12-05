@@ -1,6 +1,14 @@
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  ActivityIndicator,
+  AppState,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { ApprovalBar } from "./ApprovalBar.tsx";
 import type { MobileReviewRuntime } from "./context.tsx";
@@ -36,9 +44,28 @@ export function RunReviewScreen({
   useFocusEffect(
     useCallback(() => {
       if (!detail) return;
-      const stream = new AbortController();
+      let stream = new AbortController();
       void controller.watch(stream.signal);
-      return () => stream.abort();
+      let wasBackground = false;
+      const sub = AppState.addEventListener("change", (next) => {
+        if (next === "active") {
+          if (wasBackground) {
+            wasBackground = false;
+            stream.abort();
+            stream = new AbortController();
+            void controller.reload().then(() => {
+              if (!stream.signal.aborted) void controller.watch(stream.signal);
+            });
+          }
+        } else {
+          wasBackground = true;
+          stream.abort();
+        }
+      });
+      return () => {
+        sub.remove();
+        stream.abort();
+      };
     }, [controller, detail]),
   );
 

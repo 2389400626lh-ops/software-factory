@@ -81,9 +81,13 @@ function LogPreview({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry fetches the same hash again.
   useEffect(() => {
     let active = true;
-    void loadLog(hash).then((value) => {
-      if (active) setResult(value);
-    });
+    void loadLog(hash)
+      .then((value) => {
+        if (active) setResult(value);
+      })
+      .catch(() => {
+        if (active) setResult({ ok: false, error: { message: "Could not load gate log." } });
+      });
     return () => {
       active = false;
     };

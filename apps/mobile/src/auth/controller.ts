@@ -142,8 +142,8 @@ export function createMobileAuthController(options: MobileAuthOptions) {
               activeWorkspaceId: connection.session?.activeWorkspaceId ?? null,
               tokens,
             };
-            await storage.save(next);
             connection.session = next;
+            await storage.save(next);
           }),
         clearTokens: () => clear(connection),
         onSessionRevoked: () => finish(connection, expiredMessage),
@@ -292,18 +292,46 @@ export function createMobileAuthController(options: MobileAuthOptions) {
         return failure("Couldn’t save the workspace selection.", "session_storage");
       }
     },
+    async forgetSession(): Promise<void> {
+      const connection = current;
+      current = undefined;
+      if (connection) connection.clearing = true;
+      try {
+        await storage.clear();
+      } catch {
+        // Still leave restore_error so the user is never trapped on an unreachable server.
+      }
+      publish({ status: "signed_out" });
+    },
     async signOut(): Promise<Result<{ ok: true }>> {
       const connection = current;
       if (!connection || state.status !== "signed_in" || state.signingOut) return unavailable();
       const session = state;
       publish({ ...state, signingOut: true });
+      const withTimeout = <T>(work: Promise<T>, fallback: T): Promise<T> =>
+        Promise.race([
+          work,
+          new Promise<T>((resolve) => {
+            const timer = setTimeout(() => resolve(fallback), 5_000);
+            timer.unref?.();
+          }),
+        ]);
       try {
-        await options.onSignedOut?.(session);
+        await withTimeout(Promise.resolve(options.onSignedOut?.(session)), undefined);
       } catch {
         // Server logout also removes this device session's push registrations.
       }
       try {
-        return await connection.client.logout();
+        const result = await withTimeout(
+          connection.client.logout(),
+          failure("Sign-out timed out; local credentials were cleared.", "timeout"),
+        );
+        try {
+          await clear(connection);
+        } catch {
+          return failure("Couldn’t clear the session from this device.", "session_storage");
+        }
+        return result;
       } finally {
         finish(connection);
       }

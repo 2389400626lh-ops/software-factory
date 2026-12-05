@@ -53,18 +53,22 @@ function Preview({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry fetches the same hash again.
   useEffect(() => {
     let active = true;
-    void loadDiff(artifactHash).then((result) => {
-      if (!active) return;
-      if (result.ok) setPreview(result.value);
-      else setError(result.error.message);
-    });
+    void loadDiff(artifactHash)
+      .then((result) => {
+        if (!active) return;
+        if (result.ok) setPreview(result.value);
+        else setError(result.error.message);
+      })
+      .catch(() => {
+        if (active) setError("Could not load artifact preview.");
+      });
     return () => {
       active = false;
     };
   }, [artifactHash, loadDiff, attempt]);
 
   useEffect(() => {
-    if (preview) onDiffViewed(artifactHash);
+    if (preview && !preview.truncated) onDiffViewed(artifactHash);
   }, [preview, onDiffViewed, artifactHash]);
 
   if (error)

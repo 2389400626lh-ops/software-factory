@@ -141,6 +141,13 @@ export default function LoginScreen() {
               >
                 <Text style={styles.buttonLabel}>Try again</Text>
               </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                style={[styles.button, styles.secondary]}
+                onPress={() => void controller.forgetSession()}
+              >
+                <Text style={styles.secondaryLabel}>Sign out of this server</Text>
+              </Pressable>
             </View>
           ) : (
             <View style={styles.card}>
