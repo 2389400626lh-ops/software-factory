@@ -271,7 +271,7 @@ describe("compileFactory", () => {
     );
   });
 
-  it("refuses stage kinds the 1b engine doesn't run, and a missing runner", async () => {
+  it("refuses a missing runner while admitting Phase 4 wait stages", async () => {
     const result = await compileFactory(
       [
         factoryYaml({ defaults: {} }),
@@ -290,12 +290,7 @@ describe("compileFactory", () => {
     );
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.error.map((e) => [e.path, e.code])).toEqual(
-      expect.arrayContaining([
-        ["/spec/stages/0/id", "no-runner"],
-        ["/spec/stages/1/kind", "unsupported-stage"],
-      ]),
-    );
+    expect(result.error.map((e) => [e.path, e.code])).toEqual([["/spec/stages/0/id", "no-runner"]]);
   });
 
   it("stores a configuration as bytes whose hash is its digest", async () => {
