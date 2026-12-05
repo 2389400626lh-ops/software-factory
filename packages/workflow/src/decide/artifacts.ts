@@ -11,6 +11,7 @@ import type { CompiledWorkflow } from "../compile.ts";
 import type { BlobStore, ProducedArtifact, TriageResult } from "../contract.ts";
 import { loopOutput } from "../loop.ts";
 import { checkTaskList, outputOf, TASKS_TYPE } from "../spawn.ts";
+import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import {
   currentChange,
   latestPull,
@@ -232,7 +233,7 @@ export function recordArtifact(
       derivedFrom,
       ...(prev ? { supersedes: prev.hash } : {}),
       sizeBytes: a.sizeBytes ?? 0,
-      sensitivity: decl?.sensitivity ?? "normal",
+      sensitivity: spawnOutputSensitivity(m.s.inputs, decl?.sensitivity),
       ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
       ...(a.git
         ? {

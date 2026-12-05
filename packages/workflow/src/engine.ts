@@ -87,6 +87,7 @@ import {
   type Lineage,
   loadLineage,
   notifyDependents,
+  readSpawnInput,
   type SpawnerDeps,
   TASKS_TYPE,
 } from "./spawn.ts";
@@ -123,6 +124,7 @@ export type WorkflowEngineOptions = {
    */
   effectors: readonly Pick<Effector, "name" | "requiresApproval" | "guarantee">[];
   calendars?: DomainDeps["calendars"];
+  handoffs?: DomainDeps["handoffs"];
   identity: DomainDeps["identity"];
   /** The paths and size of a change, for the risk rules and approval resolvers. */
   describeChange?: (change: GitChange) => Promise<ChangeStats | undefined>;
@@ -238,6 +240,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
   let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
+    ...(options.handoffs && { handoffs: options.handoffs }),
     ...(options.calendars && { calendars: options.calendars }),
     configs,
     contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
@@ -490,6 +493,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
 
   /** What the spawn jobs use of this engine (spawn.ts). */
   const spawner: SpawnerDeps = {
+    ...(options.handoffs && { handoffs: options.handoffs }),
     view,
     async config(run) {
       await loadConfig(run.configDigest);
@@ -662,6 +666,34 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     handle,
     handleBranch,
     config: (digest: string) => configs.get(digest),
+    /** Trusted callers pass the authenticated reader. Only a binding from this child's
+     * creation event can be read, under the current parent/child grants. */
+    async readChildInput(runId: string, name: string, caller: Principal): Promise<Result<unknown>> {
+      const child = await view(runId);
+      const binding = child?.inputs?.find((input) => input.name === name);
+      if (!binding || !child?.parentRunId || !child.template || !options.handoffs)
+        return {
+          ok: false,
+          error: { code: "spawn_refused", message: "No authorized child input." },
+        };
+      return readSpawnInput(
+        options.handoffs,
+        {
+          parentRunId: child.parentRunId,
+          childRunId: runId,
+          caller,
+          workflow: `${child.template.name}@${child.template.version}`,
+        },
+        {
+          ref: name,
+          name,
+          type: binding.type,
+          schemaDigest: binding.schemaDigest,
+          sensitivity: binding.classification,
+        },
+        binding,
+      );
+    },
     /**
      * Wave 4 (P2-40b): how spawn stages' children are created: through `submit`, the
      * coordinator's `submitWorkItem` (`createCoordinator` attaches itself). Until one is attached

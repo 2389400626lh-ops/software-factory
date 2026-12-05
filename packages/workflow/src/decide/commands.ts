@@ -279,6 +279,7 @@ export type RunCommand =
     };
 
 export type DomainDeps = {
+  handoffs?: import("../spawn-inputs.ts").HandoffAuthority;
   calendars?: import("../wait.ts").ChangeCalendars;
   restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */

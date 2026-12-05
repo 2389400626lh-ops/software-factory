@@ -2,6 +2,7 @@ import type { Binding, ErrorInfo, FanoutStage, StageInstance, Usage } from "@age
 import type { ProducedArtifact } from "../contract.ts";
 import { branchAgent, branchGates, metricsOf, partitionViolation } from "../fanout.ts";
 import { remainingLoopBudget } from "../loop-reservation.ts";
+import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import { type BranchRecord, branchStage } from "../state.ts";
 import {
   connectionNeeds,
@@ -145,7 +146,7 @@ function recordBranchArtifact(
       derivedFrom,
       ...(prev ? { supersedes: prev.hash } : {}),
       sizeBytes: a.sizeBytes ?? 0,
-      sensitivity: decl?.sensitivity ?? "normal",
+      sensitivity: spawnOutputSensitivity(m.s.inputs, decl?.sensitivity),
       ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
       ...(a.git
         ? {

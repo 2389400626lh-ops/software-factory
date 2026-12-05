@@ -24,6 +24,7 @@ import type {
   EventEnvelope,
   FactoryEvent,
   GitPointer,
+  HandoffBinding,
   Limits,
   Principal,
   RiskTier,
@@ -339,6 +340,7 @@ export type SpawnPlan = {
     workItemId: string;
     runId: string;
     dependsOn: string[];
+    inputs?: HandoffBinding[];
   }[];
   /** The latest creation asked of the outbox: its timer, and how many were asked. */
   request?: { timer: string; n: number };
@@ -553,6 +555,7 @@ export type RunView = WaitJournal & {
    */
   parentRunId?: string;
   riskFloor?: RiskTier;
+  inputs?: HandoffBinding[];
   /** Wave 4 (P2-40b): this run's spawn stages' plans, by stage id. */
   spawned?: Record<string, SpawnPlan>;
   /** Wave 4 (ADR-0020 §4): the previews open now, oldest first. Absent when none is. */
@@ -948,7 +951,7 @@ export function reduceRun(
       const p = e.payload;
       s.spawned = {
         ...s.spawned,
-        [p.stage.id]: {
+        [iterationPath(p.stage)]: {
           stage: p.stage,
           template: p.template,
           ...(p.tasks === undefined ? {} : { tasks: p.tasks }),
@@ -958,6 +961,7 @@ export function reduceRun(
             workItemId: c.workItemId,
             runId: c.runId,
             dependsOn: [...c.dependsOn],
+            ...(c.inputs && { inputs: c.inputs }),
           })),
         },
       };
@@ -965,7 +969,7 @@ export function reduceRun(
     }
     case "stage.completed": {
       // A spawn stage that completed created every child it planned.
-      const plan = s.spawned?.[e.payload.stage.id];
+      const plan = s.spawned?.[iterationPath(e.payload.stage)];
       if (
         plan &&
         e.payload.outcome === "succeeded" &&
@@ -1399,7 +1403,7 @@ export function reduceRun(
       const spawn = check || merge || paths ? undefined : parseSpawnTimer(p.timerId);
       if (spawn) {
         // A spawn stage's children, asked of the outbox; it bounds no wait.
-        const plan = s.spawned?.[spawn.stage.id];
+        const plan = s.spawned?.[iterationPath(spawn.stage)];
         if (plan) plan.request = { timer: p.timerId, n: spawn.n };
       } else if (paths) {
         // A branch waits for the reservation in its way to end; the timer bounds no wait of the
@@ -1664,6 +1668,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
     ...(e.payload.groups === undefined ? {} : { groups: [...e.payload.groups] }),
     ...(e.payload.parentRunId === undefined ? {} : { parentRunId: e.payload.parentRunId }),
+    ...(e.payload.inputs && { inputs: e.payload.inputs }),
     ...(e.payload.riskFloor === undefined ? {} : { riskFloor: e.payload.riskFloor }),
   };
 }
