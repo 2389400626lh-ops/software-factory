@@ -1,7 +1,7 @@
 import type { InboxItemKind } from "@agentrail/contracts";
 import type { EffectGuarantee } from "@agentrail/workflow";
 
-export const notificationChannels = ["web_push", "slack"] as const;
+export const notificationChannels = ["web_push", "slack", "mobile_push"] as const;
 export type NotificationChannel = (typeof notificationChannels)[number];
 
 /** Selects which channels to notify the recipients on. Omit kinds to match every Inbox item. */
@@ -12,6 +12,8 @@ export interface NotificationRoute {
 
 export interface Notification {
   readonly userId: string;
+  readonly workspaceId?: string;
+  readonly approvalId?: string;
   readonly itemId: string;
   readonly runId: string;
   readonly kind: InboxItemKind;
