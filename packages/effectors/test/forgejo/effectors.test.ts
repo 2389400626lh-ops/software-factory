@@ -93,7 +93,15 @@ function fixture(after: ForgeChange) {
     if (!effector) throw Error("Missing merge effector");
     return effector;
   };
-  return { make, merge, journal, authorizeMerge };
+  return {
+    make,
+    merge,
+    journal,
+    authorizeMerge,
+    setCurrent: (value: ForgeChange) => {
+      current = value;
+    },
+  };
 }
 
 it("recovers an exact landed commit from a dropped reply even after the destination advances", async () => {
@@ -119,13 +127,29 @@ it("refuses a second mutation after a dropped reply and a head advance without c
 });
 
 it("refuses a second mutation after an ambiguous write even if both revisions still appear unchanged", async () => {
-  const { make, merge } = fixture(change);
-  await expect(make().apply(request, signal)).resolves.toMatchObject({ ok: false });
-  await expect(make().apply(request, signal)).resolves.toMatchObject({
-    ok: false,
-    error: { code: "outcome_unknown" },
+  const { make, merge, setCurrent } = fixture(change);
+  const unknown = { ok: false, retryable: true, error: { code: "outcome_unknown" } };
+  await expect(make().apply(request, signal)).resolves.toMatchObject(unknown);
+  const restarted = make();
+  await expect(restarted.apply(request, signal)).resolves.toMatchObject(unknown);
+  setCurrent({ ...change, state: "merged", landed: head });
+  await expect(restarted.apply(request, signal)).resolves.toMatchObject({
+    ok: true,
+    result: { mergeSha: head },
   });
   expect(merge).toHaveBeenCalledTimes(1);
+});
+
+it("reports a queued merge as unproven without reserving or dispatching a write", async () => {
+  const { make, merge, journal, setCurrent } = fixture(change);
+  setCurrent({ ...change, autoMerge: true });
+  await expect(make().apply(request, signal)).resolves.toMatchObject({
+    ok: false,
+    retryable: true,
+    error: { code: "outcome_unknown" },
+  });
+  expect(journal.reserve).not.toHaveBeenCalled();
+  expect(merge).not.toHaveBeenCalled();
 });
 
 it("writes no merge without a provider-fenced destination", async () => {

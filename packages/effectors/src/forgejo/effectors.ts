@@ -310,8 +310,9 @@ export function createForgejoEffectors(
         );
       if (initial.head !== head || initial.base !== base)
         return fail("revision_moved", "The Forgejo source or destination revision changed");
-      if (initial.state !== "open" || initial.draft || initial.autoMerge)
-        return fail("not_mergeable", "The Forgejo pull request is closed, draft or queued");
+      if (initial.autoMerge) return unknown();
+      if (initial.state !== "open" || initial.draft)
+        return fail("not_mergeable", "The Forgejo pull request is closed or draft");
       const permit = await options.authorizeMerge?.(request, initial, signal);
       if (!journal || permit?.base !== "provider_fenced")
         return fail(
@@ -321,12 +322,12 @@ export function createForgejoEffectors(
 
       const current = await client.readChange(key, signal);
       if (provesLanding(current)) return applied(current, head);
+      if (current.state === "merged" || current.autoMerge) return unknown();
       if (
         current.number !== key.number ||
         !sameRefs(current, headRef, baseRef) ||
         current.state !== "open" ||
         current.draft ||
-        current.autoMerge ||
         current.head !== head ||
         current.base !== base
       )
