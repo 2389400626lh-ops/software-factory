@@ -50,6 +50,7 @@ import type {
   Effector,
   EffectRequest,
   EffectResult,
+  GatePassRequest,
   GatePassRunner,
   IntegrationResult,
   Result,
@@ -94,6 +95,11 @@ export type SchedulerOptions = {
   executor: AgentStageExecutor;
   gates: GatePassRunner;
   benchPlacement?: BenchPlacement;
+  /** The composition root binds a domain reader and measurement freshness to this run and stage. */
+  gatePassInputs?(
+    run: RunView,
+    stage: GatePassRequest["stage"],
+  ): Pick<GatePassRequest, "artifacts" | "fresh">;
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
@@ -669,6 +675,7 @@ export function createScheduler(options: SchedulerOptions) {
     const controller = new AbortController();
     // A person's rerun bypasses the cache: the gates they named, or all of them. The pass's
     // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
+    const inputs = options.gatePassInputs?.(v, pass.stage);
     const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
     const done = (async () => {
       const result = await dispatchGatePass(
@@ -683,10 +690,12 @@ export function createScheduler(options: SchedulerOptions) {
           gates,
           workItem: v.workItem,
           ...(extra ? { rerun: extra } : {}),
+          ...(inputs?.artifacts && { artifacts: inputs.artifacts }),
+          ...((inputs?.fresh || extra?.length === 0) && { fresh: true }),
         },
         controller.signal,
       );
-      if (stopping && controller.signal.aborted) return;
+      if (controller.signal.aborted) return;
       let feedback: string | undefined;
       if (result.ok && result.value.feedback)
         feedback = await engine.options.blobs.put(result.value.feedback.text, "text/markdown");
@@ -812,7 +821,11 @@ export function createScheduler(options: SchedulerOptions) {
         at?.kind === "fanout" &&
         !TERMINAL.has(v?.status ?? "canceled") &&
         v?.fanout?.branches.some((b) => b.passId === passId && b.phase === "gates");
-      if (!branch && (at?.kind !== "gates" || at.passId !== passId)) pass.controller.abort();
+      if (
+        (v && TERMINAL.has(v.status)) ||
+        (!branch && (at?.kind !== "gates" || at.passId !== passId))
+      )
+        pass.controller.abort();
     }
     // The in-process worker takes what is ready, while it has free slots; a worker in another
     // process is woken to look.

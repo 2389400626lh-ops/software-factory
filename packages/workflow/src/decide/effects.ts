@@ -24,7 +24,7 @@ export function startEffect(
   stage: EffectStage,
   attempt: number,
 ): "started" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   const requires = m.deps.effectors.requiresApproval(stage.effector);
   if (requires === undefined) {
     block(m, "policy_denied", `The effector ${stage.effector} isn't installed.`, {
@@ -349,8 +349,14 @@ function unsettled(
   r: Extract<EffectResultBody, { ok: false }>,
   current: boolean,
 ): boolean {
-  if (guaranteeOf(m.deps, fx.effect) !== "lookup") return false;
+  const lookup = guaranteeOf(m.deps, fx.effect) === "lookup";
   const said = r.error.code === OUTCOME_UNKNOWN;
+  if (!lookup && !said) {
+    if (fx.unknownAfter === undefined) return false;
+    // A failed read after a pending write does not settle the original submission.
+    blockUnknownEffect(m, fx, r.error);
+    return true;
+  }
   // An earlier try (a retry follows one), or an earlier delivery of this try (redelivered after
   // the delivering process died), may have landed.
   const earlier = fx.tries > 1 || (fx.starts ?? 0) > 1;
@@ -360,6 +366,32 @@ function unsettled(
   const tries = fx.tries - (fx.unknownAfter ?? 0);
   const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
   const base = { runId: m.s.runId, idempotencyKey: fx.key, effect: fx.effect, kind: fx.kind };
+  if (said && r.retryable && retried) {
+    const prefix = fx.key + ":unknown:";
+    const previous = Object.keys(m.s.timers).find(
+      (id) => id.startsWith(prefix) && id.endsWith(":" + (fx.tries - 1)),
+    );
+    // The retry timer carries the start of this reconciliation window across restarts.
+    const [firstTry, expiresAt] = previous?.slice(prefix.length).split(":") ?? [];
+    const first = firstTry === undefined ? fx.tries : Number(firstTry);
+    const deadline = expiresAt === undefined ? mergeChecksDeadline(m, m.now) : Number(expiresAt);
+    const attempt = fx.tries - first + 1;
+    if (attempt < policy.max && m.now < deadline) {
+      emit(m, "effect.failed", { ...base, error: r.error, retryable: true });
+      const delay = Math.max(
+        lookup ? EFFECT_AMBIGUITY_MS : 0,
+        policy.backoffMs * 2 ** (attempt - 1),
+      );
+      setTimer(
+        m,
+        prefix + first + ":" + deadline + ":" + fx.tries,
+        "wait",
+        Math.min(deadline, m.now + delay),
+        { stage: fx.stage },
+      );
+      return true;
+    }
+  }
   if (r.retryable && !said && retried && tries < policy.max) {
     emit(m, "effect.failed", { ...base, error: r.error, retryable: true });
     // The call may have landed (a timeout, a 5xx, a reset connection), and may still be landing
@@ -375,15 +407,26 @@ function unsettled(
     );
     return true;
   }
+  blockUnknownEffect(m, fx, r.error);
+  return true;
+}
+
+function blockUnknownEffect(m: DecisionContext, fx: EffectRecord, cause: ErrorInfo) {
+  const base = { runId: m.s.runId, idempotencyKey: fx.key, effect: fx.effect, kind: fx.kind };
   const error = {
     code: OUTCOME_UNKNOWN,
     message:
-      `Nobody can tell whether ${fx.effect} landed: ${tries} ${tries === 1 ? "try" : "tries"} ended without settling it. Last error: ${r.error.message}`.slice(
+      `Nobody can tell whether ${fx.effect} landed: ${fx.tries} attempts. Last error: ${cause.message}`.slice(
         0,
         500,
       ),
   };
   emit(m, "effect.failed", { ...base, error, retryable: false });
+  awaitReconciliation(m, fx);
+}
+
+export function awaitReconciliation(m: DecisionContext, fx: EffectRecord) {
+  const current = m.s.current.kind === "effect" && m.s.current.key === fx.key;
   const cur = m.s.current;
   if (current || (cur.kind === "rollback" && fx.key === revertKeyOf(m.s.runId)))
     block(
@@ -392,7 +435,6 @@ function unsettled(
       `Check whether ${fx.effect} happened, then retry it: a retry looks for it first.`,
       { stage: fx.stage, blocked: { effect: fx.key } },
     );
-  return true;
 }
 
 /**
@@ -401,7 +443,11 @@ function unsettled(
  */
 export function retryEffect(m: DecisionContext, key: string) {
   const fx = m.s.effects[key];
-  if (fx?.status !== "failed" || fx.error?.code !== OUTCOME_UNKNOWN)
+  if (
+    fx?.status !== "failed" ||
+    fx.error?.code !== OUTCOME_UNKNOWN ||
+    Object.values(m.s.timers).some((t) => t.open && t.timerId.startsWith(key + ":unknown:"))
+  )
     refuse("not_applicable", "Only an effect whose outcome is unknown is retried by its key.");
   const effect = fx as EffectRecord;
   // A run that ended still records its revert and its issue status, and nothing else.
@@ -416,6 +462,8 @@ export function retryEffect(m: DecisionContext, key: string) {
       detail,
       stage: effect.stage,
     });
+    if (effect.kind === "effector" && effect.stage.id !== "revert")
+      status(m, "approved", { reason: "approved", stage: effect.stage });
   }
   requestAgain(m, effect);
 }

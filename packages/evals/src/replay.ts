@@ -58,6 +58,7 @@ function runCase(c: ReplayCase, variant: Variant, plan: ReplayPlan, store: Casse
 }
 
 type Row = {
+  split: ReplayCase["split"];
   caseId: string;
   possible: number;
   baseline: number | null;
@@ -72,6 +73,41 @@ function passFail(passed: number, paired: number) {
   return { pass: passed, fail: paired - passed, denominator: paired };
 }
 
+function scores(rows: Row[]) {
+  let paired = 0;
+  let baselinePass = 0;
+  let candidatePass = 0;
+  let baselineMissing = 0;
+  let candidateMissing = 0;
+  let deltaPoints = 0;
+  let possiblePoints = 0;
+  for (const row of rows) {
+    baselineMissing += Number(row.baseline === null);
+    candidateMissing += Number(row.candidate === null);
+    if (row.delta === null) continue;
+    paired++;
+    baselinePass += Number(row.baseline === row.possible);
+    candidatePass += Number(row.candidate === row.possible);
+    deltaPoints += row.delta;
+    possiblePoints += row.possible;
+  }
+  return {
+    coverage: {
+      total: rows.length,
+      paired,
+      excluded: rows.length - paired,
+      baselineMissing,
+      candidateMissing,
+    },
+    pairedScores: {
+      deltaPoints,
+      possiblePoints,
+      baseline: passFail(baselinePass, paired),
+      candidate: passFail(candidatePass, paired),
+    },
+  };
+}
+
 export function runReplay(input: {
   manifestJson: string;
   manifestDigest: string;
@@ -82,13 +118,6 @@ export function runReplay(input: {
   const loaded = loadCaseManifest(input.manifestJson, input.manifestDigest);
   if (!loaded.ok) return loaded;
   const rows: Row[] = [];
-  let paired = 0;
-  let baselinePass = 0;
-  let candidatePass = 0;
-  let baselineMissing = 0;
-  let candidateMissing = 0;
-  let deltaPoints = 0;
-  let possiblePoints = 0;
   let reviewMeasured = 0;
   let reviewMs = 0n;
   for (const c of loaded.manifest.cases) {
@@ -97,23 +126,15 @@ export function runReplay(input: {
     const candidate = runCase(c, "candidate", input.candidate, input.store);
     if (!candidate.ok) return candidate;
     const possible = Object.keys(c.expectedGates).length + 1;
-    let delta: number | null = null;
-    if (baseline.score !== null && candidate.score !== null) {
-      paired++;
-      baselinePass += Number(baseline.score === possible);
-      candidatePass += Number(candidate.score === possible);
-      delta = candidate.score - baseline.score;
-      deltaPoints += delta;
-      possiblePoints += possible;
-    }
-    baselineMissing += Number(baseline.score === null);
-    candidateMissing += Number(candidate.score === null);
+    const delta =
+      candidate.score !== null && baseline.score !== null ? candidate.score - baseline.score : null;
     if (c.humanReviewMs !== undefined) {
       reviewMs += BigInt(c.humanReviewMs);
       reviewMeasured++;
     }
     rows.push({
       caseId: c.id,
+      split: c.split,
       possible,
       baseline: baseline.score,
       candidate: candidate.score,
@@ -128,18 +149,10 @@ export function runReplay(input: {
     baselineConfig: input.baseline.configDigest,
     candidateConfig: input.candidate.configDigest,
     rows,
-    coverage: {
-      total: rows.length,
-      paired,
-      excluded: rows.length - paired,
-      baselineMissing,
-      candidateMissing,
-    },
-    pairedScores: {
-      deltaPoints,
-      possiblePoints,
-      baseline: passFail(baselinePass, paired),
-      candidate: passFail(candidatePass, paired),
+    ...scores(rows),
+    splits: {
+      test: scores(rows.filter((r) => r.split === "test")),
+      holdout: scores(rows.filter((r) => r.split === "holdout")),
     },
     humanReviewMs: {
       measured: reviewMeasured,

@@ -37,6 +37,13 @@ async function factoryWith(overrides: Record<string, unknown> = {}) {
         spec: {
           defaults: { limits: { max_cost_usd: 1, max_hours: 1 } },
           artifacts: { change: { type: "git/change" } },
+          gates: {
+            diff_limits: {
+              kind: "builtin.diff_limits",
+              max_files: 10,
+              enforcement: "hard_mandatory",
+            },
+          },
           approvals: { review: { approvers: { static: ["user:reviewer"] }, binds_to: "change" } },
           stages: [{ ...loop, ...overrides }],
         },
@@ -76,6 +83,41 @@ describe("bounded loop dispatch", () => {
     expect(checkpoint?.loop?.best?.hash).toBeTruthy();
     const resumed = recover(r.events.slice(cut), JSON.parse(JSON.stringify(checkpoint)));
     expect(resumed).toEqual(recover(r.events));
+  });
+  it("renews the iteration budget when the body finishes at its limit", async () => {
+    const factory = await factoryWith({
+      iteration_budget: { max_cost_usd: 0.25 },
+      body: [
+        { id: "implement", kind: "agent", permissions: "workspace_write", outputs: ["change"] },
+      ],
+    });
+    const t = await setup({ factory, costUsd: 0.25 });
+    const id = await t.submit({ workflow: "perf.search" });
+    await t.drain();
+    expect((await t.view(id)).loopResults?.search).toMatchObject({
+      iterations: 2,
+      stoppedBy: "until",
+    });
+  });
+  it("records a gate stage's submitted input in the current iteration", async () => {
+    const factory = await factoryWith({
+      body: [
+        { id: "implement", kind: "agent", permissions: "workspace_write", outputs: ["change"] },
+        { id: "review", kind: "gate", input: "implement.change", gates: ["diff_limits"] },
+      ],
+    });
+    const t = await setup({ factory, specsFrom: "perf.search" });
+    const id = await t.submit({ workflow: "perf.search" });
+    await t.drain();
+    const finished = (await t.events(id)).filter((e) => e.type === "loop.iteration_completed");
+    expect(finished).toHaveLength(2);
+    for (const e of finished) {
+      const output = e.payload.outputs.find((o) => o.stage.id === "search.review");
+      expect(output).toMatchObject({
+        stage: { iteration: e.payload.iteration },
+        binding: { name: "change" },
+      });
+    }
   });
   it("recovers the next dispatch after an iteration commits, with the same bindings, effects and boards", async () => {
     const factory = await factoryWith({
@@ -222,7 +264,10 @@ describe("bounded loop dispatch", () => {
       ["p1", "p2"].map((passId) => placement.acquire({ ...request, passId }, signal)),
     );
     expect(claims.map((c) => c.ok)).toEqual([true, false]);
-    if (claims[0]?.ok) await claims[0].lease.release();
+    if (claims[0]?.ok) {
+      expect(Date.parse(claims[0].lease.expiresAt) - Date.now()).toBeGreaterThan(60_000);
+      await claims[0].lease.release();
+    }
     expect((await placement.acquire(request, signal)).ok).toBe(true);
   });
 });
@@ -369,4 +414,61 @@ it("reserves partition paths under each iteration's holder", async () => {
       loopBranch: { runId: run.runId, loopId: "search", iteration, branch: 1 },
     })),
   );
+});
+
+it("closes an in-flight gate pass and aborts its runner when the loop deadline fires", async () => {
+  const factory = await factoryWith({
+    total_budget: { max_duration: "1m" },
+    body: [
+      { id: "implement", kind: "agent", permissions: "workspace_write", outputs: ["change"] },
+      { id: "confirm", kind: "gate", input: "implement.change", gates: ["diff_limits"] },
+    ],
+  });
+  let passId = "";
+  let signal: AbortSignal | undefined;
+  const t = await setup({
+    factory,
+    scheduler: {
+      gates: {
+        async run(req, active) {
+          passId = req.passId;
+          signal = active;
+          await new Promise<void>((resolve) =>
+            active.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          return { ok: false, error: { code: "aborted", message: "Loop ended" } };
+        },
+      },
+    },
+  });
+  const id = await t.submit({ workflow: "perf.search" });
+  for (let i = 0; i < 100 && !signal; i++) {
+    await t.scheduler.tick();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  expect(signal?.aborted).toBe(false);
+  t.clock.now += 60_000;
+  await t.scheduler.tick();
+  expect(signal?.aborted).toBe(true);
+  await t.drain();
+  const v = await t.view(id);
+  expect(v.loopResults?.search?.stoppedBy).toBe("budget");
+  const expired = v.passes[passId];
+  if (!expired) throw Error("Missing timed-out gate pass");
+  expect(expired.outcome).toBe("error");
+  await t.engine.recordGateEvents(id, [
+    {
+      key: "late-completion",
+      type: "gate.pass_completed",
+      payload: {
+        runId: id,
+        passId: expired.passId,
+        stage: expired.stage,
+        artifactHash: expired.artifactHash,
+        outcome: "satisfied",
+      },
+    },
+  ]);
+  expect((await t.view(id)).passes[expired.passId]?.outcome).toBe("error");
+  expect((await t.checkLog()).matches).toBe(true);
 });

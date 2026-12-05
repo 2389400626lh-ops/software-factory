@@ -100,12 +100,12 @@ function scenario(config = policy) {
       },
     });
   }
-  function request(runId: string, predicted: boolean) {
+  function request(runId: string, predicted: boolean, approvalId = "ap1", binding = bindsTo) {
     emit("approval.requested", {
       runId,
-      approvalId: "ap1",
+      approvalId,
       stage,
-      bindsTo,
+      bindsTo: binding,
       policy: "review",
       quorum: [{ group: "eng", required: 1 }],
       authority: decisionAuthoritySnapshot(
@@ -440,6 +440,54 @@ describe("earned authority", () => {
     s.audit("pass");
     s.emit("change.resolved", merged);
     expect(Object.keys(s.state.audits)).toHaveLength(0);
+  });
+  it("keeps a shadow false positive when a human requests changes and approves a revision", () => {
+    const s = scenario();
+    const runId = "r_revised";
+    s.promote("shadow");
+    s.pair("r_other", false, false);
+    s.request(runId, true);
+    s.emit(
+      "approval.decided",
+      {
+        runId,
+        approvalId: "ap1",
+        bindsTo,
+        decision: "request_changes",
+        channel: "web",
+        comment: "revise",
+      },
+      true,
+    );
+    const revision = { runId, approvalId: "ap2", bindsTo: [{ name: "change", hash: hash(8) }] };
+    s.request(runId, true, revision.approvalId, revision.bindsTo);
+    s.emit("approval.decided", { ...revision, decision: "approve", channel: "web" }, true);
+    s.emit("approval.satisfied", revision);
+    s.emit("change.resolved", {
+      runId,
+      resolution: "merged",
+      artifactHash: hash(8),
+      headSha: gitSha(8),
+      observedVia: "poll",
+    });
+    s.tick(start + 15 * DAY);
+    expect(s.state.cohort).toMatchObject({ eligibleRuns: 2, agreements: 1, falsePositives: 1 });
+    s.promote("auto");
+    expect(s.state.fence.mode).toBe("shadow");
+  });
+  it("preserves an independent decline after the pull request closes", () => {
+    const s = scenario();
+    s.promote("shadow");
+    s.pair("r_closed", false, false);
+    s.emit("change.resolved", {
+      runId: "r_closed",
+      resolution: "closed",
+      headSha: gitSha(1),
+      observedVia: "poll",
+    });
+    s.pair("r_other", false, false);
+    s.promote("auto");
+    expect(s.state.fence.mode).toBe("auto");
   });
   it("counts only a final independent decision on the predicted binding", () => {
     const s = scenario();

@@ -28,7 +28,7 @@ export function startLive(
   stage: VerifyLiveStage,
   attempt: number,
 ): "started" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   const merged = m.s.merged;
   if (!merged) {
     block(m, "policy_denied", `Stage ${stage.id} watches a merged change, and nothing merged.`, {

@@ -10,6 +10,7 @@ import { admissionBlock, isAdmitTimer, readmit } from "./budget.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, emit } from "./context.ts";
 import {
+  awaitReconciliation,
   failCurrentEffect,
   mergeChecksDeadline,
   mergeChecksTimeout,
@@ -38,7 +39,8 @@ export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: 
       loop.completed < loop.iteration &&
       (m.s.current.kind === "fanout" ||
         m.s.current.kind === "agent" ||
-        m.s.current.kind === "gates")
+        m.s.current.kind === "gates" ||
+        m.s.current.kind === "live")
     )
       stopLoopForBudget(m);
     return;
@@ -63,6 +65,20 @@ export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: 
   if (isAdmitTimer(cmd.timerId)) {
     const refused = admissionBlock(m);
     if (refused) readmit(m, refused);
+    return;
+  }
+  const unknown = /^(.*):unknown:\d+:(\d+):(\d+)$/.exec(cmd.timerId);
+  if (unknown) {
+    const fx = m.s.effects[unknown[1]!];
+    if (
+      fx?.status === "failed" &&
+      fx.retryable &&
+      fx.tries === Number(unknown[3]) &&
+      fx.error?.code === "outcome_unknown"
+    ) {
+      if (m.now >= Number(unknown[2])) awaitReconciliation(m, fx);
+      else requestAgain(m, fx);
+    }
     return;
   }
   const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);

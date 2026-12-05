@@ -11,6 +11,7 @@ import {
   API_ROUTES,
   type ApiError,
   type ApprovalChannel,
+  approverRunEvent,
   type DirectoryAuthentication,
   EVENT_HEAD_HEADER,
   type EventId,
@@ -609,7 +610,7 @@ export function createApp(options: AppOptions) {
       for (const event of body.events) {
         const shown = await access.disclose(event);
         if (shown === null) return denied(c, "unauthenticated");
-        if (shown) events.push(shown);
+        if (shown) events.push(approverRunEvent(shown));
       }
       const who = c.get("caller");
       const sandbox =
@@ -667,7 +668,7 @@ export function createApp(options: AppOptions) {
         ...(sandbox && { sandbox }),
       });
     }
-    return c.json(body);
+    return c.json({ ...body, events: body.events.map(approverRunEvent) });
   });
 
   app.get(API_ROUTES.inbox, async (c) => {

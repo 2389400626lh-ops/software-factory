@@ -114,14 +114,16 @@ export function checkLeakage(manifest: CaseManifest) {
       return { code: "restricted-source" as const, sourceId: s.id };
   }
   const reservedIds = new Set(manifest.cases.map((c) => c.id));
-  const reservedFamilies = new Set<string>();
+  const reservedFamilies = new Map<string, ReplayCase["split"]>();
   const reservedContent = new Set<string>();
   for (const c of manifest.cases) {
     reservedContent.add(c.baseSnapshot);
     for (const id of c.sourceIds) {
       const source = catalog.get(id);
       if (!source) return { code: "unknown-source" as const, sourceId: id };
-      reservedFamilies.add(source.family);
+      const previous = reservedFamilies.get(source.family);
+      if (previous && previous !== c.split) return { code: "case-leakage" as const, sourceId: id };
+      reservedFamilies.set(source.family, c.split);
       reservedContent.add(source.contentDigest);
     }
   }

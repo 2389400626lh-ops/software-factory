@@ -107,8 +107,8 @@ describe("exclusive bench runner", () => {
     );
     if (!first?.ok) throw new Error("first acquisition failed");
     expect(second).toEqual({ ok: false, reason: "unavailable" });
-    const pass = await f.open(first.lease);
-    await expect(f.open({ ...first.lease })).rejects.toThrow("exclusive");
+    await expect(f.open({ ...first.lease, hostId: "wrong" })).rejects.toThrow("exclusive");
+    const pass = await f.open({ ...first.lease });
     const cleanup = Promise.withResolvers<void>();
     f.workspace.dispose = () => cleanup.promise;
     const closing = pass.dispose();
@@ -159,7 +159,7 @@ describe("exclusive bench runner", () => {
       ...proof,
       manifest: Object.fromEntries(Object.entries(proof.manifest).reverse()),
     };
-    expect(f.runner.verify(reordered, lease, inputs)).toBe(true);
+    expect(f.runner.verify(reordered, { ...lease }, inputs)).toBe(true);
     const tampered: SignedBenchProof = structuredClone(proof);
     tampered.signature = Buffer.alloc(64).toString("base64");
     expect(f.runner.verify(tampered, lease, inputs)).toBe(false);
@@ -195,6 +195,19 @@ describe("exclusive bench runner", () => {
     await expect(pass.exec("head", command)).rejects.toThrow("bindings");
     expect(pass.benchProof).toBeUndefined();
     expect(f.state.busy).toBe(false);
+  });
+  it("allows an active measurement to outlast the idle timeout", async () => {
+    const f = fixture();
+    const lease = await f.acquire({ idleTimeout: "1s" });
+    const pass = await f.open({ ...lease });
+    const exec = f.workspace.exec.bind(f.workspace);
+    f.workspace.exec = async (...args) => {
+      f.state.now += 5_000;
+      return exec(...args);
+    };
+    await pass.exec("head", command);
+    expect(f.runner.verify(pass.benchProof, lease, inputs)).toBe(true);
+    await pass.dispose();
   });
   it("reaps an abandoned idle workspace and admits a subsequent pass", async () => {
     const f = fixture();

@@ -75,7 +75,7 @@ export function enter(
   stage: Stage,
   attempt = (m.s.attempts[stage.id] ?? 0) + 1,
 ): "started" | "skipped" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   if (stage.when !== undefined && !m.s.skipped.includes(stage.id)) {
     const holds = evalCondition(stage.when, scope(m));
     if (!holds.ok) {
@@ -91,7 +91,7 @@ export function enter(
     if (!holds.value) {
       emit(m, "stage.skipped", {
         runId: m.s.runId,
-        stage: { id: stage.id, attempt: Math.max(1, m.s.attempts[stage.id] ?? 1) },
+        stage: { ...instance, attempt: Math.max(1, m.s.attempts[stage.id] ?? 1) },
         reason: "when_false",
         kind: stage.kind,
       });

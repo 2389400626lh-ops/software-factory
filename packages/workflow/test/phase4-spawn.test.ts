@@ -231,6 +231,12 @@ describe("typed spawn handoffs", () => {
     ])
       expect(check(authority(() => ({ ...facts, approval })))).toBe(false);
     const restricted = { ...facts, binding: { ...binding, classification: "restricted" as const } };
+    const { sanitizationApprovalId: _id, ...unsigned } = restricted.binding;
+    expect(
+      check(
+        authority(() => ({ ...restricted, restrictedOutputsEnforced: true, binding: unsigned })),
+      ),
+    ).toBe(false);
     expect(check(authority(() => restricted))).toBe(false);
     expect(check(authority(() => ({ ...restricted, restrictedOutputsEnforced: true })))).toBe(true);
     expect(check(authority())).toBe(true);

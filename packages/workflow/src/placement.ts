@@ -355,6 +355,8 @@ export function exclusiveBenchPlacement(
     clean(leaseId: string): Promise<void>;
   }[],
   now: () => number = Date.now,
+  /** Crash-recovery deadline. The host enforces idleTimeout while idle. */
+  ttlMs = 60 * 60_000,
 ): BenchPlacement & { reap(): Promise<void> } {
   const hostKey = (hostId: string) => JSON.stringify(["bench-host", hostId]);
   async function clear(key: string, id: string) {
@@ -376,8 +378,9 @@ export function exclusiveBenchPlacement(
       }
     },
     async acquire(request, signal) {
-      const ttl = parseDuration(request.idleTimeout);
-      if (!ttl || !Number.isSafeInteger(ttl)) return { ok: false, reason: "unsupported" };
+      const idle = parseDuration(request.idleTimeout);
+      if (!idle || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647)
+        return { ok: false, reason: "unsupported" };
       const eligible = hosts.filter(
         (h) => h.pool === request.pool && h.cpuGovernor === request.cpuGovernor,
       );
@@ -387,7 +390,7 @@ export function exclusiveBenchPlacement(
         for (const host of eligible) {
           const key = hostKey(host.hostId);
           if (await tx.get("lease", key)) continue;
-          const expiresAt = new Date(now() + ttl).toISOString();
+          const expiresAt = new Date(now() + ttlMs).toISOString();
           await tx.put(
             "lease",
             key,

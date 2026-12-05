@@ -1,6 +1,6 @@
 import type { LoopStage, StageInstance } from "@agentrail/contracts";
 import { evalCondition } from "../cel.ts";
-import { rankCandidates } from "../fanout.ts";
+import { passGatesOf, rankCandidates } from "../fanout.ts";
 import { loopAllowance, usageUsd } from "../loop-reservation.ts";
 import { stageCompleted } from "./artifacts.ts";
 import { budgetOf, runLimits } from "./budget.ts";
@@ -74,7 +74,7 @@ export function iterationFinished(m: DecisionContext) {
       const a = Object.values(selected.artifacts).find((a) => a.hash === candidate.artifactHash);
       if (a) best = { name: a.name, hash: a.hash };
     }
-  } else best = loop.outputs.at(-1)?.binding ?? best;
+  } else best = loop.outputs.findLast((o) => o.stage.branch === undefined)?.binding ?? best;
   const usages = m.s.usage.slice(loop.usageFrom);
   emit(m, "loop.iteration_completed", {
     runId: m.s.runId,
@@ -93,7 +93,7 @@ export function iterationFinished(m: DecisionContext) {
   const budget = loopAllowance(m.s, def, runLimits(m), m.now);
   const reason = until.value
     ? "until"
-    : budget?.exhaustedTotal || budget?.exhaustedIteration || budgetOf(m).exceeded
+    : budget?.exhaustedTotal || budgetOf(m).exceeded
       ? "budget"
       : loop.iteration >= (def.max_iterations ?? 0)
         ? "max_iterations"
@@ -135,6 +135,25 @@ export function stopLoopForBudget(m: DecisionContext) {
   if (m.s.timers[deadline]?.open)
     emit(m, "timer.canceled", { timerId: deadline, reason: "budget_exceeded" });
   const cur = m.s.current;
+  for (const pass of Object.values(m.s.passes)) {
+    if (
+      !pass.outcome &&
+      pass.stage.iteration === loop.iteration &&
+      pass.stage.id.startsWith(loop.stage.id + ".")
+    ) {
+      const gates = pass.gates ?? passGatesOf(m.config.definition.spec.stages, pass.stage);
+      const stoppedAt = gates.find((name) => !pass.results[name]) ?? gates[0];
+      if (!stoppedAt) continue;
+      emit(m, "gate.pass_completed", {
+        runId: m.s.runId,
+        passId: pass.passId,
+        stage: pass.stage,
+        artifactHash: pass.artifactHash,
+        outcome: "error",
+        stoppedAt,
+      });
+    }
+  }
   if (cur.kind === "agent" && cur.stage.iteration === loop.iteration && cur.lease)
     releaseLease(m, cur.lease, "canceled");
   if (cur.kind === "fanout" && cur.stage.iteration === loop.iteration) cancelBranches(m);
