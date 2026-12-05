@@ -1,11 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import type { RunDetailResponse } from "@agentrail/contracts";
+import type { Notifier } from "@agentrail/notify";
 import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
 import { type Change, gates, type HostedExecutor, type Mode, type Task } from "./executor.ts";
 import { id, type Workspace } from "./model.ts";
+import { dispatchRunPush } from "./push.ts";
 import { digest } from "./storage.ts";
 
 const ok = <T>(value: T) => ({ ok: true as const, value });
@@ -21,6 +23,7 @@ export function coordinator(
   executor: HostedExecutor | undefined,
   mode: Mode,
   delay: number,
+  notifier?: Notifier,
 ) {
   const policies = blobPolicies(blobs);
   const jobs = new Set<Promise<void>>();
@@ -66,7 +69,7 @@ export function coordinator(
   }
   async function advance(runId: string) {
     const w = await workspace();
-    await command(async (writer) => {
+    const committed = await command(async (writer) => {
       const r = await writer.getRun(runId);
       if (!r || !executor) return;
       const status = r.run.status;
@@ -152,8 +155,17 @@ export function coordinator(
         });
       }
       await append(writer, b);
+      return { facts: b.facts, previous: r };
     });
+    if (committed && notifier) {
+      try {
+        await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
+      } catch {
+        console.error("Hosted mobile push dispatch unavailable");
+      }
+    }
   }
+
   function schedule(runId: string) {
     if (closing) return;
     const job = (async () => {

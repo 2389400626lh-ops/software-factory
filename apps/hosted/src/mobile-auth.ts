@@ -7,6 +7,7 @@ import {
   parseMobileRefreshRequest,
   HOSTED_MOBILE_ROUTES as routes,
 } from "@agentrail/contracts";
+import type { MobileDeviceTokenStore } from "@agentrail/notify";
 import { type Catalog, fail, id, publicUser, type User } from "./model.ts";
 import { matchesPassword } from "./security.ts";
 import { digest } from "./storage.ts";
@@ -97,10 +98,31 @@ export function mobileAuth(
   path: string,
   input: unknown,
   ip: string,
+  registrations: MobileDeviceTokenStore,
   family?: DeviceFamily,
 ) {
   const now = Date.now();
-  const families = (s.deviceFamilies ?? []).filter((f) => f.until > now);
+  // A token-store failure must never restore a revoked access/refresh family.
+  function unregister(sessionId: string) {
+    try {
+      registrations.removeBySession(sessionId);
+    } catch {
+      s.pendingPushRemovals ??= [];
+      s.pendingPushRemovals.push(sessionId);
+    }
+  }
+  const pending = s.pendingPushRemovals;
+  delete s.pendingPushRemovals;
+  for (const sessionId of pending ?? []) unregister(sessionId);
+  const families = (s.deviceFamilies ?? []).filter((f) => {
+    if (f.until > now) return true;
+    unregister(f.device.deviceSessionId);
+    return false;
+  });
+  function revoke(target: DeviceFamily) {
+    unregister(target.device.deviceSessionId);
+    s.deviceFamilies = families.filter((row) => row !== target);
+  }
   s.deviceFamilies = families;
   if (path === routes.login && req.method === "POST") {
     const login = parseMobileLoginRequest(input);
@@ -147,7 +169,7 @@ export function mobileAuth(
       f.accessUntil = Math.min(now + accessLifetime, f.until);
       f.device.lastUsedAt = new Date(now).toISOString();
     } else if (hash !== f.spent.at(-1) || now >= (f.retryUntil ?? 0)) {
-      s.deviceFamilies = families.filter((row) => row !== f);
+      revoke(f);
       return unauthorized();
     }
     const access = successor(refresh.refreshToken, f.rotationNonce!, "access");
@@ -171,7 +193,7 @@ export function mobileAuth(
     if (!selected) fail(404, "Unknown device session");
     target = selected;
   } else if (path !== routes.logout || req.method !== "POST") fail(404, "Unknown mobile route");
-  s.deviceFamilies = families.filter((f) => f !== target);
+  revoke(target);
   return new Response(null, { status: 204 });
 }
 

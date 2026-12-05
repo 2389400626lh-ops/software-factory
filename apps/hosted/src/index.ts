@@ -29,6 +29,7 @@ import {
   summary,
   type Workspace,
 } from "./model.ts";
+import { hostedPush, type MobilePushOptions } from "./push.ts";
 import { runtime } from "./runtime.ts";
 import {
   bearerCredential,
@@ -39,6 +40,7 @@ import {
   workspaceName,
 } from "./security.ts";
 import { kmsProvider, openStorage } from "./storage.ts";
+import { type MobileLinks, wellKnown } from "./well-known.ts";
 
 export type { PoolDriver } from "./executor.ts";
 export interface HostedExecutor extends BaseExecutor {
@@ -47,6 +49,8 @@ export interface HostedExecutor extends BaseExecutor {
 export interface HostedOptions {
   dataDir?: string;
   webDir?: string;
+  mobileLinks?: MobileLinks;
+  mobilePush?: MobilePushOptions;
   delayMs?: number;
   executorMode?: Mode;
   executor?: HostedExecutor;
@@ -72,6 +76,23 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const push = hostedPush(dir, options.mobilePush, (device) =>
+    catalog(
+      false,
+      async (s) =>
+        !!s.deviceFamilies?.some(
+          (f) =>
+            f.userId === device.userId &&
+            f.device.deviceSessionId === device.deviceSessionId &&
+            f.until > Date.now(),
+        ) &&
+        s.workspaces.some(
+          (w) =>
+            w.id === device.workspaceId &&
+            w.members.some((m) => m.userId === device.userId && m.role !== "viewer"),
+        ),
+    ),
+  );
   const kms = options.kms ?? kmsProvider(dir);
   const storage = await openStorage(dir);
   async function catalog<T>(write: boolean, fn: (s: Catalog, tx: StoreTransaction) => Promise<T>) {
@@ -119,6 +140,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         mode,
         delay,
         version,
+        push.notifier,
       );
       runtimes.set(w.id, value);
       value.catch(() => runtimes.delete(w.id));
@@ -182,6 +204,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
     if (path === "/status" && req.method === "GET") return status.fetch(req);
     if (!path.startsWith("/api/")) {
       if (!["GET", "HEAD"].includes(req.method)) fail(405, "Unsupported method");
+      const association = wellKnown(path, options.mobileLinks);
+      if (association) return req.method === "HEAD" ? new Response(null, association) : association;
       const file = await serveStatic(webDir, path);
       return new Response(req.method === "HEAD" ? null : (file.body as Uint8Array<ArrayBuffer>), {
         status: file.status,
@@ -195,13 +219,19 @@ export async function createHostedApp(options: HostedOptions = {}) {
       bearer ? mobileIdentity(s, bearer, workspaceHeader) : identify(s, tx, token, selected);
     if (path.startsWith("/api/hosted/mobile/")) {
       if (!exchange && !bearer) fail(401, "Device session required");
-      const input = exchange ? await body(req) : undefined;
+      const pushRoute =
+        path === HOSTED_MOBILE_ROUTES.pushDevices ||
+        path.startsWith(`${HOSTED_MOBILE_ROUTES.pushDevices}/`);
+      const input = exchange || (pushRoute && req.method === "POST") ? await body(req) : undefined;
       return catalog(req.method !== "GET", async (s) => {
         const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
         if (bearer && !identity?.user) fail(401, "Invalid device session");
-        if (path.startsWith(HOSTED_MOBILE_ROUTES.pushDevices) && !identity?.activeId)
-          fail(403, "Workspace membership required");
-        return mobileAuth(s, req, path, input, clientIp(req, peer), identity?.family);
+        if (pushRoute) {
+          if (!identity?.family) fail(401, "Device session required");
+          if (!identity.activeId) fail(403, "Workspace membership required");
+          return push.device(req.method, path, input, identity.family, identity.activeId);
+        }
+        return mobileAuth(s, req, path, input, clientIp(req, peer), push.tokens, identity?.family);
       });
     }
     if (path.startsWith("/api/v0/")) {

@@ -53,6 +53,7 @@ export interface Workspace {
 }
 export interface Catalog {
   deviceFamilies?: DeviceFamily[];
+  pendingPushRemovals?: string[];
   mobileLoginAttempts?: Record<string, { count: number; until: number }>;
   users: User[];
   workspaces: Workspace[];
