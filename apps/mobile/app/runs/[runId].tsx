@@ -1,23 +1,35 @@
 import { MOBILE_RUN_ID_PATTERN } from "@agentrail/contracts";
-import { Stack, useLocalSearchParams } from "expo-router";
-import { StyleSheet, Text } from "react-native";
+import { Redirect, Stack, useLocalSearchParams } from "expo-router";
+import { ActivityIndicator, Text } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { useMobileSession } from "../../src/auth/context.tsx";
 import { useMobileReviewRuntime } from "../../src/review/context.tsx";
 import { RunReviewScreen } from "../../src/review/RunReviewScreen.tsx";
+import { useMobileTheme } from "../../src/ui/theme.ts";
 
 export default function RunRoute() {
   const { runId } = useLocalSearchParams<{ runId?: string }>();
   const runtime = useMobileReviewRuntime();
+  const { state } = useMobileSession();
+  const { colors, styles } = useMobileTheme();
   const validRun = typeof runId === "string" && MOBILE_RUN_ID_PATTERN.test(runId);
+
+  if (state.status === "signed_out" || state.status === "restore_error") {
+    return <Redirect href="/(auth)/login" />;
+  }
 
   return (
     <>
       <Stack.Screen options={{ title: "Run review" }} />
-      {validRun && runtime ? (
-        <RunReviewScreen runId={runId} runtime={runtime} />
+      {state.status === "hydrating" || state.status === "signing_in" ? (
+        <SafeAreaView edges={["bottom", "left", "right"]} style={[styles.screen, { padding: 20 }]}>
+          <ActivityIndicator color={colors.accent} accessibilityLabel="Restoring session" />
+        </SafeAreaView>
+      ) : validRun && runtime ? (
+        <RunReviewScreen key={runId} runId={runId} runtime={runtime} />
       ) : (
-        <SafeAreaView edges={["bottom", "left", "right"]} style={styles.screen}>
-          <Text accessibilityRole="alert" style={styles.message}>
+        <SafeAreaView edges={["bottom", "left", "right"]} style={[styles.screen, { padding: 20 }]}>
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.body}>
             {validRun ? "Sign in to a workspace to review this run." : "This run link is invalid."}
           </Text>
         </SafeAreaView>
@@ -25,8 +37,3 @@ export default function RunRoute() {
     </>
   );
 }
-
-const styles = StyleSheet.create({
-  screen: { flex: 1, padding: 16, backgroundColor: "#F4F7FB" },
-  message: { color: "#3E5169", fontSize: 16 },
-});

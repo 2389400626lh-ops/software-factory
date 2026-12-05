@@ -243,3 +243,23 @@ it("reuses rotated tokens when another workspace's stale 401 arrives after refre
   expect((await slow).ok).toBe(true);
   expect(refreshes).toBe(1);
 });
+
+it("exchanges an SSO code without cookies and persists both tokens together", async () => {
+  const input = {
+    code: "test-code",
+    state: "test-state-123456",
+    codeVerifier: "x".repeat(43),
+    deviceId: "phone",
+  };
+  const { client, setTokens } = fixture(async (url, init) => {
+    expect(url).toBe(baseUrl + routes.ssoExchange);
+    expect(init.credentials).toBe("omit");
+    expect(JSON.parse(String(init.body))).toEqual(input);
+    return Response.json(auth);
+  });
+  expect(await client.exchangeSsoCode(input)).toEqual({ ok: true, value: auth });
+  expect(setTokens).toHaveBeenCalledTimes(1);
+  expect(setTokens).toHaveBeenCalledWith(
+    expect.objectContaining({ accessToken: auth.accessToken, refreshToken: auth.refreshToken }),
+  );
+});

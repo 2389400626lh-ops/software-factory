@@ -1,9 +1,11 @@
-import type {
-  MobileAuthResponse,
-  MobileLoginRequest,
-  MobileSessionSummary,
-  MobileUserSummary,
-  MobileWorkspaceSummary,
+import {
+  MOBILE_URL_SCHEME,
+  type MobileAuthResponse,
+  type MobileAuthTokens,
+  type MobileLoginRequest,
+  type MobileSessionSummary,
+  type MobileUserSummary,
+  type MobileWorkspaceSummary,
 } from "@agentrail/contracts";
 import {
   type ClientOptions,
@@ -17,6 +19,7 @@ import {
   type MobileSession,
   type MobileSessionStorage,
 } from "../model/session-store.ts";
+import { generatePkcePair, generateState, parseSsoCallbackUrl } from "./pkce.ts";
 
 type SignedIn = {
   status: "signed_in";
@@ -48,15 +51,75 @@ export interface MobileAuthOptions {
 }
 
 type SignIn = Omit<MobileLoginRequest, "deviceId"> & { serverOrigin: string };
+type SsoProvider = { id: string; label: string };
+type SsoSignIn = Pick<SignIn, "serverOrigin" | "deviceName" | "platform"> & {
+  providerId: string;
+  openAuthSession: (authorizeUrl: string, redirectUri: string) => Promise<string | undefined>;
+  randomBytes?: () => Uint8Array;
+};
 type Connection = {
   client: HostedMobileClient;
   session: MobileSession | null;
   writes: Promise<void>;
   revoked: Set<string>;
   clearing: boolean;
+  setTokens: (tokens: MobileAuthTokens) => Promise<void>;
 };
 
 const expiredMessage = "Session expired — please sign in again";
+const ssoRedirectUri = `${MOBILE_URL_SCHEME}://auth/callback`;
+const ssoBase = "/api/hosted/mobile/auth/sso";
+const record = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+function isSsoProvider(value: unknown): value is SsoProvider {
+  return (
+    record(value) &&
+    text(value.id) &&
+    text(value.label) &&
+    (value.surface === undefined || value.surface === "mobile") &&
+    !("startUrl" in value)
+  );
+}
+
+function isWorkspace(value: unknown): value is MobileWorkspaceSummary {
+  return (
+    record(value) &&
+    text(value.id) &&
+    text(value.name) &&
+    text(value.slug) &&
+    ["owner", "admin", "maintainer", "reviewer", "viewer"].some((role) => role === value.role)
+  );
+}
+
+function isAuthResponse(value: unknown): value is MobileAuthResponse {
+  if (!record(value)) return false;
+  const {
+    user,
+    workspaces,
+    activeWorkspace,
+    accessToken,
+    refreshToken,
+    expiresAt,
+    deviceSessionId,
+  } = value;
+  return (
+    record(user) &&
+    text(user.id) &&
+    text(user.email) &&
+    text(user.name) &&
+    text(user.createdAt) &&
+    Array.isArray(workspaces) &&
+    workspaces.every(isWorkspace) &&
+    (activeWorkspace === null || isWorkspace(activeWorkspace)) &&
+    text(accessToken) &&
+    text(refreshToken) &&
+    text(expiresAt) &&
+    Number.isFinite(Date.parse(expiresAt)) &&
+    text(deviceSessionId)
+  );
+}
 
 export function normalizeServerOrigin(
   input: string,
@@ -84,6 +147,8 @@ function failure(message: string, code: string): Result<never> {
 
 const unavailable = () =>
   failure("A session operation is already in progress.", "session_unavailable");
+const ssoUnavailable = () =>
+  failure("Workspace SSO is unavailable on this server.", "sso_unavailable");
 
 export function createMobileAuthController(options: MobileAuthOptions) {
   const { storage } = options;
@@ -91,6 +156,7 @@ export function createMobileAuthController(options: MobileAuthOptions) {
   let current: Connection | undefined;
   let hydration: Promise<void> | undefined;
   const listeners = new Set<() => void>();
+  const getState = () => state;
 
   function publish(next: MobileAuthState) {
     state = next;
@@ -124,6 +190,18 @@ export function createMobileAuthController(options: MobileAuthOptions) {
       writes: Promise.resolve(),
       revoked: new Set(),
       clearing: false,
+      setTokens: ({ accessToken, refreshToken, expiresAt, deviceSessionId }) =>
+        write(connection, async () => {
+          if (connection.clearing) throw new Error("Session ended");
+          const next = {
+            serverOrigin,
+            deviceId,
+            activeWorkspaceId: connection.session?.activeWorkspaceId ?? null,
+            tokens: { accessToken, refreshToken, expiresAt, deviceSessionId },
+          };
+          connection.session = next;
+          await storage.save(next);
+        }),
       client: new HostedMobileClient({
         baseUrl: serverOrigin,
         fetch: (input, init) => {
@@ -133,18 +211,7 @@ export function createMobileAuthController(options: MobileAuthOptions) {
           return (options.fetch ?? globalThis.fetch)(input, init);
         },
         getTokens: () => connection.session?.tokens,
-        setTokens: (tokens) =>
-          write(connection, async () => {
-            if (connection.clearing) throw new Error("Session ended");
-            const next = {
-              serverOrigin,
-              deviceId,
-              activeWorkspaceId: connection.session?.activeWorkspaceId ?? null,
-              tokens,
-            };
-            connection.session = next;
-            await storage.save(next);
-          }),
+        setTokens: (tokens) => connection.setTokens(tokens),
         clearTokens: () => clear(connection),
         onSessionRevoked: () => finish(connection, expiredMessage),
       }),
@@ -214,8 +281,82 @@ export function createMobileAuthController(options: MobileAuthOptions) {
     }
   }
 
+  async function authenticate(
+    inputOrigin: string,
+    authenticateDevice: (
+      connection: Connection,
+      serverOrigin: string,
+      deviceId: string,
+    ) => Promise<Result<MobileAuthResponse>>,
+  ): Promise<Result<void>> {
+    if (state.status !== "signed_out") return unavailable();
+    const serverOrigin = normalizeServerOrigin(inputOrigin, options.allowLoopbackHttp);
+    if (!serverOrigin) return failure("Enter a valid HTTPS server origin.", "invalid_origin");
+    const signingIn = { status: "signing_in" } as const;
+    publish(signingIn);
+    try {
+      const deviceId = await ensureDeviceId(storage, options.generateDeviceId);
+      if (getState() !== signingIn) return unavailable();
+      const connection = connect(serverOrigin, deviceId, null);
+      const result = await authenticateDevice(connection, serverOrigin, deviceId);
+      if (current !== connection) return unavailable();
+      if (!result.ok) {
+        finish(connection);
+        return result;
+      }
+      try {
+        await establish(connection, result.value);
+      } catch (error) {
+        await connection.client.logout();
+        throw error;
+      }
+      return { ok: true, value: undefined };
+    } catch {
+      if (getState() === signingIn) {
+        current = undefined;
+        publish({ status: "signed_out" });
+      }
+      return failure("Couldn’t save the sign-in on this device.", "session_storage");
+    }
+  }
+
+  async function requestSso(
+    serverOrigin: string,
+    path: string,
+    body?: unknown,
+  ): Promise<Result<unknown>> {
+    try {
+      const response = await (options.fetch ?? globalThis.fetch)(serverOrigin + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          accept: "application/json",
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: {
+            status: response.status,
+            message: "The server could not complete Workspace SSO.",
+          },
+        };
+      }
+      return { ok: true, value: (await response.json()) as unknown };
+    } catch {
+      return failure(
+        "Couldn’t reach Workspace SSO. Check your connection and try again.",
+        "sso_transport",
+      );
+    }
+  }
+
   return {
-    getSnapshot: () => state,
+    getSnapshot: getState,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
@@ -234,31 +375,96 @@ export function createMobileAuthController(options: MobileAuthOptions) {
       publish({ status: "hydrating" });
       return hydration;
     },
-    async signIn({ serverOrigin: input, ...login }: SignIn): Promise<Result<void>> {
-      if (state.status !== "signed_out") return unavailable();
-      const serverOrigin = normalizeServerOrigin(input, options.allowLoopbackHttp);
+    signIn({ serverOrigin, ...login }: SignIn): Promise<Result<void>> {
+      return authenticate(serverOrigin, (connection, _origin, deviceId) =>
+        connection.client.login({ ...login, deviceId }),
+      );
+    },
+    async listSsoProviders(inputOrigin: string): Promise<Result<SsoProvider[]>> {
+      const serverOrigin = normalizeServerOrigin(inputOrigin, options.allowLoopbackHttp);
       if (!serverOrigin) return failure("Enter a valid HTTPS server origin.", "invalid_origin");
-      publish({ status: "signing_in" });
-      try {
-        const deviceId = await ensureDeviceId(storage, options.generateDeviceId);
-        const connection = connect(serverOrigin, deviceId, null);
-        const result = await connection.client.login({ ...login, deviceId });
-        if (!result.ok) {
-          finish(connection);
-          return result;
-        }
-        try {
-          await establish(connection, result.value);
-        } catch (error) {
-          await connection.client.logout();
-          throw error;
-        }
-        return { ok: true, value: undefined };
-      } catch {
-        current = undefined;
-        publish({ status: "signed_out" });
-        return failure("Couldn’t save the sign-in on this device.", "session_storage");
+      const result = await requestSso(serverOrigin, "/api/hosted/session");
+      if (!result.ok) {
+        return result.error.status === 404 || result.error.status === 501
+          ? ssoUnavailable()
+          : result;
       }
+      const providers = record(result.value) ? result.value.ssoProviders : undefined;
+      if (!Array.isArray(providers)) return ssoUnavailable();
+      return {
+        ok: true,
+        value: providers.filter(isSsoProvider).map(({ id, label }) => ({ id, label })),
+      };
+    },
+    signInWithSso({
+      serverOrigin: inputOrigin,
+      openAuthSession,
+      randomBytes,
+      ...device
+    }: SsoSignIn): Promise<Result<void>> {
+      return authenticate(inputOrigin, async (connection, serverOrigin, deviceId) => {
+        let exchange: Result<unknown>;
+        try {
+          const { verifier, challenge } = await generatePkcePair(randomBytes);
+          const state = generateState(randomBytes);
+          const start = await requestSso(serverOrigin, `${ssoBase}/start`, {
+            ...device,
+            codeChallenge: challenge,
+            codeChallengeMethod: "S256",
+            state,
+            redirectUri: ssoRedirectUri,
+            deviceId,
+          });
+          if (!start.ok) {
+            return start.error.status === 404 || start.error.status === 501
+              ? ssoUnavailable()
+              : start;
+          }
+          const url = record(start.value) ? start.value.authorizeUrl : undefined;
+          const authority = text(url)
+            ? /^https?:\/\/[^/?#\\@%\s]+(?=[/?#]|$)/i.exec(url)?.[0]
+            : undefined;
+          const browserOrigin =
+            authority && normalizeServerOrigin(authority, options.allowLoopbackHttp);
+          if (
+            !text(url) ||
+            !browserOrigin ||
+            (!browserOrigin.startsWith("https:") && browserOrigin !== serverOrigin)
+          ) {
+            return failure(
+              "The SSO server returned an invalid browser address.",
+              "invalid_sso_start",
+            );
+          }
+          const callback = await openAuthSession(url, ssoRedirectUri);
+          if (current !== connection) return unavailable();
+          if (callback === undefined) return failure("Workspace SSO was canceled.", "sso_canceled");
+          const verified = parseSsoCallbackUrl(callback, ssoRedirectUri, state);
+          if (!verified)
+            return failure(
+              "Couldn’t verify the Workspace SSO response. Try signing in again.",
+              "invalid_sso_callback",
+            );
+          exchange = await connection.client.exchangeSsoCode({
+            code: verified.code,
+            codeVerifier: verifier,
+            state,
+            deviceId,
+          });
+        } catch {
+          return failure(
+            "Couldn’t complete Workspace SSO in the browser. Try again.",
+            "sso_browser",
+          );
+        }
+        if (!exchange.ok) return exchange;
+        if (!isAuthResponse(exchange.value)) {
+          await connection.client.logout().catch(() => {});
+          await clear(connection).catch(() => {});
+          return failure("The SSO server returned an invalid session.", "invalid_sso_session");
+        }
+        return { ok: true, value: exchange.value };
+      });
     },
     async selectWorkspace(workspaceId: string): Promise<Result<void>> {
       const connection = current;
