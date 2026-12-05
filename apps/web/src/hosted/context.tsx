@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type {
   HostedClient,
   HostedSessionResponse,
@@ -6,7 +6,7 @@ import type {
   WorkspaceSummary,
 } from "./client.ts";
 
-export type ResourceCount = "modelKeyCount" | "repoCount";
+export type ResourceCount = "modelKeyCount" | "repoCount" | "onlineRunnerCount";
 
 type HostedWorkspace = {
   client: HostedClient;
@@ -62,31 +62,35 @@ export function useWorkspaceQuery<T>(
 ) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => {
+    setError("");
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry repeats the same resource request.
   useEffect(() => {
     let current = true;
     read(client, id).then(
       (value) => {
-        if (current) setData(value);
+        if (current) {
+          setData(value);
+          setLoading(false);
+        }
       },
       (failure: unknown) => {
-        if (current) setError(hostedError(failure));
+        if (current) {
+          setError(hostedError(failure));
+          setLoading(false);
+        }
       },
     );
     return () => {
       current = false;
     };
   }, [client, id, read, attempt]);
-  return {
-    data,
-    setData,
-    error,
-    retry: () => {
-      setError("");
-      setAttempt((n) => n + 1);
-    },
-  };
+  return { data, setData, error, loading, retry };
 }
 
 export const readModelKeys = async (client: HostedClient, id: string) =>

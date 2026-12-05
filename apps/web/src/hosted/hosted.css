@@ -90,9 +90,39 @@
   margin: 0;
 }
 
+.sf-hosted-setup-help ol {
+  margin: 4px 0;
+  padding-inline-start: 24px;
+}
+
 .sf-hosted-setup-help a {
   color: inherit;
   text-decoration: underline;
+}
+
+.sf-hosted-runner-setup {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--aui-radius-lg, 16px);
+  background: var(--sf-sunken);
+}
+
+.sf-hosted-runner-setup h3,
+.sf-hosted-runner-setup p {
+  margin: 0;
+}
+
+.sf-hosted-runner-setup .sf-hosted-runner-warning {
+  height: auto;
+  padding-block: 2px;
+  white-space: normal;
+}
+
+.sf-hosted-runner-setup input[readonly] {
+  font-family: var(--aui-mono, monospace);
 }
 
 .sf-hosted-simulated {
