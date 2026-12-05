@@ -26,7 +26,7 @@
  *   children are created through the coordinator attached with `spawnThrough`
  *   (`createCoordinator` attaches itself), and a merged child's dependents are told.
  */
-import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
+import type { Actor, EventEnvelope, Principal, Sha256 } from "@agentrail/contracts";
 import {
   type Command,
   composeDomains,
@@ -112,6 +112,16 @@ export * from "./budget-book.ts";
 export * from "./preflight.ts";
 
 export type WorkflowEngineOptions = {
+  /** Register the ledger projection for each configured scope across both run and authority streams.
+   * Its applied-effect audit queue is committed in the transaction recording the effect outcome. */
+  autonomyProjections?: Record<
+    `autonomy:${string}`,
+    {
+      version: number;
+      initial: Json;
+      reduce(state: Json, event: EventEnvelope): Json;
+    }
+  >;
   store: EventStore;
   /** This writer's stable origin id (`engine(store, nodeId, …)`). */
   node: string;
@@ -299,6 +309,10 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           ...extra,
         ]) as unknown as Domain<Json, RunViews>)
       : runs;
+  for (const [name, projection] of Object.entries(options.autonomyProjections ?? {})) {
+    if (Object.hasOwn(domain.projections, name)) throw new Error(`Duplicate projection: ${name}`);
+    Object.assign(domain.projections, { [name]: projection });
+  }
   const raw = engine(options.store, options.node, domain, clock, {
     ...options.core,
     ...(options.restrictedArtifacts && {

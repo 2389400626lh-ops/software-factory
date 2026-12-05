@@ -37,7 +37,12 @@
  * start picks it up at once) and returns. `workers` is the dispatcher, the `WorkerService` the
  * worker routes serve (`@agentrail/sync`); `localWorker: false` leaves every attempt to them.
  */
-import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
+import type {
+  DecisionAuthoritySnapshot,
+  NodeId,
+  Principal,
+  StageInstance,
+} from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
 import type { BenchPlacement } from "@agentrail/gates";
 import type { StoreTransaction } from "@agentrail/store";
@@ -50,6 +55,7 @@ import type {
   Effector,
   EffectRequest,
   EffectResult,
+  EffectSubmissionFence,
   GatePassRequest,
   GatePassRunner,
   IntegrationResult,
@@ -107,6 +113,12 @@ export type SchedulerOptions = {
   requestOptions?: DispatcherOptions["requestOptions"];
   /** The live-session ring the dispatcher appends to and the server reads (ADR-0020 §5). */
   sessions?: DispatcherOptions["sessions"];
+  /** Resolve the approval's eligible, fenceable effect scope before issuing the replayable command. */
+  authoritySnapshot?(
+    run: RunView,
+    stage: StageInstance,
+  ): Promise<DecisionAuthoritySnapshot | undefined>;
+  submissionFence?: EffectSubmissionFence;
   /** What approval resolvers look up (CODEOWNERS, teams). Changed paths are filled in here. */
   resolverInputs?(
     run: RunView,
@@ -353,7 +365,18 @@ export function createScheduler(options: SchedulerOptions) {
         const body = new TextDecoder("utf-8", { fatal: true }).decode(blob.content);
         request.params = { number: fx.params?.number, body };
       }
-      result = await effector.apply(request, new AbortController().signal);
+      const signal = new AbortController().signal;
+      if (approval?.auto) {
+        if (!options.submissionFence || !approval.authority || !fx.artifactHash)
+          throw Error("Automatic submission requires a recorded grant and a submission fence.");
+        const submitted = await options.submissionFence.submit(
+          { ...request, authority: approval.authority, artifactHash: fx.artifactHash },
+          signal,
+        );
+        if (!submitted.ok) return { ok: false, error: submitted.error, retryable: false };
+        return JSON.parse(JSON.stringify(submitted.value)) as Json;
+      }
+      result = await effector.apply(request, signal);
     } catch (error) {
       result = {
         ok: false,
@@ -727,6 +750,7 @@ export function createScheduler(options: SchedulerOptions) {
     opening.add(key);
     try {
       const extra = (await options.resolverInputs?.(v, stage)) ?? {};
+      const authority = !v.approvalRecheck && (await options.authoritySnapshot?.(v, stage));
       const change = currentChange(v);
       // A merge's paths as the log records them (P2-R3d M1), else this process's description.
       const stats = change ? changeStats(v, engine.deps, change.hash) : undefined;
@@ -739,6 +763,14 @@ export function createScheduler(options: SchedulerOptions) {
           type: "open_approval",
           stage,
           resolver: { ...extra, ...paths },
+          ...(authority && { authority }),
+          autoDispatchAvailable:
+            !!authority &&
+            !!options.submissionFence &&
+            Object.hasOwn(
+              engine.options.autonomyProjections ?? {},
+              `autonomy:${authority.scopeKey}`,
+            ),
         } as unknown as Json,
       });
     } finally {

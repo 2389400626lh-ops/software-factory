@@ -272,7 +272,23 @@ describe("open: auto-approve", () => {
 
   it("auto-approves only in auto mode for work inside the autonomy scope", () => {
     const at = (mode: "approve" | "shadow" | "auto", risk: "low" | "high", cls = "docs") =>
-      opened({}, { autonomy: { mode, scope, work: { risk, class: cls } } });
+      opened(
+        {},
+        {
+          authority: {
+            scopeKey: "sha256:" + "1".repeat(64),
+            epoch: 0,
+            transitionId: "test",
+            transitionSeq: 1,
+            teamSwitchGen: 0,
+            globalSwitchGen: 0,
+            policyDigest: "sha256:" + "2".repeat(64),
+            mode,
+            shadowPrediction: { wouldAutoApprove: true, vetoes: [] },
+          },
+          autonomy: { mode, scope, work: { risk, class: cls } },
+        },
+      );
     expect(at("auto", "low").autoApprove).toBe(true);
     expect(at("auto", "high").autoApprove).toBeUndefined();
     expect(at("auto", "low", "feature").autoApprove).toBeUndefined();

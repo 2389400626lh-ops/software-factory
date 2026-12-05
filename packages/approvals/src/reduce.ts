@@ -10,7 +10,9 @@ import type {
   ApprovalReminderSentPayload,
   ApprovalRequestedPayload,
   ApprovalSatisfiedPayload,
+  EffectFencedPayload,
 } from "@agentrail/contracts";
+import { fencedHumanFallback } from "@agentrail/contracts";
 import type { ApprovalState } from "@agentrail/workflow";
 import {
   approvalTimers,
@@ -31,6 +33,7 @@ type Fact<T extends string, P> = {
 /** The approval.* catalog events, as much of the envelope as the fold reads. */
 export type ApprovalEvent =
   | Fact<"approval.requested", ApprovalRequestedPayload>
+  | Fact<"effect.fenced", EffectFencedPayload>
   | Fact<"approval.decided", ApprovalDecidedPayload>
   | Fact<"approval.auto_approved", ApprovalAutoApprovedPayload>
   | Fact<"approval.satisfied", ApprovalSatisfiedPayload>
@@ -92,7 +95,7 @@ export function reduceApproval(
 ): ApprovalState | null {
   let state: ApprovalState | null = null;
   for (const raw of events) {
-    if (!raw.type.startsWith("approval.")) continue;
+    if (!raw.type.startsWith("approval.") && raw.type !== "effect.fenced") continue;
     const event = raw as ApprovalEvent;
     if (event.type === "approval.requested") {
       if (!state) state = requested(event, options.policy);
@@ -127,8 +130,17 @@ function apply(
       if (p.decision === "reject") return { ...next, status: "rejected" as const };
       return next;
     }
+    case "effect.fenced":
+      return { ...state, status: "invalidated", fallback: fencedHumanFallback(event.payload) };
     case "approval.auto_approved":
+      return open &&
+        event.payload.authority?.mode === "auto" &&
+        event.payload.authority.shadowPrediction.wouldAutoApprove &&
+        !event.payload.authority.shadowPrediction.vetoes.length
+        ? { ...state, status: "satisfied" }
+        : state;
     case "approval.satisfied":
+      if (!state.decisions.length) return state;
       return open ? { ...state, status: "satisfied" as const } : state;
     case "approval.invalidated":
       return { ...state, status: "invalidated" as const };

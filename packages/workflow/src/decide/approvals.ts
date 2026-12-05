@@ -10,6 +10,7 @@ import type {
   Principal,
   RunActionRequest,
 } from "@agentrail/contracts";
+import { validateRef } from "@agentrail/contracts";
 import { parseGlobs } from "@agentrail/gates";
 import { isTemplate, renderTemplate, UNKNOWN_CHANGE } from "../cel.ts";
 import type { ApprovalOpened, ApprovalState } from "../contract.ts";
@@ -70,6 +71,8 @@ function neverAuto(
   bindsTo: readonly Binding[],
   stageId: string,
 ): string | undefined {
+  if (m.s.risk?.tier === "high" || !m.s.risk || !m.s.workClass || m.s.workClass === "unclassified")
+    return "high-risk or unclassified work";
   if (contributorsOf(m.s).length) return "a human contributed to this run";
   const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const guard = personFirst(m, bindsTo, stageId);
@@ -178,6 +181,10 @@ export function reopenForIndependence(m: DecisionContext, a: ApprovalRecord, eff
     approvalId: a.approvalId,
     effectStage,
   });
+  restartApproval(m, a);
+}
+
+export function restartApproval(m: DecisionContext, a: ApprovalRecord) {
   const stage = { ...a.stage, attempt: (m.s.attempts[a.stage.id] ?? a.stage.attempt) + 1 };
   status(m, "running", { reason: "stage_started", stage });
   emit(m, "stage.started", { runId: m.s.runId, kind: "approval", stage });
@@ -198,7 +205,10 @@ export function openApproval(
     return;
   const stage = stageDef(m, cmd.stage.id);
   if (stage?.kind !== "approval") return;
-  const name = policyName(m, stage);
+  const fallback =
+    m.s.approvalRecheck?.approvalStage === stage.id ? m.s.approvalRecheck.fenced : undefined;
+  const revoked = fallback && m.s.approvals[fallback.revokedApprovalId];
+  const name = revoked?.policy ?? policyName(m, stage);
   const policy = name === undefined ? undefined : m.config.approvals[name];
   if (name === undefined || policy === undefined)
     return block(
@@ -207,21 +217,31 @@ export function openApproval(
       `Stage ${stage.id}'s approval policy ${stage.policy} didn't resolve.`,
       { stage: cmd.stage },
     );
-  const bindsTo: Binding[] = [];
-  for (const b of Array.isArray(policy.binds_to) ? policy.binds_to : [policy.binds_to]) {
-    const a = m.s.artifacts[b];
-    if (!a)
-      return block(
-        m,
-        "policy_denied",
-        `Approval ${name} binds to ${b}, which no stage has produced.`,
-        { stage: cmd.stage },
-      );
-    bindsTo.push({ name: b, hash: a.hash });
-  }
-  const approvalId = `${m.s.runId}:${stage.id}${cmd.stage.iteration ? ".i" + cmd.stage.iteration : ""}:${cmd.stage.attempt}:approval`;
+  const bindsTo: Binding[] = revoked ? [...revoked.bindsTo] : [];
+  if (!revoked)
+    for (const b of Array.isArray(policy.binds_to) ? policy.binds_to : [policy.binds_to]) {
+      const a = m.s.artifacts[b];
+      if (!a)
+        return block(
+          m,
+          "policy_denied",
+          `Approval ${name} binds to ${b}, which no stage has produced.`,
+          { stage: cmd.stage },
+        );
+      bindsTo.push({ name: b, hash: a.hash });
+    }
+  const approvalId =
+    fallback?.humanApprovalId ??
+    `${m.s.runId}:${stage.id}${cmd.stage.iteration ? ".i" + cmd.stage.iteration : ""}:${cmd.stage.attempt}:approval`;
   const autonomy = m.config.definition.spec.autonomy;
+  const authority =
+    !fallback &&
+    cmd.authority &&
+    validateRef("events.schema.json#/$defs/DecisionAuthoritySnapshot", cmd.authority).ok
+      ? cmd.authority
+      : undefined;
   const opened = m.approvals.open({
+    ...(authority && { authority }),
     runId: m.s.runId,
     stage: cmd.stage,
     approvalId,
@@ -261,11 +281,33 @@ export function openApproval(
     return block(m, "policy_denied", "Too few independent reviewers remain.", { stage: cmd.stage });
   if (quorum.length === 0)
     return block(m, "policy_denied", `Approval ${name} has no quorum.`, { stage: cmd.stage });
-  const mode = autonomy?.mode;
-  // In shadow mode the policy says what auto mode would have done.
-  const would = contributors.length
-    ? false
-    : (o as ApprovalOpened & { wouldAutoApprove?: unknown }).wouldAutoApprove;
+  const mode =
+    !authority || !autonomy?.mode || autonomy.mode === "approve"
+      ? "approve"
+      : authority.mode === "auto"
+        ? autonomy.mode
+        : authority.mode;
+  const veto = authority
+    ? (neverAuto(m, bindsTo, stage.id) ??
+      (!advisoryClean(m, bindsTo) ? "advisory finding" : undefined))
+    : undefined;
+  const permitted =
+    (o as PolicyOpened & { wouldAutoApprove?: boolean }).wouldAutoApprove ?? o.autoApprove;
+  const vetoes = authority
+    ? [
+        ...authority.shadowPrediction.vetoes,
+        ...(veto ? [veto] : []),
+        ...(!permitted ? ["approval policy"] : []),
+        ...(!cmd.autoDispatchAvailable ? ["automatic dispatch unavailable"] : []),
+      ]
+    : [];
+  const snapshot = authority && {
+    ...authority,
+    shadowPrediction: {
+      wouldAutoApprove: authority.shadowPrediction.wouldAutoApprove && !vetoes.length,
+      vetoes: [...new Set(vetoes)],
+    },
+  };
   emit(m, "approval.requested", {
     runId: m.s.runId,
     stage: cmd.stage,
@@ -278,8 +320,9 @@ export function openApproval(
       ...contributorsOf(m.s).filter((c) => !o.excluded.some((x) => sameParty(m, c, x))),
     ],
     ...(o.expiresAt === undefined ? {} : { expiresAt: iso(o.expiresAt) }),
-    ...(mode === undefined ? {} : { autonomyMode: mode }),
-    ...(mode === "shadow" && typeof would === "boolean" ? { wouldAutoApprove: would } : {}),
+    ...(autonomy?.mode && { autonomyMode: mode }),
+    ...(snapshot && { authority: snapshot }),
+    ...(fallback && { reopensFencedApprovalId: fallback.revokedApprovalId }),
   });
   o.timers.forEach((t, i) => {
     setTimer(m, `${approvalId}:${t.purpose}:${i + 1}`, t.purpose, t.due, {
@@ -288,16 +331,21 @@ export function openApproval(
     });
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
-  // The pinned team policy's never_auto is checked again here: a person approves it.
-  const notAuto = o.autoApprove ? neverAuto(m, bindsTo, stage.id) : undefined;
-  if (o.autoApprove && notAuto === undefined && advisoryClean(m, bindsTo)) {
+  if (
+    o.autoApprove &&
+    m.s.auditSample &&
+    autonomy?.mode === "auto" &&
+    snapshot?.mode === "auto" &&
+    snapshot.shadowPrediction.wouldAutoApprove
+  ) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
       approvalId,
       policy: name,
       bindsTo,
-      sampledForAudit: false,
+      sampledForAudit: m.s.auditSample.sampledForAudit,
+      authority: snapshot,
     });
     return closeApproval(m, approval, "satisfied");
   }
@@ -309,11 +357,7 @@ export function openApproval(
     owner,
     {
       reason: "approval_requested",
-      detail:
-        `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.${notAuto === undefined ? "" : ` Autonomy would have approved it, but ${notAuto}.`}`.slice(
-          0,
-          500,
-        ),
+      detail: `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.`.slice(0, 500),
       stage: cmd.stage,
     },
     !hasExpiry,

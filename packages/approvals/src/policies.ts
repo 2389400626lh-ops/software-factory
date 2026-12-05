@@ -207,9 +207,16 @@ export function nextReminder(
 export function autonomyAllows(autonomy: AutonomyInput | undefined): boolean {
   const scope = autonomy?.scope;
   const work = autonomy?.work;
-  if (!scope || !work?.risk || !scope.tiers.includes(work.risk)) return false;
-  if (scope.classes && (!work.class || !scope.classes.includes(work.class))) return false;
-  return true;
+  if (
+    !scope ||
+    !work?.class ||
+    work.class === "unclassified" ||
+    !work.risk ||
+    work.risk === "high" ||
+    !scope.tiers.includes(work.risk)
+  )
+    return false;
+  return !scope.classes || scope.classes.includes(work.class);
 }
 
 function comparison(directory?: DirectoryView) {
@@ -378,8 +385,17 @@ function open(
   };
   if (policy.channels) opened.channels = [...policy.channels];
   if (policy.require) opened.require = { ...policy.require };
-  if (input.autonomy?.mode === "auto" && allowed) opened.autoApprove = true;
-  if (input.autonomy?.mode === "shadow") opened.wouldAutoApprove = allowed;
+  const authority = input.authority;
+  if (
+    input.autonomy?.mode === "auto" &&
+    authority?.mode === "auto" &&
+    authority.shadowPrediction.wouldAutoApprove &&
+    !authority.shadowPrediction.vetoes.length &&
+    allowed
+  )
+    opened.autoApprove = true;
+  if (input.autonomy?.mode === "shadow" || (authority && input.autonomy?.mode === "auto"))
+    opened.wouldAutoApprove = allowed;
   if (notes.length) opened.notes = notes;
   return { ok: true, value: opened };
 }

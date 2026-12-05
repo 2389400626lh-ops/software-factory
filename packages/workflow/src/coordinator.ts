@@ -42,6 +42,7 @@ import {
   type WorkItem,
 } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
+import { type AuditAdmission, type AuditLineages, admissionSample } from "./audit-sampling.ts";
 import { sha256Hex } from "./canonical.ts";
 import type { CompiledFactory, CompiledWorkflow, CompileError } from "./compile.ts";
 import type {
@@ -65,6 +66,7 @@ import {
 } from "./spawn.ts";
 
 export type CoordinatorOptions = {
+  auditAdmission?: AuditAdmission;
   engine: WorkflowEngine;
   factory: CompiledFactory;
   estimator: CostEstimator;
@@ -318,7 +320,17 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
         `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
       );
     const estimateUsd = await estimateFor(config, request);
+    const auditSample =
+      options.auditAdmission &&
+      admissionSample(
+        options.auditAdmission,
+        runId,
+        workItem,
+        config,
+        (await engine.core.projections("")).auditLineages as AuditLineages,
+      );
     const body: RunCommand = {
+      ...(auditSample && { auditSample }),
       type: "submit",
       runId,
       workItem,
