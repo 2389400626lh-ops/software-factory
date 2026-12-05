@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { RunDetailResponse } from "@agentrail/contracts";
-import { type AppOptions, type CoreSource, coreSource } from "@agentrail/server";
+import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
@@ -22,6 +22,7 @@ export function coordinator(
   mode: Mode,
   delay: number,
 ) {
+  const policies = blobPolicies(blobs);
   const jobs = new Set<Promise<void>>();
   let closing = false;
   // Commit all facts for a transition and its receipt under the store's workspace lock.
@@ -30,7 +31,7 @@ export function coordinator(
     const result = await store.transaction(async (tx) => {
       const writer = await coreSource(
         { transaction: (fn) => fn(tx), close: async () => {} },
-        { readOnly: true },
+        { readOnly: true, policies },
       );
       try {
         return await work(writer, tx);
@@ -231,7 +232,8 @@ export function coordinator(
       if (!result.duplicate) schedule(result.runId);
       return ok(result);
     },
-    async act(runId, action, caller, key) {
+    async act(runId, action, caller, key, context) {
+      const channel = context?.channel ?? "web";
       const w = await workspace(),
         member = w.members.find((m) => m.userId === caller.id);
       if (
@@ -241,9 +243,17 @@ export function coordinator(
       )
         return refuse("not_eligible", "Workspace role cannot perform this action.");
       const result = await command(async (writer, tx) => {
-        const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
+        const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, channel, key]))}`,
           sig = digest(JSON.stringify(action));
-        const seen = await tx.get("checkpoint", receipt);
+        // Before channel attribution all hosted receipts came from the web.
+        const seen =
+          (await tx.get("checkpoint", receipt)) ??
+          (channel === "web"
+            ? await tx.get(
+                "checkpoint",
+                `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
+              )
+            : undefined);
         if (seen)
           return seen === sig ? ok(undefined) : refuse("stale_binding", "Action key already used.");
         const r = await writer.getRun(runId, caller);
@@ -253,6 +263,21 @@ export function coordinator(
           status = r.run.status;
         if (action.kind === "decide") {
           const a = r.approvals?.at(-1);
+          if (channel === "mobile_push" && (!r.run.riskTier || r.run.riskTier === "high"))
+            return refuse(
+              "channel_not_allowed",
+              "High-risk or unclassified runs must be decided on the web.",
+            );
+          const channels = a?.rules?.channels;
+          if (
+            (channels && !channels.includes(channel)) ||
+            (channel === "mobile_push" && !a?.rules) ||
+            (channel === "mobile_push" && r.run.riskTier === "medium" && !channels)
+          )
+            return refuse(
+              "channel_not_allowed",
+              "This approval cannot be decided on this channel.",
+            );
           if (
             !a ||
             a.approvalId !== action.approvalId ||
@@ -268,11 +293,7 @@ export function coordinator(
           if (action.decision !== "approve" && !action.comment?.trim())
             return refuse("reason_required", "Explain the requested change or rejection.");
           const { kind: _, ...decision } = action;
-          b.add(
-            "approval.decided",
-            { runId, ...decision, group: "reviewers", channel: "web" },
-            actor,
-          );
+          b.add("approval.decided", { runId, ...decision, group: "reviewers", channel }, actor);
           if (action.decision === "approve")
             b.add("approval.satisfied", { runId, approvalId: a.approvalId, bindsTo: a.bindsTo });
           b.add("run.status_changed", {

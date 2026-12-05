@@ -71,3 +71,31 @@ export function security() {
     },
   };
 }
+
+// Node and Bun pass the transport context as the second fetch argument.
+export interface TransportPeer {
+  incoming?: { socket?: { remoteAddress?: string }; rawHeaders?: string[] };
+  requestIP?: (request: Request) => { address: string } | null;
+}
+export function clientIp(req: Request, peer?: TransportPeer) {
+  // A trusted last-hop proxy appends its observed peer to the forwarded chain.
+  const forwarded =
+    process.env.TRUST_PROXY === "1" &&
+    req.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim();
+  return (
+    forwarded ||
+    peer?.incoming?.socket?.remoteAddress ||
+    peer?.requestIP?.(req)?.address ||
+    "unknown"
+  );
+}
+export function bearerCredential(req: Request, peer?: TransportPeer) {
+  const value = req.headers.get("authorization");
+  if (value === null) return;
+  const raw = peer?.incoming?.rawHeaders;
+  if (raw && raw.filter((v, i) => i % 2 === 0 && v.toLowerCase() === "authorization").length > 1)
+    fail(400, "Duplicate Authorization");
+  const match = /^Bearer ([a-z0-9._~-]+)$/i.exec(value);
+  if (!match) fail(400, "Invalid Authorization");
+  return match[1]!;
+}

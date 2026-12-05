@@ -3,6 +3,7 @@ import type {
   CostEstimate,
   FactoryEvent,
   Principal,
+  RiskTier,
   WorkflowsResponse,
 } from "@agentrail/contracts";
 import type { CatalogFact } from "@agentrail/server";
@@ -10,14 +11,18 @@ import type { BlobStore, WorkItemRequest } from "@agentrail/workflow";
 import { type Change, gates, type Task } from "./executor.ts";
 import { type ModelKey, now } from "./model.ts";
 import { digest } from "./storage.ts";
+
+const reviewPolicy = {
+  count: 1,
+  decisions: ["approve", "reject", "request_changes"],
+  channels: ["web", "mobile_push"],
+  exclude: ["agent"],
+};
 export const config = JSON.stringify({
   approvals: {
-    review: {
-      count: 1,
-      decisions: ["approve", "reject", "request_changes"],
-      channels: ["web"],
-      exclude: ["agent"],
-    },
+    review: reviewPolicy,
+    review_medium: { ...reviewPolicy, require: { view_artifact: true } },
+    review_high: { ...reviewPolicy, channels: ["web"], require: { view_artifact: true } },
   },
 });
 const stages = [
@@ -140,11 +145,13 @@ export async function gatePass(
   }
   b.add("gate.pass_completed", { ...base, outcome: "satisfied" });
 }
+export type ReviewChange = Change & { riskTier?: RiskTier };
+
 export async function review(
   b: Batch,
   task: Task,
   blobs: BlobStore,
-  change: Change,
+  change: ReviewChange,
   reviewers: Principal[],
   requester: Principal | undefined,
 ) {
@@ -183,11 +190,16 @@ export async function review(
   b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
   const barred = reviewers.length > 1 && requester?.kind === "user" ? requester : undefined;
   const eligible = barred ? reviewers.filter((r) => r.id !== barred.id) : reviewers;
+  b.add("run.risk_classified", {
+    runId,
+    tier: change.riskTier ?? "low",
+    rule: change.riskTier ? "triage" : "default",
+  });
   b.add("approval.requested", {
     runId,
     stage: stage("review", revision),
     approvalId: `${runId}-review-${revision}`,
-    policy: "review",
+    policy: change.riskTier && change.riskTier !== "low" ? `review_${change.riskTier}` : "review",
     bindsTo,
     quorum: [{ group: "reviewers", required: 1, eligible }],
     excluded: barred ? [barred] : [],
