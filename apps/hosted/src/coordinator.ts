@@ -5,7 +5,8 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
 import { type Change, gates, type HostedExecutor, type Mode, type Task } from "./executor.ts";
-import { id, type Workspace } from "./model.ts";
+import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
+import { feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
 import { digest } from "./storage.ts";
 
 const ok = <T>(value: T) => ({ ok: true as const, value });
@@ -22,6 +23,9 @@ export function coordinator(
   mode: Mode,
   delay: number,
 ) {
+  const queueLocal = (w: Workspace) =>
+    mode === "byo_worker" || w.runners?.some((r) => runnerStatus(r) === "online");
+  const queueKey = (runId: string) => `local-runner/${runId}`;
   const jobs = new Set<Promise<void>>();
   let closing = false;
   // Commit all facts for a transition and its receipt under the store's workspace lock.
@@ -49,10 +53,11 @@ export function coordinator(
     const pinned = r.events.find((e) => e.type === "run.created")?.payload.params;
     const repo = w.repos.find((row) => row.id === pinned?.repoId),
       key = w.keys.find((k) => k.id === pinned?.modelKeyId);
-    if (!repo || !key || pinned?.executorMode !== mode) throw Error("Run binding unavailable");
+    if (!repo || (!key && pinned?.modelKeyId !== localKeyId) || pinned?.executorMode !== mode)
+      throw Error("Run binding unavailable");
     return {
       repoId: repo.id,
-      modelKeyId: key.id,
+      modelKeyId: key?.id ?? localKeyId,
       executorMode: mode,
       tenantId: w.tenantId,
       teamId: w.teamId,
@@ -63,32 +68,34 @@ export function coordinator(
       revision: (r.approvals?.length ?? 0) + 1,
     };
   }
+  function recordReview(
+    b: ReturnType<typeof batch>,
+    task: Task,
+    change: Change,
+    w: Workspace,
+    r: RunDetailResponse,
+  ) {
+    const reviewers = w.members
+      .filter((m) => m.role !== "viewer")
+      .map((m) => ({ kind: "user" as const, id: m.userId }));
+    return review(b, task, blobs, change, reviewers, r.workItem?.requester);
+  }
   async function advance(runId: string) {
     const w = await workspace();
-    await command(async (writer) => {
+    await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (!r || !executor) return;
+      if (!r) return;
       const status = r.run.status;
       if (status !== "running" && status !== "approved") return;
+      if (status === "running" && (await tx.get("checkpoint", queueKey(runId)))) return;
       const b = batch(runId);
       try {
+        if (!executor) throw Error("Missing executor adapter");
         const task = taskOf(w, r);
         if (status === "running") {
-          const lastDecision = r.approvals?.at(-1)?.decisions.at(-1);
-          const feedback = [
-            lastDecision?.comment,
-            ...(lastDecision?.comments ?? []).map((c) => c.text),
-            ...r.events.flatMap((e) =>
-              e.type === "session.guidance_sent" ? [e.payload.message] : [],
-            ),
-          ]
-            .filter(Boolean)
-            .join("\n");
+          const feedback = feedbackFor(r);
           const change = await executor.prepare({ ...task, ...(feedback && { feedback }) });
-          const reviewers = w.members
-            .filter((m) => m.role !== "viewer")
-            .map((m) => ({ kind: "user" as const, id: m.userId }));
-          await review(b, task, blobs, change, reviewers, r.workItem?.requester);
+          await recordReview(b, task, change, w, r);
         } else {
           const a = r.approvals?.at(-1),
             binding = a?.bindsTo.find((v) => v.name === "change");
@@ -167,14 +174,14 @@ export function coordinator(
   const api: NonNullable<AppOptions["coordinator"]> = {
     async estimate() {
       const w = await workspace(),
-        key = w.keys[0];
+        key = modelFor(w);
       return key
         ? ok(estimate(key))
         : refuse("needs_connection", "Add a model key or subscription in /setup.");
     },
     async submitWorkItem(req) {
       const w = await workspace(),
-        key = w.keys[0],
+        key = modelFor(w),
         repo = req.repo
           ? w.repos.find((v) => v.fullName.toLowerCase() === req.repo?.toLowerCase())
           : w.repos[0];
@@ -183,7 +190,7 @@ export function coordinator(
           "needs_connection",
           "Add a model key and connect the selected repository in /setup.",
         );
-      if (!executor)
+      if (!executor && !queueLocal(w))
         return refuse(
           "no_capacity",
           "The configured executor requires a connected runner and forge adapter.",
@@ -202,6 +209,7 @@ export function coordinator(
           runId = `r_${suffix}`,
           workItemId = `w_${suffix}`,
           b = batch(runId);
+        if (queueLocal(w)) await tx.put("checkpoint", queueKey(runId), "{}");
         await blobs.put(config, "application/json");
         intake(
           b,
@@ -267,6 +275,8 @@ export function coordinator(
             );
           if (action.decision !== "approve" && !action.comment?.trim())
             return refuse("reason_required", "Explain the requested change or rejection.");
+          if (action.decision === "request_changes")
+            await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
           const { kind: _, ...decision } = action;
           b.add(
             "approval.decided",
@@ -329,6 +339,82 @@ export function coordinator(
   };
   return {
     api,
+    async claim(w: Workspace, runnerId: string) {
+      return command(async (writer, tx) => {
+        const runs = (await writer.listRuns()).filter((r) => r.status === "running").reverse();
+        for (const run of runs) {
+          const key = queueKey(run.id),
+            raw = await tx.get("checkpoint", key);
+          if (!raw) continue;
+          const lease = JSON.parse(raw);
+          if (lease.until > Date.now() && w.runners?.some((r) => r.id === lease.owner)) continue;
+          const detail = await writer.getRun(run.id);
+          if (!detail) continue;
+          let task: Task;
+          try {
+            task = taskOf(w, detail);
+          } catch {
+            const b = batch(run.id);
+            b.add("run.status_changed", {
+              runId: run.id,
+              from: "running",
+              to: "failed",
+              reason: "executor_failed",
+              detail: "The run's repository or execution binding is no longer available.",
+            });
+            await append(writer, b);
+            await tx.put("checkpoint", key, "");
+            continue;
+          }
+          const { title, body, revision, repo, runId } = task;
+          await tx.put(
+            "checkpoint",
+            key,
+            JSON.stringify({ owner: runnerId, revision, until: Date.now() + 5 * 60_000 }),
+          );
+          const feedback = feedbackFor(detail);
+          return {
+            runId,
+            title,
+            revision,
+            repo,
+            ...(body && { body }),
+            ...(feedback && { feedback }),
+          };
+        }
+        return null;
+      });
+    },
+    async report(w: Workspace, runnerId: string, input: Record<string, unknown>) {
+      const runId = field(input, "runId");
+      await command(async (writer, tx) => {
+        const lease = JSON.parse((await tx.get("checkpoint", queueKey(runId))) || "{}");
+        const r = await writer.getRun(runId);
+        if (
+          r?.run.status !== "running" ||
+          lease.owner !== runnerId ||
+          lease.until <= Date.now() ||
+          lease.revision !== input.revision
+        )
+          fail(409, "No active claim for this revision");
+        const b = batch(runId);
+        if (input.outcome === "failed") {
+          b.add("run.status_changed", {
+            runId,
+            from: "running",
+            to: "failed",
+            reason: "executor_failed",
+            detail: "The local runner could not prepare this revision.",
+          });
+        } else if (input.outcome === "prepared") {
+          const task = taskOf(w, r);
+          if (task.revision !== lease.revision) fail(409, "Revision changed");
+          await recordReview(b, task, reportedChange(input), w, r);
+        } else fail(400, "Invalid outcome");
+        await append(writer, b);
+        await tx.put("checkpoint", queueKey(runId), "");
+      });
+    },
     async resume() {
       for (const r of await source.listRuns())
         if (r.status === "running" || r.status === "approved") schedule(r.id);

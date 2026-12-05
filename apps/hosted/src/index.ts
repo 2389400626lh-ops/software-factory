@@ -16,10 +16,12 @@ import {
   type Catalog,
   fail,
   HttpError,
+  now,
   publicUser,
   summary,
   type Workspace,
 } from "./model.ts";
+import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
 import { security, sessionName, workspaceName } from "./security.ts";
 import { kmsProvider, openStorage } from "./storage.ts";
@@ -124,7 +126,36 @@ export async function createHostedApp(options: HostedOptions = {}) {
       req.method === "POST"
         ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
         : null;
-    const origin = guard.origin(req, Boolean(hook) || path === "/api/v0/sso/saml/acs");
+    const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|report)$/.exec(path)?.[1];
+    const origin = guard.origin(
+      req,
+      Boolean(protocol) || Boolean(hook) || path === "/api/v0/sso/saml/acs",
+    );
+    if (protocol) {
+      const auth = req.headers.get("authorization");
+      await catalog(false, async (s) => identifyRunner(s, auth));
+      if (req.method !== "POST") fail(405, "Unsupported method");
+      const b = await body(req, protocol === "report" ? 16 * 1024 * 1024 : 65536);
+      const { w, runner } = await catalog(protocol !== "report", async (s) => {
+        const identity = identifyRunner(s, auth);
+        if (protocol !== "report") {
+          if (protocol === "heartbeat") updateCapabilities(identity.runner, b.capabilities);
+          identity.runner.lastSeenAt = now();
+        }
+        return identity;
+      });
+      if (protocol === "heartbeat")
+        return Response.json({
+          ok: true,
+          workspaceId: w.id,
+          workspaceName: w.name,
+          runner: runnerView(runner),
+        });
+      const rt = await activeRuntime(w);
+      if (protocol === "claim") return Response.json({ job: await rt.claim(w, runner.id) });
+      await rt.report(w, runner.id, b);
+      return Response.json({ ok: true });
+    }
     if (hook) {
       const bytes = await readBytes(req, 1024 * 1024);
       if (!bytes) fail(413, "Webhook too large");
@@ -221,6 +252,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       }
       if (p.length === 3 && p[2] === "members")
         return members(s, w, b, method, ["owner", "admin"].includes(member.role));
+      if (p[2] === "runners") return manageRunners(w, member.role, p.slice(3), method, b, origin);
       return credentials(
         w,
         member.role,
