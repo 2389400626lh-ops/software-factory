@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { ApprovalChannel } from "@agentrail/contracts";
 import { coreSource, createApp } from "@agentrail/server";
 import { coordinator } from "./coordinator.ts";
 import { workflows } from "./events.ts";
@@ -48,11 +49,13 @@ export async function runtime(
           },
         ]);
       },
-      forward(req: Request, u: User) {
-        let app = clients.get(u.id);
+      forward(req: Request, u: User, channel: ApprovalChannel = "web") {
+        const key = `${u.id}:${channel}`;
+        let app = clients.get(key);
         if (!app) {
           app = createApp({
             version,
+            actionChannel: channel,
             port: () => 7347,
             source,
             me: { kind: "user", id: u.id, displayName: u.name },
@@ -60,7 +63,7 @@ export async function runtime(
             coordinator: worker.api,
             workflows: () => workflows,
           });
-          clients.set(u.id, app);
+          clients.set(key, app);
         }
         const internal = "http://127.0.0.1:7347",
           url = new URL(req.url),

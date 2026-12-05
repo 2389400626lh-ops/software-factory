@@ -10,6 +10,7 @@ import {
   API_PREFIX,
   API_ROUTES,
   type ApiError,
+  type ApprovalChannel,
   type DirectoryAuthentication,
   EVENT_HEAD_HEADER,
   type EventId,
@@ -83,6 +84,7 @@ export type ActionHandler = (
 ) => Promise<{ ok: true } | (ApiError & { status?: number })>;
 
 export interface AppOptions {
+  actionChannel?: ApprovalChannel;
   team?: TeamOptions;
   sso?: SsoOptions;
   audit?: AuditExportHost;
@@ -747,12 +749,18 @@ export function createApp(options: AppOptions) {
       const key = c.req.header("idempotency-key") ?? randomUUID();
       const result = caller
         ? await options.coordinator.act(id, request, caller.actor, key, {
-            channel: "web",
+            channel: options.actionChannel ?? "web",
             authenticatedBy: caller.proof,
           })
-        : await options.coordinator.act(id, request, options.me, key);
+        : options.actionChannel === undefined
+          ? await options.coordinator.act(id, request, options.me, key)
+          : await options.coordinator.act(id, request, options.me, key, {
+              channel: options.actionChannel,
+            });
       if (!result.ok) {
         const code = result.error.code;
+        if (code === "channel_not_allowed")
+          return c.json({ ok: false, code, error: result.error.message }, 409);
         if (
           caller &&
           (code === "role_required" || code === "not_own_run" || code === "unauthenticated")
