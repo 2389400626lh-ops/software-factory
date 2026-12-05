@@ -1,0 +1,10 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: sre-readonly, description: "Read-only incident investigation." }
+spec:
+  match: "work.domain == 'sre'"
+  mcp:
+    - { server: datadog, tools: [query_metrics, search_logs, get_monitor] }
+    - { server: sentry, tools: [get_issue_details, list_events] }
+    - { server: kubernetes, tools: [get_pods, get_events, get_logs] }
+  context: { budget_tokens: 16000, include: [runbooks, decisions, related_runs] }

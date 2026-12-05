@@ -1,0 +1,48 @@
+{
+  "type": "object",
+  "properties": {
+    "confidence": {
+      "enum": ["low", "medium", "high"],
+      "type": "string"
+    },
+    "needs_code_fix": {
+      "type": "boolean"
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "call_hash": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "result_hash": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                }
+              },
+              "required": ["call_hash", "result_hash"],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          }
+        },
+        "required": ["text", "citations"],
+        "additionalProperties": false
+      },
+      "minItems": 1
+    }
+  },
+  "required": ["confidence", "needs_code_fix", "claims"],
+  "additionalProperties": false
+}
