@@ -11,6 +11,7 @@ export interface NotificationRoute {
 }
 
 export interface Notification {
+  readonly ref?: string;
   readonly userId: string;
   readonly workspaceId?: string;
   readonly approvalId?: string;

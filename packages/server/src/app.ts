@@ -602,15 +602,29 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.runs, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
     const [head, body]: [EventId | undefined, RunsResponse] = await Promise.all([
       source.head(),
       source.listRuns(),
     ]);
     if (head) c.header(HEAD_HEADER, head);
+    if (team) {
+      const publicRuns = [];
+      for (const run of body)
+        if (
+          !run.workflow.name.startsWith("sre.") &&
+          !((await source.restrictedRun?.(run.id)) ?? true)
+        )
+          publicRuns.push(run);
+      const rights = await viewerRights(team, c.get("caller"));
+      if (!rights) return denied(c, "unauthenticated");
+      return c.json(rights.restricted ? body : publicRuns);
+    }
     return c.json(body);
   });
 
   app.get(API_ROUTES.run, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
     const id = c.req.param("id");
     const [head, body]: [EventId | undefined, RunDetailResponse | undefined] = await Promise.all([
       source.head(),
@@ -636,10 +650,10 @@ export function createApp(options: AppOptions) {
       if (!rights) return denied(c, "unauthenticated");
       const artifacts = [...(body.artifacts ?? [])];
       const transcripts = [...(body.transcripts ?? [])];
-      if (!rights.restricted && source.restrictedBlob) {
+      if (!rights.restricted) {
         for (const list of [artifacts, transcripts]) {
           for (let i = list.length - 1; i >= 0; i--)
-            if (await source.restrictedBlob(list[i]!.hash)) list.splice(i, 1);
+            if ((await source.restrictedBlob?.(list[i]!.hash)) ?? true) list.splice(i, 1);
         }
       }
       if (rights.restricted && options.blobs && source.blobAvailability) {
@@ -672,8 +686,13 @@ export function createApp(options: AppOptions) {
               artifacts.push({ ...artifactView(record.manifest), availability: { state: "live" } });
           }
         }
-        if (!team || !(await viewerRights(team, who))?.restricted) return denied(c, "restricted");
       }
+      const classified =
+        body.run.workflow.name.startsWith("sre.") || ((await source.restrictedRun?.(id)) ?? true);
+      const finalRights = team && (await viewerRights(team, who));
+      if (!finalRights) return denied(c, "unauthenticated");
+      if (!finalRights.restricted && (classified || rights.restricted))
+        return error(c, 404, `unknown run: ${id}`);
       return c.json({
         ...body,
         events,
@@ -686,6 +705,7 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
     const caller = c.get("caller");
     const [head, body]: [EventId | undefined, InboxResponse] = await Promise.all([
       source.head(),
@@ -695,32 +715,37 @@ export function createApp(options: AppOptions) {
     if (team) {
       const rights = await viewerRights(team, caller);
       if (!rights) return denied(c, "unauthenticated");
-      if (!rights.restricted) {
-        const visible: InboxResponse = [];
-        for (const item of body) {
-          if (item.workflow.name.startsWith("sre.")) continue;
-          let hasRestricted = false;
-          if (item.kind === "approval") {
-            for (const bound of item.approval.approving) {
-              if (bound.type.startsWith("sre/") || (await source.restrictedBlob?.(bound.hash))) {
-                hasRestricted = true;
-                break;
-              }
-            }
-          } else if (item.kind === "stale_approval") {
+      const visible: InboxResponse = [];
+      for (const item of body) {
+        if (
+          item.workflow.name.startsWith("sre.") ||
+          ((await source.restrictedRun?.(item.run.id)) ?? true)
+        )
+          continue;
+        let hasRestricted = false;
+        if (item.kind === "approval") {
+          for (const bound of item.approval.approving) {
             if (
-              (await source.restrictedBlob?.(item.stale.currentHash)) ||
-              (await source.restrictedBlob?.(item.stale.previousHash))
+              bound.type.startsWith("sre/") ||
+              ((await source.restrictedBlob?.(bound.hash)) ?? true)
             ) {
               hasRestricted = true;
+              break;
             }
           }
-          if (!hasRestricted) visible.push(item);
+        } else if (item.kind === "stale_approval") {
+          if (
+            ((await source.restrictedBlob?.(item.stale.currentHash)) ?? true) ||
+            ((await source.restrictedBlob?.(item.stale.previousHash)) ?? true)
+          ) {
+            hasRestricted = true;
+          }
         }
-        const after = await viewerRights(team, caller);
-        if (!after) return denied(c, "unauthenticated");
-        return c.json(visible);
+        if (!hasRestricted) visible.push(item);
       }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? body : visible);
     }
     return c.json(body);
   });

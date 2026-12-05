@@ -302,3 +302,21 @@ describe("Phase 4 judge calibration", () => {
     }
   });
 });
+
+it("rejects duplicate judgments and mismatched tenants on prejoined labels", () => {
+  const row = judgment(1, "pass");
+  expect(joinCalibrationEvidence([row, row], [])).toMatchObject({
+    ok: false,
+    error: "duplicate_judgment",
+  });
+  const matched = { judgment: row, label: label(row, "pass") };
+  expect(recordCalibration(series, "routine", [matched, matched])).toEqual({
+    ok: false,
+    error: "duplicate_judgment",
+  });
+  expect(
+    recordCalibration(series, "routine", [
+      { ...matched, label: { ...matched.label, tenantId: "tenant-b" } },
+    ]),
+  ).toEqual({ ok: false, error: "mismatched_label" });
+});

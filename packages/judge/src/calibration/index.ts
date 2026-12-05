@@ -1,6 +1,6 @@
 import type { CalibrationView } from "@agentrail/contracts";
 import { canonicalJson, digestOfSync } from "@agentrail/gates";
-import type { CalibrationCase, CalibrationSeries } from "./evidence.ts";
+import { type CalibrationCase, type CalibrationSeries, keyOf } from "./evidence.ts";
 import { type CalibrationMetrics, calculateCalibrationMetrics } from "./metrics.ts";
 
 export {
@@ -27,7 +27,15 @@ export function recordCalibration(
   cases: readonly CalibrationCase[],
 ):
   | { ok: true; payload: CalibrationView; metrics: CalibrationMetrics }
-  | { ok: false; error: "mixed_series" } {
+  | { ok: false; error: "mixed_series" | "duplicate_judgment" | "mismatched_label" } {
+  const seen = new Set<string>();
+  for (const { judgment, label } of cases) {
+    const key = keyOf(judgment);
+    if (label && keyOf(label) !== key) return { ok: false, error: "mismatched_label" };
+    const id = JSON.stringify([key, judgment.evidenceRef]);
+    if (seen.has(id)) return { ok: false, error: "duplicate_judgment" };
+    seen.add(id);
+  }
   const { tenantId, teamId, workflow, rubricVersion, model, threshold } = series;
   if (
     cases.some(

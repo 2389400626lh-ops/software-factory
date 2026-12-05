@@ -33,7 +33,7 @@ export type CalibrationCase = {
   label: CalibrationLabel | null;
 };
 
-function keyOf({ tenantId, teamId, artifactHash, rubricVersion }: CalibrationKey): string {
+export function keyOf({ tenantId, teamId, artifactHash, rubricVersion }: CalibrationKey): string {
   return JSON.stringify([tenantId, teamId, artifactHash, rubricVersion]);
 }
 
@@ -43,7 +43,7 @@ export function joinCalibrationEvidence(
   labels: readonly CalibrationLabel[],
 ):
   | { ok: true; cases: CalibrationCase[] }
-  | { ok: false; error: "conflicting_labels"; key: string } {
+  | { ok: false; error: "conflicting_labels" | "duplicate_judgment"; key: string } {
   const byKey = new Map<string, CalibrationLabel | null>();
   for (const label of labels) {
     const key = keyOf(label);
@@ -64,8 +64,12 @@ export function joinCalibrationEvidence(
   }
 
   const cases: CalibrationCase[] = [];
+  const seen = new Set<string>();
   for (const judgment of judgments) {
     const key = keyOf(judgment);
+    const identity = JSON.stringify([key, judgment.evidenceRef]);
+    if (seen.has(identity)) return { ok: false, error: "duplicate_judgment", key };
+    seen.add(identity);
     const label = byKey.get(key);
     if (label === null) return { ok: false, error: "conflicting_labels", key };
     cases.push({ judgment, label: label ?? null });

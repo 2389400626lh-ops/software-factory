@@ -50,8 +50,10 @@ export function createAutonomySubmissionAuthority<T>(
   ) => Promise<{
     riskTier: RiskTier;
     bindings: Binding[];
-    accept: (bindings: Binding[]) => Promise<T>;
+    /** Bounded durable handoff under the coordinator writer lock. */
+    accept: (bindings: Binding[], signal: AbortSignal) => Promise<T>;
   }>,
+  acceptTimeoutMs = 5_000,
 ) {
   return async function withAuthority<R>(
     job: Job,
@@ -136,7 +138,20 @@ export function createAutonomySubmissionAuthority<T>(
           )
         )
           throw Error("fenced submission");
-        submitted = current.accept(structuredClone(bindings));
+        const pinned = structuredClone(bindings);
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout>;
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error("accept_timeout_outcome_unknown");
+            reject(error);
+            controller.abort(error);
+          }, acceptTimeoutMs);
+        });
+        submitted = Promise.race([
+          deadline,
+          Promise.resolve().then(() => current.accept(pinned, controller.signal)),
+        ]).finally(() => clearTimeout(timer));
         return submitted;
       };
       try {

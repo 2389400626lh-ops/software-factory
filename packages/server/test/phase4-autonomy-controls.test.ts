@@ -279,6 +279,24 @@ describe("authority writer controls", () => {
       }));
       const job = { ...requestEffect, approval, approvalEventId, effectEventId };
       expect(await withAuthority(job, async (live) => live.eligible)).toBe(true);
+      let signal: AbortSignal | undefined;
+      const hanging = createAutonomySubmissionAuthority(
+        catalog,
+        controls,
+        async () => ({
+          riskTier: "low",
+          bindings: approval.bindsTo,
+          accept: async (_, abort) => {
+            signal = abort;
+            return new Promise<never>(() => {});
+          },
+        }),
+        50,
+      );
+      await expect(hanging(job, async (live, accept) => accept(live.bindings))).rejects.toThrow(
+        "accept_timeout_outcome_unknown",
+      );
+      expect(signal?.aborted).toBe(true);
       const escaped = await withAuthority(job, async (_live, accept) => accept);
       expect(() => escaped(approval.bindsTo)).toThrow("fenced submission");
       expect((await controls.setSwitch(operator, request)).ok).toBe(true);

@@ -142,8 +142,21 @@ export type Card = { text: string; blocks: unknown[] };
  */
 export function approvalCard(
   item: ApprovalInboxItem,
-  options: { webBaseUrl: string; voted?: { slackUser: string } },
+  options: {
+    restricted?: boolean;
+    requestRef?: string;
+    webBaseUrl: string;
+    voted?: { slackUser: string };
+  },
 ): Card {
+  if (
+    options.restricted ||
+    item.workflow.name.startsWith("sre.") ||
+    item.approval.approving.some((a) => a.type.startsWith("sre/"))
+  ) {
+    const text = `Restricted approval: ${options.requestRef ?? item.id}`;
+    return { text, blocks: [{ type: "section", text: { type: "plain_text", text } }] };
+  }
   const mode = cardMode(item);
   const url = runUrl(options.webBaseUrl, item.run.id);
   const title = clip(item.title, 140);

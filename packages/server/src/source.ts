@@ -38,6 +38,7 @@ export interface LedgerQuery {
 }
 
 export interface ReadModelSource {
+  restrictedRun?(id: string): boolean | Promise<boolean>;
   restrictedEvent?(event: FactoryEvent): boolean;
   blobAvailability?(
     hash: string,
@@ -180,6 +181,7 @@ export function projectionSource(
       await loadHistory();
       return projection.blobAvailability(hash, restricted, ref);
     },
+    restrictedRun: projection.restrictedRun,
     restrictedEvent: projection.restrictedEvent,
     restrictedBlob: async (hash) => projection.restrictedBlob(hash),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
