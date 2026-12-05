@@ -1,4 +1,4 @@
-import type { LoopCompletedPayload } from "@agentrail/contracts";
+import { fencedHumanFallback, type LoopCompletedPayload } from "@agentrail/contracts";
 import { iterationPath } from "./loop.ts";
 import { type ActiveLoop, foldLoop } from "./loop-state.ts";
 import { foldWait, type WaitJournal } from "./wait.ts";
@@ -155,6 +155,7 @@ export type ApprovalRecord = {
   }[];
   guidance?: string[];
   auto?: boolean;
+  authority?: ApprovalAutoApprovedPayload["authority"];
 };
 
 export type EffectRecord = {
@@ -167,7 +168,7 @@ export type EffectRecord = {
   approvalId?: string;
   artifactHash?: string;
   params?: Record<string, unknown>;
-  status: "requested" | "started" | "succeeded" | "failed";
+  status: "requested" | "started" | "succeeded" | "failed" | "fenced";
   /** How many times it was requested (the first request and each retry). */
   tries: number;
   /**
@@ -421,7 +422,12 @@ export type RunView = WaitJournal & {
   loop?: ActiveLoop;
   loopResults?: Record<string, LoopCompletedPayload>;
   iterationBoards?: Record<string, NonNullable<RunView["blackboard"]>>;
-  approvalRecheck?: { approvalStage: string; effectStage: string };
+  auditSample?: import("@agentrail/contracts").AutonomyAuditSampledPayload;
+  approvalRecheck?: {
+    approvalStage: string;
+    effectStage: string;
+    fenced?: import("@agentrail/contracts").FencedHumanFallback;
+  };
   closedReviewHead?: string;
   contributors?: Principal[];
   control?: ControlHold;
@@ -1258,6 +1264,24 @@ export function reduceRun(
       }
       break;
     }
+    case "autonomy.audit_sampled":
+      s.auditSample = e.payload;
+      break;
+    case "effect.fenced": {
+      const p = e.payload;
+      const a = s.approvals[p.approvalId];
+      const fx = s.effects[p.idempotencyKey];
+      if (a && fx) {
+        a.status = "invalidated";
+        fx.status = "fenced";
+        s.approvalRecheck = {
+          approvalStage: a.stage.id,
+          effectStage: fx.stage.id,
+          fenced: fencedHumanFallback(p),
+        };
+      }
+      break;
+    }
     case "approval.requested": {
       const p = e.payload;
       s.approvals[p.approvalId] = {
@@ -1290,14 +1314,20 @@ export function reduceRun(
         });
       if (p.comment !== undefined || (p.comments?.length ?? 0) > 0)
         s.lastComment = feedbackText(p.comment, p.comments, p.channel);
-      if (a && p.decision === "request_changes") a.status = "changes_requested";
+      if (a && p.decision === "request_changes") {
+        a.status = "changes_requested";
+        if (s.approvalRecheck?.fenced?.humanApprovalId === a.approvalId) delete s.approvalRecheck;
+      }
       if (a && p.decision === "reject") a.status = "rejected";
       break;
     }
     case "approval.auto_approved": {
       const p: ApprovalAutoApprovedPayload = e.payload;
       const a = s.approvals[p.approvalId];
-      if (a) a.auto = true;
+      if (a) {
+        a.auto = true;
+        if (p.authority) a.authority = p.authority;
+      }
       break;
     }
     case "approval.satisfied": {

@@ -1,8 +1,11 @@
 import type {
   ApprovalChannel,
+  AutonomyAuditSampledPayload,
+  DecisionAuthoritySnapshot,
   DirectoryAuthentication,
   ErrorInfo,
   EvidenceRef,
+  FencedHumanFallback,
   IntakeEventReceivedPayload,
   Principal,
   RiskTier,
@@ -88,6 +91,7 @@ export type RunCommand =
   | import("./control.ts").ControlBody
   | {
       type: "submit";
+      auditSample?: AutonomyAuditSampledPayload;
       runId: string;
       /** The work item without `createdAt`: the decision stamps it, so a retried delivery is the same command. */
       workItem: Omit<WorkItem, "createdAt">;
@@ -148,6 +152,9 @@ export type RunCommand =
     }
   | {
       type: "open_approval";
+      authority?: DecisionAuthoritySnapshot;
+      /** The coordinator has both a submission fence and the scope's durable audit queue. */
+      autoDispatchAvailable?: boolean;
       stage: StageInstance;
       resolver: {
         codeowners?: string;
@@ -180,7 +187,11 @@ export type RunCommand =
     }
   | { type: "finish_reviews"; approvalId: string }
   | { type: "effect_started"; key: string }
-  | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
+  | {
+      type: "effect_result";
+      key: string;
+      result: EffectResultBody | FencedHumanFallback | { skipped: true } | null;
+    }
   | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
   /**
    * A connection check's result (preflight.ts), through the outbox when its timer fired. `null`:

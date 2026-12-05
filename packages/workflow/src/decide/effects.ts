@@ -1,4 +1,4 @@
-import type { EffectStage, ErrorInfo } from "@agentrail/contracts";
+import { type EffectStage, type ErrorInfo, validateRef } from "@agentrail/contracts";
 import { renderValue } from "../cel.ts";
 import type { EffectAmbiguityMs, EffectGuarantee, OutcomeUnknown } from "../contract.ts";
 import { loopOutput } from "../loop.ts";
@@ -10,7 +10,12 @@ import {
   revertKeyOf,
   TERMINAL,
 } from "../state.ts";
-import { independentApproval, reopenForIndependence, satisfiedFor } from "./approvals.ts";
+import {
+  independentApproval,
+  reopenForIndependence,
+  restartApproval,
+  satisfiedFor,
+} from "./approvals.ts";
 import { stageCompleted } from "./artifacts.ts";
 import { dispatchCalendar } from "./calendar-dispatch.ts";
 import type { DomainDeps, EffectResultBody, RunCommand } from "./commands.ts";
@@ -130,7 +135,13 @@ export function effectStarted(m: DecisionContext, key: string) {
   )
     return;
   const approval = fx.approvalId ? m.s.approvals[fx.approvalId] : undefined;
-  if (approval && !independentApproval(m, approval)) {
+  if (fx.approvalId && approval?.status !== "satisfied") return;
+  if (
+    approval &&
+    ((!approval.authority && approval.auto) ||
+      (approval.auto && m.s.risk?.tier === "high") ||
+      !independentApproval(m, approval))
+  ) {
     if (approval.status === "satisfied") reopenForIndependence(m, approval, fx.stage.id);
     return;
   }
@@ -211,6 +222,44 @@ export function effectResult(
   const r = cmd.result;
   if (r !== null && "skipped" in r) return;
   const current = m.s.current.kind === "effect" && m.s.current.key === cmd.key;
+  if (r && "status" in r) {
+    const grant = fx.approvalId && m.s.approvals[fx.approvalId];
+    if (!current || TERMINAL.has(m.s.status)) return;
+    if (
+      !grant ||
+      !grant.authority ||
+      grant.status !== "satisfied" ||
+      !grant.auto ||
+      r.revokedApprovalId !== grant.approvalId ||
+      r.artifactHash !== fx.artifactHash ||
+      !grant.bindsTo.some((b) => b.hash === r.artifactHash) ||
+      !validateRef("common.schema.json#/$defs/Id", r.humanApprovalId).ok ||
+      Object.hasOwn(m.s.approvals, r.humanApprovalId)
+    ) {
+      block(
+        m,
+        "policy_denied",
+        "Fenced outcome did not match the outstanding automatic approval.",
+        { stage: fx.stage },
+      );
+      return;
+    }
+    const { shadowPrediction: _prediction, ...fence } = grant.authority;
+    emit(m, "effect.fenced", {
+      runId: m.s.runId,
+      stage: fx.stage,
+      scopeKey: fence.scopeKey,
+      effect: fx.effect,
+      artifactHash: r.artifactHash,
+      approvalId: grant.approvalId,
+      authority: fence,
+      reason: "Submission fence revoked automatic approval.",
+      humanApprovalId: r.humanApprovalId,
+      idempotencyKey: fx.key,
+    });
+    restartApproval(m, grant);
+    return;
+  }
   if (r !== null && !r.ok && unsettled(m, fx, r, current)) return;
   if (r?.ok) {
     emit(m, "effect.succeeded", {
