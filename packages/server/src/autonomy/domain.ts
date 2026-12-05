@@ -3,11 +3,12 @@ import {
   type AutonomyScopeView,
   type AutonomySwitchChangedEvent,
   type DemoteAutonomyRequest,
+  type EventEnvelope,
   type SetAutonomySwitchRequest,
   type SwitchTarget,
   validateRef,
 } from "@agentrail/contracts";
-import type { Domain, Views } from "@agentrail/core";
+import type { Domain, Json, Views } from "@agentrail/core";
 import {
   type AutonomyDigest,
   type AutonomyPolicy,
@@ -24,7 +25,7 @@ export type ControlCommand =
 
 const switchKey = (t: SwitchTarget) =>
   JSON.stringify(t.kind === "global" ? ["global"] : [t.tenantId, t.teamId, t.workflow]);
-const scopeRow = (key: string) => `autonomyScope:${key}`;
+const scopeRow = (key: string): `autonomy:${string}` => `autonomy:${key}`;
 
 export function createAutonomyControlDomain(
   policies: readonly AutonomyPolicy[],
@@ -107,7 +108,14 @@ export function createAutonomyControlDomain(
     },
   };
   // Install these global projections AFTER composeDomains: ledger scopes consume all streams.
-  const scopeProjections: Domain<ControlCommand, Views>["projections"] = {};
+  const scopeProjections: Record<
+    `autonomy:${string}`,
+    {
+      version: number;
+      initial: Json;
+      reduce: (state: Json, event: EventEnvelope) => Json;
+    }
+  > = {};
   const scopes = new Map<string, AutonomyPolicy>();
   for (const input of policies) {
     const policy = structuredClone({ ...input, authorityNodes: [...writers] });
@@ -116,8 +124,9 @@ export function createAutonomyControlDomain(
     if (scopes.has(key)) throw Error("duplicate autonomy scope");
     scopes.set(key, policy);
     scopeProjections[scopeRow(key)] = {
-      ...projection,
-      reduce: (s, e) => projection.reduce(s as AutonomyState, e),
+      version: projection.version,
+      initial: projection.initial as unknown as Json,
+      reduce: (s, e) => projection.reduce(s as unknown as AutonomyState, e) as unknown as Json,
     };
   }
   return {

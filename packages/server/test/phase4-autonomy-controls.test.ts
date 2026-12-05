@@ -201,7 +201,7 @@ describe("authority writer controls", () => {
         return r.ids[0];
       }
       async function state() {
-        return (await e.projections("run:r_test"))[`autonomyScope:${key}`] as AutonomyState;
+        return (await e.projections("run:r_test"))[`autonomy:${key}`] as AutonomyState;
       }
       async function promote(mode: "shadow" | "auto") {
         const { fence, cohort } = await state();

@@ -22,7 +22,16 @@ import {
   runStream,
   simpleApprovalPolicies,
 } from "../src/index.ts";
-import { factoryYaml, loadAgent, reviewer, runnerYaml, setup } from "./fixture.ts";
+import {
+  autoAuthoritySnapshot,
+  autoSetupOptions,
+  factoryYaml,
+  loadAgent,
+  reviewer,
+  runnerYaml,
+  setup,
+  vetoesOf,
+} from "./fixture.ts";
 import { policyView } from "./policy-fixture.ts";
 
 const workflow = (name: string, spec: Record<string, unknown>): FactoryDocument => ({
@@ -161,15 +170,19 @@ describe("an effector the policy guards needs a person's approval (H2)", () => {
       const t = await setup({
         factory,
         approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+        ...autoSetupOptions(),
       });
       const runId = await t.submit({ workflow: "web.issue-to-pr" });
       await t.drain();
       const v = await t.view(runId);
-      // The review waits for a person, with the reason; autonomy would have approved it.
+      // The review waits for a person; the veto is logged in the redacted authority snapshot.
       expect(v.status, effector).toBe("awaiting_approval");
       expect((await t.types(runId)).includes("approval.auto_approved"), effector).toBe(false);
-      expect(lastDetail(await t.events(runId)), effector).toContain(
-        `Autonomy would have approved it, but team policy v4 lets ${effector} run only after a person approves change.`,
+      expect(vetoesOf(await t.events(runId)).join(" "), effector).toContain(
+        `team policy v4 lets ${effector} run only after a person approves change`,
+      );
+      expect(lastDetail(await t.events(runId)), effector).not.toContain(
+        "Autonomy would have approved",
       );
       expect(
         t.effectors.calls.some((c) => c.effect === effector),
@@ -188,8 +201,13 @@ describe("an effector the policy guards needs a person's approval (H2)", () => {
 /** Two changes; the review binds the earlier one (or both); autonomy may approve it. */
 const reviewOf = (binds: string | string[]) =>
   workflow("acme.review", {
-    artifacts: { a: { type: "git/change" }, b: { type: "git/change" } },
+    artifacts: {
+      triage: { type: "factory/triage" },
+      a: { type: "git/change" },
+      b: { type: "git/change" },
+    },
     stages: [
+      { id: "triage", kind: "agent", outputs: ["triage"] },
       { id: "make_a", kind: "agent", outputs: ["a"] },
       { id: "make_b", kind: "agent", outputs: ["b"] },
       { id: "review", kind: "approval", policy: "review" },
@@ -223,7 +241,7 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
         const t = await setup({
           factory,
           approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
-          engine: { describeChange },
+          ...autoSetupOptions({ engine: { describeChange } }),
         });
         const runId = await t.submit({ workflow: "acme.review" });
         await t.drain();
@@ -236,7 +254,7 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
       const { t, runId } = await run({ floors: { never_auto: { paths: ["infra/**"] } } });
       expect((await t.view(runId)).status).toBe("awaiting_approval");
       expect((await t.types(runId)).includes("approval.auto_approved")).toBe(false);
-      expect(lastDetail(await t.events(runId))).toContain(
+      expect(vetoesOf(await t.events(runId)).join(" ")).toContain(
         "team policy v4 never auto-approves a change touching infra/main.tf",
       );
     });
@@ -252,11 +270,13 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
       factory,
       approvals,
       change: src,
-      scheduler: {
-        async resolverInputs() {
-          throw stopped;
+      ...autoSetupOptions({
+        scheduler: {
+          async resolverInputs() {
+            throw stopped;
+          },
         },
-      },
+      }),
     });
     const runId = await first.submit({ workflow: "acme.review" });
     await expect(first.drain()).rejects.toThrow(stopped.message);
@@ -265,7 +285,13 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
       throw new Error("expected an approval awaiting its opening command");
     const warm = await first.engine.preview(
       runId,
-      { type: "open_approval", stage: pending.stage, resolver: {} },
+      {
+        type: "open_approval",
+        stage: pending.stage,
+        resolver: {},
+        authority: autoAuthoritySnapshot,
+        autoDispatchAvailable: true,
+      },
       SYSTEM.coordinator,
     );
     expect("facts" in warm && warm.facts.map((fact) => fact.type)).toContain(
@@ -279,12 +305,14 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
       clock: first.clock,
       factory,
       approvals,
-      engine: {
-        async describeChange(git) {
-          described.push(git.headSha);
-          return src;
+      ...autoSetupOptions({
+        engine: {
+          async describeChange(git) {
+            described.push(git.headSha);
+            return src;
+          },
         },
-      },
+      }),
     });
     await restarted.drain();
     expect(await restarted.types(runId)).toContain("approval.auto_approved");
@@ -376,12 +404,15 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
     const t = await setup({
       factory,
       approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+      ...autoSetupOptions(),
     });
     const runId = await t.submit({ workflow: "acme.review" });
     await t.drain();
     expect((await t.view(runId)).status).toBe("awaiting_approval");
     expect((await t.types(runId)).includes("approval.auto_approved")).toBe(false);
-    expect(lastDetail(await t.events(runId))).toContain(`its pattern ${pattern} can't be read`);
+    expect(vetoesOf(await t.events(runId)).join(" ")).toContain(
+      `its pattern ${pattern} can't be read`,
+    );
   });
 
   it("waits for a person when a bound change's paths can't be read", async () => {
@@ -393,18 +424,20 @@ describe("never_auto.paths reads what the approval binds (H3)", () => {
     const t = await setup({
       factory,
       approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
-      engine: {
-        describeChange: async (git) => {
-          if (!seen.includes(git.headSha)) seen.push(git.headSha);
-          return seen.indexOf(git.headSha) === 0
-            ? undefined
-            : { paths: ["src/app.ts"], linesChanged: 1, filesChanged: 1 };
+      ...autoSetupOptions({
+        engine: {
+          describeChange: async (git) => {
+            if (!seen.includes(git.headSha)) seen.push(git.headSha);
+            return seen.indexOf(git.headSha) === 0
+              ? undefined
+              : { paths: ["src/app.ts"], linesChanged: 1, filesChanged: 1 };
+          },
         },
-      },
+      }),
     });
     const runId = await t.submit({ workflow: "acme.review" });
     await t.drain();
     expect((await t.view(runId)).status).toBe("awaiting_approval");
-    expect(lastDetail(await t.events(runId))).toContain("couldn't be read");
+    expect(vetoesOf(await t.events(runId)).join(" ")).toContain("couldn't be read");
   });
 });

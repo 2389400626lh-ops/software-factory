@@ -2,17 +2,44 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { API_PREFIX, API_ROUTES, type InboxItem, type Role } from "@agentrail/contracts";
+import { approvalPolicies } from "@agentrail/approvals";
+import { createAutonomyOutcomeJournal } from "@agentrail/broker";
+import {
+  API_PREFIX,
+  API_ROUTES,
+  autonomyScopeKey,
+  type DecisionAuthoritySnapshot,
+  type InboxItem,
+  type Role,
+} from "@agentrail/contracts";
 import { canonical, composeDomains, engine } from "@agentrail/core";
 import type { DirectorySnapshot } from "@agentrail/directory";
 import type { AutonomyPolicy } from "@agentrail/ledger";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import { openSqlite } from "@agentrail/store";
+import {
+  compileFactory,
+  createCoordinator,
+  createScheduler,
+  type EffectResult,
+  type FactoryDocument,
+  hashBytes,
+  memoryBlobStore,
+  SIMULATED,
+  scriptedEffectors,
+  scriptedExecutor,
+  scriptedGates,
+  scriptedObserver,
+  simpleBudgetPolicy,
+  workflowEngine,
+} from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createApp,
   createAutonomyControlDomain,
   createAutonomyControls,
+  createAutonomySubmissionAuthority,
+  createBrokerSubmissionFence,
   memorySource,
   type ReadModelSource,
   type TeamOptions,
@@ -372,6 +399,350 @@ describe("Phase 4 Wave 2 server integration", () => {
       );
       expect(unauth.status).toBe(401);
     } finally {
+      await store.close();
+    }
+  });
+
+  it("fences an auto-approved effect when a kill switch fires before submission and reopens one same-hash human approval", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf-p4-w2-e2e-"));
+    dirs.push(dir);
+    const store = await openSqlite(sqlite, join(dir, "store.db"));
+    const brokerStore = await openSqlite(sqlite, join(dir, "broker.db"));
+    try {
+      const workflowName = "earned.e2e";
+      const effectName = "github.merge_pull_request";
+      const policy: AutonomyPolicy = {
+        floor: {
+          min_runs: 0,
+          human_agreement: { comparator: ">=", value: 0 },
+          reverts_14d: 0,
+          false_positives: 0,
+          high_findings: 0,
+          audit_sample: 1,
+          audit_backlog_max_age: "7d",
+          audit_backlog_max_count: 10,
+          demote_on: ["revert", "incident", "failed_audit", "policy_tightening", "audit_backlog"],
+        },
+        settings: {
+          scope: { tiers: ["low"] },
+          mode: "auto",
+          promote_when: { min_runs: 0, human_agreement: ">=0", reverts_14d: 0 },
+          audit_sample: 1,
+          demote_on: ["revert", "incident", "failed_audit", "policy_tightening", "audit_backlog"],
+        },
+        workflow: workflowName,
+        authorityNodes: ["coord-1"],
+        scope: {
+          tenantId: "tenant-a",
+          teamId: "team-a",
+          action: effectName,
+          riskTier: "low",
+          taskClass: "bugfix",
+          policyDigest: digest("policy"),
+        },
+        behavior: {
+          template: digest("template"),
+          agents: {},
+          profiles: {},
+          gates: {},
+          stages: {},
+          rubrics: {},
+          contextRecords: {},
+        },
+      };
+      const scopeKey = autonomyScopeKey(policy.scope, policy.behavior, digest);
+      const catalog = createAutonomyControlDomain([policy], digest, ["coord-1"]);
+      const blobs = memoryBlobStore();
+      const effectors = scriptedEffectors({});
+      const docs: FactoryDocument[] = [
+        {
+          file: ".factory/factory.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "Factory",
+            metadata: { name: "acme" },
+            spec: {
+              intake: {
+                sources: [
+                  {
+                    id: "issues",
+                    type: "github.issue",
+                    filter: { label: "factory" },
+                    workflow: workflowName,
+                  },
+                ],
+              },
+              pools: {
+                local: {
+                  providers: [{ type: "docker", isolation: "container" }],
+                  max_concurrent_runs: 2,
+                },
+              },
+              routing: [{ default: "local" }],
+              defaults: { runner: "default", harness: "claude-code" },
+            },
+          },
+        },
+        {
+          file: ".factory/runners/default.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "Runner",
+            metadata: { name: "default" },
+            spec: { environment: { image: "node:24" }, verify_commands: { test: "bun test" } },
+          },
+        },
+        {
+          file: ".factory/workflows/earned.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "WorkflowTemplate",
+            metadata: { name: workflowName, version: 1 },
+            spec: {
+              autonomy: { mode: "auto", scope: { tiers: ["low"] } },
+              artifacts: { triage: { type: "factory/triage" }, change: { type: "git/change" } },
+              stages: [
+                { id: "triage", kind: "agent", outputs: ["triage"] },
+                { id: "dev", kind: "agent", outputs: ["change"] },
+                { id: "review", kind: "approval", policy: "review" },
+                { id: "apply", kind: "effect", effector: effectName, input: "change" },
+              ],
+              approvals: {
+                review: {
+                  binds_to: ["change", "triage"],
+                  approvers: { static: [`user:${SIMULATED.reviewer.id}`] },
+                },
+              },
+            },
+          },
+        },
+      ];
+      const compiled = await compileFactory(docs, {
+        loadAgent: (name) => ({
+          ok: true,
+          value: {
+            meta: { name, description: name },
+            instructions: name,
+            digest: hashBytes(`agent:${name}`),
+          },
+        }),
+      });
+      if (!compiled.ok) throw Error(JSON.stringify(compiled.error));
+
+      const now = 1_700_000_000_000;
+      const wf = workflowEngine({
+        store,
+        node: "coord-1",
+        blobs,
+        approvals: approvalPolicies(),
+        budget: simpleBudgetPolicy(),
+        effectors,
+        identity: {
+          owner: SIMULATED.owner,
+          agent: SIMULATED.agent,
+          overrideActors: [SIMULATED.owner],
+        },
+        describeChange: async () => ({
+          paths: ["src/app.ts"],
+          linesChanged: 4,
+          filesChanged: 1,
+        }),
+        clock: () => now,
+        domains: [{ prefix: "autonomy:", domain: catalog.domain }],
+        autonomyProjections: catalog.scopeProjections,
+      });
+
+      const controls = createAutonomyControls(catalog, {
+        handle: (cmd) => wf.core.handle(cmd),
+        underAuthority: wf.core.retentionTransaction,
+      });
+
+      const settleOnce = createAutonomyOutcomeJournal<EffectResult>(brokerStore, async () => ({
+        accepted: false,
+      }));
+      let switchedBeforeSubmit = false;
+      const withAuthority = createAutonomySubmissionAuthority<EffectResult>(
+        catalog,
+        controls,
+        async (tx, req) => {
+          const raw = await tx.get("projection", JSON.stringify(["run", `run:${req.runId}`]));
+          if (!raw) throw Error("missing run");
+          const run = JSON.parse(raw) as NonNullable<Awaited<ReturnType<typeof wf.view>>>;
+          const revoked = Object.values(run.approvals).find((a) => a.approvalId === req.approvalId);
+          return {
+            riskTier: run.risk?.tier ?? "low",
+            bindings: revoked?.bindsTo ?? [],
+            accept: async () => {
+              const eff = effectors.find((e) => e.name === req.effect);
+              if (!eff) throw Error("missing effector");
+              return eff.apply(
+                {
+                  runId: req.runId,
+                  stage: req.stage,
+                  effect: req.effect,
+                  idempotencyKey: req.idempotencyKey,
+                  workItem: run.workItem,
+                  params: {},
+                },
+                new AbortController().signal,
+              );
+            },
+          };
+        },
+      );
+      const brokerFence = createBrokerSubmissionFence({
+        store,
+        settleOnce,
+        withAuthority,
+      });
+      const submissionFence = {
+        async submit(
+          req: Parameters<typeof brokerFence.submit>[0],
+          signal: AbortSignal,
+        ): ReturnType<typeof brokerFence.submit> {
+          if (!switchedBeforeSubmit) {
+            switchedBeforeSubmit = true;
+            // Fire the authenticated team workflow kill switch AFTER auto-approval and BEFORE submission.
+            const res = await controls.setSwitch(
+              {
+                userId: "alice.admin",
+                roles: ["admin"],
+                tenantId: "tenant-a",
+                teamId: "team-a",
+              },
+              {
+                target: {
+                  kind: "workflow",
+                  tenantId: "tenant-a",
+                  teamId: "team-a",
+                  workflow: workflowName,
+                },
+                enabled: true,
+                expectedGeneration: 0,
+                reason: "emergency stop after auto-approval",
+              },
+            );
+            expect(res.ok).toBe(true);
+          }
+          return brokerFence.submit(req, signal);
+        },
+      };
+
+      const scheduler = createScheduler({
+        engine: wf,
+        executor: scriptedExecutor({ blobs }),
+        gates: scriptedGates({ blobs }),
+        effectors,
+        observer: scriptedObserver(),
+        resolveRepo: async () => ({
+          ok: true,
+          value: {
+            cloneUrl: "https://github.example/acme/app.git",
+            baseRef: "main",
+            baseSha: "a".repeat(40),
+          },
+        }),
+        workerId: "w-1",
+        onError: (e) => {
+          throw e;
+        },
+        authoritySnapshot: async (): Promise<DecisionAuthoritySnapshot> =>
+          controls.withScope(scopeKey, async (view) => ({
+            ...view.fence,
+            mode: "auto",
+            shadowPrediction: { wouldAutoApprove: true, vetoes: [] },
+          })),
+        submissionFence,
+      });
+
+      const coordinator = createCoordinator({
+        engine: wf,
+        factory: compiled.value,
+        estimator: {
+          estimate: () => ({
+            usd: { low: 1, expected: 1, high: 1 },
+            minutes: { low: 1, expected: 1, high: 1 },
+            basis: { kind: "prices", note: "fixture" },
+            byStage: [],
+          }),
+        },
+        scheduler,
+        auditAdmission: {
+          auditKeyId: "test-key-e2e",
+          key: new TextEncoder().encode("test-token-e2e-audit"),
+          resolve: () => ({
+            tenantId: "tenant-a",
+            teamId: "team-a",
+            workItemLineage: "issue-e2e-1",
+            scopeKey,
+            rate: 1,
+          }),
+        },
+      });
+
+      const submitted = await coordinator.submitWorkItem({
+        source: {
+          type: "github.issue",
+          externalId: "acme/app#99",
+          url: "https://github.example/acme/app/issues/99",
+          deliveryId: "d-e2e-1",
+        },
+        title: "Fix latency regression",
+        body: "Small low-risk fix.",
+        requester: SIMULATED.requester,
+        repo: "acme/app",
+        labels: ["factory"],
+        dedupeKey: "acme/app#99",
+        workflow: workflowName,
+      });
+      if (!submitted.ok) throw Error(submitted.error.message);
+      const runId = submitted.value.runId;
+
+      await scheduler.drain();
+
+      // Kill switch fired before submission: 0 downstream mutations, 1 effect.fenced, 1 same-hash human fallback.
+      expect(switchedBeforeSubmit).toBe(true);
+      expect(effectors.calls.filter((c) => c.effect === effectName)).toHaveLength(0);
+      const viewBeforeHuman = await wf.view(runId);
+      const runEvents = (await store.transaction((tx) => tx.history())).filter(
+        (e) => e.stream === `run:${runId}`,
+      );
+      expect(viewBeforeHuman?.status).toBe("awaiting_approval");
+      expect(runEvents.filter((e) => e.type === "effect.fenced")).toHaveLength(1);
+      const autoApproved = runEvents.find((e) => e.type === "approval.auto_approved");
+      const autoPayload = autoApproved?.payload as { approvalId: string; bindsTo: unknown[] };
+      const reopened = runEvents.filter(
+        (e) =>
+          e.type === "approval.requested" &&
+          (e.payload as { reopensFencedApprovalId?: string }).reopensFencedApprovalId ===
+            autoPayload.approvalId,
+      );
+      expect(reopened).toHaveLength(1);
+      const fallback = reopened[0]!.payload as {
+        approvalId: string;
+        bindsTo: { name: string; hash: string }[];
+      };
+      expect(fallback.bindsTo).toEqual(autoPayload.bindsTo);
+
+      // Human approves the exact same binding -> effector executes once and run succeeds.
+      const decided = await coordinator.act(
+        runId,
+        {
+          kind: "decide",
+          approvalId: fallback.approvalId,
+          decision: "approve",
+          bindsTo: fallback.bindsTo,
+        },
+        SIMULATED.reviewer,
+        "k-human-approve",
+      );
+      expect(decided.ok).toBe(true);
+
+      await scheduler.drain();
+      expect(effectors.calls.filter((c) => c.effect === effectName)).toHaveLength(1);
+      expect((await wf.view(runId))?.status).toBe("succeeded");
+    } finally {
+      await brokerStore.close();
       await store.close();
     }
   });

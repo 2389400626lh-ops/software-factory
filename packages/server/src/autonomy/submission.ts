@@ -1,13 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
+import { type AutoEffect, type AutoEffectOutcome, createAutonomyFence } from "@agentrail/broker";
 import {
   type ApprovalAutoApprovedPayload,
   type Binding,
+  type DecisionAuthoritySnapshot,
   type EffectRequestedPayload,
   matchesAutoFence,
   type RiskTier,
+  type Sha256,
   validateRef,
 } from "@agentrail/contracts";
-import type { StoreTransaction } from "@agentrail/store";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
+import type { EffectResult, EffectSubmissionFence } from "@agentrail/workflow";
 import type { createAutonomyControls } from "./controls.ts";
 import type { createAutonomyControlDomain } from "./domain.ts";
 
@@ -19,7 +23,9 @@ type Job = Required<
 > & {
   approvalEventId: string;
   effectEventId: string;
-  approval: Pick<ApprovalAutoApprovedPayload, "runId" | "approvalId" | "bindsTo" | "authority">;
+  approval: Pick<ApprovalAutoApprovedPayload, "runId" | "approvalId" | "bindsTo"> & {
+    authority?: DecisionAuthoritySnapshot;
+  };
 };
 type Live = {
   fence: NonNullable<EffectRequestedPayload["authority"]>;
@@ -140,5 +146,108 @@ export function createAutonomySubmissionAuthority<T>(
         await submitted;
       }
     });
+  };
+}
+
+/** Bridge P4-10b's broker autonomy fence and submission authority into P4-10a's scheduler port. */
+export function createBrokerSubmissionFence(ports: {
+  store: Pick<EventStore, "transaction">;
+  settleOnce: (
+    key: string,
+    work: () => Promise<AutoEffectOutcome<EffectResult>>,
+  ) => Promise<AutoEffectOutcome<EffectResult>>;
+  withAuthority: ReturnType<typeof createAutonomySubmissionAuthority<EffectResult>>;
+}): EffectSubmissionFence {
+  const fence = createAutonomyFence<EffectResult>({
+    settleOnce: ports.settleOnce,
+    withAuthority: ports.withAuthority,
+  });
+  return {
+    async submit(request) {
+      const approval = request.approval;
+      if (!approval) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_authority_or_binding",
+            message: "Automatic submission requires a recorded approval.",
+          },
+        };
+      }
+      const stream = `run:${request.runId}`;
+      const streamEvents = (await ports.store.transaction((tx) => tx.history())).filter(
+        (ev) => ev.stream === stream,
+      );
+      const approvalEvent = streamEvents.findLast(
+        (ev) =>
+          ev.type === "approval.auto_approved" &&
+          (ev.payload as { approvalId?: string } | undefined)?.approvalId === approval.approvalId,
+      );
+      const effectEvent = streamEvents.findLast(
+        (ev) =>
+          ev.type === "effect.requested" &&
+          (ev.payload as { idempotencyKey?: string } | undefined)?.idempotencyKey ===
+            request.idempotencyKey,
+      );
+      if (!approvalEvent || !effectEvent) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_authority_or_binding",
+            message: "Missing journaled auto-approval or effect request.",
+          },
+        };
+      }
+      const effectPayload = effectEvent.payload as EffectRequestedPayload;
+      const inputBinding = approval.bindsTo.find((b) => b.hash === request.artifactHash);
+      if (!inputBinding) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_authority_or_binding",
+            message: "Approval binding does not match effect artifact hash.",
+          },
+        };
+      }
+      const autoJob: AutoEffect = {
+        runId: request.runId,
+        stage: request.stage,
+        effect: effectPayload.effect,
+        idempotencyKey: request.idempotencyKey,
+        effectEventId: effectEvent.id,
+        approvalEventId: approvalEvent.id,
+        inputName: inputBinding.name,
+        artifactHash: request.artifactHash,
+        approvalId: approval.approvalId,
+        approval: {
+          approvalId: approval.approvalId,
+          runId: request.runId,
+          bindsTo: approval.bindsTo,
+          authority: request.authority,
+        },
+      };
+      const outcome = await fence.submit(autoJob);
+      if (outcome.type === "effect.submitted") {
+        return { ok: true, value: outcome.value };
+      }
+      if (outcome.type === "effect.fenced") {
+        return {
+          ok: true,
+          value: {
+            status: "awaiting_human",
+            revokedApprovalId: outcome.payload.approvalId,
+            humanApprovalId: outcome.payload.humanApprovalId,
+            artifactHash: outcome.payload.artifactHash as Sha256,
+          },
+        };
+      }
+      return {
+        ok: false,
+        error: {
+          code: outcome.reason,
+          message: "Automatic submission requires an authoritative grant and binding.",
+        },
+      };
+    },
   };
 }

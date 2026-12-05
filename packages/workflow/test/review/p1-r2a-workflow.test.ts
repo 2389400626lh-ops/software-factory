@@ -6,7 +6,7 @@ import {
   type FactoryDocument,
   gitChangeOf,
 } from "../../src/index.ts";
-import { owner, requester, reviewer, setup } from "../fixture.ts";
+import { autoSetupOptions, owner, requester, reviewer, setup } from "../fixture.ts";
 
 function overlay(spec: Record<string, unknown>): FactoryDocument {
   return {
@@ -180,6 +180,7 @@ it("uses the configured autonomy scope and classified work when opening a review
   const t = await setup({
     docs: [overlay({ autonomy: { mode: "auto", scope: { tiers: ["low"] } } })],
     approvals: approvalPolicies(),
+    ...autoSetupOptions(),
   });
   const id = await t.submit({ workflow: "review.fixture" });
   await t.drain();

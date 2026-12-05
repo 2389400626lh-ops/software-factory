@@ -12,7 +12,15 @@ import {
   scriptedExecutor,
   simpleApprovalPolicies,
 } from "../src/index.ts";
-import { compileWith, owner, REPO, requester, reviewer, setup } from "./fixture.ts";
+import {
+  autoSetupOptions,
+  compileWith,
+  owner,
+  REPO,
+  requester,
+  reviewer,
+  setup,
+} from "./fixture.ts";
 
 const ofType = <T extends FactoryEvent["type"]>(events: FactoryEvent[], type: T) =>
   events.filter((e): e is Extract<FactoryEvent, { type: T }> => e.type === type);
@@ -360,17 +368,33 @@ describe("waivers, guidance and inconclusive results", () => {
   });
 
   it("auto-approves passing work when the policy allows, but an advisory finding goes to a person", async () => {
+    const autoDoc: FactoryDocument = {
+      file: ".factory/workflows/web.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "WorkflowTemplate",
+        metadata: { name: "web.issue-to-pr", version: 1 },
+        extends: "dev.issue-to-pr@1",
+        spec: { autonomy: { mode: "auto", scope: { tiers: ["low"] } } },
+      },
+    };
     const auto = simpleApprovalPolicies({ approvers: [reviewer], autoApprove: true });
-    const clean = await setup({ approvals: auto });
-    const a = await clean.submit();
+    const clean = await setup({
+      docs: [autoDoc],
+      approvals: auto,
+      ...autoSetupOptions(),
+    });
+    const a = await clean.submit({ workflow: "web.issue-to-pr" });
     await clean.drain();
     expect((await clean.view(a)).status).toBe("succeeded");
     expect(ofType(await clean.events(a), "approval.auto_approved")).toHaveLength(1);
     const advisory = await setup({
+      docs: [autoDoc],
       approvals: auto,
+      ...autoSetupOptions(),
       gates: [{ outcome: "satisfied", advisoryFail: "ai_review" }],
     });
-    const b = await advisory.submit();
+    const b = await advisory.submit({ workflow: "web.issue-to-pr" });
     await advisory.drain();
     expect((await advisory.view(b)).status).toBe("awaiting_approval");
   });

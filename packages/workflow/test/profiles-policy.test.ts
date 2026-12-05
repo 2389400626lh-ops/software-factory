@@ -14,7 +14,15 @@ import {
   type RunConfig,
   simpleApprovalPolicies,
 } from "../src/index.ts";
-import { factoryYaml, loadAgent, reviewer, runnerYaml, setup } from "./fixture.ts";
+import {
+  autoSetupOptions,
+  factoryYaml,
+  loadAgent,
+  reviewer,
+  runnerYaml,
+  setup,
+  vetoesOf,
+} from "./fixture.ts";
 import { policyView } from "./policy-fixture.ts";
 
 const profile = (name: string, match?: string): FactoryDocument => ({
@@ -231,6 +239,7 @@ describe("the pinned policy at run time (ADR-0019 §4)", () => {
       const t = await setup({
         factory,
         approvals: simpleApprovalPolicies({ autoApprove: true, approvers: [reviewer] }),
+        ...autoSetupOptions(),
       });
       const runId = await t.submit({ workflow: "web.issue-to-pr" });
       await t.drain();
@@ -249,9 +258,11 @@ describe("the pinned policy at run time (ADR-0019 §4)", () => {
       const v = await t.view(runId);
       expect(v.status, why).toBe("awaiting_approval");
       expect((await t.types(runId)).includes("approval.auto_approved"), why).toBe(false);
-      expect(lastDetail(await t.events(runId))).toContain(
-        `Autonomy would have approved it, but team policy v3 never auto-approves ${why}.`,
+      // Veto reasons are logged in the redacted authority snapshot, never shown to approvers.
+      expect(vetoesOf(await t.events(runId)).join(" ")).toContain(
+        `team policy v3 never auto-approves ${why}`,
       );
+      expect(lastDetail(await t.events(runId))).not.toContain("Autonomy would have approved");
       // A person approves it.
       expect((await t.decide(runId, "approve", reviewer)).ok).toBe(true);
     }
