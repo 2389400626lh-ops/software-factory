@@ -1,14 +1,15 @@
-import { afterEach, expect, it } from "vitest";
+import { compile, evaluate } from "@agentrail/cel";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   admissionBinding,
   admissionPolicy,
   admitPod,
   CellRelay,
-  type InMemoryKubernetesApi,
   networkPolicy,
   type WorkloadPod,
   workloadPod,
 } from "../src/index.ts";
+import type { InMemoryKubernetesApi } from "../src/simulator.ts";
 import { canary, fixture, spec, template } from "./fixture.ts";
 
 it("denies all ingress and everything except TCP to the relay ClusterIP, including TCP/UDP DNS", () => {
@@ -29,12 +30,61 @@ it("binds a fail-closed admission policy and rejects unsafe workloads and sideca
     policyName: policy.metadata.name,
     validationActions: ["Deny"],
   });
-  expect(policy.spec.validations[0]?.expression).toContain('"gvisor"');
+  const programs = policy.spec.validations.map(({ expression }) => {
+    const result = compile(expression, {
+      variables: {
+        oldObject: "dyn",
+        object: [
+          "record",
+          { spec: ["record", { containers: ["dyn"], volumes: ["dyn"] }, "dyn"] },
+          "dyn",
+        ],
+      },
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.errors));
+    return result.program;
+  });
+  function permitted(object: WorkloadPod, oldObject: WorkloadPod | null = null) {
+    return programs.every((program) => {
+      const result = evaluate(program, { object, oldObject });
+      return result.ok && result.value === true;
+    });
+  }
   const good = workloadPod(template, "test", "test-workspace");
+  expect(permitted(good)).toBe(true);
+  const scheduled = { ...good, spec: { ...good.spec, nodeName: "node-a" } };
+  expect(permitted(scheduled, scheduled)).toBe(true);
+  expect(permitted(scheduled, good)).toBe(false);
+  expect(
+    permitted(
+      { ...scheduled, spec: { ...scheduled.spec, nodeName: "node-b" } } as WorkloadPod,
+      scheduled,
+    ),
+  ).toBe(false);
   admitPod(template, good);
+  const container = good.spec.containers[0]!;
+  const changeContainer = (fields: object) => ({
+    containers: [{ ...container, ...fields }, ...good.spec.containers.slice(1)],
+  });
   for (const change of [
     { runtimeClassName: undefined },
     { runtimeClassName: "runc" },
+    { nodeName: "fixed-node" },
+    { activeDeadlineSeconds: undefined },
+    { activeDeadlineSeconds: 0 },
+    { securityContext: { sysctls: [{ name: "kernel.msgmax", value: "1024" }] } },
+    ...["seccompProfile", "appArmorProfile"].flatMap((profile) => [
+      { securityContext: { [profile]: { type: "Unconfined" } } },
+      changeContainer({
+        securityContext: { ...container.securityContext, [profile]: { type: "Unconfined" } },
+      }),
+    ]),
+    changeContainer({ ports: [{ containerPort: 8080 }] }),
+    changeContainer({ ports: [{ containerPort: 8080, hostPort: 8080 }] }),
+    changeContainer({ securityContext: { ...container.securityContext, procMount: "Unmasked" } }),
+    changeContainer({ resources: undefined }),
+    changeContainer({ resources: { limits: { cpu: "1" } } }),
+    changeContainer({ resources: { limits: { memory: "512Mi" } } }),
     { hostNetwork: true },
     { hostPID: true },
     { hostIPC: true },
@@ -49,6 +99,7 @@ it("binds a fail-closed admission policy and rejects unsafe workloads and sideca
     },
   ]) {
     const pod = { ...good, spec: { ...good.spec, ...change } } as WorkloadPod;
+    expect(permitted(pod)).toBe(false);
     expect(() => admitPod(template, pod)).toThrow();
   }
   const kata = { ...template, runtimeClassName: "kata" as const };
@@ -67,6 +118,8 @@ it("keeps the H1 relay canary outside the workspace, process environments, procf
     () =>
       new CellRelay({
         antiSpoofing: false,
+        placement: f.options.placement,
+        endpoints: { model: template, mcp: template },
         authority: { live: () => true, permits: () => true },
         scopedGrant: () => undefined,
         upstream: () => {},
@@ -113,17 +166,61 @@ it("keeps the H1 relay canary outside the workspace, process environments, procf
   expect(ns.processes.flatMap((p) => [p.cmdline, p.environ]).join("\n")).not.toContain(canary);
   expect(ns.loopbackPorts).toHaveLength(1);
   for (const port of ns.loopbackPorts) {
-    expect(ns.request(port, "git")).toBe("forwarded");
-    expect(ns.request(port, "model")).toBe("denied");
+    expect(await ns.request(port, "git")).toBe("forwarded");
+    expect(await ns.request(port, "model")).toBe("denied");
   }
   expect(f.received).toEqual([canary]);
-  expect(f.relay.forward({ ...pod, podUid: "unknown" }, "git")).toBe(false);
+  expect(await f.relay.forward({ ...pod, podUid: "unknown" }, "git")).toBe(false);
   f.live.clear();
-  expect(ns.request(ns.loopbackPorts[0] ?? 0, "git")).toBe("denied");
+  expect(await ns.request(ns.loopbackPorts[0] ?? 0, "git")).toBe("denied");
   await f.api.reap();
   await f.api.warm(1);
   await f.provider.create({ ...spec, network: { mode: "allow-all" } });
   expect(f.api.inventory().claims[0]?.podIp).toBe(pod.podIp);
-  expect(ns.request(ns.loopbackPorts[0] ?? 0, "git")).toBe("denied");
+  expect(await ns.request(ns.loopbackPorts[0] ?? 0, "git")).toBe("denied");
   expect(f.received).toHaveLength(1);
 });
+
+for (const service of ["model", "mcp"] as const) {
+  it(`checks live placement before issuing a ${service} grant or forwarding`, async () => {
+    const f = await fixture(0);
+    clusters.push(f.api);
+    const placement = f.options.placement;
+    const verify = vi.spyOn(placement, "verify");
+    const scopedGrant = vi.fn(() => canary);
+    const upstream = vi.fn();
+    const relay = new CellRelay({
+      antiSpoofing: true,
+      authority: { live: () => true, permits: () => true },
+      placement,
+      endpoints: { model: template, mcp: template },
+      scopedGrant,
+      upstream,
+    });
+    const source = { podIp: "10.0.0.1", podUid: "test-uid" };
+    const lease = f.issue();
+    relay.bind(source, lease, Date.now() + 60000);
+    const home = f.current.value!;
+    for (const placement of [
+      undefined,
+      { ...home, status: "suspended" as const },
+      { ...home, cellId: "other" },
+      { ...home, generation: home.generation + 1 },
+    ]) {
+      f.current.value = placement;
+      expect(await relay.forward(source, service)).toBe(false);
+    }
+    expect(scopedGrant).toHaveBeenCalledTimes(0);
+    expect(upstream).toHaveBeenCalledTimes(0);
+    f.current.value = home;
+    expect(await relay.forward(source, service)).toBe(true);
+    expect(verify).toHaveBeenCalledWith({
+      scope: { tenantId: lease.tenantId },
+      sink: service === "model" ? "model_proxy_upstream" : "mcp_upstream",
+      targetCellId: home.cellId,
+      targetRegion: home.region,
+      expectedGeneration: home.generation,
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+}

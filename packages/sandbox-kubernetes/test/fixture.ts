@@ -3,12 +3,12 @@ import type { CellPlacement, PlacementChecker } from "@agentrail/residency/contr
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import {
   CellRelay,
-  InMemoryKubernetesApi,
   KubernetesSandboxProvider,
   type Lease,
   type PoolTemplate,
   type RelayService,
 } from "../src/index.ts";
+import { InMemoryKubernetesApi } from "../src/simulator.ts";
 
 export const template: PoolTemplate = {
   namespace: "sandbox-west",
@@ -64,6 +64,8 @@ export async function fixture(count = 3, pool = template) {
   const relay = new CellRelay({
     antiSpoofing: true,
     authority,
+    placement: checker,
+    endpoints: { model: pool, mcp: pool },
     scopedGrant: (lease, service) =>
       lease.tenantId === tenantId && service === "git" ? canary : undefined,
     upstream: (_service, _lease, grant) => {
@@ -74,6 +76,7 @@ export async function fixture(count = 3, pool = template) {
   const api = new InMemoryKubernetesApi({
     template: pool,
     capacity: 5,
+    snapshotCloningQualified: true,
     relay,
     authority,
     mountSnapshot: async (archive) => {

@@ -26,6 +26,8 @@ export type PublishAck = "stored" | "duplicate" | "full";
 export interface JetStreamClient {
   /** Trusted endpoint and account registration, independent of the requested scope. */
   readonly binding: Pick<NoticeScope, "tenantId" | "region" | "cellId">;
+  /** Read the complete, unfiltered server configuration of the stream used by publish/pull. */
+  readStreamConfig?(stream: NoticeStream): Promise<unknown>;
   publish(stream: NoticeStream, message: BrokerNotice): Promise<PublishAck>;
   pull(stream: NoticeStream, subject: string, durable: string): Promise<NoticeDelivery | undefined>;
 }
@@ -79,14 +81,21 @@ export function createNoticeNotifier(options: {
       throw new Error("Foreign or inactive notice placement");
   }
 
+  async function checkedStream() {
+    await checkPlacement();
+    if (!client.readStreamConfig) throw new Error("Missing broker stream readback");
+    const actual = validateNoticeStream(scope, await client.readStreamConfig(stream));
+    await checkPlacement();
+    return actual;
+  }
+
   return {
     /** Compatible with core.dispatch. Throwing retains the committed notice row for retry. */
     async deliver({ request }: { request: unknown }): Promise<"stored" | "duplicate"> {
       const body = parseNotice(request);
       if (!body) throw new Error("Invalid outbox notice");
       const subject = noticeSubject(scope, body.kind);
-      await checkPlacement();
-      const ack = await client.publish(stream, {
+      const ack = await client.publish(await checkedStream(), {
         subject,
         headers: { "Nats-Msg-Id": `${subject}.${body.id}` },
         body,
@@ -100,8 +109,7 @@ export function createNoticeNotifier(options: {
       if (!token(consumerId)) throw new Error("Invalid durable name");
       // JetStream durable names are local to the team's stream.
       const durable = `${kind}-${consumerId}`;
-      await checkPlacement();
-      const message = await client.pull(stream, subject, durable);
+      const message = await client.pull(await checkedStream(), subject, durable);
       if (!message) return "idle" as const;
       // A long pull may span a placement move.
       await checkPlacement();

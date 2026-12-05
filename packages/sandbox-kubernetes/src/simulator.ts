@@ -52,6 +52,7 @@ interface Allocation {
 export interface SimulatorOptions {
   template: PoolTemplate;
   capacity: number;
+  snapshotCloningQualified?: boolean;
   authority: LeaseAuthority;
   relay: CellRelay;
   now?: () => number;
@@ -61,7 +62,7 @@ export interface SimulatorOptions {
 }
 
 export class InMemoryKubernetesApi implements KubernetesApiClient {
-  readonly snapshotCloningQualified = true;
+  readonly snapshotCloningQualified: boolean;
   readonly isolation = "direct" as const;
   readonly template: Readonly<PoolTemplate>;
   readonly #options: SimulatorOptions;
@@ -76,6 +77,7 @@ export class InMemoryKubernetesApi implements KubernetesApiClient {
   #address = 0;
   constructor(options: SimulatorOptions) {
     validateTemplate(options.template);
+    this.snapshotCloningQualified = options.snapshotCloningQualified === true;
     if (!Number.isSafeInteger(options.capacity) || options.capacity < 1 || options.capacity > 250)
       throw new Error("Invalid pool capacity");
     this.template = Object.freeze({ ...options.template });
@@ -145,9 +147,9 @@ export class InMemoryKubernetesApi implements KubernetesApiClient {
     return {
       processes,
       loopbackPorts,
-      request: (port: number, service: RelayService) => {
+      request: async (port: number, service: RelayService) => {
         if (!loopbackPorts.includes(port)) return "connection refused";
-        return this.#options.relay.forward(pod, service) ? "forwarded" : "denied";
+        return (await this.#options.relay.forward(pod, service)) ? "forwarded" : "denied";
       },
     };
   }

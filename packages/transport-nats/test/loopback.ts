@@ -2,8 +2,14 @@ import type { BrokerNotice, JetStreamClient, NoticeStream, PublishAck } from "..
 
 /** Broker state survives notifier restarts. Each durable has its own explicit ACK cursor. */
 export class Loopback {
-  connectAccount(binding: JetStreamClient["binding"]): JetStreamClient {
-    return { binding, publish: this.publish.bind(this), pull: this.pull.bind(this) };
+  streamOverrides: Record<string, unknown> = {};
+  connectAccount(binding: JetStreamClient["binding"], config: unknown): JetStreamClient {
+    return {
+      binding,
+      readStreamConfig: async () => Object.assign({}, config, this.streamOverrides),
+      publish: this.publish.bind(this),
+      pull: this.pull.bind(this),
+    };
   }
   readonly messages: BrokerNotice[] = [];
   readonly acknowledged = new Map<string, Set<BrokerNotice>>();

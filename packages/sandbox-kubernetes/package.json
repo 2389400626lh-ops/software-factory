@@ -12,6 +12,7 @@
     "@agentrail/sandbox": "workspace:*"
   },
   "devDependencies": {
+    "@agentrail/cel": "workspace:*",
     "fast-check": "4.11.0"
   }
 }

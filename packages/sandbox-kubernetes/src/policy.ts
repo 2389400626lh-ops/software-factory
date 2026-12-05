@@ -64,6 +64,7 @@ export function workloadPod(t: PoolTemplate, name: string, pvc: string) {
     kind: "Pod",
     metadata: { name, namespace: t.namespace },
     spec: {
+      activeDeadlineSeconds: 3600,
       runtimeClassName: t.runtimeClassName,
       automountServiceAccountToken: false,
       enableServiceLinks: false,
@@ -76,6 +77,7 @@ export function workloadPod(t: PoolTemplate, name: string, pvc: string) {
         {
           name: "workload",
           image: t.image,
+          resources: { limits: { cpu: "1", memory: "512Mi" } },
           securityContext,
           volumeMounts: [{ name: "workspace", mountPath: "/workspace" }],
         },
@@ -84,6 +86,7 @@ export function workloadPod(t: PoolTemplate, name: string, pvc: string) {
               {
                 name: "byte-forwarder",
                 image: t.forwarderImage,
+                resources: { limits: { cpu: "1", memory: "512Mi" } },
                 securityContext,
                 args: [t.relayIp, String(t.relayPort)],
               },
@@ -127,6 +130,18 @@ export function admissionPolicy(t: PoolTemplate) {
   const requirements = [
     `has(object.spec.runtimeClassName) && object.spec.runtimeClassName == ${JSON.stringify(t.runtimeClassName)}`,
     "has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken",
+    // Scheduler binding uses the binding subresource. Ordinary updates may
+    // preserve its existing assignment, but cannot choose a node.
+    "!has(object.spec.nodeName) || (oldObject != null && has(oldObject.spec.nodeName) && object.spec.nodeName == oldObject.spec.nodeName)",
+    "has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds > 0",
+    "!has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls) || size(object.spec.securityContext.sysctls) == 0",
+    ...["seccompProfile", "appArmorProfile"].flatMap((profile) => [
+      `!has(object.spec.securityContext) || !has(object.spec.securityContext.${profile}) || object.spec.securityContext.${profile}.type != 'Unconfined'`,
+      `object.spec.containers.all(c, !has(c.securityContext.${profile}) || c.securityContext.${profile}.type != 'Unconfined')`,
+    ]),
+    "object.spec.containers.all(c, !has(c.ports) || size(c.ports) == 0)",
+    "object.spec.containers.all(c, !has(c.securityContext.procMount) || c.securityContext.procMount == 'Default')",
+    "object.spec.containers.all(c, has(c.resources) && has(c.resources.limits) && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)",
     ...["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"].map(
       (k) => `!has(object.spec.${k}) || !object.spec.${k}`,
     ),
@@ -136,7 +151,7 @@ export function admissionPolicy(t: PoolTemplate) {
     "has(object.spec.volumes) && size(object.spec.volumes) == 1 && object.spec.volumes.all(v, v.name == 'workspace' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == object.metadata.name + '-workspace')",
     `object.spec.containers.exists(c, c.name == 'workload') && object.spec.containers.all(c, (c.name == 'workload' && c.image == ${workload} && !has(c.args))${forwarder})`,
     "object.spec.enableServiceLinks == false && object.spec.containers.all(c, !has(c.command) && !has(c.lifecycle))",
-    "object.spec.containers.all(c, !has(c.env) && !has(c.envFrom) && !has(c.volumeDevices) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && c.securityContext.runAsNonRoot == true && c.securityContext.capabilities.drop.exists(d, d == 'ALL') && !has(c.securityContext.capabilities.add))",
+    "object.spec.containers.all(c, !has(c.env) && !has(c.envFrom) && !has(c.volumeDevices) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && c.securityContext.runAsNonRoot == true && 'ALL' in c.securityContext.capabilities.drop && !has(c.securityContext.capabilities.add))",
   ];
   return {
     apiVersion: "admissionregistration.k8s.io/v1",
