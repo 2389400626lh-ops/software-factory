@@ -2,7 +2,11 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KmsProvider } from "@agentrail/blobs";
-import { HOSTED_MOBILE_ROUTES, MOBILE_WORKSPACE_HEADER } from "@agentrail/contracts";
+import {
+  HOSTED_MOBILE_ROUTES,
+  MOBILE_WORKSPACE_HEADER,
+  parseMobileLoginRequest,
+} from "@agentrail/contracts";
 import { SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
 import { readBytes } from "@agentrail/server/body";
 import type { StoreTransaction } from "@agentrail/store";
@@ -19,7 +23,14 @@ import {
 } from "./executor.ts";
 import { authenticateDelivery } from "./ingress.ts";
 import { sessionStream } from "./live-session.ts";
-import { bearerAllowed, credentialExchange, mobileAuth, mobileIdentity } from "./mobile-auth.ts";
+import {
+  bearerAllowed,
+  createMobileLoginThrottle,
+  credentialExchange,
+  mobileAuth,
+  mobileIdentity,
+  verifyMobileLoginPassword,
+} from "./mobile-auth.ts";
 import {
   body,
   type Catalog,
@@ -76,6 +87,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const loginThrottle = createMobileLoginThrottle();
   const push = hostedPush(dir, options.mobilePush, (device) =>
     catalog(
       false,
@@ -223,7 +235,18 @@ export async function createHostedApp(options: HostedOptions = {}) {
         path === HOSTED_MOBILE_ROUTES.pushDevices ||
         path.startsWith(`${HOSTED_MOBILE_ROUTES.pushDevices}/`);
       const input = exchange || (pushRoute && req.method === "POST") ? await body(req) : undefined;
-      return catalog(req.method !== "GET", async (s) => {
+      let verifiedUserId: string | undefined;
+      if (path === HOSTED_MOBILE_ROUTES.login && req.method === "POST") {
+        const parsedLogin = parseMobileLoginRequest(input);
+        if (!parsedLogin) fail(400, "Invalid login request");
+        if (loginThrottle.checkAndCount(parsedLogin.email, clientIp(req, peer))) {
+          return Response.json({ error: "Too many login attempts" }, { status: 429 });
+        }
+        const users = await catalog(false, async (s) => s.users);
+        verifiedUserId = verifyMobileLoginPassword(parsedLogin, users);
+        if (!verifiedUserId) return Response.json({ error: "Invalid credentials" }, { status: 401 });
+      }
+      return catalog(req.method !== "GET", async (s, tx) => {
         const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
         if (bearer && !identity?.user) fail(401, "Invalid device session");
         if (pushRoute) {
@@ -231,7 +254,18 @@ export async function createHostedApp(options: HostedOptions = {}) {
           if (!identity.activeId) fail(403, "Workspace membership required");
           return push.device(req.method, path, input, identity.family, identity.activeId);
         }
-        return mobileAuth(s, req, path, input, clientIp(req, peer), push.tokens, identity?.family);
+        return mobileAuth(
+          s,
+          tx,
+          req,
+          path,
+          input,
+          clientIp(req, peer),
+          push.tokens,
+          loginThrottle,
+          identity?.family,
+          verifiedUserId,
+        );
       });
     }
     if (path.startsWith("/api/v0/")) {

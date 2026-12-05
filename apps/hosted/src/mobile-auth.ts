@@ -8,6 +8,7 @@ import {
   HOSTED_MOBILE_ROUTES as routes,
 } from "@agentrail/contracts";
 import type { MobileDeviceTokenStore } from "@agentrail/notify";
+import type { StoreTransaction } from "@agentrail/store";
 import { type Catalog, fail, id, publicUser, type User } from "./model.ts";
 import { matchesPassword } from "./security.ts";
 import { digest } from "./storage.ts";
@@ -15,10 +16,45 @@ import { digest } from "./storage.ts";
 const accessLifetime = 15 * 60_000;
 const familyLifetime = 30 * 86_400_000;
 const retryGrace = 30_000;
+const MAX_THROTTLE_BUCKETS = 10_000;
 // Run the same scrypt operation for a missing account as for a registered one.
 const dummyHash = `${"0".repeat(32)}.${"0".repeat(128)}`;
 const nonce = () => randomBytes(32).toString("base64url");
 const unauthorized = () => Response.json({ error: "Invalid credentials" }, { status: 401 });
+
+export type MobileLoginThrottle = {
+  checkAndCount(email: string, ip: string, now?: number): boolean;
+};
+
+export function createMobileLoginThrottle(maxBuckets = MAX_THROTTLE_BUCKETS): MobileLoginThrottle {
+  const buckets = new Map<string, { until: number; count: number }>();
+  return {
+    checkAndCount(email, ip, now = Date.now()) {
+      for (const [key, bucket] of buckets) {
+        if (bucket.until <= now) buckets.delete(key);
+      }
+      const keys = [digest(`email/${email}`), digest(`ip/${ip}`)];
+      if (keys.some((k) => (buckets.get(k)?.count ?? 0) >= 10)) return true;
+      for (const k of keys) {
+        const existing = buckets.get(k);
+        if (existing) {
+          existing.count++;
+          // Refresh insertion order for oldest-first eviction.
+          buckets.delete(k);
+          buckets.set(k, existing);
+        } else {
+          while (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest === undefined) break;
+            buckets.delete(oldest);
+          }
+          buckets.set(k, { until: now + accessLifetime, count: 1 });
+        }
+      }
+      return false;
+    },
+  };
+}
 
 export type DeviceFamily = {
   device: MobileSessionSummary;
@@ -27,7 +63,7 @@ export type DeviceFamily = {
   accessUntil: number;
   access: string;
   refresh: string;
-  spent: string[];
+  lastSpent?: string;
   rotationNonce?: string;
   retryUntil?: number;
 };
@@ -70,36 +106,38 @@ function tokens(
   } satisfies MobileAuthResponse);
 }
 
-function throttled(s: Catalog, email: string, ip: string, now: number) {
-  s.mobileLoginAttempts ??= {};
-  const buckets = s.mobileLoginAttempts;
-  for (const [key, bucket] of Object.entries(buckets)) if (bucket.until <= now) delete buckets[key];
-  const keys = [digest("email/" + email), digest("ip/" + ip)];
-  if (keys.some((k) => (buckets[k]?.count ?? 0) >= 10)) return true;
-  for (const k of keys) {
-    buckets[k] ??= { until: now + accessLifetime, count: 0 };
-    buckets[k].count++;
-  }
-  return false;
+export function verifyMobileLoginPassword(
+  login: { email: string; password: string },
+  users: readonly User[],
+): string | undefined {
+  const user = users.find((u) => u.email === login.email && u.passwordHash);
+  return matchesPassword(login.password, user?.passwordHash ?? dummyHash) && user
+    ? user.id
+    : undefined;
 }
 
 // Only possession of the predecessor permits reconstructing the pair during grace.
 // The persisted nonce is fresh for each rotation and cannot itself produce either token.
 function successor(predecessor: string, rotationNonce: string, purpose: "refresh" | "access") {
   return createHmac("sha256", predecessor)
-    .update(purpose + "/" + rotationNonce)
+    .update(`${purpose}/${rotationNonce}`)
     .digest("base64url");
 }
 
-// The caller commits the catalog on error responses too (throttle accounting and replay revocation).
-export function mobileAuth(
+const spentKey = (hash: string) => `mobile-spent/${hash}`;
+
+// The caller commits the catalog on error responses too (replay revocation).
+export async function mobileAuth(
   s: Catalog,
+  tx: StoreTransaction,
   req: Request,
   path: string,
   input: unknown,
   ip: string,
   registrations: MobileDeviceTokenStore,
+  throttle: MobileLoginThrottle,
   family?: DeviceFamily,
+  verifiedUserId?: string,
 ) {
   const now = Date.now();
   // A token-store failure must never restore a revoked access/refresh family.
@@ -127,11 +165,11 @@ export function mobileAuth(
   if (path === routes.login && req.method === "POST") {
     const login = parseMobileLoginRequest(input);
     if (!login) fail(400, "Invalid login request");
-    if (throttled(s, login.email, ip, now))
+    if (verifiedUserId === undefined && throttle.checkAndCount(login.email, ip, now))
       return Response.json({ error: "Too many login attempts" }, { status: 429 });
-    const user = s.users.find((u) => u.email === login.email && u.passwordHash);
-    if (!matchesPassword(login.password, user?.passwordHash ?? dummyHash) || !user)
-      return unauthorized();
+    const userId = verifiedUserId ?? verifyMobileLoginPassword(login, s.users);
+    const user = userId ? s.users.find((u) => u.id === userId && u.passwordHash) : undefined;
+    if (!user) return unauthorized();
     const access = nonce(),
       refresh = nonce(),
       stamp = new Date(now).toISOString();
@@ -149,7 +187,6 @@ export function mobileAuth(
       accessUntil: now + accessLifetime,
       access: digest(access),
       refresh: digest(refresh),
-      spent: [],
     };
     families.push(f);
     return tokens(f, access, refresh, s, user);
@@ -158,17 +195,31 @@ export function mobileAuth(
     const refresh = parseMobileRefreshRequest(input);
     if (!refresh) fail(400, "Invalid refresh request");
     const hash = digest(refresh.refreshToken);
-    const f = families.find((f) => f.refresh === hash || f.spent.includes(hash));
+    let f = families.find((row) => row.refresh === hash || row.lastSpent === hash);
+    if (!f) {
+      const spentRaw = await tx.get("checkpoint", spentKey(hash));
+      const spentRecord = spentRaw
+        ? (JSON.parse(spentRaw) as { familyId?: string; until?: number })
+        : undefined;
+      if (spentRecord?.familyId && (spentRecord.until ?? 0) > now) {
+        f = families.find((row) => row.device.deviceSessionId === spentRecord.familyId);
+      }
+    }
     const user = f && s.users.find((u) => u.id === f.userId);
     if (!f || !user) return unauthorized();
     const current = f.refresh === hash;
     if (current) {
-      f.spent.push(hash);
+      f.lastSpent = hash;
+      await tx.put(
+        "checkpoint",
+        spentKey(hash),
+        JSON.stringify({ familyId: f.device.deviceSessionId, until: f.until }),
+      );
       f.rotationNonce = nonce();
       f.retryUntil = now + retryGrace;
       f.accessUntil = Math.min(now + accessLifetime, f.until);
       f.device.lastUsedAt = new Date(now).toISOString();
-    } else if (hash !== f.spent.at(-1) || now >= (f.retryUntil ?? 0)) {
+    } else if (hash !== f.lastSpent || now >= (f.retryUntil ?? 0)) {
       revoke(f);
       return unauthorized();
     }
@@ -184,7 +235,7 @@ export function mobileAuth(
       sessions: families.filter((f) => f.userId === family.userId).map((f) => f.device),
     } satisfies MobileSessionsResponse);
   let target = family;
-  if (path.startsWith(routes.sessions + "/") && req.method === "DELETE") {
+  if (path.startsWith(`${routes.sessions}/`) && req.method === "DELETE") {
     const selected = families.find(
       (f) =>
         f.device.deviceSessionId === path.slice(routes.sessions.length + 1) &&

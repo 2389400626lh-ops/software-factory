@@ -16,12 +16,22 @@ const CreateWorkspaceScreen = lazy(() => import("./CreateWorkspaceScreen.tsx"));
 type FactoryEnv = Pick<SelectEnv, "fetch" | "EventSource">;
 
 // A new document discards run data, pending queries and SSE connections from the old workspace.
-const openApp = (path: "/" | "/setup") => window.location.replace(path);
+const openApp = (path: string) => window.location.replace(path);
+
+function parseWebRunHandoff(pathname: string): { workspaceId?: string; runId: string } | undefined {
+  const withWorkspace =
+    /^\/(?:web\/)?workspaces\/([A-Za-z0-9_-]{1,128})\/runs\/(r_[A-Za-z0-9]{1,40})$/.exec(pathname);
+  if (withWorkspace) return { workspaceId: withWorkspace[1]!, runId: withWorkspace[2]! };
+  const activeOnly = /^\/web\/runs\/(r_[A-Za-z0-9]{1,40})$/.exec(pathname);
+  if (activeOnly) return { runId: activeOnly[1]! };
+  return undefined;
+}
 
 export function HostedGate({ initial, env }: { initial: HostedSessionResponse; env: FactoryEnv }) {
   const [client] = useState(() => createHostedClient(env.fetch));
   const [workspace, setWorkspace] = useState(initial.activeWorkspace);
   const [creating, setCreating] = useState(false);
+  const handoff = initial.user ? parseWebRunHandoff(window.location.pathname) : undefined;
   const updateCount = useCallback((kind: ResourceCount, count: number) => {
     setWorkspace((current) =>
       current && current[kind] !== count ? { ...current, [kind]: count } : current,
@@ -35,6 +45,28 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
     await client.logout();
     openApp("/");
   };
+
+  useEffect(() => {
+    if (!handoff || !initial.user) return;
+    let active = true;
+    const runPath = `/runs/${handoff.runId}`;
+    const targetWorkspace =
+      handoff.workspaceId &&
+      initial.workspaces.some((row) => row.id === handoff.workspaceId) &&
+      workspace?.id !== handoff.workspaceId
+        ? handoff.workspaceId
+        : undefined;
+    void (async () => {
+      try {
+        if (targetWorkspace) await client.selectWorkspace(targetWorkspace);
+      } finally {
+        if (active) openApp(runPath);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [client, handoff, initial.user, initial.workspaces, workspace?.id]);
 
   if (!initial.user) {
     return (
@@ -50,6 +82,7 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
       </Suspense>
     );
   }
+  if (handoff) return <HostedLoading />;
   if (!workspace || creating) {
     return (
       <Suspense fallback={<HostedLoading />}>

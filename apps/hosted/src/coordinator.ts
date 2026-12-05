@@ -246,6 +246,8 @@ export function coordinator(
     },
     async act(runId, action, caller, key, context) {
       const channel = context?.channel ?? "web";
+      if (channel === "mobile_push" && action.kind !== "decide")
+        return refuse("channel_not_allowed", "Mobile sessions may only submit approval decisions.");
       const w = await workspace(),
         member = w.members.find((m) => m.userId === caller.id);
       if (
