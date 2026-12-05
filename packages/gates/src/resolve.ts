@@ -36,6 +36,16 @@ export async function resolveGate(
   }
   return {
     ok: true,
-    gate: { name, spec, definitionDigest: await definitionDigest(spec), timeoutMs },
+    gate: {
+      name,
+      spec,
+      definitionDigest: await definitionDigest(spec),
+      timeoutMs,
+      ...(spec.kind === "builtin.bench_compare" &&
+      "fresh_measurements" in spec &&
+      spec.fresh_measurements
+        ? { fresh: true }
+        : {}),
+    },
   };
 }

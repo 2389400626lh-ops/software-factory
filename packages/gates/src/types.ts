@@ -52,6 +52,8 @@ export type InconclusiveResolution = {
 };
 
 export type GatePassInput = {
+  /** Require new measurements for every gate in this pass. */
+  fresh?: true;
   runId: string;
   stage: StageInstance;
   /** An id for this pass, minted by the caller. */
