@@ -1,5 +1,5 @@
 import { useFocusEffect } from "expo-router";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -10,9 +10,10 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { createMobileStyles, useMobileStyles } from "../ui/theme.ts";
 import { ApprovalBar } from "./ApprovalBar.tsx";
 import type { MobileReviewRuntime } from "./context.tsx";
-import { createRunReviewController } from "./controller.ts";
+import { createRunReviewController, type ReviewDecision } from "./controller.ts";
 import { DiffViewer } from "./DiffViewer.tsx";
 import { GateEvidenceList } from "./GateEvidenceList.tsx";
 
@@ -23,6 +24,8 @@ export function RunReviewScreen({
   runId: string;
   runtime: MobileReviewRuntime;
 }) {
+  const { colors, styles } = useMobileStyles(reviewStyles);
+  const [drafts, setDrafts] = useState<Partial<Record<ReviewDecision, string>>>({});
   const { client, serverOrigin, deviceSessionId, workspaceId, openWebUrl } = runtime;
   const controller = useMemo(
     () =>
@@ -86,10 +89,12 @@ export function RunReviewScreen({
   return (
     <SafeAreaView style={styles.screen} edges={["bottom", "left", "right"]}>
       <ScrollView contentContainerStyle={styles.content}>
-        {state.loading && <ActivityIndicator accessibilityLabel="Loading run review" />}
+        {state.loading && (
+          <ActivityIndicator color={colors.accent} accessibilityLabel="Loading run review" />
+        )}
         {state.loadError && (
           <View style={styles.statusCard}>
-            <Text accessibilityRole="alert" style={styles.error}>
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
               {state.loadError.message}
             </Text>
             <Pressable
@@ -206,11 +211,15 @@ export function RunReviewScreen({
         )}
       </ScrollView>
       <ApprovalBar
-        key={state.revision}
+        key={runId}
         approvalState={approvalState}
         refusal={state.refusal}
         submitting={state.submitting}
         requiresApprovalComment={state.requiresApprovalComment}
+        drafts={drafts}
+        setDraft={(decision, comment) =>
+          setDrafts((current) => ({ ...current, [decision]: comment }))
+        }
         reload={controller.reload}
         submit={controller.submit}
         openWebUrl={openWebUrl}
@@ -219,65 +228,67 @@ export function RunReviewScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#F4F7FB" },
-  content: { padding: 16, gap: 20 },
-  section: { gap: 10 },
-  statusCard: {
-    backgroundColor: "#FFFFFF",
-    borderRadius: 12,
-    borderColor: "#D6E0EB",
-    borderWidth: 1,
-    padding: 12,
-    gap: 6,
-  },
-  title: { color: "#10223C", fontSize: 24, fontWeight: "700" },
-  sectionHeading: { color: "#10223C", fontSize: 18, fontWeight: "700" },
-  body: { color: "#3E5169", fontSize: 15, lineHeight: 22 },
-  badges: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  statusBadge: {
-    color: "#1E3353",
-    backgroundColor: "#EAF1FB",
-    borderRadius: 6,
-    overflow: "hidden",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    textTransform: "capitalize",
-    fontWeight: "700",
-  },
-  riskBadge: {
-    borderRadius: 6,
-    overflow: "hidden",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    textTransform: "capitalize",
-    fontWeight: "700",
-  },
-  low: { color: "#14532D", backgroundColor: "#DDF5E7" },
-  medium: { color: "#784901", backgroundColor: "#FFF3D6" },
-  high: { color: "#8B2222", backgroundColor: "#FDE7E7" },
-  timeline: {
-    borderLeftColor: "#D6E0EB",
-    borderLeftWidth: 2,
-    marginLeft: 5,
-    paddingLeft: 14,
-    gap: 12,
-  },
-  stage: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: "#7087A4",
-    marginTop: 6,
-    marginLeft: -19,
-  },
-  doneDot: { backgroundColor: "#187446" },
-  failedDot: { backgroundColor: "#BA3030" },
-  stageInfo: { flex: 1 },
-  stageName: { fontWeight: "600", color: "#10223C", fontSize: 15 },
-  stageState: { color: "#44566E", textTransform: "capitalize" },
-  retry: { minHeight: 44, alignSelf: "flex-start", justifyContent: "center" },
-  error: { color: "#8B2222", fontSize: 15 },
-  link: { color: "#1549A6", fontWeight: "700" },
-});
+const reviewStyles = createMobileStyles((colors) =>
+  StyleSheet.create({
+    screen: { flex: 1, backgroundColor: colors.background },
+    content: { padding: 16, gap: 20 },
+    section: { gap: 10 },
+    statusCard: {
+      backgroundColor: colors.surface,
+      borderRadius: 12,
+      borderColor: colors.border,
+      borderWidth: 1,
+      padding: 12,
+      gap: 6,
+    },
+    title: { color: colors.text, fontSize: 24, fontWeight: "700" },
+    sectionHeading: { color: colors.text, fontSize: 18, fontWeight: "700" },
+    body: { color: colors.muted, fontSize: 15, lineHeight: 22 },
+    badges: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+    statusBadge: {
+      color: colors.text,
+      backgroundColor: colors.accentSurface,
+      borderRadius: 6,
+      overflow: "hidden",
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      textTransform: "capitalize",
+      fontWeight: "700",
+    },
+    riskBadge: {
+      borderRadius: 6,
+      overflow: "hidden",
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      textTransform: "capitalize",
+      fontWeight: "700",
+    },
+    low: { color: colors.success, backgroundColor: colors.successSurface },
+    medium: { color: colors.warning, backgroundColor: colors.warningSurface },
+    high: { color: colors.danger, backgroundColor: colors.dangerSurface },
+    timeline: {
+      borderLeftColor: colors.border,
+      borderLeftWidth: 2,
+      marginLeft: 5,
+      paddingLeft: 14,
+      gap: 12,
+    },
+    stage: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
+    dot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      backgroundColor: colors.muted,
+      marginTop: 6,
+      marginLeft: -19,
+    },
+    doneDot: { backgroundColor: colors.success },
+    failedDot: { backgroundColor: colors.danger },
+    stageInfo: { flex: 1 },
+    stageName: { fontWeight: "600", color: colors.text, fontSize: 15 },
+    stageState: { color: colors.muted, textTransform: "capitalize" },
+    retry: { minHeight: 44, alignSelf: "flex-start", justifyContent: "center" },
+    error: { color: colors.danger, fontSize: 15 },
+    link: { color: colors.accent, fontWeight: "700" },
+  }),
+);

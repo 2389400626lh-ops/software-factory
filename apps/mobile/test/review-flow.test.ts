@@ -292,6 +292,75 @@ describe("run review controller", () => {
     expect(controller.getSnapshot().approvalState?.canApprove).toBe(true);
   });
 
+  it("accepts the SSE decision echo before the 202 without invalidating the review or changing the retry key", async () => {
+    const { controller, approval, client, requestErrors, writes } = setup("low");
+    await controller.reload();
+    requestErrors.push({ message: "Network dropped" });
+    expect((await controller.submit("approve")).ok).toBe(false);
+
+    const actOnRun = client.actOnRun;
+    client.actOnRun = (...args) => {
+      controller.handleEvent(
+        event("test:1", "approval.decided", { runId, approvalId: approval.approvalId }),
+      );
+      return actOnRun(...args);
+    };
+    const modes: (string | undefined)[] = [];
+    const unsubscribe = controller.subscribe(() => {
+      modes.push(controller.getSnapshot().approvalState?.mode);
+    });
+    expect(await controller.submit("approve")).toMatchObject({ ok: true });
+    unsubscribe();
+
+    expect(modes).not.toContain("stale");
+    expect(writes.map(({ key }) => key)).toEqual(["test-key-1", "test-key-1"]);
+    expect(controller.getSnapshot().approval?.status).toBe("satisfied");
+  });
+
+  for (const [label, patch] of [
+    ["truncated diff", `diff --git a/text b/text\n@@ -0,0 +1,4000 @@\n${"+line\n".repeat(4000)}`],
+    ["binary patch", "diff --git a/icon b/icon\nGIT binary patch\nliteral 3\nKcmZQzWC8#H2LJ>B"],
+  ] as const) {
+    it(`locks approval and opens a web handoff for a ${label}`, async () => {
+      const { controller, approval, getBlob, writes } = setup("medium");
+      getBlob.mockResolvedValueOnce(ok(new TextEncoder().encode(patch)));
+      await controller.reload();
+      expect(await controller.loadDiff(first)).toMatchObject({
+        ok: true,
+        value: { truncated: true },
+      });
+      controller.markDiffViewed(approval.approvalId, first);
+      await controller.loadDiff(spec);
+      controller.markDiffViewed(approval.approvalId, spec);
+      expect(controller.getSnapshot().approvalState).toMatchObject({
+        mode: "web_only",
+        canApprove: false,
+        webHandoffUrl: "https://factory.example/web/workspaces/ws-demo/runs/r_demo",
+      });
+      expect((await controller.submit("approve")).ok).toBe(false);
+      expect(writes).toHaveLength(0);
+    });
+  }
+
+  it("preserves all Markdown prose around a fenced diff in a non-diff artifact", async () => {
+    const { controller, getBlob, ask } = setup("medium");
+    ask.approving = ask.approving.map((item) =>
+      item.hash === spec ? { ...item, type: "text/markdown" } : item,
+    );
+    const text = [
+      "# Change plan",
+      "",
+      "Review the example.",
+      "```diff",
+      diff,
+      "```",
+      "Keep this note.",
+    ].join("\n");
+    getBlob.mockResolvedValueOnce(ok(new TextEncoder().encode(text)));
+    await controller.reload();
+    expect(await controller.loadDiff(spec)).toEqual(ok({ files: [], text, truncated: false }));
+  });
+
   for (const tier of ["high", undefined] as const) {
     it(`routes ${tier ?? "unclassified"} reviews to the unclaimed workspace URL`, async () => {
       const { controller, writes } = setup(tier);
@@ -380,13 +449,16 @@ describe("run review controller", () => {
     });
   }
 
-  it("fetches current gate logs on demand, with a truncated preview", async () => {
+  it("fetches current gate logs on demand and keeps the tail of an oversized log", async () => {
     const { controller, getBlob } = setup("low");
+    const tail = "Final failure: résumé 🌿";
+    const text = `Opening diagnostic\n${"step complete 🌿\n".repeat(5000)}${tail}`;
+    getBlob.mockResolvedValueOnce(ok(new TextEncoder().encode(text)));
     await controller.reload();
     expect(getBlob).not.toHaveBeenCalled();
     expect(await controller.loadGateLog(log)).toMatchObject({
       ok: true,
-      value: { truncated: true },
+      value: { truncated: true, text: `${"step complete 🌿\n".repeat(499)}${tail}` },
     });
     expect(getBlob).toHaveBeenCalledWith(log);
     expect((await controller.loadGateLog(first)).ok).toBe(false);
