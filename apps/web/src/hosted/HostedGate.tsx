@@ -49,10 +49,7 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
 
   useEffect(() => {
     if (!handoff || !initial.user) return;
-    if (
-      handoff.workspaceId &&
-      !initial.workspaces.some((row) => row.id === handoff.workspaceId)
-    ) {
+    if (handoff.workspaceId && !initial.workspaces.some((row) => row.id === handoff.workspaceId)) {
       setHandoffError("You do not have access to this workspace or it is unavailable.");
       return;
     }

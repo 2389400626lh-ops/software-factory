@@ -25,7 +25,12 @@ const unauthorized = () => Response.json({ error: "Invalid credentials" }, { sta
 
 /** Canonicalizes IPv6 addresses to their /64 prefix so rotating addresses within a /64 share one bucket. */
 function normalizeThrottleIp(raw: string): string {
-  const ip = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const ip =
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .split("%")[0] ?? "";
   if (ip.startsWith("::ffff:")) return ip.slice("::ffff:".length);
   if (!ip.includes(":")) return ip;
   const parts = ip.split("::");

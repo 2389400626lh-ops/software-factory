@@ -202,7 +202,8 @@ export function createRunReviewController(
         canApprove: false,
         canReject: evaluated.canReject,
         canRequestChanges: evaluated.canRequestChanges,
-        reason: "This artifact was truncated on mobile. Review the full diff in the web app before approving.",
+        reason:
+          "This artifact was truncated on mobile. Review the full diff in the web app before approving.",
         ...(webHandoffUrl ? { webHandoffUrl } : {}),
       };
     }
