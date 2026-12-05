@@ -2,6 +2,16 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Domain workflows, earned autonomy and enterprise intake
+
+Workflow declarations can pin child input schemas, require capabilities, name a change calendar and tighten iteration or total loop budgets. Compilers require a positive iteration bound after resolving overlays. Older loop and approval records remain readable. A legacy approval with no authority snapshot requires human authorization before automatic submission.
+
+Team policy can require a calendar by effect class and set the minimum evidence, audit sampling, demotion and backlog rules for auto approval. Versioned wait evidence and single-use grants bind the exact stage, plan and effect. Approval events can record both switch generations and a blinded shadow prediction. Approver projections remove the prediction and its vetoes from cards, timelines and streams. The domain schema defines the operator, benchmark and scope-key wire formats.
+
+The event catalog adds iteration selection, durable waits, calendar evidence, autonomy transitions, audit, incident, calibration and fenced-effect facts. Readers must support the required capabilities before writers emit these events.
+
+Intake accepts Azure DevOps and Forgejo sources with origin-scoped identities. SCIM synchronization, tombstone and revocation facts are tenant- and connection-scoped. Deactivation and the revocation generation advance must commit atomically. The legacy directory reader refuses these facts until SCIM replay is available.
+
 ## Phase 3 Wave 1c
 
 Run limits accept an optional nonnegative integer `max_tokens`. Workflow approval overrides

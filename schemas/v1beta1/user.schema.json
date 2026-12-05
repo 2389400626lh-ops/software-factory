@@ -653,6 +653,62 @@
           "$ref": "#/$defs/BitbucketIdentity"
         }
       ]
+    },
+    "AzureDevOpsIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "origin", "userId"],
+      "properties": {
+        "kind": {
+          "const": "azure_devops"
+        },
+        "origin": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^/?#@]+$"
+        },
+        "userId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ForgejoIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "origin", "userId"],
+      "properties": {
+        "kind": {
+          "const": "forgejo"
+        },
+        "origin": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^/?#@]+$"
+        },
+        "userId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ForgeIntakeIdentity": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AzureDevOpsIdentity"
+        },
+        {
+          "$ref": "#/$defs/ForgejoIdentity"
+        }
+      ]
     }
   }
 }

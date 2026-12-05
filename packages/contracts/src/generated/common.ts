@@ -112,7 +112,7 @@ export type Admission = {
 
 export type IntakeSourceFields = {
   id?: Identifier;
-  type?: DottedName;
+  type?: IntakeSourceKind;
   /** Source-specific match fields, such as a label or a team. */
   filter?: { [key: string]: unknown };
   when?: Cel;
@@ -240,3 +240,5 @@ export type RetentionPolicy = {
     restricted_context?: number;
   };
 };
+
+export type IntakeSourceKind = DottedName | "azure_devops" | "forgejo";

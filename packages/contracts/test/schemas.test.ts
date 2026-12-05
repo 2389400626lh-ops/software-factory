@@ -44,6 +44,7 @@ const CONFIG = [
   "team-policy",
 ];
 const RUNTIME = [
+  "domain",
   "work-item",
   "artifact-manifest",
   "event-envelope",

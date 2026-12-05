@@ -23,8 +23,7 @@
       "required": ["type"],
       "properties": {
         "type": {
-          "description": "The intake source type, such as 'github.issue_labeled'.",
-          "$ref": "common.schema.json#/$defs/DottedName"
+          "$ref": "common.schema.json#/$defs/IntakeSourceKind"
         },
         "externalId": {
           "description": "The source's own id, such as '#482'.",
@@ -34,6 +33,9 @@
         "url": {
           "type": "string",
           "format": "uri"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/ForgeIntakeIdentity"
         }
       }
     },
