@@ -13,6 +13,7 @@ import {
   type User,
   type Workspace,
 } from "./model.ts";
+import type { HostedDirectory } from "./scim.ts";
 import { matchesPassword, passwordHash, sessionName, workspaceName } from "./security.ts";
 import { digest } from "./storage.ts";
 export type Identity = { user?: User; activeId?: string };
@@ -23,6 +24,7 @@ export async function identify(
   tx: StoreTransaction,
   token: string | undefined,
   selected: string | undefined,
+  directory?: HostedDirectory,
 ): Promise<Identity> {
   if (!token) return {};
   const record = JSON.parse((await tx.get("checkpoint", `session/${digest(token)}`)) ?? "null");
@@ -30,7 +32,7 @@ export async function identify(
     record && record.until > Date.now()
       ? state.users.find((u) => u.id === record.userId)
       : undefined;
-  if (!user) return {};
+  if (!user || (directory && !directory.eligible(user.id, record.generation))) return {};
   return {
     user,
     ...(selected &&
@@ -47,6 +49,7 @@ export async function auth(
   token: string | undefined,
   cookie: Cookie,
   session: Session,
+  directory?: HostedDirectory,
 ) {
   if (route === "logout") {
     if (token) await tx.put("checkpoint", `session/${digest(token)}`, "null");
@@ -76,7 +79,11 @@ export async function auth(
   await tx.put(
     "checkpoint",
     `session/${digest(nonce)}`,
-    JSON.stringify({ userId: user.id, until: Date.now() + 604800000 }),
+    JSON.stringify({
+      userId: user.id,
+      generation: directory?.capture(user.id),
+      until: Date.now() + 604800000,
+    }),
   );
   cookie(sessionName, nonce);
   cookie(workspaceName, active?.id ?? "");

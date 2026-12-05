@@ -22,6 +22,7 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { DeviceFamily } from "./mobile-auth.ts";
 import { fail, type Workspace } from "./model.ts";
 
+import type { HostedDirectory } from "./scim.ts";
 export interface MobilePushOptions {
   tokens?: MobileDeviceTokenStore;
   notifier?: Notifier;
@@ -119,16 +120,46 @@ async function withRegistrations<T>(
   return result;
 }
 
+function eligibleDevice(
+  directory: HostedDirectory,
+  device: MobileDeviceToken & { generation?: string },
+) {
+  return directory.eligible(device.userId, device.generation);
+}
+/** Preserve registrations for cleanup while excluding stale credentials on every lookup. */
+export function eligiblePushTokens(
+  tokens: MobileDeviceTokenStore,
+  directory: HostedDirectory,
+): MobileDeviceTokenStore {
+  return {
+    removeByDevice: (...args) => tokens.removeByDevice(...args),
+    removeBySession: (...args) => tokens.removeBySession(...args),
+    removeByToken: (...args) => tokens.removeByToken(...args),
+    register(device) {
+      const stamped = { ...device, generation: directory.capture(device.userId) };
+      return tokens.register(stamped);
+    },
+    listForUser(userId, workspaceId) {
+      return tokens
+        .listForUser(userId, workspaceId)
+        .filter((device) => eligibleDevice(directory, device));
+    },
+  };
+}
 export function hostedPush(
   store: EventStore,
   options: MobilePushOptions = {},
   canSend: (device: MobileDeviceToken) => Promise<boolean>,
+  directory?: HostedDirectory,
 ) {
   const env = process.env;
   const withTokens = <T>(
     tx: StoreTransaction,
     work: (tokens: MobileDeviceTokenStore) => Promise<T>,
-  ) => withRegistrations(tx, options.tokens, work);
+  ) =>
+    withRegistrations(tx, options.tokens, (tokens) =>
+      work(directory ? eligiblePushTokens(tokens, directory) : tokens),
+    );
   const tokenTransaction = <T>(work: (tokens: MobileDeviceTokenStore) => Promise<T>) =>
     store.transaction((tx) => withTokens(tx, work));
   const configured =
@@ -176,7 +207,14 @@ export function hostedPush(
             ))
           )
             return { ok: true };
-          const result = await driver.send(device, payload, signal);
+          if (directory && !eligibleDevice(directory, device)) return { ok: true };
+          // FCM can await OAuth before posting to the device. Abort that pending send on disable.
+          const revoked = new AbortController();
+          const off = directory?.onRevoked(device.userId, () => revoked.abort());
+          const deliverySignal = signal
+            ? AbortSignal.any([signal, revoked.signal])
+            : revoked.signal;
+          const result = await driver.send(device, payload, deliverySignal).finally(off);
           if (!result.ok && result.pruneToken) {
             await tokenTransaction(async (tokens) =>
               tokens.removeByToken(
@@ -247,7 +285,20 @@ export function hostedPush(
     }
     return fail(404, "Unknown push route");
   }
-  return { withTokens, notifier, device };
+  const guardedNotifier: Notifier | undefined =
+    options.notifier && directory
+      ? {
+          ...options.notifier,
+          async deliver(message, signal) {
+            const recipients = await tokenTransaction(async (tokens) =>
+              tokens.listForUser(message.userId, message.workspaceId),
+            );
+            if (!recipients.some((token) => eligibleDevice(directory, token))) return { ok: true };
+            return options.notifier!.deliver(message, signal);
+          },
+        }
+      : notifier;
+  return { withTokens, notifier: guardedNotifier, device };
 }
 
 type Requested = Extract<FactoryEvent, { type: "approval.requested" }>["payload"];

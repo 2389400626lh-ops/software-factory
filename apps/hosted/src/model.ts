@@ -49,7 +49,11 @@ export type LocalRunnerView = {
   createdAt: string;
   lastSeenAt?: string;
 };
-export type RunnerRecord = Omit<LocalRunnerView, "status"> & { tokenHash: string };
+export type RunnerRecord = Omit<LocalRunnerView, "status"> & {
+  tokenHash: string;
+  ownerId?: string;
+  generation?: string | undefined;
+};
 export function runnerStatus(r: RunnerRecord): LocalRunnerView["status"] {
   if (r.lastSeenAt === undefined) return "pending";
   return Date.now() - Date.parse(r.lastSeenAt) <= 45_000 ? "online" : "offline";

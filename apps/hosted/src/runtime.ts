@@ -17,6 +17,7 @@ export async function runtime(
   delay: number,
   version: string,
   notifier?: Notifier,
+  directory?: import("./scim.ts").HostedDirectory,
 ) {
   const scope = { tenantId: w.tenantId, teamId: w.teamId },
     store = await storage.open(scope);
@@ -30,7 +31,17 @@ export async function runtime(
         : (mode === "e2b" || mode === "vercel") && options.poolDriver
           ? pooledExecutor(mode, storage.catalog, scope, options.poolDriver)
           : undefined);
-    const worker = coordinator(store, source, blobs, getWorkspace, adapter, mode, delay, notifier);
+    const worker = coordinator(
+      store,
+      source,
+      blobs,
+      getWorkspace,
+      adapter,
+      mode,
+      delay,
+      notifier,
+      directory,
+    );
     const clients = new Map<string, ReturnType<typeof createApp>>();
     await worker.resume();
     return {

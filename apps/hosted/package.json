@@ -13,16 +13,25 @@
     "@agentrail/broker": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/factory-mcp": "workspace:*",
     "@agentrail/notify": "workspace:*",
     "@agentrail/sandbox": "workspace:*",
     "@agentrail/server": "workspace:*",
     "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "hono": "4.13.21",
     "pg": "^8.16.3"
   },
   "devDependencies": {
+    "@agentrail/effectors": "workspace:*",
+    "@agentrail/forges": "workspace:*",
+    "@agentrail/intake": "workspace:*",
+    "@agentrail/residency": "workspace:*",
+    "@agentrail/sandbox-kubernetes": "workspace:*",
     "@agentrail/sdk": "workspace:*",
+    "@agentrail/transport-nats": "workspace:*",
     "@types/pg": "^8.15.5"
   }
 }
