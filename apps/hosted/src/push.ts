@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type FactoryEvent,
@@ -10,7 +11,6 @@ import {
 import {
   createApnsDriver,
   createFcmDriver,
-  createFileMobileDeviceTokenStore,
   createMobilePushNotifier,
   type MobileDeviceToken,
   type MobileDeviceTokenStore,
@@ -18,7 +18,7 @@ import {
   type Notifier,
 } from "@agentrail/notify";
 import type { CatalogFact } from "@agentrail/server";
-import type { EventStore } from "@agentrail/store";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { DeviceFamily } from "./mobile-auth.ts";
 import { fail, type Workspace } from "./model.ts";
 
@@ -29,14 +29,100 @@ export interface MobilePushOptions {
   fcm?: Parameters<typeof createFcmDriver>[0];
 }
 
+const registrationKey = "mobile-push-devices";
+
+export async function importLegacyPushDevices(dir: string, store: EventStore) {
+  await store.transaction(async (tx) => {
+    if ((await tx.get("checkpoint", registrationKey)) !== undefined) return;
+    let rows = "[]";
+    try {
+      rows = await readFile(join(dir, "mobile-push-tokens.json"), "utf8");
+      if (!Array.isArray(JSON.parse(rows))) throw Error("Invalid push registrations");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    await tx.put("checkpoint", registrationKey, rows);
+  });
+}
+
+async function withRegistrations<T>(
+  tx: StoreTransaction,
+  override: MobileDeviceTokenStore | undefined,
+  work: (tokens: MobileDeviceTokenStore) => Promise<T>,
+): Promise<T> {
+  if (override) return work(override);
+  const raw = (await tx.get("checkpoint", registrationKey)) ?? "[]";
+  let rows: MobileDeviceToken[] = JSON.parse(raw);
+  const result = await work({
+    register(device) {
+      rows = rows.filter((row) => {
+        const sameDevice =
+          row.userId === device.userId &&
+          row.workspaceId === device.workspaceId &&
+          row.deviceId === device.deviceId;
+        const sameToken =
+          row.token === device.token &&
+          row.platform === device.platform &&
+          row.environment === device.environment;
+        const otherOwner =
+          row.userId !== device.userId || row.deviceSessionId !== device.deviceSessionId;
+        return (
+          !sameDevice && !(sameToken && (otherOwner || row.workspaceId === device.workspaceId))
+        );
+      });
+      const own = rows.filter((row) => row.userId === device.userId);
+      const registration = {
+        ...device,
+        registeredAt: new Date().toISOString(),
+        registrationId: crypto.randomUUID(),
+      };
+      rows = [
+        ...rows.filter((row) => row.userId !== device.userId),
+        ...own.slice(-15),
+        registration,
+      ];
+      return registration;
+    },
+    removeByDevice(userId, workspaceId, deviceId) {
+      rows = rows.filter(
+        (r) => r.userId !== userId || r.workspaceId !== workspaceId || r.deviceId !== deviceId,
+      );
+    },
+    removeBySession(sessionId) {
+      rows = rows.filter((r) => r.deviceSessionId !== sessionId);
+    },
+    removeByToken(platform, environment, token, registrationId) {
+      rows = rows.filter(
+        (r) =>
+          r.platform !== platform ||
+          r.environment !== environment ||
+          r.token !== token ||
+          (registrationId !== undefined && r.registrationId !== registrationId),
+      );
+    },
+    listForUser(userId, workspaceId) {
+      return rows.filter(
+        (r) => r.userId === userId && (workspaceId === undefined || r.workspaceId === workspaceId),
+      );
+    },
+  });
+  const next = JSON.stringify(rows);
+  if (next !== raw) await tx.put("checkpoint", registrationKey, next);
+  return result;
+}
+
 export function hostedPush(
-  dir: string,
+  store: EventStore,
   options: MobilePushOptions = {},
   canSend: (device: MobileDeviceToken) => Promise<boolean>,
 ) {
   const env = process.env;
-  const tokens =
-    options.tokens ?? createFileMobileDeviceTokenStore(join(dir, "mobile-push-tokens.json"));
+  const withTokens = <T>(
+    tx: StoreTransaction,
+    work: (tokens: MobileDeviceTokenStore) => Promise<T>,
+  ) => withRegistrations(tx, options.tokens, work);
+  const tokenTransaction = <T>(work: (tokens: MobileDeviceTokenStore) => Promise<T>) =>
+    store.transaction((tx) => withTokens(tx, work));
   const configured =
     env.HOSTED_APNS_ALLOWED_ENVIRONMENTS ??
     env.HOSTED_APNS_ENVIRONMENT ??
@@ -75,30 +161,53 @@ export function hostedPush(
         for (let attempt = 0; ; attempt++) {
           if (signal?.aborted || !(await canSend(device))) return { ok: true };
           if (
-            !tokens
-              .listForUser(device.userId, device.workspaceId)
-              .some((row) => row.registrationId === device.registrationId)
+            !(await tokenTransaction(async (tokens) =>
+              tokens
+                .listForUser(device.userId, device.workspaceId)
+                .some((row) => row.registrationId === device.registrationId),
+            ))
           )
             return { ok: true };
           const result = await driver.send(device, payload, signal);
+          if (!result.ok && result.pruneToken) {
+            await tokenTransaction(async (tokens) =>
+              tokens.removeByToken(
+                device.platform,
+                device.environment,
+                device.token,
+                device.registrationId,
+              ),
+            );
+            return { ...result, pruneToken: false };
+          }
           if (result.ok || !result.retryable || attempt === 2) return result;
           await new Promise((resolve) => setTimeout(resolve, 250 * 4 ** attempt));
         }
       },
     };
   }
-  const notifier =
+  const drivers = {
+    allowedEnvironments,
+    ...(apns && { apns: guarded(createApnsDriver(apns)) }),
+    ...(fcm && { fcm: guarded(createFcmDriver(fcm)) }),
+  };
+  const notifier: Notifier | undefined =
     options.notifier ??
     (apns || fcm
-      ? createMobilePushNotifier({
-          tokens,
-          allowedEnvironments,
-          ...(apns && { apns: guarded(createApnsDriver(apns)) }),
-          ...(fcm && { fcm: guarded(createFcmDriver(fcm)) }),
-        })
+      ? {
+          channel: "mobile_push",
+          guarantee: "at_least_once",
+          async deliver(message, signal) {
+            // Snapshot the recipients, then release the catalog lock before provider I/O.
+            const delivery = await tokenTransaction(async (tokens) =>
+              createMobilePushNotifier({ ...drivers, tokens }),
+            );
+            return delivery.deliver(message, signal);
+          },
+        }
       : undefined);
-
   function device(
+    tokens: MobileDeviceTokenStore,
     method: string,
     path: string,
     input: unknown,
@@ -130,7 +239,7 @@ export function hostedPush(
     }
     return fail(404, "Unknown push route");
   }
-  return { tokens, notifier, device };
+  return { withTokens, notifier, device };
 }
 
 type Requested = Extract<FactoryEvent, { type: "approval.requested" }>["payload"];

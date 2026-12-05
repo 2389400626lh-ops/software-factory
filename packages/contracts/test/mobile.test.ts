@@ -12,6 +12,8 @@ import {
   parseMobilePushDeviceRegistrationRequest,
   parseMobileRefreshRequest,
   parseMobileRunLink,
+  parseMobileSsoExchangeRequest,
+  parseMobileSsoStartRequest,
   parseOpaqueMobilePushPayload,
 } from "../src/index.ts";
 
@@ -26,6 +28,8 @@ describe("hosted mobile contract", () => {
   it("publishes the auth, session and push registration routes and constants", () => {
     expect(HOSTED_MOBILE_ROUTES).toEqual({
       login: "/api/hosted/mobile/auth/login",
+      ssoStart: "/api/hosted/mobile/auth/sso/start",
+      ssoExchange: "/api/hosted/mobile/auth/sso/exchange",
       refresh: "/api/hosted/mobile/auth/refresh",
       logout: "/api/hosted/mobile/auth/logout",
       sessions: "/api/hosted/mobile/sessions",
@@ -200,4 +204,37 @@ describe("hosted mobile contract", () => {
       "https://factory.example.com/web/runs/r_abc123",
     );
   });
+});
+
+it("requires S256 and an exact configured callback URI", () => {
+  const httpsCallback = "https://factory.test/auth/callback";
+  const body = {
+    codeChallenge: "x".repeat(43),
+    codeChallengeMethod: "S256",
+    providerId: "idp",
+    state: "s".repeat(16),
+    deviceId: "phone",
+    deviceName: "Phone",
+    platform: "android",
+    redirectUri: httpsCallback,
+  };
+  expect(parseMobileSsoStartRequest(body, httpsCallback)).toEqual(body);
+  for (const wrong of [
+    { redirectUri: httpsCallback + "?next=x" },
+    { redirectUri: httpsCallback + "/.." },
+    { codeChallengeMethod: "plain" },
+    { codeChallenge: "x".repeat(42) },
+    { state: "too-short" },
+  ])
+    expect(parseMobileSsoStartRequest({ ...body, ...wrong }, httpsCallback)).toBeUndefined();
+  const input = {
+    code: "opaque",
+    codeVerifier: "~".repeat(128),
+    state: body.state,
+    deviceId: "phone",
+  };
+  expect(parseMobileSsoExchangeRequest(input)).toEqual(input);
+  expect(
+    parseMobileSsoExchangeRequest({ ...input, codeVerifier: "x".repeat(129) }),
+  ).toBeUndefined();
 });
