@@ -21,7 +21,17 @@ const applicationId =
   appEnvironment === "production" ? MOBILE_URL_SCHEME : `${MOBILE_URL_SCHEME}.${appEnvironment}`;
 
 // The owner supplies a verified HTTPS origin for each deployed environment.
-const serverOrigin = new URL(process.env.APP_SERVER_ORIGIN ?? "https://factory.example.invalid");
+const configuredOrigin = process.env.APP_SERVER_ORIGIN?.trim();
+if (
+  !configuredOrigin &&
+  process.env.EXPO_OFFLINE !== "1" &&
+  (process.env.EAS_BUILD === "true" || appEnvironment !== "staging")
+) {
+  throw new Error(
+    `APP_SERVER_ORIGIN is required for ${appEnvironment} builds (refusing placeholder origin).`,
+  );
+}
+const serverOrigin = new URL(configuredOrigin || "https://factory.example.invalid");
 if (
   serverOrigin.protocol !== "https:" ||
   serverOrigin.href !== `${serverOrigin.origin}/` ||
@@ -56,6 +66,9 @@ const config: ExpoConfig = {
   },
   android: {
     package: applicationId,
+    ...(process.env.GOOGLE_SERVICES_JSON
+      ? { googleServicesFile: process.env.GOOGLE_SERVICES_JSON }
+      : {}),
     intentFilters: [
       {
         action: "VIEW",
