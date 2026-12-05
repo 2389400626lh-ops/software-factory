@@ -177,6 +177,7 @@ describe("authority writer controls", () => {
       expect(await runtime.controls.demote(operator, key, demote)).toMatchObject({ status: 409 });
       expect((await runtime.e.history()).at(-1)).toMatchObject({
         type: "autonomy.demoted",
+        actor: { kind: "user", id: operator.userId },
         payload: { reason: "operator", fence: { epoch: 4 } },
       });
     } finally {

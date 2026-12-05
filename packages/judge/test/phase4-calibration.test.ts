@@ -276,6 +276,9 @@ describe("Phase 4 judge calibration", () => {
       falseNegative: 1,
       missing: 1,
       abstained: 1,
+      caseCount: 4,
+      classPrevalence: 2 / 3,
+      undefinedDenominators: [],
     });
     expect(
       validateRef("events.schema.json#/$defs/JudgeCalibrationRecordedPayload", report.payload).ok,

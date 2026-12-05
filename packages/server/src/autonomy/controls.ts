@@ -59,10 +59,7 @@ export function createAutonomyControls(
         key: `autonomy:${randomUUID()}`,
         stream: "autonomy:controls",
         body,
-        actor:
-          body.kind === "switch"
-            ? { kind: "user", id: operator }
-            : { kind: "system", component: "autonomy" },
+        actor: { kind: "user", id: operator },
       });
       if (!r.ok) return unavailable();
       return r.ids[0] ? { ok: true, value: r.ids[0] } : denied(409, "stale_authority");

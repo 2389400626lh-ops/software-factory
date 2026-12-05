@@ -52,6 +52,9 @@ export function recordCalibration(
   }
 
   const metrics = calculateCalibrationMetrics(cases);
+  const undefinedDenominators = (
+    ["coverage", "classPrevalence", "precision", "recall", "kappa"] as const
+  ).filter((name) => metrics[name].reason === "undefined_denominator");
   // Bind both the evidence and the series, even when the cohort is empty.
   const cohortDigest = digestOfSync([
     "judge.calibration_recorded/v1",
@@ -74,6 +77,9 @@ export function recordCalibration(
       falseNegative: metrics.fn,
       missing: metrics.unlabeled,
       abstained: metrics.abstentions,
+      caseCount: metrics.caseCount,
+      classPrevalence: metrics.classPrevalence.value,
+      undefinedDenominators,
     },
     metrics,
   };

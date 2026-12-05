@@ -78,7 +78,7 @@ export function createAutonomyControlDomain(
             ]
           : [];
       }
-      if (body.kind === "demote" && cmd.actor.kind === "system") {
+      if (body.kind === "demote" && cmd.actor.kind === "user" && cmd.actor.id === body.operator) {
         const { expectedFence, reason } = body.request;
         const scope = views[scopeRow(expectedFence.scopeKey)] as AutonomyState | undefined;
         if (!scope || !isDeepStrictEqual(scope.fence, expectedFence)) return [];
