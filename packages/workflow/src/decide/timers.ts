@@ -34,7 +34,9 @@ export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: 
   if (loop && cmd.timerId === expiryTimer(m.s.runId, loop.stage, loop.iteration)) {
     if (
       loop.completed < loop.iteration &&
-      (m.s.current.kind === "fanout" || m.s.current.kind === "agent")
+      (m.s.current.kind === "fanout" ||
+        m.s.current.kind === "agent" ||
+        m.s.current.kind === "gates")
     )
       stopLoopForBudget(m);
     return;
