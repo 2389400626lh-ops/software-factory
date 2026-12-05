@@ -1,22 +1,17 @@
-import { StyleSheet, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { Redirect } from "expo-router";
+import { ActivityIndicator, View } from "react-native";
+import { useMobileSession } from "../src/auth/context.tsx";
+import { useMobileTheme } from "../src/ui/theme.ts";
 
 export default function HomeScreen() {
-  return (
-    <SafeAreaView style={styles.screen} edges={["bottom", "left", "right"]}>
-      <View style={styles.content}>
-        <Text accessibilityRole="header" style={styles.heading}>
-          Mobile review
-        </Text>
-        <Text style={styles.body}>Sign-in and run review are coming in a later build.</Text>
+  const { state } = useMobileSession();
+  const { colors, styles } = useMobileTheme();
+  if (state.status === "hydrating") {
+    return (
+      <View style={[styles.screen, { justifyContent: "center" }]}>
+        <ActivityIndicator color={colors.accent} accessibilityLabel="Restoring session" />
       </View>
-    </SafeAreaView>
-  );
+    );
+  }
+  return <Redirect href={state.status === "signed_in" ? "/(tabs)" : "/(auth)/login"} />;
 }
-
-const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#F8FAFC" },
-  content: { padding: 24, gap: 8 },
-  heading: { color: "#0F172A", fontSize: 24, fontWeight: "600" },
-  body: { color: "#334155", fontSize: 16 },
-});
