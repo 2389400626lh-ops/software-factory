@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "binary_hash",
+    "json_hash",
+    "provider_lock",
+    "module_lock",
+    "base",
+    "state",
+    "account",
+    "workspace",
+    "resources_deleted",
+    "touches_iam"
+  ],
+  "properties": {
+    "binary_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "json_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "provider_lock": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "module_lock": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1
+    },
+    "state": {
+      "type": "string",
+      "minLength": 1
+    },
+    "account": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workspace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resources_deleted": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "touches_iam": {
+      "type": "boolean"
+    }
+  }
+}
