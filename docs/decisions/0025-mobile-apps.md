@@ -1,8 +1,8 @@
 # ADR-0025: Native mobile review and approval
 
-- **Status:** accepted (go with conditions)
+- **Status:** accepted (go with conditions, reviewed in PR-M0-R by Claude Opus 5.5)
 - **Date:** 2026-12-04
-- **Task:** PR-M0 · **Author:** Codex (gpt-6.2-astra)
+- **Task:** PR-M0 / PR-M0-R · **Author:** Codex (gpt-6.2-astra), revised per Claude Opus 5.5 review
 - **Plan sections:** [Mobile apps plan §§1, 3–4](../mobile/plan.md)
 
 ## Question
@@ -23,74 +23,89 @@ How can an iOS or Android reviewer reach a specific approval from a notification
 
 ## Evidence
 
-Hosted currently identifies a signed session and workspace cookie before forwarding. Its runtime caches an internal API instance per user. The server supplies web attribution only on the authenticated-caller branch. The hosted coordinator separately hardcodes web in the decision event, even after verifying the binding. Mobile enforcement therefore needs all three layers. [Hosted security](../../apps/hosted/src/security.ts), [runtime](../../apps/hosted/src/runtime.ts), [action handler](../../packages/server/src/app.ts), [coordinator](../../apps/hosted/src/coordinator.ts).
+Hosted currently identifies a signed session and workspace cookie before forwarding. Its runtime caches an internal API instance per user. The server supplies web attribution only on the authenticated-caller branch (`packages/server/src/app.ts:748-753`). The hosted coordinator separately hardcodes `channel: "web"` in `approval.decided` (`apps/hosted/src/coordinator.ts:273`) and does not yet emit `run.risk_classified`. Mobile enforcement therefore spans hosted auth, runtime forwarding, server action options, and coordinator risk + channel checks. [Hosted security](../../apps/hosted/src/security.ts), [runtime](../../apps/hosted/src/runtime.ts), [action handler](../../packages/server/src/app.ts), [coordinator](../../apps/hosted/src/coordinator.ts).
 
-The existing approval channel type includes `mobile_push`. Hosted currently emits a web-only workflow. The SDK already accepts injected fetch and streams events, and notify already accepts an injected URL/request transport. The public mobile wire contract and its executable fixtures live together. [Hosted workflows](../../apps/hosted/src/events.ts), [SDK](../../packages/sdk/src/index.ts), [notification contract](../../packages/notify/src/contract.ts), [mobile contract](../../packages/contracts/src/mobile.ts), [contract tests](../../packages/contracts/test/mobile.test.ts).
-
-The focused contract suite passed four tests on each runtime with `bun run test packages/contracts/test/mobile.test.ts` under Node 24 and `bun test packages/contracts/test/mobile.test.ts` under Bun 1.4.5. It checks the public route/header literals and accepts or rejects decoded application payloads.
+The existing `ApprovalChannel` type includes `mobile_push`. Hosted currently emits a web-only workflow (`apps/hosted/src/events.ts:18`). The SDK accepts injected fetch and streams events, and notify accepts an injected URL/request transport. The public mobile wire contract, edge validators, strict link parser, and tests live in [mobile contract](../../packages/contracts/src/mobile.ts) and [contract tests](../../packages/contracts/test/mobile.test.ts).
 
 ## Decision
 
-**GO WITH CONDITIONS.** Build one Expo CNG app under `apps/mobile`. Use `dev.agentrail.factory` as the default iOS bundle ID and Android application ID, configurable by environment for staging, preview and production. Internal builds use email/password immediately. Wave 1 consumes the exported DTOs and route constants from `@agentrail/contracts`.
+**GO WITH CONDITIONS.** Build one Expo CNG app under `apps/mobile`. Use `dev.agentrail.factory` as the default iOS bundle ID, Android application ID, and custom URL scheme (`dev.agentrail.factory://`), configurable by environment for staging, preview, and production. Internal builds use email/password immediately. Wave 1 consumes the exported DTOs, validators, route constants, and link parser from `@agentrail/contracts`.
 
-### Mobile auth and threat model
+### Mobile auth, route allowlist, and threat model
 
-Login and refresh accept JSON over TLS at the mobile auth routes. Both return a flat `MobileAuthResponse` with a 15-minute Bearer access token, rotating opaque refresh token, ISO 8601 UTC access expiry, stable device session ID, public user, member workspaces and nullable active workspace. Keep the tokens in iOS Keychain or Android Keystore-backed storage via `expo-secure-store`. Device IDs identify installations and device names label them in settings. Neither proves ownership.
+Login and refresh accept JSON over TLS at the mobile auth routes (validated at the edge with `parseMobileLoginRequest` and `parseMobileRefreshRequest`). Both return a flat `MobileAuthResponse` with a 15-minute Bearer access token, rotating opaque refresh token, ISO 8601 UTC access expiry, stable device session ID, public user, member workspaces, and nullable active workspace. Keep the tokens in iOS Keychain or Android Keystore-backed storage via `expo-secure-store`. Device IDs identify installations and device names label them in settings; neither proves ownership.
 
-Each login starts a family with an absolute 30-day refresh lifetime. Store refresh-token digests and retain spent digests through family expiry. Atomically consume the current token and issue its successor. Reuse of any rotated token immediately revokes the entire device session family, including outstanding access tokens and push registrations. Check live family state on authenticated requests and terminate revoked streams. The SDK serializes refresh per family and replaces the token pair together. After a lost rotation response or revocation, require interactive login. Keep credentials out of URLs, telemetry and logs.
+Each login starts a family with an absolute 30-day refresh lifetime. Store refresh-token digests and retain spent digests through family expiry. Atomically consume the current token and issue its successor. To prevent false logouts on flaky mobile networks without weakening replay detection, allow a **30-second idempotent retry grace window** strictly for the immediate predecessor refresh token **only while its successor has not yet been used**, returning the same successor token pair; any reuse after successor use or any older ancestor reuse immediately revokes the entire device session family (outstanding access tokens and push registrations). Check live family state on authenticated requests and terminate revoked SSE streams when the family is revoked or workspace membership is removed. Keep credentials out of URLs, query strings, telemetry, and logs.
 
-Require `Authorization: Bearer <accessToken>` on authenticated mobile calls and `X-Factory-Workspace: <workspaceId>` on workspace-scoped hosted and v0 requests. Resolve the ID against current membership and role before forwarding. An unknown, missing or unauthorized selection fails closed. Login, refresh and account-level session management need no workspace selection. Reject mixed Bearer and hosted session cookie requests with HTTP 400, even for invalid or expired cookies. Validate Host for every path. Browser cookie writes retain strict same-origin Origin CSRF checks. Only authenticated cookie-free Bearer traffic bypasses that browser check on protected routes. Mobile login and refresh are dedicated cookie-free credential exchanges that accept native requests without Origin and never issue session cookies.
+Throttle `POST /api/hosted/mobile/auth/login` by account email and client IP (fixed-window/sliding-window rate limiter in PR-M1), return uniform status/error/timing for unknown users vs wrong passwords, and enforce strict field length caps.
 
-| Route key in HOSTED_MOBILE_ROUTES | Method and input | Successful response |
+Require a single `Authorization: Bearer <accessToken>` header on authenticated mobile calls (reject duplicate or non-Bearer `Authorization` headers) and `X-Factory-Workspace: <workspaceId>` on workspace-scoped requests. Resolve workspace membership and role on every request; missing or unauthorized selection fails closed. Reject mixed Bearer and **any** `sf_hosted_*` cookie (including `sf_hosted_workspace` or expired session cookies) with HTTP 400. Validate `Host` for every path. Never emit CORS headers allowing `Authorization`. Browser cookie writes retain strict same-origin `Origin` CSRF checks.
+
+**Strict Bearer route allowlist** (every other `/api/hosted/*` or `/api/v0/*` route — including `/api/hosted/auth/*`, credential/key/repo management, member administration, `workspaces/:id/select`, work-item creation, estimates, and non-decision run actions like `guide`/`rerun_gate` — MUST refuse Bearer tokens with HTTP 403):
+
+| Allowed route for Bearer | Method | Scope / restriction |
 | --- | --- | --- |
-| login | POST MobileLoginRequest | 200 MobileAuthResponse |
-| refresh | POST MobileRefreshRequest | 200 MobileAuthResponse |
-| logout | POST with Bearer, empty body | 204, current family revoked |
-| sessions | GET with Bearer | 200 MobileSessionsResponse, caller's active families only |
-| session | DELETE with Bearer, id = deviceSessionId | 204, caller's selected family revoked |
-| pushDevices | POST MobilePushDeviceRegistrationRequest with Bearer and workspace | 200 MobilePushDeviceRegistrationResponse |
-| pushDevice | DELETE with Bearer and workspace, deviceId = installation ID | 204, caller's registration removed |
+| `HOSTED_MOBILE_ROUTES.login` / `refresh` | `POST` | Dedicated cookie-free credential exchange; never sets cookies |
+| `HOSTED_MOBILE_ROUTES.logout` | `POST` | Bearer only; revokes current device session family & its push devices |
+| `HOSTED_MOBILE_ROUTES.sessions` / `session` | `GET` / `DELETE` | Bearer only; caller's own active families only |
+| `HOSTED_MOBILE_ROUTES.pushDevices` / `pushDevice` | `POST` / `DELETE` | Bearer + `X-Factory-Workspace`; installation/platform must match session |
+| `/api/hosted/session`, `/api/hosted/workspaces` | `GET` | Bearer only; read-only account/workspace listing |
+| `/api/v0/*` (runs, inbox, blobs, events SSE, etc.) | `GET`, `HEAD` | Bearer + `X-Factory-Workspace`; read-only |
+| `/api/v0/runs/:id/actions` | `POST` | Bearer + `X-Factory-Workspace`; `kind: "decide"` ONLY (reject `guide`, `rerun_gate`, `cancel` with 403) |
 
-SSO-only workspaces keep their identity-provider requirement. The v1 handoff hook opens the hosted OIDC/SAML flow in the system browser. Hosted completes the provider callback and hands a short-lived, single-use code to a registered HTTPS app callback, bound to the initiating client's state and PKCE S256 challenge. The app verifies state and exchanges the code and verifier for the same device session. The browser retains its own cookie. SSO-only access waits for hosted SSO support.
+SSO-only workspaces keep their identity-provider requirement. The v1 handoff hook opens the hosted OIDC/SAML flow in the system browser; hosted completes the provider callback and hands a short-lived, single-use code to a registered HTTPS app callback bound to state + PKCE S256 challenge. SSO-only login activates once hosted SSO is wired.
 
-### Approval authority
+### Approval authority and hosted risk classification
 
-Hosted authentication sets trusted `actionChannel: "mobile_push"` for every mobile Bearer decision, including decisions reached from the inbox. Ignore client-supplied channel claims. Pass the channel from `apps/hosted/src/runtime.ts` through `packages/server/src/app.ts` to `apps/hosted/src/coordinator.ts`, including the hosted `options.me` path. Scope any cached API instance by both user and channel, or pass channel per request. Keep channel in the idempotency scope so a mobile request cannot reuse a web receipt.
+Hosted authentication sets trusted `actionChannel: "mobile_push"` for every mobile Bearer decision. Ignore client-supplied channel claims. Pass `actionChannel` from `apps/hosted/src/runtime.ts` (caching internal app instances by `${userId}:${channel}`) through `packages/server/src/app.ts` (both `caller` and `options.me` branches) to `apps/hosted/src/coordinator.ts`. Include `channel` in the coordinator's idempotency receipt digest (`[runId, caller.id, channel, key]`).
+
+**Hosted risk classification (owned by PR-M1):** `apps/hosted/src/events.ts` emits deterministic `run.risk_classified` events when preparing a review (defaulting standard hosted runs to `"low"`, or honoring an explicit risk tier on the executor change / workflow policy so tests and future runners can exercise `"low"`, `"medium"`, and `"high"` tiers). Under its write lock, `apps/hosted/src/coordinator.ts` reads the authoritative `r.run.riskTier` and policy `channels`:
 
 | Authoritative risk tier | Mobile behavior and coordinator rule |
 | --- | --- |
-| Low | Allow one-tap approval for eligible reviewers when policy permits mobile_push. |
-| Medium | Require explicit mobile_push in the workflow policy. Unlock Approve only after the app opens the diff for the current artifactHash. Clear that state on revision, workspace/session change or stale-binding refusal. |
-| High or unclassified | Enforce web-only for every decision even if a policy lists mobile_push. Display read-only diff and evidence with “Open in Web App”. |
+| Low | Allow one-tap approval for eligible reviewers when policy permits `mobile_push`. |
+| Medium | Require explicit `mobile_push` in the workflow policy (owner-approved default for v1). Unlock Approve only after the app opens the diff for the current `(approvalId, artifactHash)` (tracked in memory; cleared on revision, workspace/session change, or stale-binding refusal). |
+| High or unclassified | Enforce `web`-only for every decision even if a policy lists `mobile_push` (refuse `mobile_push` with `channel_not_allowed`). Display read-only diff and evidence with "Open in Web App". |
 
-Use the same read-only handoff whenever policy disallows mobile. Hosted defaults may explicitly include web and mobile_push for low and medium risk. At decision time the coordinator checks current tier, permitted channels, actor eligibility, exclusions, decision constraints and the exact approval ID and bindings under its write lock. Reject disallowed mobile decisions before appending any event. Persist the trusted channel in `approval.decided`. Opening a diff is client-side friction. The server's binding check guards against applying a different revision. The handoff uses the web user's own authenticated session.
+The mobile app drives friction directly from the server read model (`ApprovalAsk.friction.{viewArtifact, channels}` and `riskTier`) rather than duplicating a policy table.
 
 ### Native push and privacy
 
-Register raw native tokens for the authenticated user, workspace, device session and installation. Verify platform and installation against the session. Use APNs sandbox or production according to the registration and validate the environment against deployment configuration. Dispatch only to current eligible recipients. Logout, remote revocation and replay revocation unregister every workspace registration for the family.
+Register raw native tokens for the authenticated user, workspace, device session, and installation (`parseMobilePushDeviceRegistrationRequest`). Verify `deviceId` and `platform` against the active device session. Enforce uniqueness on `(platform, environment, token)`: a new registration on a reinstalled/shared device takes ownership and deletes prior owners' rows so previous users never receive pushes on that device. Dispatch only to current eligible recipients. Logout, remote revocation, and replay revocation unregister every workspace registration for the family.
 
-Implement APNs HTTP/2 with an ES256 provider JWT signed by the Apple .p8 key, and FCM HTTP v1 with an RS256 service-account assertion exchanged for an OAuth2 access token. Send deliveries and the OAuth exchange through the SSRF-safe `NotificationTransport` in `@agentrail/notify`. Fix destinations to configured provider endpoints, refuse redirects and private/reserved DNS answers, and dial the validated address. Keep provider keys server-side. Prune the affected token for APNs BadDeviceToken or Unregistered and FCM UNREGISTERED. Retry 429 and transient 5xx responses with backoff.
+**PR-M2 notify contract extensions:**
+- Extend `notificationChannels` in `packages/notify/src/contract.ts` with `"mobile_push"` and add optional `workspaceId?: string` and `approvalId?: string` fields to `Notification`.
+- Add a 4 KiB-capped response-body `post` helper in `packages/notify/src/http.ts` so APNs/FCM error reasons can be inspected safely.
+- Implement APNs HTTP/2 (`apns.ts`, ES256 `.p8` provider JWT, `apns-push-type: alert`, no dynamic `thread-id`/`category`) over an SSRF-safe `node:http2` transport adapter (checking resolved DNS addresses in `lookup`) behind `NotificationTransport`.
+- Implement FCM HTTP v1 (`fcm.ts`, RS256 service-account JWT -> OAuth2 access token, generic `notification` block + `data.payload` JSON string) over `NotificationTransport`.
+- Prune tokens ONLY on exact permanent-bounce reasons (APNs `BadDeviceToken` / `Unregistered`; FCM `UNREGISTERED`); retry 429 and transient 5xx with backoff.
 
-Use exactly the decoded application object `{ v: 1, workspaceId, runId, approvalId?, kind }` plus a provider alert with generic title and body “Approval requested”. Its IDs contain 1–128 ASCII letters, digits, hyphens or underscores. The kind comes from InboxItemKind. Reject extra fields. Diffs, filenames, code snippets, secrets and workspace names have no place on the lock screen. On APNs carry the object under the custom key `payload` alongside `aps`. On FCM use the same `payload` key in `message.data`, with its JSON-serialized value to preserve numeric v across the string map. Decode only that field (at most 1024 UTF-8 bytes before JSON parsing), then use `parseOpaqueMobilePushPayload`. Treat a tap as a navigation hint. Recheck membership and fetch the live run and approval.
+Use strictly the decoded opaque object `{ v: 1, workspaceId, runId, approvalId?, kind }` plus static generic alert text from `MOBILE_PUSH_ALERT_TEXT[kind]` (zero diffs, filenames, code snippets, secrets, or workspace names on the lock screen). On APNs carry the object under custom key `payload` alongside `aps`; on FCM carry its JSON serialization under `message.data.payload` (at most 1024 UTF-8 bytes before parsing), validated with `parseOpaqueMobilePushPayload`.
 
-### Deep linking
+### Deep linking and non-looping web handoff
 
-Accept only `factory://runs/<runId>` and `https://<configured-host>/runs/<runId>` for run navigation. Parse against the exact configured HTTPS origin and path grammar, with one server-valid run ID. Reject credentials, unexpected ports, extra components, encoded separators, dot segments, queries and fragments before normalization. Keep a validated destination across login. Construct the web handoff from the trusted origin and run ID. A link never authorizes an action or changes the configured server.
-
-Serve `/.well-known/apple-app-site-association` with the matching Apple Team ID, bundle ID and run paths. Serve `/.well-known/assetlinks.json` for the matching Android application ID and SHA-256 signing certificate fingerprint, with run paths restricted in the app manifest. Configure each environment independently.
+Share one strict grammar via `parseMobileRunLink` and `buildMobileWebHandoffUrl` in `@agentrail/contracts`:
+- **Claimed app deep links:**
+  - `dev.agentrail.factory://workspaces/<wsId>/runs/<runId>` (preferred, multi-workspace safe)
+  - `https://<configured-host>/workspaces/<wsId>/runs/<runId>`
+  - `dev.agentrail.factory://runs/<runId>` and `https://<configured-host>/runs/<runId>` (active-workspace fallback)
+- **Unclaimed web handoff URL (avoids iOS/Android Universal/App Link loop):**
+  - `https://<configured-host>/web/workspaces/<wsId>/runs/<runId>` (and `/web/runs/<runId>`).
+  - Explicitly excluded in `/.well-known/apple-app-site-association` (`exclude: true` for `/web/*`) and omitted from Android intent filters so opening it in the system browser launches Safari/Chrome with the user's own web session instead of bouncing back into the mobile app.
+  - `apps/hosted` serves the web SPA for `/web/*` and `apps/web` routes `/web/workspaces/:workspaceId/runs/:runId` (selecting the workspace via the user's session if permitted) and `/web/runs/:runId`.
 
 ### Monorepo and CI isolation
 
-Give Expo its own `apps/mobile/tsconfig.json`, exclude the app from root `tsconfig.json`, and run its typecheck separately. Keep policy, link parsing and session state in `apps/mobile/src/model/` as pure TypeScript. Test those models with Node 24 Vitest and Bun without loading React Native modules. Inject native storage and notification adapters at the UI boundary.
+Give Expo its own `apps/mobile/tsconfig.json`, exclude `apps/mobile` from root `tsconfig.json`, and run `tsc -p apps/mobile/tsconfig.json` in `typecheck`. Keep policy/friction helpers, link routing, and session state in `apps/mobile/src/model/` as pure TypeScript tested under both Node 24 Vitest and Bun without loading React Native modules. Use `expo/fetch` (or an XHR-based stream reader) for mobile SSE since React Native's default `fetch` does not stream response bodies.
 
 ## Consequences
 
-PR-M1 owns authentication and channel enforcement, PR-M2 owns provider drivers, PR-M3 owns SDK transport and token coordination, and PR-M4 owns the Expo scaffold. The hosted coordinator's channel check must ship with M1 before enabling mobile writes. M5 wires registration and dispatch. Cross-vendor design review (PR-M0-R) gates Wave 1 integration.
+PR-M1 owns mobile auth, login throttling, Bearer allowlist, hosted risk classification (`run.risk_classified`), and server-enforced `mobile_push` channel attribution. PR-M2 owns notify contract extensions, HTTP/2 APNs, and FCM drivers. PR-M3 owns SDK Bearer/workspace/idempotency/SSE lifecycle. PR-M4 owns the Expo scaffold and pure models. PR-M5 wires hosted push registration/dispatch, well-known files, and `/web/*` handoff support.
 
 ## Not verified
 
-This decision defines interfaces. Device builds, Keychain/Keystore persistence, provider authentication and delivery, verified links, atomic rotation under concurrent requests and end-to-end policy enforcement require the implementation waves and device or staging checks. Public release depends on signed builds, live hosted execution and a reviewer demo workspace.
+Device builds, Keychain/Keystore persistence, live APNs/FCM delivery, Universal/App Link verification on physical iOS/Android devices, atomic refresh rotation under concurrent cellular requests, and end-to-end live hosted execution remain for implementation waves and physical QA.
 
 ## Open questions
 
-The owner must supply the deployment origins, signing identities and staging/production provider configuration. Hosted SSO work will allocate the callback and exchange endpoints. **GO WITH CONDITIONS** for the internal email/password build and the contracts above.
+Owner supplies production/staging origins, Apple Team ID / `.p8` key, Firebase FCM service account, and Android signing SHA-256 fingerprints before M2/M3 store builds. **GO WITH CONDITIONS** (accepted after PR-M0-R cross-vendor review).
