@@ -19,6 +19,7 @@
 !packages/core/package.json
 !packages/directory/package.json
 !packages/effectors/package.json
+!packages/evals/package.json
 !packages/factory-mcp/package.json
 !packages/forges/package.json
 !packages/gates/package.json
@@ -35,7 +36,9 @@
 !packages/notify/package.json
 !packages/redteam/package.json
 !packages/relay/package.json
+!packages/residency/package.json
 !packages/resources/package.json
+!packages/sandbox-kubernetes/package.json
 !packages/sandbox/package.json
 !packages/sdk/package.json
 !packages/server/package.json
@@ -43,6 +46,7 @@
 !packages/store/package.json
 !packages/sync/package.json
 !packages/telemetry/package.json
+!packages/transport-nats/package.json
 !packages/verifier/package.json
 !packages/verify/package.json
 !packages/workflow/package.json

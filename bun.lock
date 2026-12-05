@@ -281,6 +281,20 @@
         "@agentrail/workflow": "workspace:*",
       },
     },
+    "packages/evals": {
+      "name": "@agentrail/evals",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
+    },
     "packages/factory-mcp": {
       "name": "@agentrail/factory-mcp",
       "version": "0.2.0",
@@ -468,6 +482,16 @@
         "hono": "4.13.21",
       },
     },
+    "packages/residency": {
+      "name": "@agentrail/residency",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
+    },
     "packages/resources": {
       "name": "@agentrail/resources",
       "version": "0.0.0",
@@ -482,6 +506,19 @@
       "version": "0.0.0",
       "devDependencies": {
         "@agentrail/harness": "workspace:*",
+      },
+    },
+    "packages/sandbox-kubernetes": {
+      "name": "@agentrail/sandbox-kubernetes",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/net": "workspace:*",
+        "@agentrail/residency": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/sdk": {
@@ -576,6 +613,18 @@
       "devDependencies": {
         "fast-check": "4.11.0",
         "yaml": "2.9.1",
+      },
+    },
+    "packages/transport-nats": {
+      "name": "@agentrail/transport-nats",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/residency": "workspace:*",
+        "@agentrail/sync": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/verifier": {
@@ -701,6 +750,8 @@
 
     "@agentrail/effectors": ["@agentrail/effectors@workspace:packages/effectors"],
 
+    "@agentrail/evals": ["@agentrail/evals@workspace:packages/evals"],
+
     "@agentrail/factory-mcp": ["@agentrail/factory-mcp@workspace:packages/factory-mcp"],
 
     "@agentrail/forges": ["@agentrail/forges@workspace:packages/forges"],
@@ -739,9 +790,13 @@
 
     "@agentrail/relay": ["@agentrail/relay@workspace:packages/relay"],
 
+    "@agentrail/residency": ["@agentrail/residency@workspace:packages/residency"],
+
     "@agentrail/resources": ["@agentrail/resources@workspace:packages/resources"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
+
+    "@agentrail/sandbox-kubernetes": ["@agentrail/sandbox-kubernetes@workspace:packages/sandbox-kubernetes"],
 
     "@agentrail/sdk": ["@agentrail/sdk@workspace:packages/sdk"],
 
@@ -762,6 +817,8 @@
     "@agentrail/sync": ["@agentrail/sync@workspace:packages/sync"],
 
     "@agentrail/telemetry": ["@agentrail/telemetry@workspace:packages/telemetry"],
+
+    "@agentrail/transport-nats": ["@agentrail/transport-nats@workspace:packages/transport-nats"],
 
     "@agentrail/verifier": ["@agentrail/verifier@workspace:packages/verifier"],
 

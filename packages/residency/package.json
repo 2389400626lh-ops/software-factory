@@ -1,0 +1,17 @@
+{
+  "name": "@agentrail/residency",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts"
+  },
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
+  }
+}
