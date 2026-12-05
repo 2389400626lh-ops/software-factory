@@ -1,0 +1,256 @@
+import { useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { ApprovalBar } from "./ApprovalBar.tsx";
+import type { MobileReviewRuntime } from "./context.tsx";
+import { createRunReviewController } from "./controller.ts";
+import { DiffViewer } from "./DiffViewer.tsx";
+import { GateEvidenceList } from "./GateEvidenceList.tsx";
+
+export function RunReviewScreen({
+  runId,
+  runtime,
+}: {
+  runId: string;
+  runtime: MobileReviewRuntime;
+}) {
+  const { client, serverOrigin, deviceSessionId, workspaceId, openWebUrl } = runtime;
+  const controller = useMemo(
+    () =>
+      createRunReviewController({
+        runId,
+        client,
+        serverOrigin,
+        deviceSessionId,
+        ...(workspaceId ? { workspaceId } : {}),
+      }),
+    [runId, client, serverOrigin, deviceSessionId, workspaceId],
+  );
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const { detail, approval, approvalState } = state;
+
+  useEffect(() => {
+    void controller.reload();
+  }, [controller]);
+  useFocusEffect(
+    useCallback(() => {
+      if (!detail) return;
+      const stream = new AbortController();
+      void controller.watch(stream.signal);
+      return () => stream.abort();
+    }, [controller, detail]),
+  );
+
+  const approvalId = approval?.approvalId;
+  const markViewed = useCallback(
+    (hash: string) => {
+      if (approvalId) controller.markDiffViewed(approvalId, hash);
+    },
+    [controller, approvalId],
+  );
+
+  const run = detail?.run;
+  const stale = approvalState?.mode === "stale";
+  const risk = run?.riskTier;
+  const gates = detail?.evidence[0]?.gates ?? [];
+  const previewsAvailable = !stale && !state.loading;
+
+  return (
+    <SafeAreaView style={styles.screen} edges={["bottom", "left", "right"]}>
+      <ScrollView contentContainerStyle={styles.content}>
+        {state.loading && <ActivityIndicator accessibilityLabel="Loading run review" />}
+        {state.loadError && (
+          <View style={styles.statusCard}>
+            <Text accessibilityRole="alert" style={styles.error}>
+              {state.loadError.message}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              style={styles.retry}
+              disabled={state.submitting}
+              onPress={() => {
+                void controller.reload();
+              }}
+            >
+              <Text style={styles.link}>Retry review</Text>
+            </Pressable>
+          </View>
+        )}
+        {run && (
+          <>
+            <View style={styles.section}>
+              <View style={styles.badges}>
+                <Text style={styles.statusBadge}>{run.status.replaceAll("_", " ")}</Text>
+                <Text
+                  style={[
+                    styles.riskBadge,
+                    risk === "low" ? styles.low : risk === "medium" ? styles.medium : styles.high,
+                  ]}
+                >
+                  {risk ? `${risk} risk` : "Unclassified risk"}
+                </Text>
+              </View>
+              <Text accessibilityRole="header" style={styles.title}>
+                {run.workItem.title}
+              </Text>
+              {detail.workItem?.body && (
+                <Text selectable style={styles.body}>
+                  {detail.workItem.body}
+                </Text>
+              )}
+              {run.detail && <Text style={styles.body}>{run.detail}</Text>}
+            </View>
+
+            {(approval || run.approvals) && (
+              <View style={styles.statusCard}>
+                <Text accessibilityRole="header" style={styles.sectionHeading}>
+                  Approval
+                </Text>
+                {approval && (
+                  <Text style={styles.body}>{approval.status.replaceAll("_", " ")}</Text>
+                )}
+                {approval?.quorum.length
+                  ? approval.quorum.map((group) => (
+                      <Text key={group.group} style={styles.body}>
+                        {group.group} · {group.approvals}/{group.required} approvals
+                      </Text>
+                    ))
+                  : run.approvals && (
+                      <Text style={styles.body}>
+                        {run.approvals.received}/{run.approvals.required} approvals
+                      </Text>
+                    )}
+              </View>
+            )}
+
+            {run.stages.length > 0 && (
+              <View style={styles.section}>
+                <Text accessibilityRole="header" style={styles.sectionHeading}>
+                  Stage timeline
+                </Text>
+                <View style={styles.timeline}>
+                  {run.stages.map((stage) => (
+                    <View key={stage.id} style={styles.stage}>
+                      <View
+                        style={[
+                          styles.dot,
+                          stage.state === "failed" && styles.failedDot,
+                          stage.state === "done" && styles.doneDot,
+                        ]}
+                      />
+                      <View style={styles.stageInfo}>
+                        <Text style={styles.stageName}>{stage.id}</Text>
+                        {stage.note && <Text style={styles.body}>{stage.note}</Text>}
+                      </View>
+                      <Text style={styles.stageState}>{stage.state}</Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
+            )}
+
+            {previewsAvailable && (
+              <View key={state.revision} style={styles.section}>
+                <Text accessibilityRole="header" style={styles.sectionHeading}>
+                  Verification gates
+                </Text>
+                <GateEvidenceList gates={gates} loadLog={controller.loadGateLog} />
+                {state.artifacts.length > 0 && (
+                  <>
+                    <Text accessibilityRole="header" style={styles.sectionHeading}>
+                      Review artifacts
+                    </Text>
+                    {state.artifacts.map(({ name, hash, type }) => (
+                      <DiffViewer
+                        key={hash}
+                        artifactHash={hash}
+                        artifactName={name}
+                        isDiff={type === "text/diff" || type === "git/change" || name === "change"}
+                        loadDiff={controller.loadDiff}
+                        onDiffViewed={markViewed}
+                      />
+                    ))}
+                  </>
+                )}
+              </View>
+            )}
+          </>
+        )}
+      </ScrollView>
+      <ApprovalBar
+        key={state.revision}
+        approvalState={approvalState}
+        refusal={state.refusal}
+        submitting={state.submitting}
+        requiresApprovalComment={state.requiresApprovalComment}
+        reload={controller.reload}
+        submit={controller.submit}
+        openWebUrl={openWebUrl}
+      />
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: "#F4F7FB" },
+  content: { padding: 16, gap: 20 },
+  section: { gap: 10 },
+  statusCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 12,
+    borderColor: "#D6E0EB",
+    borderWidth: 1,
+    padding: 12,
+    gap: 6,
+  },
+  title: { color: "#10223C", fontSize: 24, fontWeight: "700" },
+  sectionHeading: { color: "#10223C", fontSize: 18, fontWeight: "700" },
+  body: { color: "#3E5169", fontSize: 15, lineHeight: 22 },
+  badges: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  statusBadge: {
+    color: "#1E3353",
+    backgroundColor: "#EAF1FB",
+    borderRadius: 6,
+    overflow: "hidden",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    textTransform: "capitalize",
+    fontWeight: "700",
+  },
+  riskBadge: {
+    borderRadius: 6,
+    overflow: "hidden",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    textTransform: "capitalize",
+    fontWeight: "700",
+  },
+  low: { color: "#14532D", backgroundColor: "#DDF5E7" },
+  medium: { color: "#784901", backgroundColor: "#FFF3D6" },
+  high: { color: "#8B2222", backgroundColor: "#FDE7E7" },
+  timeline: {
+    borderLeftColor: "#D6E0EB",
+    borderLeftWidth: 2,
+    marginLeft: 5,
+    paddingLeft: 14,
+    gap: 12,
+  },
+  stage: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: "#7087A4",
+    marginTop: 6,
+    marginLeft: -19,
+  },
+  doneDot: { backgroundColor: "#187446" },
+  failedDot: { backgroundColor: "#BA3030" },
+  stageInfo: { flex: 1 },
+  stageName: { fontWeight: "600", color: "#10223C", fontSize: 15 },
+  stageState: { color: "#44566E", textTransform: "capitalize" },
+  retry: { minHeight: 44, alignSelf: "flex-start", justifyContent: "center" },
+  error: { color: "#8B2222", fontSize: 15 },
+  link: { color: "#1549A6", fontWeight: "700" },
+});
