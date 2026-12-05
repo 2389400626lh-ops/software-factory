@@ -235,3 +235,12 @@ All of this fails closed. ADR-0026's condition "Enable auto … only after … a
 - **`bun test`:** 6056 pass, 182 skip, **0 fail**, across 626 files.
 
 The skips come from Docker being hidden and from the `factory-net` Go binary not being built.
+
+---
+
+## Recheck Addendum (`P4-R2r`, `claude-opus-5-5`, commit `da69c3f0`)
+
+- **Verdict:** **GO** for Phase 4 Wave 2.
+- **Closed:** `M2` (server restricted classification across spawn inputs, artifacts, SRE runs, and all inbox kinds), `M3` (scoped audit/submission enforcement), `M4` (bounded lock/submission deadline), `L3`, `L5` (`AutonomyDemotedEvent` allows `user` actor), and `L6`.
+- **Tracked for Wave 3 (`P4-16` / Lead gate in `docs/phase-4/plan.md`):** `M1` residual (agent-stage `pushRef`, fanout `BranchIntegrator` pushes, and deny-by-default non-internal effector matching) must land before any production composition wires `handoffs`; `L4` further tightened in `fc01e38b`.
+- **Checks:** Targeted 19 suites passed 334/334 on Node 24.22.3 and 334/334 on Bun 1.4.5.

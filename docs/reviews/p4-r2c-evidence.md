@@ -360,3 +360,14 @@ for (const e of r.events as any[]) {
 }
 // best sha256:addb960d2ea0…   confirm sha256:6759dd56fa3a…
 ```
+
+---
+
+## Recheck Addendum (`P4-R2Cr2`, `claude-sonnet-5-5`, commit `fc01e38b`)
+
+- **Verdict:** **GO** for admitting Phase 4 Wave 2 to `main` (unlocks Phase 4 Wave 3 and Phase 5 Wave 2).
+- **Closed:**
+  - Original Wave 2 fixes (`da69c3f0`): `B1` (loop best-candidate handoff), `B2` (SRE workflow/stage wiring), `H1` (fresh confirm & holdout isolation), `H2` (continuous in-scope SLO recovery), `M2`–`M4` (calibration metrics/schema & duplicate/mismatched label rejection).
+  - Final recheck fixes (`fc01e38b`): `N1` (operational `harness/transcript` & `harness/resume` excluded from whole-run restriction), `N3` (`/api/v0/work-items`, `/api/v0/ledger`, `/api/v0/runs/:id/events` restricted filtering), `H3` (required `hmacKey` in `onCallEscalation` + durable keyed opaque ref store, routing, dedup, and opaque Slack cards in `packages/cli` & `packages/slack`), and explicit Wave 3 `P4-15`/`P4-16` deferral gates recorded in `docs/phase-4/plan.md`.
+- **Tracked for Wave 3 (`docs/phase-4/plan.md`):** `M1`/`N2`, production `H2`, `R1` (`GET /api/v0/events` filtering of restricted `work_item.created` events), and `R2` (production caller for 10-minute escalation + HTTP/CLI/UI caller for `resolveOpaqueRef`).
+- **Checks:** 120/120 targeted tests passed on both Node 24.22.3 and Bun 1.4.5; `lint`, `workspace-imports:check`, and `typecheck` exited 0.
