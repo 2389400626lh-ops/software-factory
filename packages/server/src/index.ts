@@ -11,6 +11,7 @@ export {
   SECURITY_HEADERS,
 } from "./app.ts";
 export * from "./audit-export.ts";
+export * from "./autonomy/index.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
 export {
   type ConnectionsOptions,

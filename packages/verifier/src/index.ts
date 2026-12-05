@@ -6,6 +6,7 @@ export { GITLEAKS_VERSION } from "./gitleaks.ts";
 export * from "./perf/index.ts";
 export { parseJUnit, type TestCase } from "./reports.ts";
 export { secretScanEvaluator } from "./secret-scan.ts";
+export * from "./sre/index.ts";
 export {
   createVerifierProvider,
   DEFAULT_VERIFIER_IMAGE,
