@@ -46,7 +46,13 @@ const INCOMPATIBLE =
  * Reviewed exceptions, keyed by "name@version". Empty today. Each entry needs a reason.
  * Example: "some-package@1.2.3": { license: "LGPL-2.1", reason: "dynamically linked, reviewed 2026-12-01" }
  */
-const EXCEPTIONS: Record<string, { license: string; reason: string }> = {};
+const EXCEPTIONS: Record<string, { license: string; reason: string }> = {
+  "caniuse-lite@1.0.30001830": {
+    license: "CC-BY-4.0",
+    reason:
+      "build-time browser/platform data table pulled in by Expo/Metro browserslist; not shipped in runtime binaries, reviewed 2026-12-04",
+  },
+};
 
 /** Packages in this workspace are ours: Apache-2.0, the repo's license (LICENSE). */
 const OWN_SCOPES = ["@agentrail/"];

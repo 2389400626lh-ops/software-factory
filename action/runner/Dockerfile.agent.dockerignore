@@ -4,6 +4,7 @@
 !package.json
 !apps/hosted/package.json
 !apps/mac/package.json
+!apps/mobile/package.json
 !apps/web/package.json
 !packages/agent-stage/package.json
 !packages/approvals/package.json
