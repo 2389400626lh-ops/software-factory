@@ -134,7 +134,7 @@ export function onOutcome(m: DecisionContext, cmd: Extract<RunCommand, { type: "
           rule: c.rule,
         });
       }
-      if (change && (stage.gates?.length ?? 0) > 0) {
+      if ((stage.gates?.length ?? 0) > 0) {
         status(m, "verifying", { reason: "submitted", stage: cmd.stage });
         return;
       }

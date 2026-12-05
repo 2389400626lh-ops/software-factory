@@ -328,6 +328,10 @@ export function effectResult(
     return;
   }
   if (current) {
+    if (error.code === "publication_refused") {
+      block(m, "policy_denied", error.message, { stage: fx.stage });
+      return;
+    }
     failCurrentEffect(m, fx, error);
     return;
   }

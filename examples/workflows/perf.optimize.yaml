@@ -130,7 +130,7 @@ spec:
     yardstick:
       approvers: { resolver: codeowners }
       count: 1
-      exclude: [agent]
+      exclude: [requester, run_initiator, contributor, agent, last_pusher]
       binds_to: [bench_spec, yardstick_change]
       require: { view_artifact: true }
       timeout: { remind_every: 8h, expire_after: 7d }

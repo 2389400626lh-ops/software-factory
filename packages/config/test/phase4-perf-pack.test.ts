@@ -33,6 +33,7 @@ import {
   passGatesOf,
   rankCandidates,
   readFactoryDir,
+  simulate,
 } from "@agentrail/workflow";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -497,4 +498,55 @@ it("charges one confirmation across competing workers and admits a new sealed ve
   const rotated = await measurePass(workflow, "confirm", 80, 3, "solver-v2");
   expect(rotated.measured).toBe(1);
   expect(rotated.summary.outcome).toBe("satisfied");
+});
+
+it("confirms, publishes, reviews and merges the first generation winner after two regressions", async () => {
+  const workflow = await install();
+  const branchGates = Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => [
+      "search.generate.b" + (i + 1),
+      [1.5, 1.1, 1.07].map((speedup) => ({
+        outcome: "satisfied" as const,
+        metrics: { quick_bench: { speedup: speedup - i / 100 } },
+      })),
+    ]),
+  );
+  const run = await simulate(
+    workflow,
+    { title: "Speed up solver", repo: "acme/solver" },
+    {
+      branchGates,
+      benchPlacement: {
+        acquire: async (req) => ({
+          ok: true,
+          lease: {
+            ...req,
+            runner: "bench",
+            exclusive: true,
+            hostId: "fixture",
+            leaseId: "fixture",
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            release: async () => {},
+          },
+        }),
+      },
+    },
+  );
+  const completed = run.events.find((e) => e.type === "loop.completed");
+  expect(completed?.payload).toMatchObject({ iterations: 3, stoppedBy: "until" });
+  const winner = run.events.find((e) => e.type === "loop.iteration_completed")?.payload.best?.hash;
+  expect(winner).toBeTruthy();
+  expect(completed?.payload.best?.hash).toBe(winner);
+  const confirm = run.events
+    .filter((e) => e.type === "gate.pass_started")
+    .find((e) => e.payload.stage.id === "confirm");
+  expect(confirm?.payload.artifactHash).toBe(winner);
+  const effects = run.events
+    .filter((e) => e.type === "effect.requested")
+    .filter((e) => ["publish", "merge"].includes(e.payload.stage.id));
+  expect(effects.map((e) => e.payload.artifactHash)).toEqual([winner, winner]);
+  const review = run.events
+    .filter((e) => e.type === "approval.requested")
+    .find((e) => e.payload.stage.id === "review");
+  expect(review?.payload.bindsTo).toEqual([{ name: "candidate", hash: winner }]);
 });

@@ -18,6 +18,7 @@ import type {
   AgentStageHooks,
   AgentStageOutcome,
   AgentStageRequest,
+  ArtifactPassRequest,
   BlobStore,
   BranchIntegrator,
   Effector,
@@ -298,99 +299,100 @@ export function scriptedGates(
   const requests: GatePassRequest[] = [];
   const perStage = new Map<string, number>();
   let ordered = 0;
-  return {
-    requests,
-    async run(req) {
-      requests.push(structuredClone(req));
-      const key = scriptKey(req.stage);
-      const own = options.byStage?.[key];
-      const n = perStage.get(key) ?? 0;
-      perStage.set(key, n + 1);
-      const raw = (own ? own[n] : options.script?.[ordered++]) ?? "satisfied";
-      if (raw === "broken")
-        return {
-          ok: false,
-          error: { code: "verifier_down", message: "the verifier didn't start" },
-        };
-      const step = typeof raw === "string" ? { outcome: raw } : raw;
-      const spec = (g: string) => options.specs?.[g];
-      const base = { runId: req.runId, stage: req.stage, passId: req.passId };
-      const facts: { key: string; type: string; payload: unknown }[] = [];
-      const fact = (type: string, payload: Record<string, unknown>) =>
-        facts.push({
-          key: `${req.passId}:${facts.length + 1}`,
-          type,
-          payload: { ...base, ...payload },
-        });
-      fact("gate.pass_started", {
-        trigger: "submit",
-        artifactHash: req.change.hash,
-        baseSha: req.change.git.baseSha,
-        gates: req.gates,
+  async function run(
+    req: GatePassRequest | ArtifactPassRequest,
+  ): ReturnType<GatePassRunner["run"]> {
+    if (req.change) requests.push({ ...req });
+    const artifact = req.change ?? req.artifact;
+    const key = scriptKey(req.stage);
+    const own = options.byStage?.[key];
+    const n = perStage.get(key) ?? 0;
+    perStage.set(key, n + 1);
+    const raw = (own ? own[n] : options.script?.[ordered++]) ?? "satisfied";
+    if (raw === "broken")
+      return {
+        ok: false,
+        error: { code: "verifier_down", message: "the verifier didn't start" },
+      };
+    const step = typeof raw === "string" ? { outcome: raw } : raw;
+    const spec = (g: string) => options.specs?.[g];
+    const base = { runId: req.runId, stage: req.stage, passId: req.passId };
+    const facts: { key: string; type: string; payload: unknown }[] = [];
+    const fact = (type: string, payload: Record<string, unknown>) =>
+      facts.push({
+        key: `${req.passId}:${facts.length + 1}`,
+        type,
+        payload: { ...base, ...payload },
       });
-      const mandatoryGates = req.gates.filter((g) =>
-        (spec(g)?.enforcement ?? "hard_mandatory").endsWith("_mandatory"),
-      );
-      const failing =
-        step.outcome === "satisfied" ? undefined : (step.gate ?? mandatoryGates[0] ?? req.gates[0]);
-      let stoppedAt: string | undefined;
-      let inconclusive: string | undefined;
-      for (const gate of req.gates) {
-        if (stoppedAt !== undefined) break;
-        const advisory = "advisoryFail" in step ? step.advisoryFail : undefined;
-        const judged = "judge" in step ? step.judge?.[gate] : undefined;
-        const measured = "metrics" in step ? step.metrics?.[gate] : undefined;
-        const result =
-          gate === failing
-            ? step.outcome === "failed"
-              ? "fail"
-              : step.outcome
-            : gate === advisory
-              ? "fail"
-              : (judged?.result ?? "pass");
-        fact("gate.result_recorded", {
-          gate,
-          kind: spec(gate)?.kind ?? "command",
-          enforcement: spec(gate)?.enforcement ?? "hard_mandatory",
-          result,
-          artifactHash: req.change.hash,
-          baseSha: req.change.git.baseSha,
-          definitionDigest: digestOf(spec(gate) ?? { gate }),
-          cached: false,
-          execution: 1,
-          evidence: [],
-          ...(measured ? { metrics: measured } : {}),
-          ...(judged
-            ? {
-                judge: {
-                  model: "scripted/judge",
-                  ...(judged.confidence === undefined ? {} : { confidence: judged.confidence }),
-                },
-              }
-            : {}),
-          ...(result === "fail"
-            ? {
-                fingerprint:
-                  ("fingerprint" in step ? step.fingerprint : undefined) ??
-                  `${gate}:${req.stage.attempt}`,
-              }
-            : {}),
-        });
-        if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
-        if (gate === failing && result === "inconclusive") inconclusive = gate;
-      }
-      fact("gate.pass_completed", {
-        artifactHash: req.change.hash,
-        outcome: step.outcome,
-        ...((stoppedAt ?? inconclusive) ? { stoppedAt: stoppedAt ?? inconclusive } : {}),
+    fact("gate.pass_started", {
+      trigger: "submit",
+      artifactHash: artifact.hash,
+      ...(req.change && { baseSha: req.change.git.baseSha }),
+      gates: req.gates,
+    });
+    const mandatoryGates = req.gates.filter((g) =>
+      (spec(g)?.enforcement ?? "hard_mandatory").endsWith("_mandatory"),
+    );
+    const failing =
+      step.outcome === "satisfied" ? undefined : (step.gate ?? mandatoryGates[0] ?? req.gates[0]);
+    let stoppedAt: string | undefined;
+    let inconclusive: string | undefined;
+    for (const gate of req.gates) {
+      if (stoppedAt !== undefined) break;
+      const advisory = "advisoryFail" in step ? step.advisoryFail : undefined;
+      const judged = "judge" in step ? step.judge?.[gate] : undefined;
+      const measured = "metrics" in step ? step.metrics?.[gate] : undefined;
+      const result =
+        gate === failing
+          ? step.outcome === "failed"
+            ? "fail"
+            : step.outcome
+          : gate === advisory
+            ? "fail"
+            : (judged?.result ?? "pass");
+      fact("gate.result_recorded", {
+        gate,
+        kind: spec(gate)?.kind ?? "command",
+        enforcement: spec(gate)?.enforcement ?? "hard_mandatory",
+        result,
+        artifactHash: artifact.hash,
+        ...(req.change && { baseSha: req.change.git.baseSha }),
+        definitionDigest: digestOf(spec(gate) ?? { gate }),
+        cached: false,
+        execution: 1,
+        evidence: [],
+        ...(measured ? { metrics: measured } : {}),
+        ...(judged
+          ? {
+              judge: {
+                model: "scripted/judge",
+                ...(judged.confidence === undefined ? {} : { confidence: judged.confidence }),
+              },
+            }
+          : {}),
+        ...(result === "fail"
+          ? {
+              fingerprint:
+                ("fingerprint" in step ? step.fingerprint : undefined) ??
+                `${gate}:${req.stage.attempt}`,
+            }
+          : {}),
       });
-      await options.record?.(req.runId, facts);
-      if (step.outcome !== "failed") return { ok: true, value: { outcome: step.outcome } };
-      const text = `${failing} failed on ${req.change.git.headSha.slice(0, 12)}: 1 test failed (test_parse_empty).`;
-      const hash = await options.blobs.put(text, "text/markdown");
-      return { ok: true, value: { outcome: "failed", feedback: { hash, text } } };
-    },
-  };
+      if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
+      if (gate === failing && result === "inconclusive") inconclusive = gate;
+    }
+    fact("gate.pass_completed", {
+      artifactHash: artifact.hash,
+      outcome: step.outcome,
+      ...((stoppedAt ?? inconclusive) ? { stoppedAt: stoppedAt ?? inconclusive } : {}),
+    });
+    await options.record?.(req.runId, facts);
+    if (step.outcome !== "failed") return { ok: true, value: { outcome: step.outcome } };
+    const text = `${failing} failed on ${(req.change?.git.headSha ?? artifact.hash).slice(0, 12)}: 1 test failed (test_parse_empty).`;
+    const hash = await options.blobs.put(text, "text/markdown");
+    return { ok: true, value: { outcome: "failed", feedback: { hash, text } } };
+  }
+  return { requests, run, runArtifact: run };
 }
 
 /** `queued`: a merge joins the merge queue (`status: "queued"`), as GitHub's does with one. */

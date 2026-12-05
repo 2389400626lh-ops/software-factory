@@ -39,13 +39,15 @@ export type PullRequestQuery = {
 
 /** One live gate of a `verify_live` stage, on the commit that landed. */
 export type LiveCheckRequest = {
+  artifactHash?: string;
+  effect?: string;
   runId: string;
   stage: StageInstance;
   gate: string;
   spec: GateSpec;
   repo: string;
   baseRef: string;
-  /** The merge commit on the base branch. */
+  /** The merge commit for Git checks, or the applied artifact digest for an effect check. */
   sha: string;
   /** When the window opened and when it closes (ms since the epoch). */
   since: number;

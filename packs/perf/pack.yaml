@@ -19,4 +19,4 @@ files:
   - path: skills/perf/schemas/bench-spec.schema.json
     sha256: de7ecfd5102e69aa8ca3918910d2abd2da4a1383109d0edc2e16f1704cfde327
   - path: workflows/perf.optimize.yaml
-    sha256: 9e08d127c1a25e1821c7f63f5baaca2bf81a5b27eec2811723d96784337c39d6
+    sha256: faa86e36208cefa7b40a7f42ee0ede1d10f3e89286e9d93513449d127ef77ed4

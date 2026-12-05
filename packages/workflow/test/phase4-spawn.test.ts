@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkExpression } from "@agentrail/cel";
 import { describe, expect, it } from "vitest";
 import {
@@ -9,13 +14,25 @@ import {
   hashBytes,
   memoryBlobStore,
   memoryStore,
+  readFactoryDir,
   readSpawnInput,
+  type SchedulerOptions,
+  scriptedEffectors,
   scriptedExecutor,
+  simpleApprovalPolicies,
   spawnedIds,
   spawnKey,
   type WorkItemRequest,
 } from "../src/index.ts";
-import { factoryYaml, loadAgent, requester, runnerYaml, START, setup } from "./fixture.ts";
+import {
+  factoryYaml,
+  loadAgent,
+  requester,
+  reviewer,
+  runnerYaml,
+  START,
+  setup,
+} from "./fixture.ts";
 
 const text = '{"issue":"redacted"}';
 const bytes = new TextEncoder().encode(text);
@@ -115,7 +132,7 @@ const child = workflow("acme.child", {
   artifacts: { result: { type: "text/spec" } },
   stages: [
     { id: "write", kind: "agent", outputs: ["result"] },
-    { id: "publish_result", kind: "effect", effector: "github.comment", input: "result" },
+    { id: "publish_result", kind: "effect", effector: "github.open_pull_request", input: "result" },
   ],
 });
 const tasks = ["one", "two", "three"].map((id) => ({
@@ -127,13 +144,19 @@ const tasks = ["one", "two", "three"].map((id) => ({
 function storage() {
   return { blobs: memoryBlobStore(), store: memoryStore(), clock: { now: START } };
 }
-async function world(handoffs: HandoffAuthority, shared = storage(), repeated = false) {
+async function world(
+  handoffs: HandoffAuthority,
+  shared = storage(),
+  repeated = false,
+  publication?: SchedulerOptions["restrictedPublication"],
+) {
   const executor = scriptedExecutor({ blobs: shared.blobs, tasks: { publish: tasks } });
   return setup({
     ...shared,
     docs: [parent(input.ref, repeated), child],
     engine: { handoffs },
     scheduler: {
+      ...(publication && { restrictedPublication: publication }),
       executor: {
         async run(req, hooks) {
           const result = await executor.run(req, hooks);
@@ -382,3 +405,176 @@ describe("typed spawn handoffs", () => {
     expect((await second.checkLog()).matches).toBe(true);
   });
 });
+
+it("releases a restricted child's prepared PR only for the approved bytes and destination", async () => {
+  const source = authority(() => ({
+    ...facts,
+    restrictedOutputsEnforced: true,
+    binding: { ...binding, classification: "restricted" },
+  }));
+  let approved = false;
+  const sent: string[] = [];
+  const destination = "acme/dev/pulls";
+  const output = new TextEncoder().encode("fixture PR");
+  const t = await world(source, storage(), false, {
+    prepare: async (req) => ({
+      destination,
+      bytes: output,
+      submit: async () => {
+        sent.push(req.runId);
+        return { ok: true, result: { number: 1 } };
+      },
+    }),
+    decision: async (q) =>
+      approved &&
+      q.sourceHash === binding.sourceHash &&
+      q.derivativeHash === binding.hash &&
+      q.outputHash === hashBytes(output) &&
+      q.destination === destination
+        ? { ...q, purpose: "declassify", actor: requester, canReadSource: true }
+        : undefined,
+  });
+  const id = await t.submit({ workflow: "acme.parent", requester });
+  await t.drain();
+  const kid = spawnedIds(spawnKey(id, "fan", "one")).runId;
+  expect(sent).toEqual([]);
+  expect(
+    (await t.events(kid))
+      .filter((e) => e.type === "effect.failed")
+      .some((e) => e.payload.error.code === "publication_refused"),
+  ).toBe(true);
+  approved = true;
+  expect((await t.act(kid, { kind: "retry" }, requester)).ok).toBe(true);
+  await t.drain();
+  expect(sent).toEqual([kid]);
+  expect((await t.view(kid)).status).toBe("succeeded");
+});
+
+it("drives the SRE pack through typed gates, runbook verification and the approved dev spawn", async () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const repo = await mkdtemp(join(tmpdir(), "sf-p4-sre-pack-"));
+  const docs = await (async () => {
+    try {
+      const installed = join(repo, ".factory");
+      await cp(join(root, "packages/cli/test/fixtures/valid-minimal/.factory"), installed, {
+        recursive: true,
+      });
+      execFileSync(process.execPath, [
+        join(root, "packages/cli/src/bin.ts"),
+        "pack",
+        "add",
+        join(root, "packs/sre"),
+        "--dir",
+        repo,
+      ]);
+      return readFactoryDir(installed);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  })();
+  if (!docs.ok) throw Error(JSON.stringify(docs.error));
+  const fx = scriptedEffectors();
+  const compiled = await compileFactory(docs.value, {
+    loadAgent,
+    effectors: [...fx.map((e) => e.name), "runbook.exec"],
+  });
+  if (!compiled.ok) throw Error(JSON.stringify(compiled.error));
+  for (const failed of ["investigate", "propose", "sanitize", undefined]) {
+    const shared = storage();
+    const executor = scriptedExecutor({ blobs: shared.blobs });
+    const policies = simpleApprovalPolicies({ approvers: [reviewer] });
+    const t = await setup({
+      ...shared,
+      factory: compiled.value,
+      specsFrom: "sre.investigate",
+      effectors: [
+        ...fx,
+        {
+          name: "runbook.exec",
+          guarantee: "idempotent",
+          requiresApproval: true,
+          apply: async () => ({ ok: true, result: { applied: true } }),
+        },
+      ],
+      gatesByStage: failed ? { [failed]: Array(8).fill("failed") } : {},
+      approvals: {
+        ...policies,
+        open: (arg) =>
+          policies.open({
+            ...arg,
+            policy: { ...arg.policy, approvers: { static: ["user:" + reviewer.id] } },
+          }),
+      },
+      engine: {
+        handoffs: authority((_scope, decl) => ({
+          ...facts,
+          binding: {
+            ...binding,
+            name: decl.name,
+            type: decl.type,
+            schemaDigest: decl.schemaDigest,
+          },
+          validated: { ...facts.validated, schemaDigest: decl.schemaDigest },
+        })),
+      },
+      scheduler: {
+        executor: {
+          run: async (req, hooks) => {
+            const r = await executor.run(req, hooks);
+            if (r.kind === "submitted")
+              for (const a of r.artifacts) {
+                const data =
+                  a.name === "hypotheses"
+                    ? '{"confidence":"high","needs_code_fix":true}'
+                    : a.name === "reproduction"
+                      ? text
+                      : undefined;
+                if (data)
+                  Object.assign(a, {
+                    hash: await shared.blobs.put(data, "application/json"),
+                    mediaType: "application/json",
+                    sizeBytes: data.length,
+                  });
+              }
+            return r;
+          },
+        },
+      },
+    });
+    const id = await t.submit({ workflow: "sre.investigate@3" });
+    for (let i = 0; i < 3; i++) {
+      await t.drain();
+      if ((await t.view(id)).status !== "awaiting_approval") break;
+      expect((await t.decide(id, "approve")).ok).toBe(true);
+    }
+    const events = await t.events(id);
+    if (failed) {
+      expect((await t.view(id)).status).toBe("blocked");
+      expect(
+        events
+          .filter((e) => e.type === "gate.result_recorded")
+          .some((e) => e.payload.stage.id === failed && e.payload.result === "fail"),
+      ).toBe(true);
+      expect(
+        events.filter((e) => e.type === "approval.requested").map((e) => e.payload.stage.id),
+      ).toEqual(failed === "sanitize" ? ["approve"] : []);
+    } else {
+      expect(
+        events
+          .filter((e) => e.type === "gate.result_recorded")
+          .map((e) => [e.payload.gate, e.payload.result]),
+      ).toEqual([
+        ["citations_resolve", "pass"],
+        ["dry_run", "pass"],
+        ["slo_recovered", "pass"],
+        ["secret_scan", "pass"],
+      ]);
+      expect(
+        events.filter((e) => e.type === "approval.requested").map((e) => e.payload.stage.id),
+      ).toEqual(["approve", "release"]);
+      expect(
+        events.filter((e) => e.type === "spawn.planned").map((e) => e.payload.stage.id),
+      ).toEqual(["fix"]);
+    }
+  }
+}, 30_000);

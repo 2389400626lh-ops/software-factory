@@ -1,16 +1,25 @@
 import type { BenchPlacement } from "@agentrail/gates";
 import type { CompiledWorkflow } from "./compile.ts";
-import type { GatePassRequest, GatePassRunner } from "./contract.ts";
+import type { ArtifactPassRequest, GatePassRequest, GatePassRunner } from "./contract.ts";
 import { passRunner } from "./fanout.ts";
 
 export async function dispatchGatePass(
   config: CompiledWorkflow,
   gates: GatePassRunner,
   placement: BenchPlacement | undefined,
-  request: GatePassRequest,
+  request: GatePassRequest | ArtifactPassRequest,
   signal: AbortSignal,
 ): ReturnType<GatePassRunner["run"]> {
-  if (passRunner(config, request.stage) !== "bench") return gates.run(request, signal);
+  const run = (req: GatePassRequest | ArtifactPassRequest, signal: AbortSignal) => {
+    if (req.change) return gates.run(req, signal);
+    return (
+      gates.runArtifact?.(req, signal) ?? {
+        ok: false as const,
+        error: { code: "unsupported_gate_subject", message: "No gate runner for this artifact." },
+      }
+    );
+  };
+  if (passRunner(config, request.stage) !== "bench") return run(request, signal);
   const spec = config.runners.bench;
   const unavailable = (message: string) => ({
     ok: false as const,
@@ -52,7 +61,7 @@ export async function dispatchGatePass(
       return unavailable("Invalid or expired bench lease.");
     const expiry = Date.parse(lease.expiresAt);
     const deadline = AbortSignal.timeout(Math.min(2147483647, Math.max(0, expiry - Date.now())));
-    const result = await gates.run(
+    const result = await run(
       { ...request, benchLease: lease },
       AbortSignal.any([signal, deadline]),
     );
