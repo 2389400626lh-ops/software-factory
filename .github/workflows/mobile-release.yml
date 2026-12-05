@@ -1,0 +1,122 @@
+name: Mobile Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: EAS release profile
+        type: choice
+        options: [preview, production]
+        required: true
+      platform:
+        description: Platforms to build
+        type: choice
+        options: [all, ios, android]
+        required: true
+      submit:
+        description: Upload the resulting builds to the stores
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-release-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and optionally submit
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: mobile-${{ inputs.profile }}
+    defaults:
+      run:
+        working-directory: apps/mobile
+        shell: bash
+    env:
+      PROFILE: ${{ inputs.profile }}
+      PLATFORM: ${{ inputs.platform }}
+      APP_SERVER_ORIGIN: ${{ vars.APP_SERVER_ORIGIN }}
+      CI: "true"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Install pinned EAS CLI
+        run: npm install --global eas-cli@28.1.1
+
+      - name: Build with EAS
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          case "$PROFILE" in preview|production) ;; *) exit 1 ;; esac
+          case "$PLATFORM" in all|ios|android) ;; *) exit 1 ;; esac
+          : "${EXPO_TOKEN:?Set EXPO_TOKEN in the release environment}"
+          node -e '
+            const origin = process.env.APP_SERVER_ORIGIN;
+            const url = URL.parse(origin);
+            if (!url || url.protocol !== "https:" || url.port ||
+                ![url.origin, url.origin + "/"].includes(origin)) {
+              console.error("APP_SERVER_ORIGIN must be a bare HTTPS origin on the default port.");
+              process.exit(1);
+            }
+          '
+          # The profile env goes to the remote builder as well as local config evaluation.
+          jq --arg profile "$PROFILE" '.build[$profile].env.APP_SERVER_ORIGIN = env.APP_SERVER_ORIGIN' \
+            eas.json > eas.tmp.json
+          mv eas.tmp.json eas.json
+          eas build --non-interactive --profile "$PROFILE" --platform "$PLATFORM" \
+            --wait --json > "$RUNNER_TEMP/mobile-builds.json"
+          jq -e --arg platform "$PLATFORM" '
+            (map(.platform | ascii_downcase) | sort) ==
+              (if $platform == "all" then ["android", "ios"] else [$platform] end)
+            and all(.[]; .status == "FINISHED" and (.id | type == "string" and length > 0))
+          ' "$RUNNER_TEMP/mobile-builds.json" > /dev/null
+
+      - name: Submit the builds from this run
+        if: inputs.submit
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_KEY_ISSUER_ID: ${{ secrets.ASC_API_KEY_ISSUER_ID }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [[ "$PLATFORM" != android ]]; then
+            : "${ASC_API_KEY_P8:?Set ASC_API_KEY_P8}"
+            : "${ASC_API_KEY_ID:?Set ASC_API_KEY_ID}"
+            : "${ASC_API_KEY_ISSUER_ID:?Set ASC_API_KEY_ISSUER_ID}"
+            [[ "$ASC_APP_ID" =~ ^[0-9]+$ ]] || { echo "Set ASC_APP_ID to the numeric Apple ID." >&2; exit 1; }
+          fi
+          if [[ "$PLATFORM" != ios ]]; then
+            : "${GOOGLE_SERVICE_ACCOUNT_JSON:?Set GOOGLE_SERVICE_ACCOUNT_JSON}"
+          fi
+          umask 077
+          keys="$(mktemp -d "$RUNNER_TEMP/mobile-submit.XXXXXX")"
+          trap 'rm -f "$keys/asc.p8" "$keys/play.json"; rmdir "$keys"' EXIT
+          export APP_ENV="$PROFILE"
+          if [[ "$PLATFORM" != android ]]; then
+            export ASC_API_KEY_PATH="$keys/asc.p8"
+            printf '%s\n' "$ASC_API_KEY_P8" > "$ASC_API_KEY_PATH"
+            jq --arg profile "$PROFILE" '.submit[$profile].ios.ascAppId = env.ASC_APP_ID' \
+              eas.json > eas.tmp.json
+            mv eas.tmp.json eas.json
+          fi
+          if [[ "$PLATFORM" != ios ]]; then
+            export GOOGLE_SERVICE_ACCOUNT_KEY_PATH="$keys/play.json"
+            printf '%s\n' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$GOOGLE_SERVICE_ACCOUNT_KEY_PATH"
+          fi
+          unset ASC_API_KEY_P8 GOOGLE_SERVICE_ACCOUNT_JSON
+          jq -r '.[] | [(.platform | ascii_downcase), .id] | @tsv' \
+            "$RUNNER_TEMP/mobile-builds.json" |
+            while IFS=$'\t' read -r platform build_id; do
+              eas submit --non-interactive --profile "$PROFILE" --platform "$platform" --id "$build_id"
+            done
