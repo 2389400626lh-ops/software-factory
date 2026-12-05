@@ -1,0 +1,12 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  {
+    name: iac,
+    description: "Infrastructure plans. No apply credentials: the effector holds those.",
+  }
+spec:
+  match: "work.domain == 'devops'"
+  mcp:
+    - { server: github, tools: [get_issue, get_file_contents] }
+  context: { budget_tokens: 10000, include: [decisions, conventions, runbooks] }

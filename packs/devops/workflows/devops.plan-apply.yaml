@@ -1,0 +1,91 @@
+# Plan, check with policies, approve, then apply (architecture plan §4).
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: devops.plan-apply, domain: devops, version: 4 }
+spec:
+  defaults: { permissions: read_only, limits: { max_cost_usd: 10, max_minutes: 30 } }
+
+  # Expressions below read the plan's fields, so the artifact declares them.
+  artifacts:
+    plan:
+      type: iac/plan
+      schema:
+        type: object
+        properties:
+          resources_deleted: { type: integer }
+          touches_iam: { type: boolean }
+          binary_hash: { type: string }
+          json_hash: { type: string }
+          provider_lock: { type: string }
+          module_lock: { type: string }
+          base: { type: string }
+          state: { type: string }
+          account: { type: string }
+          workspace: { type: string }
+        required:
+          [
+            binary_hash,
+            json_hash,
+            provider_lock,
+            module_lock,
+            base,
+            state,
+            account,
+            workspace,
+            resources_deleted,
+            touches_iam,
+          ]
+
+  risk:
+    classify:
+      - { when: "plan.resources_deleted > 0 || plan.touches_iam", tier: high }
+    default: medium
+
+  stages:
+    - id: plan
+      kind: agent
+      profile: iac
+      runner: infra-tools
+      outputs: [plan]
+      gates: [opa, checkov, infracost_budget]
+    - id: review
+      kind: approval
+      policy: two_person_plus_security
+    # Hold an approved change until the change window opens. Every wait has a maximum age.
+    - id: window
+      kind: wait
+      calendar: changes
+      until: "calendar.in_window"
+      timeout: 3d
+      on_timeout: expire
+    # Apply credentials are released only after approval, and only to the effector.
+    - id: apply
+      kind: effect
+      effector: terraform.apply
+      input: plan
+      preconditions: [base_unchanged_since_plan]
+
+  gates:
+    opa: { kind: builtin.devops_opa, timeout: 10m, enforcement: hard_mandatory }
+    checkov: { kind: builtin.devops_checkov, timeout: 10m, enforcement: hard_mandatory }
+    infracost_budget:
+      { kind: builtin.devops_infracost_budget, timeout: 10m, enforcement: hard_mandatory }
+    base_unchanged_since_plan:
+      kind: builtin.devops_base_unchanged
+      description: The approved base, state, dependency locks, account and workspace still match.
+      enforcement: hard_mandatory
+
+  approvals:
+    two_person_plus_security:
+      quorum:
+        - name: platform
+          approvers: { resolver: team, with: { team: platform } }
+          count: 2
+        - name: security
+          approvers: { static: ["team:security"] }
+          count: 1
+          when: "plan.touches_iam"
+      binds_to: plan
+      channels: [web]
+      require: { view_artifact: true, reason: true }
+      timeout: { remind_every: 4h, escalate_after: 24h, expire_after: 3d, on_expire: reject }
