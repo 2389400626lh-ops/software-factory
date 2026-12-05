@@ -24,9 +24,11 @@ export interface Change {
 }
 export type Applied = { headSha: string; mergeSha: string; url?: string };
 export interface HostedExecutor {
-  prepare(task: Task): Promise<Change>;
+  prepare(task: Task, signal?: AbortSignal): Promise<Change>;
   rerun?(task: Task, hash: string): Promise<Change["evidence"]>;
   /** The adapter must apply these exact bytes idempotently under runId and hash. */
+  /** Read-only lookup after an ambiguous dispatch. Undefined leaves the effect pending. */
+  reconcile?(task: Task, hash: string): Promise<Applied | undefined>;
   apply(task: Task, hash: string, diff: Uint8Array): Promise<Applied>;
 }
 export function executorMode() {
@@ -83,8 +85,9 @@ export function simulatedExecutor(): HostedExecutor {
   };
 }
 export type PoolDriver = {
-  prepare(task: Task, sandbox: Sandbox): Promise<Change>;
+  prepare(task: Task, sandbox: Sandbox, signal?: AbortSignal): Promise<Change>;
   apply: HostedExecutor["apply"];
+  reconcile?: HostedExecutor["reconcile"];
 };
 export function pooledExecutor(
   mode: "e2b" | "vercel",
@@ -137,7 +140,9 @@ export function pooledExecutor(
   });
   return {
     apply: driver.apply,
-    async prepare(task) {
+    ...(driver.reconcile && { reconcile: driver.reconcile }),
+    async prepare(task, signal) {
+      signal?.throwIfAborted();
       await pool.reap(scope);
       const leaseId = id();
       const { sandbox } = await pool.reserve({
@@ -151,7 +156,8 @@ export function pooledExecutor(
         spec: { ttlMs: 300000, network: { mode: "deny-all" } },
       });
       try {
-        return await driver.prepare(task, sandbox);
+        signal?.throwIfAborted();
+        return await driver.prepare(task, sandbox, signal);
       } finally {
         await pool.release(scope, leaseId);
       }

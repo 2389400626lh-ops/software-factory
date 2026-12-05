@@ -11,6 +11,7 @@ import {
 import type { MobileDeviceTokenStore } from "@agentrail/notify";
 import type { StoreTransaction } from "@agentrail/store";
 import { type Catalog, fail, id, publicUser, type User } from "./model.ts";
+import type { HostedDirectory } from "./scim.ts";
 import { matchesPassword } from "./security.ts";
 import { digest } from "./storage.ts";
 
@@ -103,6 +104,7 @@ export type DeviceFamily = {
   device: MobileSessionSummary;
   userId: string;
   until: number;
+  generation?: string | undefined;
   accessUntil: number;
   access: string;
   refresh: string;
@@ -111,13 +113,19 @@ export type DeviceFamily = {
   retryUntil?: number;
 };
 
-export function mobileIdentity(s: Catalog, bearer: string, selected: string | null) {
+export function mobileIdentity(
+  s: Catalog,
+  bearer: string,
+  selected: string | null,
+  directory?: HostedDirectory,
+): { family?: DeviceFamily | undefined; user?: User; activeId?: string } {
   const hash = digest(bearer);
   const now = Date.now();
   const family = s.deviceFamilies?.find(
     (f) => f.access === hash && f.accessUntil > now && f.until > now,
   );
   const user = family && s.users.find((u) => u.id === family.userId);
+  if (user && directory && !directory.eligible(user.id, family.generation)) return {};
   const activeId =
     selected &&
     user &&
@@ -154,6 +162,7 @@ export function issueMobileSession(
   user: User,
   login: Pick<MobileLoginRequest, "deviceId" | "deviceName" | "platform">,
   now = Date.now(),
+  directory?: HostedDirectory,
 ) {
   const access = nonce(),
     refresh = nonce(),
@@ -167,6 +176,7 @@ export function issueMobileSession(
       createdAt: stamp,
       lastUsedAt: stamp,
     },
+    ...(directory && { generation: directory.capture(user.id) }),
     userId: user.id,
     until: now + familyLifetime,
     accessUntil: now + accessLifetime,
@@ -213,6 +223,7 @@ export async function mobileAuth(
   family?: DeviceFamily,
   verifiedLogin?: VerifiedMobileLogin,
   handleSso?: () => Promise<Response>,
+  directory?: HostedDirectory,
 ) {
   const now = Date.now();
   if (path === routes.sessions && req.method === "GET" && family)
@@ -288,7 +299,7 @@ export async function mobileAuth(
         : undefined;
       if (!user) return unauthorized();
       throttle.clearEmail(login.email);
-      return issueMobileSession(s, user, login, now);
+      return issueMobileSession(s, user, login, now, directory);
     }
     if (path === routes.refresh && req.method === "POST") {
       const refresh = parseMobileRefreshRequest(input);
@@ -307,7 +318,8 @@ export async function mobileAuth(
       if (!f && record && record.until > now)
         f = families.find((row) => row.device.deviceSessionId === record.familyId);
       const user = f && s.users.find((u) => u.id === f.userId);
-      if (!f || !user) return unauthorized();
+      if (!f || !user || (directory && !directory.eligible(user.id, f.generation)))
+        return unauthorized();
       const current = f.refresh === hash;
       if (current) {
         f.lastSpent = hash;

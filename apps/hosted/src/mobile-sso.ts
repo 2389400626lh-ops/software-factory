@@ -7,6 +7,7 @@ import {
 import type { StoreTransaction } from "@agentrail/store";
 import { issueMobileSession } from "./mobile-auth.ts";
 import { type Catalog, fail } from "./model.ts";
+import type { HostedDirectory } from "./scim.ts";
 import { digest } from "./storage.ts";
 
 export const callbackPath = "/api/hosted/mobile/auth/sso/callback";
@@ -23,7 +24,7 @@ export interface MobileSsoOptions {
 }
 
 type Pending = { input: MobileSsoStartRequest; until: number };
-type Grant = Pending & { userId: string };
+type Grant = Pending & { userId: string; generation?: string | undefined };
 type SsoIndex = { tx: Record<string, number>; code: Record<string, number> };
 const indexKey = "mobile-sso-index";
 const opaque = () => randomBytes(32).toString("base64url");
@@ -94,6 +95,7 @@ export async function completeMobileSsoTransaction(
   transactionId: string,
   userId: string,
   providerId?: string,
+  directory?: HostedDirectory,
 ) {
   const key = `mobile-sso-tx/${transactionId}`;
   const pending = await pendingMobileSso(tx, transactionId);
@@ -112,7 +114,12 @@ export async function completeMobileSsoTransaction(
   await tx.put(
     "checkpoint",
     `mobile-sso-code/${codeHash}`,
-    JSON.stringify({ ...pending, userId, until: codeUntil } satisfies Grant),
+    JSON.stringify({
+      ...pending,
+      userId,
+      generation: directory?.capture(userId),
+      until: codeUntil,
+    } satisfies Grant),
   );
   index.code[codeHash] = codeUntil;
   await sweepAndSaveIndex(tx, index, raw, now);
@@ -125,7 +132,12 @@ export async function completeMobileSsoTransaction(
   });
 }
 
-export async function exchangeMobileSso(tx: StoreTransaction, s: Catalog, body: unknown) {
+export async function exchangeMobileSso(
+  tx: StoreTransaction,
+  s: Catalog,
+  body: unknown,
+  directory?: HostedDirectory,
+) {
   const input = parseMobileSsoExchangeRequest(body);
   if (!input) fail(400, "Invalid SSO exchange request");
   const now = Date.now();
@@ -143,6 +155,7 @@ export async function exchangeMobileSso(tx: StoreTransaction, s: Catalog, body: 
   const user = s.users.find((u) => u.id === grant.userId);
   if (
     !user ||
+    (directory && !directory.eligible(user.id, grant.generation)) ||
     grant.until <= now ||
     grant.input.state !== input.state ||
     grant.input.deviceId !== input.deviceId ||
@@ -150,5 +163,5 @@ export async function exchangeMobileSso(tx: StoreTransaction, s: Catalog, body: 
     !timingSafeEqual(actual, expected)
   )
     return Response.json({ error: "Invalid SSO code" }, { status: 401 });
-  return issueMobileSession(s, user, grant.input);
+  return issueMobileSession(s, user, grant.input, Date.now(), directory);
 }
