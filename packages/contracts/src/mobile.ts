@@ -309,6 +309,14 @@ export function buildMobileWebHandoffUrl(
   return `${expected.origin}${MOBILE_WEB_HANDOFF_PREFIX}/runs/${target.runId}`;
 }
 
+export interface HostedSsoProviderSummary {
+  id: string;
+  label: string;
+  kind: "oidc" | "saml";
+  surface: "mobile" | "web";
+  startUrl?: string;
+}
+
 export interface MobileSsoStartRequest
   extends Pick<MobileLoginRequest, "deviceId" | "deviceName" | "platform"> {
   providerId: string;
@@ -373,7 +381,7 @@ export function parseMobileSsoStartRequest(
   if (
     !isId(providerId) ||
     typeof codeChallenge !== "string" ||
-    !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) ||
     codeChallengeMethod !== "S256" ||
     !isState(state) ||
     !isCallback(redirectUri, httpsCallback) ||

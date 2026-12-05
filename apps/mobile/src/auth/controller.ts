@@ -74,7 +74,13 @@ const record = (value: unknown): value is Record<string, unknown> =>
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
 function isSsoProvider(value: unknown): value is SsoProvider {
-  return record(value) && text(value.id) && text(value.label);
+  return (
+    record(value) &&
+    text(value.id) &&
+    text(value.label) &&
+    (value.surface === undefined || value.surface === "mobile") &&
+    !("startUrl" in value)
+  );
 }
 
 function isWorkspace(value: unknown): value is MobileWorkspaceSummary {
@@ -439,7 +445,7 @@ export function createMobileAuthController(options: MobileAuthOptions) {
               "Couldn’t verify the Workspace SSO response. Try signing in again.",
               "invalid_sso_callback",
             );
-          exchange = await requestSso(serverOrigin, `${ssoBase}/exchange`, {
+          exchange = await connection.client.exchangeSsoCode({
             code: verified.code,
             codeVerifier: verifier,
             state,
@@ -452,13 +458,10 @@ export function createMobileAuthController(options: MobileAuthOptions) {
           );
         }
         if (!exchange.ok) return exchange;
-        if (!isAuthResponse(exchange.value))
+        if (!isAuthResponse(exchange.value)) {
+          await connection.client.logout().catch(() => {});
+          await clear(connection).catch(() => {});
           return failure("The SSO server returned an invalid session.", "invalid_sso_session");
-        try {
-          await connection.setTokens(exchange.value);
-        } catch (error) {
-          await connection.client.logout();
-          throw error;
         }
         return { ok: true, value: exchange.value };
       });

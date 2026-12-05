@@ -101,6 +101,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const loginThrottle = createMobileLoginThrottle();
+  const ssoThrottle = createMobileLoginThrottle();
   const kms = options.kms ?? kmsProvider(dir);
   const storage = await openStorage(dir);
   const sso: MobileSsoOptions = {
@@ -152,7 +153,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
       user: who.user ? publicUser(who.user) : null,
       activeWorkspace: workspaces.find((w) => w.id === who.activeId) ?? null,
       workspaces,
-      ssoProviders: sso.providers?.map(({ id, label, kind }) => ({ id, label, kind })) ?? [],
+      ssoProviders:
+        sso.providers?.map(({ id, label, kind }) => ({
+          id,
+          label,
+          kind,
+          surface: "mobile" as const,
+        })) ?? [],
     };
   };
   const runtimes = new Map<string, ReturnType<typeof runtime>>();
@@ -281,10 +288,19 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const pending = await storage.catalog.transaction((tx) =>
         pendingMobileSso(tx, transactionId),
       );
+      const denyRedirect = () => {
+        const redirect = new URL(pending.input.redirectUri);
+        redirect.searchParams.set("error", "access_denied");
+        redirect.searchParams.set("state", pending.input.state);
+        return new Response(null, {
+          status: 302,
+          headers: { location: redirect.href, "referrer-policy": "no-referrer" },
+        });
+      };
       const provider = sso.providers?.find((p) => p.id === pending.input.providerId);
-      if (!provider) fail(401, "Provider authentication required");
+      if (!provider) return denyRedirect();
       const userId = await provider.authenticate(req, transactionId);
-      if (!userId) fail(401, "Provider authentication required");
+      if (!userId) return denyRedirect();
       return catalog(true, (s, tx) =>
         completeMobileSsoTransaction(tx, s, transactionId, userId, provider.id),
       );
@@ -311,7 +327,12 @@ export async function createHostedApp(options: HostedOptions = {}) {
         if (bearer && !identity?.user) fail(401, "Invalid device session");
         let handleSso: (() => Promise<Response>) | undefined;
         if (exchange && path === HOSTED_MOBILE_ROUTES.ssoStart)
-          handleSso = () => startMobileSso(tx, input, origin, sso);
+          handleSso = async () => {
+            if (ssoThrottle.checkAndCountIp(clientIp(req, peer))) {
+              return Response.json({ error: "Too many SSO attempts" }, { status: 429 });
+            }
+            return startMobileSso(tx, input, origin, sso);
+          };
         if (exchange && path === HOSTED_MOBILE_ROUTES.ssoExchange)
           handleSso = () => exchangeMobileSso(tx, s, input);
         return push.withTokens(tx, async (tokens) => {

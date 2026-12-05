@@ -4,7 +4,7 @@ import type { StoreTransaction } from "@agentrail/store";
 import { batch, config, estimate, intake, review } from "./events.ts";
 import { simulatedExecutor } from "./executor.ts";
 import { type Catalog, emailOf, field, id, now, type Workspace } from "./model.ts";
-import { passwordHash } from "./security.ts";
+import { matchesPassword, passwordHash } from "./security.ts";
 import { type openStorage, workspaceBlobs } from "./storage.ts";
 
 export interface DemoOptions {
@@ -28,13 +28,22 @@ export async function seedAppReviewDemo(
   const w = await app.catalog(true, async (s) => {
     const existing = s.workspaces.find((w) => w.appReviewDemo);
     if (existing) {
-      if (
-        !existing.members.some(
-          (m) =>
-            m.role === "reviewer" && s.users.some((u) => u.id === m.userId && u.email === email),
-        )
-      )
-        throw Error("Demo reviewer differs from existing seed");
+      const reviewerMember = existing.members.find((m) => m.role === "reviewer");
+      const reviewerUser = reviewerMember
+        ? s.users.find((u) => u.id === reviewerMember.userId && u.email === email)
+        : undefined;
+      if (!reviewerUser) throw Error("Demo reviewer differs from existing seed");
+      if (!reviewerUser.passwordHash || !matchesPassword(password, reviewerUser.passwordHash)) {
+        reviewerUser.passwordHash = passwordHash(password);
+        const revokedIds = (s.deviceFamilies ?? [])
+          .filter((f) => f.userId === reviewerUser.id)
+          .map((f) => f.device.deviceSessionId);
+        if (revokedIds.length > 0) {
+          s.deviceFamilies = (s.deviceFamilies ?? []).filter((f) => f.userId !== reviewerUser.id);
+          s.pendingPushRemovals ??= [];
+          s.pendingPushRemovals.push(...revokedIds);
+        }
+      }
       return existing;
     }
     if (s.users.some((u) => u.email === email)) throw Error("Demo reviewer email already in use");

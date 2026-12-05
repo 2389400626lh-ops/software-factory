@@ -25,7 +25,10 @@ export function RunReviewScreen({
   runtime: MobileReviewRuntime;
 }) {
   const { colors, styles } = useMobileStyles(reviewStyles);
-  const [drafts, setDrafts] = useState<Partial<Record<ReviewDecision, string>>>({});
+  const [draftState, setDraftState] = useState<{
+    key: string;
+    values: Partial<Record<ReviewDecision, string>>;
+  }>({ key: "", values: {} });
   const { client, serverOrigin, deviceSessionId, workspaceId, openWebUrl } = runtime;
   const controller = useMemo(
     () =>
@@ -73,6 +76,10 @@ export function RunReviewScreen({
   );
 
   const approvalId = approval?.approvalId;
+  const draftKey = approval
+    ? `${approval.approvalId}:${approval.bindsTo.map((b) => `${b.name}=${b.hash}`).join(",")}`
+    : "";
+  const drafts = draftState.key === draftKey ? draftState.values : {};
   const markViewed = useCallback(
     (hash: string) => {
       if (approvalId) controller.markDiffViewed(approvalId, hash);
@@ -218,7 +225,10 @@ export function RunReviewScreen({
         requiresApprovalComment={state.requiresApprovalComment}
         drafts={drafts}
         setDraft={(decision, comment) =>
-          setDrafts((current) => ({ ...current, [decision]: comment }))
+          setDraftState((current) => ({
+            key: draftKey,
+            values: { ...(current.key === draftKey ? current.values : {}), [decision]: comment },
+          }))
         }
         reload={controller.reload}
         submit={controller.submit}

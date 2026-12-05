@@ -49,6 +49,7 @@ function normalizeThrottleIp(raw: string): string {
 
 export type MobileLoginThrottle = {
   checkAndCount(email: string, ip: string, now?: number): boolean;
+  checkAndCountIp(ip: string, now?: number): boolean;
   clearEmail(email: string): void;
 };
 
@@ -63,29 +64,34 @@ export function createMobileLoginThrottle(maxBuckets = MAX_THROTTLE_BUCKETS): Mo
     }
     return false;
   }
+  function countKeys(keys: string[], now: number): boolean {
+    for (const [key, bucket] of buckets) {
+      if (bucket.until <= now) buckets.delete(key);
+    }
+    if (keys.some((k) => (buckets.get(k)?.count ?? 0) >= THROTTLE_LIMIT)) return true;
+    const missingCount = keys.filter((k) => !buckets.has(k)).length;
+    while (buckets.size + missingCount > maxBuckets) {
+      if (!evictOneUnlocked(keys)) return true;
+    }
+    for (const k of keys) {
+      const existing = buckets.get(k);
+      if (existing) {
+        existing.count++;
+        // Refresh insertion order for oldest-first eviction.
+        buckets.delete(k);
+        buckets.set(k, existing);
+      } else {
+        buckets.set(k, { until: now + accessLifetime, count: 1 });
+      }
+    }
+    return false;
+  }
   return {
     checkAndCount(email, ip, now = Date.now()) {
-      for (const [key, bucket] of buckets) {
-        if (bucket.until <= now) buckets.delete(key);
-      }
-      const keys = [digest(`email/${email}`), digest(`ip/${normalizeThrottleIp(ip)}`)];
-      if (keys.some((k) => (buckets.get(k)?.count ?? 0) >= THROTTLE_LIMIT)) return true;
-      const missingCount = keys.filter((k) => !buckets.has(k)).length;
-      while (buckets.size + missingCount > maxBuckets) {
-        if (!evictOneUnlocked(keys)) return true;
-      }
-      for (const k of keys) {
-        const existing = buckets.get(k);
-        if (existing) {
-          existing.count++;
-          // Refresh insertion order for oldest-first eviction.
-          buckets.delete(k);
-          buckets.set(k, existing);
-        } else {
-          buckets.set(k, { until: now + accessLifetime, count: 1 });
-        }
-      }
-      return false;
+      return countKeys([digest(`email/${email}`), digest(`ip/${normalizeThrottleIp(ip)}`)], now);
+    },
+    checkAndCountIp(ip, now = Date.now()) {
+      return countKeys([digest(`ip/${normalizeThrottleIp(ip)}`)], now);
     },
     clearEmail(email) {
       buckets.delete(digest(`email/${email}`));
@@ -216,12 +222,34 @@ export async function mobileAuth(
         .map((f) => f.device),
     } satisfies MobileSessionsResponse);
   const indexKey = "mobile-spent-index";
+  const maxSpentPerFamily = 32;
   const rawIndex = await tx.get("checkpoint", indexKey);
   const spent: Record<string, { familyId: string; until: number }> = JSON.parse(rawIndex || "{}");
   async function saveSpent() {
-    const live = new Set(s.deviceFamilies?.map((f) => f.device.deviceSessionId));
-    for (const [key, record] of Object.entries(spent))
-      if (record.until <= now || !live.has(record.familyId)) delete spent[key];
+    const liveFamilies = new Map(
+      (s.deviceFamilies ?? []).map((f) => [f.device.deviceSessionId, f]),
+    );
+    const byFamily = new Map<string, string[]>();
+    for (const [key, record] of Object.entries(spent)) {
+      if (record.until <= now || !liveFamilies.has(record.familyId)) {
+        delete spent[key];
+      } else {
+        const list = byFamily.get(record.familyId) ?? [];
+        list.push(key);
+        byFamily.set(record.familyId, list);
+      }
+    }
+    for (const [familyId, keys] of byFamily) {
+      if (keys.length <= maxSpentPerFamily) continue;
+      const lastSpent = liveFamilies.get(familyId)?.lastSpent;
+      let drop = keys.length - maxSpentPerFamily;
+      for (const key of keys) {
+        if (drop <= 0) break;
+        if (key === lastSpent) continue;
+        delete spent[key];
+        drop--;
+      }
+    }
     const next = JSON.stringify(spent);
     if (next !== (rawIndex ?? "{}")) await tx.put("checkpoint", indexKey, next);
   }

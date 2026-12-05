@@ -67,6 +67,17 @@ it("seeds two pending reviews once and enforces the mobile decision channel", as
     }
     expect(tiers.sort()).toEqual(["high", "low"]);
     expect(await seedAppReviewDemo(f.app, options)).toBe(workspace);
+    const rotated = { ...options, reviewerPassword: "rotated-test-password" };
+    expect(await seedAppReviewDemo(f.app, rotated)).toBe(workspace);
+    expect((await client.request("GET", "/api/v0/runs", undefined, headers)).status).toBe(401);
+    const relogin = await client.request("POST", routes.login, {
+      email: rotated.reviewerEmail,
+      password: rotated.reviewerPassword,
+      deviceId: "phone",
+      deviceName: "Test phone",
+      platform: "ios",
+    });
+    expect(relogin.status).toBe(200);
   } finally {
     await f.close();
   }

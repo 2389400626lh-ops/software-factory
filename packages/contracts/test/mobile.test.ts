@@ -224,6 +224,7 @@ it("requires S256 and an exact configured callback URI", () => {
     { redirectUri: httpsCallback + "/.." },
     { codeChallengeMethod: "plain" },
     { codeChallenge: "x".repeat(42) },
+    { codeChallenge: "x".repeat(44) },
     { state: "too-short" },
   ])
     expect(parseMobileSsoStartRequest({ ...body, ...wrong }, httpsCallback)).toBeUndefined();

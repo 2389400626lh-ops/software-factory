@@ -24,7 +24,32 @@ export interface MobileSsoOptions {
 
 type Pending = { input: MobileSsoStartRequest; until: number };
 type Grant = Pending & { userId: string };
+type SsoIndex = { tx: Record<string, number>; code: Record<string, number> };
+const indexKey = "mobile-sso-index";
 const opaque = () => randomBytes(32).toString("base64url");
+
+async function loadIndex(tx: StoreTransaction): Promise<{ index: SsoIndex; raw: string }> {
+  const raw = (await tx.get("checkpoint", indexKey)) ?? '{"tx":{},"code":{}}';
+  const parsed = JSON.parse(raw) as Partial<SsoIndex>;
+  return { index: { tx: parsed.tx ?? {}, code: parsed.code ?? {} }, raw };
+}
+
+async function sweepAndSaveIndex(tx: StoreTransaction, index: SsoIndex, raw: string, now: number) {
+  for (const [id, until] of Object.entries(index.tx)) {
+    if (until <= now) {
+      await tx.put("checkpoint", `mobile-sso-tx/${id}`, "");
+      delete index.tx[id];
+    }
+  }
+  for (const [hash, until] of Object.entries(index.code)) {
+    if (until <= now) {
+      await tx.put("checkpoint", `mobile-sso-code/${hash}`, "");
+      delete index.code[hash];
+    }
+  }
+  const next = JSON.stringify(index);
+  if (next !== raw) await tx.put("checkpoint", indexKey, next);
+}
 
 export async function startMobileSso(
   tx: StoreTransaction,
@@ -32,20 +57,25 @@ export async function startMobileSso(
   origin: string,
   options: MobileSsoOptions,
 ) {
+  if (!options.providers?.length) fail(404, "Workspace SSO unavailable");
   const input = parseMobileSsoStartRequest(body, options.httpsCallback);
   if (!input) fail(400, "Invalid SSO start request");
-  const provider = options.providers?.find((p) => p.id === input.providerId);
-  if (options.providers?.length && !provider) fail(400, "Unknown provider");
+  const provider = options.providers.find((p) => p.id === input.providerId);
+  if (!provider) fail(400, "Unknown provider");
+  const now = Date.now();
+  const { index, raw } = await loadIndex(tx);
   const transactionId = opaque();
-  const until = Date.now() + 300_000;
+  const until = now + 300_000;
   await tx.put(
     "checkpoint",
     `mobile-sso-tx/${transactionId}`,
     JSON.stringify({ input, until } satisfies Pending),
   );
+  index.tx[transactionId] = until;
+  await sweepAndSaveIndex(tx, index, raw, now);
   const callbackUrl = new URL(callbackPath, origin);
   callbackUrl.searchParams.set("transactionId", transactionId);
-  const authorizeUrl = provider?.authorizeUrl(transactionId, callbackUrl.href) ?? callbackUrl.href;
+  const authorizeUrl = provider.authorizeUrl(transactionId, callbackUrl.href);
   return Response.json({ authorizeUrl, transactionId, expiresAt: new Date(until).toISOString() });
 }
 
@@ -72,13 +102,20 @@ export async function completeMobileSsoTransaction(
     !s.users.some((u) => u.id === userId)
   )
     fail(401, "Invalid SSO transaction");
+  const now = Date.now();
+  const { index, raw } = await loadIndex(tx);
   const code = opaque();
+  const codeHash = digest(code);
+  const codeUntil = now + 60_000;
   await tx.put("checkpoint", key, "");
+  delete index.tx[transactionId];
   await tx.put(
     "checkpoint",
-    `mobile-sso-code/${digest(code)}`,
-    JSON.stringify({ ...pending, userId, until: Date.now() + 60_000 } satisfies Grant),
+    `mobile-sso-code/${codeHash}`,
+    JSON.stringify({ ...pending, userId, until: codeUntil } satisfies Grant),
   );
+  index.code[codeHash] = codeUntil;
+  await sweepAndSaveIndex(tx, index, raw, now);
   const redirect = new URL(pending.input.redirectUri);
   redirect.searchParams.set("code", code);
   redirect.searchParams.set("state", pending.input.state);
@@ -91,17 +128,22 @@ export async function completeMobileSsoTransaction(
 export async function exchangeMobileSso(tx: StoreTransaction, s: Catalog, body: unknown) {
   const input = parseMobileSsoExchangeRequest(body);
   if (!input) fail(400, "Invalid SSO exchange request");
-  const key = `mobile-sso-code/${digest(input.code)}`;
+  const now = Date.now();
+  const codeHash = digest(input.code);
+  const key = `mobile-sso-code/${codeHash}`;
   const raw = await tx.get("checkpoint", key);
   if (!raw) fail(401, "Invalid SSO code");
   const grant: Grant = JSON.parse(raw);
   await tx.put("checkpoint", key, "");
+  const { index, raw: rawIndex } = await loadIndex(tx);
+  delete index.code[codeHash];
+  await sweepAndSaveIndex(tx, index, rawIndex, now);
   const expected = Buffer.from(grant.input.codeChallenge);
   const actual = Buffer.from(createHash("sha256").update(input.codeVerifier).digest("base64url"));
   const user = s.users.find((u) => u.id === grant.userId);
   if (
     !user ||
-    grant.until <= Date.now() ||
+    grant.until <= now ||
     grant.input.state !== input.state ||
     grant.input.deviceId !== input.deviceId ||
     expected.length !== actual.length ||

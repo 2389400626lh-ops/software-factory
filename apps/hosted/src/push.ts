@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type FactoryEvent,
@@ -32,17 +32,25 @@ export interface MobilePushOptions {
 const registrationKey = "mobile-push-devices";
 
 export async function importLegacyPushDevices(dir: string, store: EventStore) {
+  const legacyPath = join(dir, "mobile-push-tokens.json");
+  let importedFile = false;
   await store.transaction(async (tx) => {
     if ((await tx.get("checkpoint", registrationKey)) !== undefined) return;
     let rows = "[]";
     try {
-      rows = await readFile(join(dir, "mobile-push-tokens.json"), "utf8");
+      rows = await readFile(legacyPath, "utf8");
       if (!Array.isArray(JSON.parse(rows))) throw Error("Invalid push registrations");
+      importedFile = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     await tx.put("checkpoint", registrationKey, rows);
   });
+  if (importedFile) {
+    await unlink(legacyPath).catch((err) => {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    });
+  }
 }
 
 async function withRegistrations<T>(

@@ -51,9 +51,13 @@ async function grant() {
       start,
     );
   expect(Date.parse(result.expiresAt) - Date.now()).toBeGreaterThan(295_000);
-  expect((await f.app.fetch(new Request(result.authorizeUrl + "&userId=" + userId))).status).toBe(
-    401,
-  );
+  const denied = await f.app.fetch(new Request(result.authorizeUrl + "&userId=" + userId));
+  expect(denied.status).toBe(302);
+  const deniedTarget = new URL(denied.headers.get("location")!);
+  expect(deniedTarget.href.split("?")[0]).toBe(start.redirectUri);
+  expect(deniedTarget.searchParams.get("error")).toBe("access_denied");
+  expect(deniedTarget.searchParams.get("state")).toBe(start.state);
+  expect(deniedTarget.searchParams.get("code")).toBeNull();
   const response = await f.app.fetch(
     new Request(result.authorizeUrl, { headers: { "x-test-proof": "test-proof" } }),
   );
@@ -75,7 +79,7 @@ it("exchanges an authenticated browser grant once, even when two requests race",
     .json<{ user: unknown; ssoProviders: unknown[] }>("GET", "/api/hosted/session");
   expect(metadata.user).toBeNull();
   expect(metadata.ssoProviders).toEqual([
-    { id: start.providerId, label: "Test IdP", kind: "oidc" },
+    { id: start.providerId, label: "Test IdP", kind: "oidc", surface: "mobile" },
   ]);
   const body = await grant();
   const responses = await Promise.all(
@@ -129,4 +133,25 @@ it("rejects other redirects and cookies on credential exchanges", async () => {
     expect(await (await browser.request("POST", path, start)).json()).toMatchObject({
       error: "Hosted cookies and mobile credentials cannot be combined",
     });
+});
+
+it("returns 404 when no mobile SSO providers are configured and throttles sso start per IP", async () => {
+  const plain = await fixture();
+  try {
+    expect((await plain.client().request("POST", routes.ssoStart, start)).status).toBe(404);
+  } finally {
+    await plain.close();
+  }
+  const attempt = (ip: string) =>
+    f.app.fetch(
+      new Request(f.origin + routes.ssoStart, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(start),
+      }),
+      { incoming: { socket: { remoteAddress: ip } } },
+    );
+  for (let i = 0; i < 10; i++) expect((await attempt("198.51.100.10")).status).toBe(200);
+  expect((await attempt("198.51.100.10")).status).toBe(429);
+  expect((await attempt("198.51.100.11")).status).toBe(200);
 });
