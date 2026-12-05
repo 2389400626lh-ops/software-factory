@@ -6,7 +6,7 @@ import { type Connected, connectHttpClient, type HttpClient } from "@/data/http-
 import { FactoryProvider, NodeProvider } from "@/data/react";
 import type { SelectEnv } from "@/data/select";
 import { router } from "../router.tsx";
-import { createHostedClient, type HostedSessionResponse } from "./client.ts";
+import { createHostedClient, type HostedSessionResponse, missingSetupSteps } from "./client.ts";
 import { HostedContext, type ResourceCount, useHostedAction } from "./context.tsx";
 import "./hosted.css";
 
@@ -40,7 +40,7 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
   }, []);
   const selectWorkspace = async (id: string) => {
     const { workspace: selected } = await client.selectWorkspace(id);
-    openApp(selected.modelKeyCount && selected.repoCount ? "/" : "/setup");
+    openApp(missingSetupSteps(selected).length === 0 ? "/" : "/setup");
   };
   const signOut = async () => {
     await client.logout();

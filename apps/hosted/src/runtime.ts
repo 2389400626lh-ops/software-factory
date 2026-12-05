@@ -34,6 +34,8 @@ export async function runtime(
     const clients = new Map<string, ReturnType<typeof createApp>>();
     await worker.resume();
     return {
+      claim: worker.claim,
+      report: worker.report,
       async receipt(forge: string, deliveryId: string) {
         await source.append([
           {

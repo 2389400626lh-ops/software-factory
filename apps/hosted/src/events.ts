@@ -43,7 +43,7 @@ export const workflows: WorkflowsResponse = ["dev.issue-to-pr", "verify.pull-req
   }),
 );
 export const stage = (id: string, attempt = 1) => ({ id, attempt });
-export function estimate(key: ModelKey): CostEstimate {
+export function estimate(key: Pick<ModelKey, "authKind" | "provider" | "label">): CostEstimate {
   const usd = key.authKind === "subscription" ? 0 : 0.16;
   return {
     usd: { low: usd / 4, expected: usd, high: usd * 4 },

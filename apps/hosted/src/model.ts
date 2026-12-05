@@ -40,7 +40,22 @@ export interface Repo {
   status: "connected" | "verified";
   connectedAt: string;
 }
+export type RunnerCapabilities = { docker: boolean; claude: boolean; codex: boolean; os?: string };
+export type LocalRunnerView = {
+  id: string;
+  name: string;
+  status: "pending" | "online" | "offline";
+  capabilities: RunnerCapabilities;
+  createdAt: string;
+  lastSeenAt?: string;
+};
+export type RunnerRecord = Omit<LocalRunnerView, "status"> & { tokenHash: string };
+export function runnerStatus(r: RunnerRecord): LocalRunnerView["status"] {
+  if (r.lastSeenAt === undefined) return "pending";
+  return Date.now() - Date.parse(r.lastSeenAt) <= 45_000 ? "online" : "offline";
+}
 export interface Workspace {
+  runners?: RunnerRecord[];
   id: string;
   tenantId: string;
   teamId: string;
@@ -58,8 +73,14 @@ export interface Catalog {
   users: User[];
   workspaces: Workspace[];
 }
-export function summary({ members, keys, repos, ...info }: Workspace, role: Role) {
-  return { ...info, role, modelKeyCount: keys.length, repoCount: repos.length };
+export function summary({ members, keys, repos, runners = [], ...info }: Workspace, role: Role) {
+  return {
+    ...info,
+    role,
+    onlineRunnerCount: runners.filter((r) => runnerStatus(r) === "online").length,
+    modelKeyCount: keys.length,
+    repoCount: repos.length,
+  };
 }
 export class HttpError extends Error {
   status: number;
@@ -71,8 +92,8 @@ export class HttpError extends Error {
 export function fail(status: number, message: string): never {
   throw new HttpError(status, message);
 }
-export async function body(req: Request): Promise<Record<string, unknown>> {
-  const text = await readLimited(req, 65536);
+export async function body(req: Request, limit = 65536): Promise<Record<string, unknown>> {
+  const text = await readLimited(req, limit);
   if (text === undefined) fail(413, "Request too large");
   try {
     const v = JSON.parse(text);

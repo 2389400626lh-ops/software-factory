@@ -154,6 +154,57 @@ describe("hosted control plane", () => {
     ]);
   });
 
+  it("lists local runners for an encoded workspace ID", async () => {
+    const runner = {
+      id: "runner/1",
+      name: "my-macbook",
+      status: "online",
+      capabilities: { docker: true, claude: true, codex: false, os: "darwin" },
+      createdAt: "2026-12-04T00:00:00.000Z",
+      lastSeenAt: "2026-12-04T00:01:00.000Z",
+    };
+    const client = createHostedClient(async (path, init) => {
+      expect(path).toBe("/api/hosted/workspaces/scope%2Fone/runners");
+      expect(init?.method).toBe("GET");
+      expect(init?.body).toBeUndefined();
+      return Response.json({ runners: [runner] });
+    });
+    await expect(client.runners("scope/one")).resolves.toEqual({ runners: [runner] });
+  });
+
+  it("creates a local runner and returns its one-time setup command", async () => {
+    const created = {
+      runner: {
+        id: "runner/1",
+        name: "my-macbook",
+        status: "pending",
+        capabilities: { docker: false, claude: false, codex: false },
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      token: "test-token-runner",
+      setupCommand: "bun apps/hosted/src/runner-cli.ts --token test-token-runner",
+    };
+    const client = createHostedClient(async (path, init) => {
+      expect(path).toBe("/api/hosted/workspaces/scope%2Fone/runners");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ name: "my-macbook" });
+      return Response.json(created, { status: 201 });
+    });
+    await expect(client.createRunner("scope/one", { name: "my-macbook" })).resolves.toEqual(
+      created,
+    );
+  });
+
+  it("revokes a local runner by its encoded ID", async () => {
+    const client = createHostedClient(async (path, init) => {
+      expect(path).toBe("/api/hosted/workspaces/scope%2Fone/runners/runner%2F1");
+      expect(init?.method).toBe("DELETE");
+      expect(init?.body).toBeUndefined();
+      return Response.json({ ok: true });
+    });
+    await expect(client.revokeRunner("scope/one", "runner/1")).resolves.toEqual({ ok: true });
+  });
+
   it("explains the hosted server's Origin refusal", async () => {
     const client = createHostedClient(async () =>
       Response.json({ error: "Origin not allowed" }, { status: 403 }),
@@ -184,6 +235,17 @@ describe("hosted onboarding readiness", () => {
     expect(missingSetupSteps({ modelKeyCount: 1, repoCount: 0 })).toEqual(["repository"]);
     expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 1 })).toEqual(["model key"]);
     expect(missingSetupSteps({ modelKeyCount: 1, repoCount: 1 })).toEqual([]);
+  });
+
+  it("accepts an online runner in place of a model key and still requires a repository", () => {
+    expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 1, onlineRunnerCount: 1 })).toEqual([]);
+    expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 0, onlineRunnerCount: 1 })).toEqual([
+      "repository",
+    ]);
+    expect(missingSetupSteps({ modelKeyCount: 1, repoCount: 1, onlineRunnerCount: 0 })).toEqual([]);
+    expect(missingSetupSteps({ modelKeyCount: 0, repoCount: 1, onlineRunnerCount: 0 })).toEqual([
+      "model key",
+    ]);
   });
 
   it("allows the workspace roles that can start work", () => {
