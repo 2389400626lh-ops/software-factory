@@ -101,8 +101,24 @@ describe("pinned offline replay", () => {
     });
     expect(result.report.humanReviewMs).toEqual({ measured: 2, missing: 1, total: "1200" });
     expect(result.reportDigest).toBe(
-      "sha256:3a580308610c905658e3b296710336b42ffba58c6ff792fb08fd01bb78dcb94a",
+      "sha256:d8241ae78d2692dca6dcb41b3b0dca6fd516082ca896ab4781fb778057f4f083",
     );
+  });
+  it("scores test and holdout independently and rejects a family shared by both", () => {
+    const { manifest, input } = fixture();
+    manifest.cases[0]!.split = "test";
+    const result = runReplay(input());
+    if (!result.ok) throw Error(result.error.code);
+    expect(result.report.splits.test.pairedScores).toMatchObject({
+      deltaPoints: 1,
+      possiblePoints: 2,
+    });
+    expect(result.report.splits.holdout.pairedScores).toMatchObject({
+      deltaPoints: 0,
+      possiblePoints: 2,
+    });
+    manifest.sources[1]!.family = manifest.sources[0]!.family;
+    expect(runReplay(input())).toMatchObject({ ok: false, error: { code: "case-leakage" } });
   });
   it("accepts equivalent canonical JSON and rejects undeclared provenance fields", () => {
     const { manifest } = fixture();

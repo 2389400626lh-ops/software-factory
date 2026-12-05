@@ -30,6 +30,7 @@ import type {
   TeamPolicyPin,
   TeamPolicySpec,
 } from "@agentrail/contracts";
+import { meetsAutonomyFloors } from "@agentrail/contracts";
 import { isTemplate } from "./cel.ts";
 import type { AgentDefinition } from "./contract.ts";
 import { mergedGates } from "./fanout.ts";
@@ -41,6 +42,7 @@ export type FloorRaise = {
     | "gates.enforcement"
     | "approvals.exclude"
     | "approvals.min_count"
+    | `autonomy.${"min_runs" | "audit_sample" | "reverts_14d" | "demote_on"}`
     | "never_auto"
     | "allow.profiles";
   /** Where the raised value is written: its file and JSON Pointer. */
@@ -61,6 +63,7 @@ export type FloorRefusal = {
   code:
     | "team_policy_required_gate"
     | "team_policy_approval_before"
+    | "team_policy_autonomy"
     | "team_policy_min_count"
     | "team_policy_not_allowed";
   message: string;
@@ -426,6 +429,56 @@ export function applyFloors(input: FloorInput): FloorOutput {
         message: `autonomy may auto-approve ${describeScope(before.scope)}; ${v} never auto-approves ${describeNever(never)}${autonomy.mode === "approve" && before.mode !== "approve" ? ", so autonomy is off (mode: approve)" : ""}`,
       });
     }
+  }
+
+  const floor = spec.floors?.autonomy;
+  if (floor && autonomy && (autonomy.mode === "shadow" || autonomy.mode === "auto")) {
+    const promote = autonomy.promote_when;
+    const record = (
+      key: "min_runs" | "audit_sample" | "reverts_14d" | "demote_on",
+      from: unknown,
+      to: unknown,
+    ) =>
+      raise({
+        floor: `autonomy.${key}`,
+        file: input.workflowFile,
+        path: [
+          "spec",
+          "autonomy",
+          ...(["min_runs", "reverts_14d"].includes(key) ? ["promote_when"] : []),
+          key,
+        ],
+        subject: "autonomy",
+        from,
+        to,
+        message: `${v} sets autonomy ${key} to ${JSON.stringify(to)}`,
+      });
+    if (!promote || promote.min_runs < floor.min_runs)
+      record("min_runs", promote?.min_runs, floor.min_runs);
+    if (promote?.reverts_14d === undefined || promote.reverts_14d > floor.reverts_14d)
+      record("reverts_14d", promote?.reverts_14d, floor.reverts_14d);
+    autonomy.promote_when = {
+      ...promote,
+      min_runs: Math.max(promote?.min_runs ?? 0, floor.min_runs),
+      reverts_14d: Math.min(promote?.reverts_14d ?? Infinity, floor.reverts_14d),
+    };
+    if (autonomy.audit_sample === undefined || autonomy.audit_sample < floor.audit_sample) {
+      record("audit_sample", autonomy.audit_sample, floor.audit_sample);
+      autonomy.audit_sample = floor.audit_sample;
+    }
+    const missing = floor.demote_on.filter((t) => !autonomy?.demote_on?.includes(t));
+    if (missing.length) {
+      const triggers = [...(autonomy.demote_on ?? []), ...missing];
+      record("demote_on", autonomy.demote_on, triggers);
+      autonomy.demote_on = triggers;
+    }
+    if (!meetsAutonomyFloors(autonomy, floor))
+      refuse({
+        file: input.workflowFile,
+        path: ["spec", "autonomy", "promote_when", "human_agreement"],
+        code: "team_policy_autonomy",
+        message: `${v} requires human agreement ${floor.human_agreement.comparator}${floor.human_agreement.value}`,
+      });
   }
 
   // 6. What the policy allows: harnesses, providers and models, named as literals.

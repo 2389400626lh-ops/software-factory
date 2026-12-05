@@ -182,10 +182,7 @@ export function authorizeSpawnInputs(
       facts.sourceClassification === "restricted" || input.sensitivity === "restricted";
     if (binding.classification === "restricted" && !facts.restrictedOutputsEnforced)
       return refused("The child cannot enforce restricted output classification.");
-    if (
-      (restricted && binding.classification === "normal") ||
-      binding.sanitizationApprovalId !== undefined
-    ) {
+    if (restricted || binding.sanitizationApprovalId !== undefined) {
       const a = facts.approval;
       if (
         !binding.sanitizationApprovalId ||

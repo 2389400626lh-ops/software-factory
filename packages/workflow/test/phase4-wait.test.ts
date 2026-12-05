@@ -355,3 +355,46 @@ describe("journal-ordered waits", () => {
     }
   });
 });
+
+it("binds the approval and guarded effect to the same calendar wake in the loop", async () => {
+  const compiled = await compile(
+    [
+      {
+        id: "cycle",
+        total_budget: { max_cost_usd: 10, max_duration: "1h" },
+        kind: "loop",
+        max_iterations: 1,
+        until: "true",
+        body: [plan, { kind: "approval", id: "review", policy: "review" }, window, apply],
+      },
+    ],
+    true,
+  );
+  if (!compiled.ok) throw Error(JSON.stringify(compiled.error));
+  const t = await setup({
+    factory: compiled.value,
+    engine: {
+      calendars: {
+        read: () => ({
+          version: "v1",
+          windows: [{ start: utc(START - 1000), end: utc(START + 60000) }],
+        }),
+      },
+      teamPolicy: { view: () => floor },
+    },
+  });
+  const id = await t.submit({ workflow });
+  await t.drain();
+  const approval = Object.values((await t.view(id)).approvals)[0]!;
+  expect(approval.stage.iteration).toBe(1);
+  expect((await t.decide(id, "approve")).ok).toBe(true);
+  await t.drain();
+  const view = await t.view(id);
+  const fx = Object.values(view.effects).find((e) => e.stage.id === "cycle.apply");
+  expect(fx).toMatchObject({
+    status: "succeeded",
+    stage: { iteration: 1 },
+    calendar: { scope: { stage: { iteration: 1 }, planHash: approval.bindsTo[0]!.hash } },
+  });
+  expect(view.status).toBe("succeeded");
+});

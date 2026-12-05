@@ -330,7 +330,15 @@ export function decideRun(
           });
         break;
       case "gate_events": {
-        if (!m.s?.passes[body.passId]) break;
+        const pass = m.s?.passes[body.passId];
+        if (
+          !pass ||
+          (pass.stage.iteration !== undefined &&
+            (pass.outcome ||
+              pass.stage.iteration !== m.s.loop?.iteration ||
+              !pass.stage.id.startsWith(m.s.loop.stage.id + ".")))
+        )
+          break;
         const allowed = new Set([
           "gate.pass_started",
           "gate.result_recorded",

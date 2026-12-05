@@ -14,6 +14,7 @@ import {
   readFactoryDir,
 } from "../src/index.ts";
 import { compileWith, factoryYaml, loadAgent, runnerYaml } from "./fixture.ts";
+import { policyView } from "./policy-fixture.ts";
 
 const wf = (file: string, data: Record<string, unknown>): FactoryDocument => ({
   file,
@@ -357,4 +358,66 @@ describe("the moved extends merge", () => {
       "overlay-incomplete",
     ]);
   });
+});
+
+it("raises autonomy settings after overlay resolution and refuses weaker agreement", async () => {
+  const floor = {
+    min_runs: 20,
+    audit_sample: 0.2,
+    reverts_14d: 0,
+    demote_on: [
+      "revert",
+      "incident",
+      "failed_audit",
+      "policy_tightening",
+      "audit_backlog",
+    ] as const,
+    human_agreement: { comparator: ">" as const, value: 0.9 },
+    false_positives: 0 as const,
+    high_findings: 0 as const,
+    audit_backlog_max_age: "1d",
+    audit_backlog_max_count: 1,
+  };
+  const compile = (agreement: string) =>
+    compileFactory(
+      [
+        factoryYaml(),
+        runnerYaml,
+        wf("overlay.yaml", {
+          metadata: { name: "reviewed", version: 1 },
+          extends: "dev.issue-to-pr@1",
+          spec: {
+            autonomy: {
+              scope: { tiers: ["low"] },
+              mode: "shadow",
+              promote_when: { min_runs: 2, reverts_14d: 3, human_agreement: agreement },
+              audit_sample: 0.01,
+              demote_on: ["revert"],
+            },
+          },
+        }),
+      ],
+      {
+        loadAgent,
+        teamPolicy: policyView({
+          floors: { autonomy: { ...floor, demote_on: [...floor.demote_on] } },
+        }),
+      },
+    );
+  const raised = await compile(">0.9");
+  if (!raised.ok) throw Error(JSON.stringify(raised.error));
+  const result = raised.value.get("reviewed");
+  expect(result?.definition.spec.autonomy).toMatchObject({
+    promote_when: { min_runs: 20, reverts_14d: 0 },
+    audit_sample: 0.2,
+    demote_on: floor.demote_on,
+  });
+  expect(result?.floors?.length).toBe(4);
+  for (const weaker of [">=0.9", ">0.89999999999999999"]) {
+    const refused = await compile(weaker);
+    expect(refused).toMatchObject({
+      ok: false,
+      error: expect.arrayContaining([expect.objectContaining({ code: "team_policy_autonomy" })]),
+    });
+  }
 });

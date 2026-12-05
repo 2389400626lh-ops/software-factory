@@ -13,11 +13,17 @@ import { type BenchInputs, benchManifest, signManifest, verifyBenchProof } from 
 
 export { type BenchInputs, verifyBenchProof } from "./proof.ts";
 
+type PhysicalClaim = {
+  /** An external placement authority can supply the active reservation identity. */
+  reservation?: Pick<BenchLease, "leaseId" | "passId" | "hostId" | "expiresAt">;
+  release(): Promise<void>;
+};
+
 export interface BenchHost {
   readonly pool: string;
   readonly hostId: string;
   readonly cores: readonly number[];
-  claim(): Promise<{ release(): Promise<void> } | undefined>;
+  claim(request: Request): Promise<PhysicalClaim | undefined>;
   observe(): Promise<BenchEnvironment>;
 }
 
@@ -105,7 +111,7 @@ async function reserve(
   options: BenchRunnerOptions,
   request: Request,
   signal: AbortSignal,
-  physical: { release(): Promise<void> },
+  physical: PhysicalClaim,
   idleMs: number,
   cores: number[],
   freed: () => void,
@@ -115,7 +121,11 @@ async function reserve(
   const pollMs = options.pollMs ?? 100;
   const controller = new AbortController();
   const life = AbortSignal.any([signal, controller.signal]);
-  const expires = now() + options.ttlMs;
+  const reservation = physical.reservation;
+  const expires = Math.min(
+    now() + options.ttlMs,
+    reservation ? Date.parse(reservation.expiresAt) : Infinity,
+  );
   let idleUntil = now() + idleMs;
   let timer: ReturnType<typeof setTimeout>;
   let closing: Promise<void> | undefined;
@@ -212,6 +222,14 @@ async function reserve(
   }
   life.addEventListener("abort", stop, { once: true });
   try {
+    if (
+      reservation &&
+      (!reservation.leaseId ||
+        reservation.passId !== request.passId ||
+        reservation.hostId !== host.hostId ||
+        !Number.isFinite(expires))
+    )
+      throw Error("Invalid external bench reservation");
     arm(Math.min(idleUntil, expires));
     const initial = checkEnvironment();
     pending = initial;
@@ -223,7 +241,7 @@ async function reserve(
       exclusive: true,
       pool: host.pool,
       hostId: host.hostId,
-      leaseId: crypto.randomUUID(),
+      leaseId: reservation?.leaseId ?? crypto.randomUUID(),
       passId: request.passId,
       expiresAt: new Date(expires).toISOString(),
       release,
@@ -271,6 +289,11 @@ export function createBenchRunner(options: BenchRunnerOptions): BenchRunner {
   const keys = new Map([[options.keyId, createPublicKey(options.signingKey)]]);
   let current: Awaited<ReturnType<typeof reserve>>;
 
+  const matches = (active: BenchLease, offered?: BenchLease) =>
+    active.leaseId === offered?.leaseId &&
+    active.passId === offered.passId &&
+    active.hostId === offered.hostId;
+
   const placement: BenchPlacement = {
     async acquire(request, signal) {
       const idleMs = parseDuration(request.idleTimeout);
@@ -288,7 +311,7 @@ export function createBenchRunner(options: BenchRunnerOptions): BenchRunner {
       claimed = true;
       let lock: Awaited<ReturnType<BenchHost["claim"]>>;
       try {
-        lock = await host.claim();
+        lock = await host.claim(request);
       } catch {
         claimed = false;
         return { ok: false, reason: "unavailable" };
@@ -311,11 +334,11 @@ export function createBenchRunner(options: BenchRunnerOptions): BenchRunner {
     verify(proof, lease, inputs) {
       return (
         !!current &&
-        current.lease === lease &&
+        matches(current.lease, lease) &&
         current.live() &&
         verifyBenchProof(proof, {
           environment: current.environment,
-          lease,
+          lease: current.lease,
           inputs,
           keys,
           now: now(),
@@ -323,7 +346,12 @@ export function createBenchRunner(options: BenchRunnerOptions): BenchRunner {
       );
     },
     async provider(change, pass) {
-      if (pass.runner !== "bench" || !current || current.lease !== pass.benchLease)
+      if (
+        pass.runner !== "bench" ||
+        !current ||
+        !matches(current.lease, pass.benchLease) ||
+        !current.live()
+      )
         throw new Error("No matching exclusive bench lease");
       return current.open(change, pass);
     },

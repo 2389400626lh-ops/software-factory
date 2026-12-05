@@ -71,6 +71,8 @@ export function applyAutonomyEvidence(
       const snapshot = p.authority;
       if (snapshot?.scopeKey !== state.fence.scopeKey) break;
       if (snapshot.mode !== "shadow" || !sameFence(snapshot, state.fence)) break;
+      if (pair?.predicted && pair.disposition === "declined" && pair.approvalId !== p.approvalId)
+        break;
       if (pair && (!pair.invalid || pair.approvalId === p.approvalId)) {
         pair.ambiguous = true;
         break;
@@ -106,8 +108,9 @@ export function applyAutonomyEvidence(
         break;
       }
       pair.votes.push(event.actor.id);
-      // Requesting changes opens another producer attempt. Only a rejection is final.
-      if (p.decision === "reject") pair.disposition = "declined";
+      // A revision cannot redeem a false positive on the originally predicted binding.
+      if (p.decision === "reject" || (p.decision === "request_changes" && pair.predicted))
+        pair.disposition = "declined";
       else if (p.decision !== "approve") pair.invalid = true;
       break;
     }
@@ -126,7 +129,11 @@ export function applyAutonomyEvidence(
     case "approval.invalidated":
     case "approval.independence_lost":
     case "approval.carried_over":
-      if (pair?.approvalId === event.payload.approvalId) pair.invalid = true;
+      if (
+        pair?.approvalId === event.payload.approvalId &&
+        !(pair.predicted && pair.disposition === "declined")
+      )
+        pair.invalid = true;
       break;
     case "gate.result_recorded": {
       const count = event.payload.findings?.filter((f) => f.severity === "high").length ?? 0;
@@ -141,7 +148,13 @@ export function applyAutonomyEvidence(
             appliedEffect(state, effect);
         }
       }
-      if (!pair) break;
+      if (
+        !pair ||
+        (pair.disposition === "declined" &&
+          (p.resolution === "closed" ||
+            (pair.predicted && !pair.bindsTo.some((b) => b.hash === p.artifactHash))))
+      )
+        break;
       if (
         p.resolution === "merged" &&
         pair.disposition === "approved" &&

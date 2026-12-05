@@ -300,7 +300,9 @@ export async function runGatePass(
   // ---- Verifier sandbox -----------------------------------------------------------------------
   // A pass workspace is started lazily for each runner. It can supply isolated gate workspaces.
   const freshRunners = new Set(
-    gates.filter(({ gate }) => gate.fresh).map(({ gate }) => gate.spec.runner),
+    gates
+      .filter(({ gate }) => gate.fresh)
+      .map(({ gate }) => gate.spec.runner ?? input.benchLease?.runner),
   );
   const slots = new Map<string, WorkspaceSlot<VerifierPass>>();
   const everySlot: WorkspaceSlot[] = [];
@@ -376,6 +378,8 @@ export async function runGatePass(
         () =>
           provider(change, {
             ...(runner !== undefined ? { runner } : {}),
+            ...(runner === "bench" &&
+              input.benchLease?.passId === input.passId && { benchLease: input.benchLease }),
             ...(freshRunners.has(runner) ? { fresh: true } : {}),
             signal: pass.signal,
           }),
@@ -447,6 +451,7 @@ export async function runGatePass(
         ...(gate.fresh ? { fresh: true } : {}),
         change,
         reader: deps.reader,
+        ...(input.artifacts && { artifacts: input.artifacts }),
         evidence: deps.evidence,
         signal: controller.signal,
         ...(workspace ? { workspace } : {}),
@@ -484,7 +489,11 @@ export async function runGatePass(
     }
     const startError = (message: string) =>
       finish(engineError(`The verifier sandbox did not start: ${message}`), { retryable: true });
-    const acquired = await acquireWorkspace(deps.verifier, gate.spec.runner, execution);
+    const acquired = await acquireWorkspace(
+      deps.verifier,
+      gate.spec.runner ?? input.benchLease?.runner,
+      execution,
+    );
     if (acquired === ABORTED || pass.signal.aborted) return ABORTED;
     if (!acquired.ok) return startError(acquired.message);
     const workspace = acquired.workspace;

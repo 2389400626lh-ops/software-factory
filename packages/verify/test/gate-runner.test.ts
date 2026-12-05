@@ -1,11 +1,25 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FactoryEvent, type GateSpec, validateRef } from "@agentrail/contracts";
-import type { ExecResult, VerifierPass, VerifierProvider } from "@agentrail/gates";
+import {
+  type BenchLease,
+  digestOfSync,
+  type ExecResult,
+  type VerifierPass,
+  type VerifierProvider,
+} from "@agentrail/gates";
 import { createGitHubClient } from "@agentrail/github";
 import { createFakeGitHub } from "@agentrail/github/testing";
-import { gitChangeHash } from "@agentrail/workflow";
+import { createBenchRunner, createPerfEvaluator, interleavedOrder } from "@agentrail/verifier";
+import {
+  devIssueToPrTemplate,
+  dispatchGatePass,
+  exclusiveBenchPlacement,
+  gitChangeHash,
+  memoryStore,
+} from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   agentRunFacts,
@@ -307,6 +321,166 @@ describe("createGatePassRunner", () => {
     repo = await fixtureRepo("sf-p1-32-repo-");
   });
   afterEach(() => repo.dispose());
+
+  it("dispatches a fresh performance gate with a store-issued bench lease and domain reader", async () => {
+    const f = await forge(repo);
+    const req = request(f, ["confirm"]);
+    const artifacts = { read: async () => null };
+    const hash = digestOfSync;
+    const seed = 3,
+      reps = 2;
+    const inputs = {
+      harnessHash: hash("harness"),
+      oracleHash: hash("oracle"),
+      inputHash: hash("dataset"),
+      baselineHash: hash(f.base),
+      candidateHash: hash(f.head),
+      seed,
+      measurementOrder: interleavedOrder(seed, reps),
+    };
+    const plan = {
+      mode: "confirm" as const,
+      passId: req.passId,
+      artifactHash: f.hash,
+      baselineHash: inputs.baselineHash,
+      candidateHash: inputs.candidateHash,
+      datasetHash: inputs.inputHash,
+      inputs: [hash("a"), hash("b")],
+      reps,
+      seed,
+      minimumEffect: { numerator: 1, denominator: 10 },
+      guards: {},
+      holdout: {
+        version: "v1",
+        selectionInputs: [hash("c")],
+        selectionDatasetHash: hash("selection"),
+      },
+    };
+    let reservation: Pick<BenchLease, "passId" | "hostId" | "expiresAt" | "leaseId"> | undefined;
+    let active: BenchLease | undefined;
+    let released = false;
+    const bench = createBenchRunner({
+      signingKey: generateKeyPairSync("ed25519").privateKey,
+      keyId: "test-lab",
+      ttlMs: 60_000,
+      host: {
+        pool: "lab",
+        hostId: "metal",
+        cores: [1],
+        claim: async () => ({
+          reservation: reservation!,
+          release: async () => {
+            released = true;
+          },
+        }),
+        observe: async () => ({
+          hardware: "test-host",
+          cpu: "test-cpu",
+          cores: [1],
+          governor: "performance",
+          os: "Linux",
+          kernel: "test",
+          imageDigest: hash("image"),
+          toolchainDigest: hash("tools"),
+        }),
+      },
+      open: async () => ({
+        inputs,
+        measurement: async () => inputs,
+        workspace: {
+          exec: async () => ({ reason: "exit", code: 0, durationMs: 1, stdout: "", stderr: "" }),
+          readFile: async () => null,
+          dispose: async () => {},
+        },
+      }),
+    });
+    const placement = exclusiveBenchPlacement(memoryStore(), [
+      {
+        pool: "lab",
+        hostId: "metal",
+        cpuGovernor: "performance",
+        async prepare(request, signal) {
+          reservation = { ...request, hostId: "metal" };
+          const claim = await bench.placement.acquire(request, signal);
+          if (!claim.ok) throw Error(claim.reason);
+          active = claim.lease;
+        },
+        async clean() {
+          await active?.release();
+        },
+      },
+    ]);
+    const perf = createPerfEvaluator(plan, {
+      verify: async (proof, ctx) =>
+        ctx.artifacts === artifacts && !!active && bench.verify(proof, active, inputs),
+      claim: async () => true,
+      measure: async () =>
+        plan.inputs.map((inputHash, rep) => ({
+          passId: req.passId,
+          inputHash,
+          rep,
+          baseOutput: hash("equal"),
+          headOutput: hash("equal"),
+          ticks: { base: 2, head: 1 },
+          guards: {},
+        })),
+    });
+    const gates = {
+      confirm: {
+        kind: "builtin.bench_compare",
+        enforcement: "hard_mandatory",
+        inputs: "holdout",
+        reps,
+      },
+    } as const;
+    const h = harness(repo, gates, {
+      evaluators: [perf],
+      verifier: {
+        provider: async (change, pass) => {
+          expect(pass.fresh).toBe(true);
+          const workspace = await bench.provider(change, pass);
+          await workspace.exec("head", { argv: ["trusted-benchmark"] }, pass.signal);
+          return workspace;
+        },
+      },
+    });
+    const definition = devIssueToPrTemplate();
+    definition.spec.stages = [{ id: STAGE.id, kind: "gate", runner: "bench", gates: ["confirm"] }];
+    const config = {
+      definition,
+      pin: { name: "bench", version: 1, digest: hash("template") },
+      configDigest: hash("config"),
+      source: { file: "bench.yaml" },
+      factoryDefaults: {},
+      routing: [],
+      pools: {},
+      profiles: {},
+      approvals: {},
+      gates,
+      agents: {},
+      runners: {
+        bench: {
+          exclusive: true,
+          pool: "lab",
+          cpu_pinning: true,
+          cpu_governor: "performance" as const,
+          lifetime: { idle_timeout: "1m" },
+        },
+      },
+    };
+    const result = await dispatchGatePass(
+      config,
+      h.runner,
+      placement,
+      { ...req, fresh: true, artifacts },
+      new AbortController().signal,
+    );
+    expect(result, JSON.stringify(h.recorded)).toMatchObject({
+      ok: true,
+      value: { outcome: "satisfied" },
+    });
+    expect(released).toBe(true);
+  });
 
   it("records a satisfied pass event by event, each one a valid catalog payload", async () => {
     const f = await forge(repo);
