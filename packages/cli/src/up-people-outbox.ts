@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { EventId, Principal } from "@agentrail/contracts";
 import type {
   DeliveryResult,
@@ -6,7 +7,7 @@ import type {
   WebhookDelivery,
   WebhookSender,
 } from "@agentrail/notify";
-import type { PolicyBook, ReadModelSource } from "@agentrail/server";
+import { type PolicyBook, type ReadModelSource, resolveEscalationRef } from "@agentrail/server";
 import {
   type MessageRef,
   PERMANENT_AUTH_ERRORS,
@@ -14,7 +15,12 @@ import {
   type SlackApprovalVote,
 } from "@agentrail/slack";
 import type { DirectoryView, EffectAmbiguityMs, Result } from "@agentrail/workflow";
-import { type Destinations, type Job, notificationCollection } from "./up-people-collection.ts";
+import {
+  type Destinations,
+  type Job,
+  notificationCollection,
+  type OpaqueRefRecord,
+} from "./up-people-collection.ts";
 import { privateState } from "./up-people-state.ts";
 
 type InboxJob = Extract<Job, { kind: "inbox" }>;
@@ -45,6 +51,8 @@ type State = {
   destinations?: Destinations;
   discardedDeadLetters?: number;
   active?: Record<string, string[]>;
+  opaqueKey?: string;
+  opaqueRefs?: Record<string, OpaqueRefRecord>;
   pending: Pending[];
   deadLetters?: DeadLetter[];
 };
@@ -129,13 +137,32 @@ export async function peopleOutbox(options: {
 }) {
   const monotonic = options.monotonic ?? (() => performance.now());
   const started = monotonic();
-  const file = privateState<State>(options.path, () => ({ destinations: {}, pending: [] }));
-  const collection = notificationCollection({ ...options, slackEnabled: !!options.slack });
+  const file = privateState<State>(options.path, () => ({
+    destinations: {},
+    opaqueKey: randomBytes(32).toString("hex"),
+    opaqueRefs: {},
+    pending: [],
+  }));
   let cached: State | undefined;
   function read() {
     cached ??= file.read();
     return cached;
   }
+  const initial = read();
+  let keyAdded = false;
+  if (!initial.opaqueKey) {
+    initial.opaqueKey = randomBytes(32).toString("hex");
+    keyAdded = true;
+  }
+  const pendingRefs = new Map<string, OpaqueRefRecord>();
+  const collection = notificationCollection({
+    ...options,
+    slackEnabled: !!options.slack,
+    opaqueKey: initial.opaqueKey,
+    recordRef(ref, target) {
+      pendingRefs.set(ref, target);
+    },
+  });
 
   // Older checkpoints identify destinations only in their pending, failed and
   // active rows. Preserve their progress wherever the old file supplies evidence.
@@ -174,9 +201,17 @@ export async function peopleOutbox(options: {
     state.discardedDeadLetters = (state.discardedDeadLetters ?? 0) + excess;
     return true;
   }
-  const initial = read();
   const legacy = !initial.destinations;
   const registered = await collection.register(initial.destinations ?? migrate(initial));
+  let refsAdded = false;
+  if (pendingRefs.size) {
+    initial.opaqueRefs ??= {};
+    for (const [ref, target] of pendingRefs) {
+      initial.opaqueRefs[ref] = target;
+      refsAdded = true;
+    }
+    pendingRefs.clear();
+  }
   const startupWarnings: string[] = [];
   // An older reservation could already have posted without metadata. Hold it for review.
   for (const row of initial.pending) {
@@ -190,7 +225,8 @@ export async function peopleOutbox(options: {
       markUnsettled(row, "legacy_slack_post", options.now(), startupWarnings);
     }
   }
-  if (prune(initial) || registered || legacy || startupWarnings.length) file.write(initial);
+  if (prune(initial) || registered || legacy || keyAdded || refsAdded || startupWarnings.length)
+    file.write(initial);
   for (const warning of startupWarnings) options.warn(warning);
 
   const busy = new Set<string>();
@@ -366,6 +402,15 @@ export async function peopleOutbox(options: {
       (await collection.collect(state.destinations ?? {}, head, (job) => {
         state.pending.push({ job, attempt: 0, due: 0 });
       }));
+    let flushedRefs = false;
+    if (pendingRefs.size) {
+      state.opaqueRefs ??= {};
+      for (const [ref, target] of pendingRefs) {
+        state.opaqueRefs[ref] = target;
+        flushedRefs = true;
+      }
+      pendingRefs.clear();
+    }
     const warnings: string[] = [];
     state.pending = state.pending.filter((row) => {
       const outcome = row.key && completed.get(row.key);
@@ -398,7 +443,7 @@ export async function peopleOutbox(options: {
         groups.set(lane, batch);
       }
     }
-    if (collected || groups.size || completed.size) {
+    if (collected || flushedRefs || groups.size || completed.size) {
       prune(state);
       file.write(state);
     }
@@ -487,11 +532,19 @@ export async function peopleOutbox(options: {
     return result;
   }
 
+  async function resolveOpaqueRef(ref: string, rights: Parameters<typeof resolveEscalationRef>[1]) {
+    return resolveEscalationRef(ref, rights, async (r) => {
+      const row = read().opaqueRefs?.[r];
+      return row ? { runId: row.runId, approvalId: row.itemId } : undefined;
+    });
+  }
+
   async function idle() {
     while (workers.size) await Promise.all([...workers]);
   }
   return {
     recordVote,
+    resolveOpaqueRef,
     wake: schedule,
     async poll() {
       await schedule();

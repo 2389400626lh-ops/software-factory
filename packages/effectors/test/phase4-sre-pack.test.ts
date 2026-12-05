@@ -170,15 +170,20 @@ it("emits only an opaque escalation reference at ten minutes while the request i
     state: "pending" as const,
     escalated: false,
   };
-  expect(onCallEscalation(pending, 600999)).toBeUndefined();
-  const due = onCallEscalation(pending, 601000);
+  const escalationKey = "test-escalation-hmac-key";
+  expect(onCallEscalation(pending, 600999, escalationKey)).toBeUndefined();
+  expect(onCallEscalation(pending, 601000, "")).toBeUndefined();
+  const due = onCallEscalation(pending, 601000, escalationKey);
   expect(due).toEqual({
     kind: "sre.oncall_escalation",
     requestRef: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
   });
-  expect(onCallEscalation(pending, 602000)).toEqual(due);
-  expect(onCallEscalation({ ...pending, state: "answered" }, 602000)).toBeUndefined();
-  expect(onCallEscalation({ ...pending, escalated: true }, 602000)).toBeUndefined();
+  expect(onCallEscalation(pending, 602000, escalationKey)).toEqual(due);
+  expect(onCallEscalation(pending, 602000, "other-escalation-hmac-key")).not.toEqual(due);
+  expect(
+    onCallEscalation({ ...pending, state: "answered" }, 602000, escalationKey),
+  ).toBeUndefined();
+  expect(onCallEscalation({ ...pending, escalated: true }, 602000, escalationKey)).toBeUndefined();
 });
 
 it("requires continuous in-scope post-mitigation recovery inside the live verification window", () => {

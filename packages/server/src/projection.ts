@@ -911,8 +911,20 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
           restrictedRuns.add(child.runId);
           restrictedRuns.add(event.payload.runId);
         }
+    // Operational transcripts/resume bundles are gated per-artifact/per-blob, not run-wide,
+    // so ordinary dev runs remain visible to approvers who lack read_restricted (P4-R2Cr N1).
+    const isOperationalArtifact =
+      event.type === "artifact.recorded" &&
+      (event.typeVersion === 2
+        ? event.payload.slot === "transcript" ||
+          event.payload.slot === "control_transcript" ||
+          event.payload.kind === TRANSCRIPT_ARTIFACT_TYPE ||
+          event.payload.kind === RESUME_ARTIFACT_TYPE
+        : event.payload.manifest.type === TRANSCRIPT_ARTIFACT_TYPE ||
+          event.payload.manifest.type === RESUME_ARTIFACT_TYPE);
     if (
       event.type === "artifact.recorded" &&
+      !isOperationalArtifact &&
       (event.typeVersion === 2 ||
         event.payload.manifest.sensitivity === "restricted" ||
         event.payload.manifest.type.startsWith("sre/"))

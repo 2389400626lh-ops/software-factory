@@ -138,4 +138,12 @@ Select the pilot teams, first auto-eligible action, audit owners, benchmark host
 
 P4-08 hands the lead the escalation trigger, opaque payload and evidence access rules. In Wave 2 the lead wires 10-minute SRE escalation in `packages/notify` and role-gated inbox cards in server projections, with revoked-role and redaction tests before R2. P4-15 consumes these projections. P4-14 hands the lead the `no_loosening` registrar for integrated replay and pack tests before R3.
 
+### Wave 2 review deferrals and Wave 3 ownership gates (`P4-R2`, `P4-R2C`)
+
+- **P4-16 (Cross-pack E2E & production composition root) + Lead before enabling live packs:**
+  - **`P4-R2C M1` & `N2` (Production typed-artifact runner & pack composition):** Implement `runArtifact` on `createGatePassRunner` (`packages/verify/src/gate-runner.ts`), enable `sre/*_v1` JSON outputs in `packages/agent-stage/src/outputs.ts`, build dynamic per-pass `PerfPlan` instances from approved `bench_spec` artifacts, and wire `buildEvaluators({ domains })`, `benchPlacement`, `gatePassInputs`, and `createRunbookEffector` / `createTerraformApplyEffector` into `packages/cli` (`factory up`). Until wired, all unconfigured paths fail closed.
+  - **`P4-R2C H2` (Production `verify_live` observer for non-git effects):** Extend `packages/cli/src/up-reviews.ts` to route non-git `verify_live` subjects (`slo_recovered`) to `sloRecoveryCheck` rather than GitHub commit check-runs.
+  - **`P4-R2 M1` (Restricted-child branch & integrator pushes, deny-by-default effectors):** Do NOT wire `handoffs` in any production composition root until restricted runs also gate agent-stage `pushRef` and fanout `BranchIntegrator` pushes, and `packages/workflow/src/restricted-publication.ts` switches from prefix-matching to deny-by-default for non-internal effectors (covering `bitbucket.*`, `linear.*`, etc.) plus audit-event recording of the authorizing `ReleaseDecision`.
+- **P4-15 (Operator UI & CLI):** Wire `AppOptions.autonomy`, `createAutonomyControls`, `createBrokerSubmissionFence`, and `auditAdmission` into `factory up` and execute ADR-0026's witnessed in-flight kill-switch drill before live auto-approval enablement.
+
 Append actual wave SHA, resolved review references, exact checks, remaining owner gates and exit observations as each wave lands.

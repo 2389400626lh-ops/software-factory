@@ -30,6 +30,7 @@ import {
   TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
+  type WorkItemsResponse,
 } from "@agentrail/contracts";
 import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
@@ -766,9 +767,25 @@ export function createApp(options: AppOptions) {
       source.ledger(window),
     ]);
     if (head) c.header(HEAD_HEADER, head);
-    return c.json(
-      groups.length ? body.filter((e) => e.groups?.some((g) => groups.includes(g))) : body,
-    );
+    const filtered = groups.length
+      ? body.filter((e) => e.groups?.some((g) => groups.includes(g)))
+      : body;
+    if (team) {
+      const caller = c.get("caller");
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      const visible: LedgerResponse = [];
+      if (!rights.restricted) {
+        for (const entry of filtered) {
+          const isRestricted = (await source.restrictedRun?.(entry.runId)) ?? true;
+          if (!isRestricted) visible.push(entry);
+        }
+      }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? filtered : visible);
+    }
+    return c.json(filtered);
   });
 
   async function events(c: Context<ServerEnv>, runId?: string) {
@@ -800,6 +817,12 @@ export function createApp(options: AppOptions) {
   app.get(API_ROUTES.runEvents, async (c) => {
     const id = c.req.param("id");
     if (!RUN_ID.test(id) || !(await source.hasRun(id))) return error(c, 404, `unknown run: ${id}`);
+    if (team) {
+      const rights = await viewerRights(team, c.get("caller"));
+      if (!rights) return denied(c, "unauthenticated");
+      if (!rights.restricted && ((await source.restrictedRun?.(id)) ?? true))
+        return error(c, 404, `unknown run: ${id}`);
+    }
     return events(c, id);
   });
 
@@ -863,6 +886,30 @@ export function createApp(options: AppOptions) {
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
     if (head) c.header(HEAD_HEADER, head);
+    if (team) {
+      const caller = c.get("caller");
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      const visible: WorkItemsResponse = [];
+      if (!rights.restricted) {
+        for (const row of body) {
+          const srcType = row.workItem.source?.type ?? "";
+          if (srcType === "pagerduty.incident_triggered" || srcType === "sentry.issue_alert")
+            continue;
+          let hasRestricted = false;
+          for (const runId of row.runIds) {
+            if ((await source.restrictedRun?.(runId)) ?? true) {
+              hasRestricted = true;
+              break;
+            }
+          }
+          if (!hasRestricted) visible.push(row);
+        }
+      }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? body : visible);
+    }
     return c.json(body);
   });
 

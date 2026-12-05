@@ -808,3 +808,223 @@ it("withholds escalation resolution when restricted access is revoked during loo
     ),
   ).toBeUndefined();
 });
+
+it("keeps ordinary dev runs with harness transcripts visible to approvers while hiding restricted SRE work items and ledger rows (N1 & N3)", async () => {
+  const { createProjection, toEvents } = await import("../src/index.ts");
+  const now = 1_700_000_000_000;
+  const p = createProjection({ owner: OWNER, now: () => now });
+  const devRunId = "r_devn1";
+  const sreRunId = "r_sren3";
+  const transcriptHash = digest("agent-transcript");
+  const patchHash = digest("dev-patch-n1");
+  const sreHash = digest("sre-mitigation-n3");
+  const actor = { kind: "system" as const, component: "coordinator" };
+  const events = toEvents(
+    [
+      {
+        stream: "work_item:w_dev1",
+        type: "work_item.created",
+        at: now,
+        payload: {
+          workItem: {
+            id: "w_dev1",
+            title: "Ordinary dev bugfix",
+            domain: "software",
+            source: { type: "github.issue_labeled", externalId: "acme/app#1" },
+            requester: OWNER,
+            createdAt: new Date(now).toISOString(),
+          },
+        },
+      },
+      {
+        stream: `run:${devRunId}`,
+        type: "run.created",
+        at: now + 1,
+        payload: {
+          runId: devRunId,
+          workItemId: "w_dev1",
+          template: { name: "dev.issue-to-pr", version: 1, digest: digest("tpl-dev") },
+          configDigest: digest("cfg-dev"),
+          initiator: OWNER,
+        },
+      },
+      {
+        stream: `run:${devRunId}`,
+        type: "artifact.recorded",
+        at: now + 2,
+        payload: {
+          manifest: {
+            name: "transcript",
+            type: "harness/transcript",
+            schemaVersion: 1,
+            hash: transcriptHash,
+            sizeBytes: 128,
+            sensitivity: "restricted",
+            producedBy: { runId: devRunId, stage: { id: "implement", attempt: 1 } },
+            derivedFrom: [],
+            createdAt: new Date(now + 2).toISOString(),
+          },
+        },
+      },
+      {
+        stream: `run:${devRunId}`,
+        type: "artifact.recorded",
+        at: now + 3,
+        payload: {
+          manifest: {
+            name: "change",
+            type: "text/plain",
+            schemaVersion: 1,
+            hash: patchHash,
+            sizeBytes: 64,
+            sensitivity: "normal",
+            producedBy: { runId: devRunId, stage: { id: "implement", attempt: 1 } },
+            derivedFrom: [],
+            createdAt: new Date(now + 3).toISOString(),
+          },
+        },
+      },
+      {
+        stream: `run:${devRunId}`,
+        type: "approval.requested",
+        at: now + 4,
+        payload: {
+          runId: devRunId,
+          stage: { id: "review", attempt: 1 },
+          approvalId: "appr_dev_n1",
+          policy: "code_review",
+          bindsTo: [{ name: "change", hash: patchHash }],
+          quorum: [{ group: "reviewers", required: 1, eligible: [{ kind: "user", id: aliceId }] }],
+          excluded: [],
+        },
+      },
+      {
+        stream: `run:${devRunId}`,
+        type: "run.status_changed",
+        at: now + 4,
+        payload: {
+          runId: devRunId,
+          from: "running",
+          to: "awaiting_approval",
+          reason: "approval",
+          waiting: {
+            owner: { kind: "user", id: aliceId },
+            deadline: new Date(now + 3600_000).toISOString(),
+          },
+        },
+      },
+      {
+        stream: "work_item:w_sre1",
+        type: "work_item.created",
+        at: now + 5,
+        payload: {
+          workItem: {
+            id: "w_sre1",
+            title: "SECRET production outage title",
+            domain: "sre",
+            source: { type: "pagerduty.incident_triggered", externalId: "pd-99" },
+            requester: OWNER,
+            createdAt: new Date(now + 5).toISOString(),
+          },
+        },
+      },
+      {
+        stream: `run:${sreRunId}`,
+        type: "run.created",
+        at: now + 6,
+        payload: {
+          runId: sreRunId,
+          workItemId: "w_sre1",
+          template: { name: "sre.investigate", version: 3, digest: digest("tpl-sre") },
+          configDigest: digest("cfg-sre"),
+          initiator: OWNER,
+        },
+      },
+      {
+        stream: `run:${sreRunId}`,
+        type: "artifact.recorded",
+        at: now + 7,
+        payload: {
+          manifest: {
+            name: "mitigation_plan",
+            type: "sre/runbook_v1",
+            schemaVersion: 1,
+            hash: sreHash,
+            sizeBytes: 64,
+            sensitivity: "restricted",
+            producedBy: { runId: sreRunId, stage: { id: "propose", attempt: 1 } },
+            derivedFrom: [],
+            createdAt: new Date(now + 7).toISOString(),
+          },
+        },
+      },
+      {
+        stream: `run:${sreRunId}`,
+        type: "run.status_changed",
+        at: now + 8,
+        payload: { runId: sreRunId, from: "running", to: "succeeded", reason: "completed" },
+      },
+    ].map((f) => ({ ...f, typeVersion: 1, actor })) as Parameters<typeof toEvents>[0],
+  );
+  for (const ev of events) p.apply(ev);
+  expect(p.restrictedRun(devRunId)).toBe(false);
+  expect(p.restrictedRun(sreRunId)).toBe(true);
+
+  const source = memorySource(events, { owner: OWNER });
+  let snapshot = makeSnapshot(["approver"]);
+  const app = createApp({
+    source,
+    version: "0.0.0-test",
+    me: OWNER,
+    port: () => PORT,
+    team: teamConfig(() => snapshot),
+    coordinator: {
+      submitWorkItem: async () => ({ ok: false, error: { code: "unsupported", message: "stub" } }),
+      act: async () => ({ ok: false, error: { code: "unsupported", message: "stub" } }),
+      estimate: async () => ({ ok: false, error: { code: "unsupported", message: "stub" } }),
+    },
+  });
+
+  // N1: approver (without read_restricted) STILL sees the ordinary dev run, its detail (without transcript), and its approval.
+  const runsRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.runs));
+  expect(runsRes.status).toBe(200);
+  expect(((await runsRes.json()) as { id: string }[]).map((r) => r.id)).toEqual([devRunId]);
+
+  const detailRes = await app.fetchOn("tailnet")(tailnetRequest(`/api/v0/runs/${devRunId}`));
+  expect(detailRes.status).toBe(200);
+  const detail = (await detailRes.json()) as {
+    transcripts?: unknown[];
+    artifacts?: { hash: string }[];
+  };
+  expect(detail.transcripts ?? []).toEqual([]);
+
+  const inboxRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.inbox));
+  expect(inboxRes.status).toBe(200);
+  expect(((await inboxRes.json()) as { id: string }[]).map((i) => i.id)).toEqual(["appr_dev_n1"]);
+
+  // N3: approver sees neither the SRE work item nor the SRE ledger entry, and gets 404 on SRE run events.
+  const wiRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.workItems));
+  expect(wiRes.status).toBe(200);
+  const wiBody = (await wiRes.json()) as { workItem: { id: string; title: string } }[];
+  expect(wiBody.map((w) => w.workItem.id)).toEqual(["w_dev1"]);
+  expect(JSON.stringify(wiBody)).not.toContain("SECRET production outage title");
+
+  const ledgerRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.ledger));
+  expect(ledgerRes.status).toBe(200);
+  expect(((await ledgerRes.json()) as { runId: string }[]).some((e) => e.runId === sreRunId)).toBe(
+    false,
+  );
+
+  const sreEventsRes = await app.fetchOn("tailnet")(
+    tailnetRequest(`/api/v0/runs/${sreRunId}/events`),
+  );
+  expect(sreEventsRes.status).toBe(404);
+
+  // Admin (with read_restricted) sees both work items and both runs.
+  snapshot = makeSnapshot(["admin"]);
+  const adminWiRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.workItems));
+  expect(adminWiRes.status).toBe(200);
+  expect(
+    ((await adminWiRes.json()) as { workItem: { id: string } }[]).map((w) => w.workItem.id),
+  ).toContain("w_sre1");
+});

@@ -16,9 +16,11 @@ export function onCallEscalation(
     escalated: boolean;
   },
   recordedAtMs: number,
-  hmacKey?: Uint8Array | string,
+  hmacKey: Uint8Array | string,
 ) {
+  const keyLen = typeof hmacKey === "string" ? hmacKey.length : (hmacKey?.byteLength ?? 0);
   if (
+    keyLen === 0 ||
     request.state !== "pending" ||
     request.escalated !== false ||
     !Number.isSafeInteger(recordedAtMs) ||
@@ -40,10 +42,7 @@ export function onCallEscalation(
   ]);
   return {
     kind: "sre.oncall_escalation" as const,
-    requestRef:
-      hmacKey === undefined
-        ? digest
-        : `sha256:${createHmac("sha256", hmacKey).update(digest).digest("hex")}`,
+    requestRef: `sha256:${createHmac("sha256", hmacKey).update(digest).digest("hex")}`,
   };
 }
 
