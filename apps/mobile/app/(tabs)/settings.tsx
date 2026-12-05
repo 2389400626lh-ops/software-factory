@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Alert, Pressable, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useMobileSession } from "../../src/auth/context.tsx";
+import { useMobileNotifications } from "../../src/notifications/context.tsx";
 import { useMobileTheme } from "../../src/ui/theme.ts";
 
 function lastUsed(date: string) {
@@ -16,6 +17,7 @@ function lastUsed(date: string) {
 
 export default function SettingsScreen() {
   const { state, controller } = useMobileSession();
+  const notifications = useMobileNotifications();
   const { colors, styles } = useMobileTheme();
   const [loading, setLoading] = useState(true);
   const [busyDevice, setBusyDevice] = useState<string>();
@@ -144,7 +146,36 @@ export default function SettingsScreen() {
           <Text accessibilityRole="header" style={styles.heading}>
             Notifications
           </Text>
-          <Text style={styles.muted}>Push notifications are coming in a later build.</Text>
+          <Text style={styles.muted}>
+            {notifications.permission === "granted"
+              ? "Permission granted."
+              : notifications.permission === "denied"
+                ? "Permission denied. You can change this in your device settings."
+                : notifications.permission === "undetermined"
+                  ? "Permission hasn’t been requested."
+                  : "Permission unavailable."}
+          </Text>
+          {notifications.error && (
+            <Text accessibilityRole="alert" style={styles.error}>
+              {notifications.error}
+            </Text>
+          )}
+          {(notifications.permission !== "granted" || notifications.error) && (
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy || notifications.busy || !session.activeWorkspace}
+              accessibilityState={{
+                disabled: busy || notifications.busy || !session.activeWorkspace,
+                busy: notifications.busy,
+              }}
+              style={[styles.button, styles.secondary]}
+              onPress={notifications.enable}
+            >
+              <Text style={styles.secondaryLabel}>
+                {notifications.busy ? "Checking notifications…" : "Enable Push Notifications"}
+              </Text>
+            </Pressable>
+          )}
         </View>
         <Pressable
           accessibilityRole="button"
