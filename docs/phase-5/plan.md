@@ -1,6 +1,6 @@
 # Phase 5 Plan — Scale & Enterprise
 
-**Status:** Proposed. P5-D27 is the design PR. P5-D27 incorporates the P5-R0 findings and awaits recheck.
+**Status:** Wave 0 accepted (P5-R0r GO on `ca6a039e`). Wave 1 execution underway.
 
 **Target release:** Opt-in enterprise capabilities, qualified by deployment cell, provider and runner OS.
 
@@ -105,7 +105,7 @@ I1 runs a separate deprovision-at-use test for each enforcement point below. Iss
 | Apply | Deprovision the approver after recording approval. Block the write until fresh eligible approval. |
 | Run ownership | Fence and cancel the owner’s queued and active runs. Reject late reports and reconcile dispatched effects. |
 
-I1 adds an import-graph check from `packages/cli` and `packages/core`. Fail on any transitive import of `nats`, `@temporalio/*`, `@agentrail/transport-nats`, `@agentrail/sandbox-kubernetes` or `@agentrail/orchestrator-temporal`. Run the check again at subsequent integrations.
+I1 adds an import-graph check from `packages/cli` and `packages/core`. Fail on any transitive import of `nats`, `@nats-io/*`, `@kubernetes/client-node`, `@temporalio/*`, `@agentrail/transport-nats`, `@agentrail/sandbox-kubernetes` or `@agentrail/orchestrator-temporal`. Run the check again at subsequent integrations.
 
 ### Wave 2 — Collaboration, delegated identity, native workers and withdrawal
 

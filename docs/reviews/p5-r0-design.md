@@ -134,3 +134,15 @@ Once the ADR and plan are amended and the Lead lands P5-P1 (`ForgeKind` and inta
 - **Launch once the ADR has H1 (relay outside the pod) and H2 (notices only):** P5-01 and P5-02. Both also depend on the residency contract stub.
 - All six lanes are disjoint, and none touches `packages/workflow/src/`, so Phase 4's Wave 1 doesn't block Wave 1 here. If the Lead puts any shared type in `packages/contracts/`, sequence it after P4-01.
 - Hold the Wave 2 briefs until H3's sequencing decision is recorded.
+
+---
+
+## P5-R0r Recheck (`ca6a039e`)
+
+- **Reviewer:** `claude-opus-5-5`
+- **Verdict:** **GO**
+- All 17 P5-R0 findings (H1–H4, M1–M8, L1–L5) verified resolved with zero blockers, zero contradictions, and zero prohibited model references.
+- Non-blocking Wave 1 notes folded into `docs/phase-5/plan.md`:
+  - **N1:** Extended import-graph denylist to cover `@nats-io/*` and `@kubernetes/client-node`.
+  - **N2:** Wave 1 package manifests and lockfile prepared in P5-P1a/b before parallel builders branch.
+  - **N3:** ADR-0027 and Phase 5 plan status updated to accepted (go with conditions).

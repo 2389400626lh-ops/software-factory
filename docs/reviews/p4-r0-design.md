@@ -122,3 +122,16 @@ Reviewed: commit `f0844796`, which changes only `docs/decisions/0026-phase-4-dom
   - **P4-06** (replay): ready once the lead scaffolds `packages/evals` and regenerates the lock (Medium 10).
   - **P4-02** (control stages): launch as one lane only if the split in Medium 9 is accepted. Otherwise run it as serial sub-PRs 02a loop/fanout, 02b wait/override, 02c spawn inputs.
 - **Before Wave 2 is admitted,** move the pack test paths out of `packages/workflow/test` (H6) and rewrite the DevOps example and its acceptance tests (H4, H5).
+
+---
+
+## P4-R0r Recheck (`06bd5d57`)
+
+- **Reviewer:** `claude-opus-5-5`
+- **Verdict:** **GO**
+- All P4-R0 findings (B1, H1–H6, M1–M11, and all Lows) verified resolved with zero blockers, zero contradictions, and zero prohibited model references.
+- Non-blocking Wave 1 brief additions folded into `docs/phase-4/plan.md`:
+  - **N1 (Medium):** Team-policy floor mapping calendar-protected effect classes to required calendars, enforced at compile and dispatch.
+  - **N2 (Low):** Redact `shadowPrediction.wouldAutoApprove` on approver-readable raw event streams as well as approval cards.
+  - **N3 (Low):** Crash-after-iteration replay in `P4-02a` and crash-after-wake replay in `P4-02b`.
+  - **Nit:** Missing `max_iterations` refused at compile (keeping v1beta1 schema additive per ADR-0009).

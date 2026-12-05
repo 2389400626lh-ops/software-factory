@@ -1,6 +1,6 @@
 # ADR-0026: Domain packs and earned autonomy
 
-- **Status:** proposed, P4-R0 revisions addressed and ready for independent recheck
+- **Status:** accepted: go with conditions (P4-R0r GO on `06bd5d57`)
 - **Date:** 2026-12-05
 - **Task:** P4-D26 · **Author:** Codex (gpt-6.2-astra)
 - **Plan sections:** [Architecture §§4, 4.1, 5.5, 5.12 and 9](../architecture-plan.md) · [Phase 4 task board](../phase-4/plan.md)

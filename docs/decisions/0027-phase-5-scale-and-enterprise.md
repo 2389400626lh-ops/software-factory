@@ -1,6 +1,6 @@
 # ADR-0027: Phase 5 scale and enterprise
 
-- **Status:** Proposed, go with conditions. P5-R0 findings addressed, ready for P5-R0 recheck.
+- **Status:** accepted: go with conditions (P5-R0r GO on `ca6a039e`)
 - **Date:** 2026-12-05
 - **Task:** P5-D27 · **Author:** Codex, gpt-6.2-astra
 - **Plan sections:** [Architecture plan](../architecture-plan.md) §§5.2–5.3, 5.6, 5.9, 6 and 9 (Phase 5)
