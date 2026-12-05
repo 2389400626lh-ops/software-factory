@@ -141,15 +141,34 @@ it.each([401, 403])(
   },
 );
 
-it.each([401, 500])("clears tokens on logout HTTP %i", async (status) => {
+it("refreshes an expired access token before revoking on logout, then clears local tokens", async () => {
+  const calls: [string, string | null][] = [];
   const { client, clearTokens, getTokens } = fixture(
     async (url, init) => {
+      const headers = new Headers(init.headers);
+      calls.push([url.slice(baseUrl.length), headers.get("authorization")]);
+      if (url.endsWith(routes.refresh)) return Response.json(rotated);
       expect(url).toBe(baseUrl + routes.logout);
-      expect(init.method).toBe("POST");
-      return new Response(null, { status });
+      return new Response(null, { status: 204 });
     },
     { ...auth, expiresAt: "2020-01-01T00:00:00Z" },
   );
+  expect(await client.logout()).toEqual({ ok: true, value: { ok: true } });
+  expect(calls).toEqual([
+    [routes.refresh, null],
+    [routes.logout, `Bearer ${rotated.accessToken}`],
+  ]);
+  expect(clearTokens).toHaveBeenCalledTimes(1);
+  expect(getTokens()).toBeUndefined();
+});
+
+it.each([401, 500])("clears tokens on logout HTTP %i even if revocation fails", async (status) => {
+  const { client, clearTokens, getTokens } = fixture(async (url, init) => {
+    expect(init.method).toBe("POST");
+    if (url.endsWith(routes.refresh)) return new Response(null, { status: 401 });
+    expect(url).toBe(baseUrl + routes.logout);
+    return new Response(null, { status });
+  }, auth);
   expect(await client.logout()).toMatchObject({ ok: false, error: { status } });
   expect(clearTokens).toHaveBeenCalledTimes(1);
   expect(getTokens()).toBeUndefined();

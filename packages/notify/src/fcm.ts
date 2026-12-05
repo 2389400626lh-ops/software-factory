@@ -106,9 +106,8 @@ export function createFcmDriver(options: {
         if (status === 401 && grant === cached) cached = undefined;
         const error = record(record(json).error);
         const unregistered =
-          (Array.isArray(error.details) &&
-            error.details.some((detail) => record(detail).errorCode === "UNREGISTERED")) ||
-          (status === 404 && error.status === "UNREGISTERED");
+          Array.isArray(error.details) &&
+          error.details.some((detail) => record(detail).errorCode === "UNREGISTERED");
         const retryable = status === 429 || status >= 500;
         const pruneToken = status >= 400 && status < 500 && !retryable && unregistered;
         return { ok: false, error: { code: "fcm_http", status }, retryable, pruneToken };

@@ -56,9 +56,9 @@ export class HostedMobileClient {
     deviceSessionId,
   }: MobileAuthTokens) {
     const tokens = { accessToken, refreshToken, expiresAt, deviceSessionId };
-    await this.options.setTokens?.(tokens);
     this.tokens = tokens;
     this.loaded = true;
+    await this.options.setTokens?.(tokens);
   }
 
   private async clear() {
@@ -86,7 +86,11 @@ export class HostedMobileClient {
         credentials: "omit",
         redirect: "error",
       });
-      return await decodeResponse<T>(await readHttpResult(response));
+      const result = await readHttpResult(response);
+      if (result.ok && result.value.status === 204) {
+        return { ok: true, value: { ok: true } as T };
+      }
+      return await decodeResponse<T>(result);
     } catch (error) {
       return transportError(error);
     }
@@ -130,7 +134,7 @@ export class HostedMobileClient {
     return this.refreshing;
   }
 
-  private async rotate(): Promise<Result<MobileAuthResponse>> {
+  private async rotate(clearOnRevoke = true): Promise<Result<MobileAuthResponse>> {
     try {
       const tokens = await this.getTokens();
       if (!tokens) {
@@ -139,7 +143,7 @@ export class HostedMobileClient {
       const body: MobileRefreshRequest = { refreshToken: tokens.refreshToken };
       const result = await this.send<MobileAuthResponse>(routes.refresh, "POST", body);
       if (result.ok) await this.persist(result.value);
-      else if (result.error.status === 401 || result.error.status === 403) {
+      else if (clearOnRevoke && (result.error.status === 401 || result.error.status === 403)) {
         try {
           await this.clear();
         } finally {
@@ -158,12 +162,27 @@ export class HostedMobileClient {
       try {
         // Finish a rotation already in flight before revoking its device session.
         await this.refreshing;
-        return await this.send<Ok>(
-          routes.logout,
-          "POST",
-          undefined,
-          (await this.getTokens())?.accessToken,
-        );
+        let current = await this.getTokens();
+        let rotated = false;
+        const exp = current ? Date.parse(current.expiresAt) : Number.NaN;
+        if (current && (!Number.isFinite(exp) || exp <= Date.now() + 30_000)) {
+          rotated = true;
+          const refreshed = await this.rotate(false);
+          if (refreshed.ok) current = refreshed.value;
+        }
+        let result = await this.send<Ok>(routes.logout, "POST", undefined, current?.accessToken);
+        if (!result.ok && result.error.status === 401 && !rotated && current?.refreshToken) {
+          const refreshed = await this.rotate(false);
+          if (refreshed.ok) {
+            result = await this.send<Ok>(
+              routes.logout,
+              "POST",
+              undefined,
+              refreshed.value.accessToken,
+            );
+          }
+        }
+        return result;
       } finally {
         await this.clear();
       }

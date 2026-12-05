@@ -20,10 +20,53 @@ export function createHttp2NotificationTransport(
   options: {
     lookup?: Resolver;
     connect?: (origin: string, tls: SecureClientSessionOptions) => ReturnType<typeof connect>;
+    idleTimeoutMs?: number;
   } = {},
 ): NotificationTransport {
   const resolve = options.lookup ?? ((name) => lookup(name, { all: true }));
   const dial = options.connect ?? connect;
+  const idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
+  type PoolEntry = {
+    session: ReturnType<typeof connect>;
+    active: number;
+    timer?: ReturnType<typeof setTimeout> | undefined;
+  };
+  const pool = new Map<string, PoolEntry>();
+
+  function getSession(peerOrigin: string, servername: string): PoolEntry {
+    const key = `${peerOrigin}|${servername}`;
+    const existing = pool.get(key);
+    if (existing && !existing.session.closed && !existing.session.destroyed) {
+      if (existing.timer) {
+        clearTimeout(existing.timer);
+        existing.timer = undefined;
+      }
+      return existing;
+    }
+    const session = dial(peerOrigin, { servername });
+    const entry: PoolEntry = { session, active: 0 };
+    const drop = () => {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (pool.get(key) === entry) pool.delete(key);
+    };
+    session.once("close", drop);
+    session.once("goaway", drop);
+    session.on("error", drop);
+    pool.set(key, entry);
+    return entry;
+  }
+
+  function releaseSession(key: string, entry: PoolEntry) {
+    entry.active = Math.max(0, entry.active - 1);
+    if (entry.active > 0 || entry.session.closed || entry.session.destroyed) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      if (pool.get(key) === entry) pool.delete(key);
+      if (!entry.session.closed && !entry.session.destroyed) entry.session.close();
+    }, idleTimeoutMs);
+    entry.timer.unref?.();
+  }
+
   return async (input, init) => {
     const url = new URL(input);
     if (!allowedOutboundUrl(url)) throw new Error("Outbound destination refused");
@@ -45,49 +88,76 @@ export function createHttp2NotificationTransport(
       throw new Error("Outbound destination refused");
     const peer = new URL(url.origin);
     peer.hostname = isIP(address) === 6 ? `[${address}]` : address;
+    const servername = isIP(hostname) ? "" : hostname;
+    const key = `${peer.origin}|${servername}`;
     const outgoing = new Request(url.href, { ...init, duplex: "half" } as RequestInit);
     return new Promise<Response>((accept, reject) => {
-      const session = dial(peer.origin, { servername: isIP(hostname) ? "" : hostname });
-      const abort = () => session.destroy(new Error("HTTP/2 request aborted"));
+      const entry = getSession(peer.origin, servername);
+      const { session } = entry;
+      entry.active++;
+      let settled = false;
+      let released = false;
+      const done = () => {
+        if (released) return;
+        released = true;
+        signal.removeEventListener("abort", abort);
+        session.removeListener("error", onSessionError);
+        releaseSession(key, entry);
+      };
+      const fail = (error: unknown) => {
+        done();
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      };
+      const onSessionError = (error: unknown) => fail(error);
+      let stream: ReturnType<typeof session.request> | undefined;
+      const abort = () => {
+        stream?.close();
+        fail(new Error("HTTP/2 request aborted"));
+      };
       signal.addEventListener("abort", abort, { once: true });
-      session.once("close", () => signal.removeEventListener("abort", abort));
-      session.on("error", reject);
+      session.once("error", onSessionError);
       try {
-        const stream = session.request({
+        stream = session.request({
           ...Object.fromEntries(outgoing.headers),
           ":method": outgoing.method,
           ":path": url.pathname + url.search,
           ":authority": url.host,
         });
-        stream.on("error", reject);
+        stream.on("error", fail);
         stream.once("close", () => {
-          session.destroy();
-          reject(new Error("HTTP/2 stream closed"));
+          done();
+          if (!settled) {
+            settled = true;
+            reject(new Error("HTTP/2 stream closed"));
+          }
         });
         stream.once("response", (headers) => {
           try {
             const status = Number(headers[":status"]);
             const empty = outgoing.method === "HEAD" || [204, 205, 304].includes(status);
-            if (empty) stream.resume();
+            if (empty) stream?.resume();
+            settled = true;
             accept(
-              new Response(empty ? null : (Readable.toWeb(stream) as ReadableStream<Uint8Array>), {
+              new Response(empty ? null : (Readable.toWeb(stream!) as ReadableStream<Uint8Array>), {
                 status,
               }),
             );
           } catch (error) {
-            session.destroy();
-            reject(error);
+            stream?.destroy();
+            fail(error);
           }
         });
         if (outgoing.body) {
           const body = Readable.fromWeb(outgoing.body);
-          body.on("error", (error) => stream.destroy(error));
+          body.on("error", (error) => stream?.destroy(error));
           stream.once("close", () => body.destroy());
           body.pipe(stream);
         } else stream.end();
       } catch (error) {
-        session.destroy();
-        reject(error);
+        fail(error);
       }
     });
   };
@@ -155,7 +225,7 @@ export function createApnsDriver(options: {
         const retryable = status === 429 || status >= 500;
         const reason = record(json).reason;
         const pruneToken =
-          status === 410 ||
+          (status === 410 && (reason === "Unregistered" || reason === "ExpiredToken")) ||
           (status >= 400 &&
             status < 500 &&
             !retryable &&

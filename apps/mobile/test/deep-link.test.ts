@@ -39,13 +39,25 @@ describe("mobile navigation", () => {
     });
   }
 
-  it("extracts the opaque push destination and refuses unexpected fields", () => {
+  it("extracts the opaque push destination from objects and Android JSON strings", () => {
     expect(resolveMobileNavigation({ push }, origin)).toEqual({
       workspaceId: "ws-team",
       runId: "r_demo",
       approvalId: "a_review",
     });
+    expect(resolveMobileNavigation({ push: JSON.stringify(push) }, origin)).toEqual({
+      workspaceId: "ws-team",
+      runId: "r_demo",
+      approvalId: "a_review",
+    });
     expect(resolveMobileNavigation({ push: { ...push, title: "extra" } }, origin)).toBeUndefined();
+    expect(resolveMobileNavigation({ push: "not-json" }, origin)).toBeUndefined();
+    expect(
+      resolveMobileNavigation(
+        { push: JSON.stringify({ ...push, workspaceId: "w".repeat(1100) }) },
+        origin,
+      ),
+    ).toBeUndefined();
   });
 
   it("retains a destination during sign-in and consumes it once membership is available", () => {

@@ -97,17 +97,17 @@ it("requires the exact FCM detail before pruning and preserves transient failure
   }
 });
 
-it("recognizes an explicit UNREGISTERED status on 404", async () => {
+it("does not prune a 404 without an UNREGISTERED detail errorCode", async () => {
   const driver = createFcmDriver({
     ...options,
     transport: async (url) =>
       url.href === tokenUri
         ? Response.json({ access_token: "test-token-grant", expires_in: 3600 })
-        : Response.json({ error: { status: "UNREGISTERED" } }, { status: 404 }),
+        : Response.json({ error: { status: "NOT_FOUND" } }, { status: 404 }),
   });
   expect(await driver.send(device, payload)).toMatchObject({
     ok: false,
-    pruneToken: true,
+    pruneToken: false,
     retryable: false,
   });
 });

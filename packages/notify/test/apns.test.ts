@@ -83,7 +83,8 @@ it("prunes permanent bounces and retries transient errors", async () => {
   for (const [status, reason, pruneToken, retryable] of [
     [400, "BadDeviceToken", true, false],
     [410, "Unregistered", true, false],
-    [410, "", true, false],
+    [410, "ExpiredToken", true, false],
+    [410, "", false, false],
     [400, "BadTopic", false, false],
     [429, "", false, true],
     [500, "", false, true],

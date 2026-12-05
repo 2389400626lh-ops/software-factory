@@ -11,12 +11,25 @@ export interface MobileDestination extends MobileRunLink {
 
 export type MobileNavigationInput = { url: string } | { push: unknown };
 
+const MAX_PUSH_PAYLOAD_BYTES = 1024;
+const encoder = new TextEncoder();
+
+function decodePushInput(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  if (encoder.encode(raw).byteLength > MAX_PUSH_PAYLOAD_BYTES) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveMobileNavigation(
   input: MobileNavigationInput,
   serverOrigin: string,
 ): MobileDestination | undefined {
   if ("url" in input) return parseMobileRunLink(input.url, serverOrigin);
-  const payload = parseOpaqueMobilePushPayload(input.push);
+  const payload = parseOpaqueMobilePushPayload(decodePushInput(input.push));
   if (!payload) return;
   const { runId, workspaceId, approvalId } = payload;
   return { runId, workspaceId, ...(approvalId === undefined ? {} : { approvalId }) };

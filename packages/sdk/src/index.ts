@@ -51,6 +51,16 @@ type Decision = Extract<Api.RunActionRequest, { kind: "decide" }>;
 export type RunAction =
   | Api.RunActionRequest
   | (Omit<Decision, "kind" | "decision"> & { kind: Decision["decision"] });
+const newIdempotencyKey = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+};
 const failed = (
   message: string,
   code: string,
@@ -171,7 +181,7 @@ export class FactoryClient {
         method: "POST",
         body: JSON.stringify(body),
         ...(options
-          ? { headers: { "idempotency-key": options.idempotencyKey ?? crypto.randomUUID() } }
+          ? { headers: { "idempotency-key": options.idempotencyKey ?? newIdempotencyKey() } }
           : {}),
       }),
     );
