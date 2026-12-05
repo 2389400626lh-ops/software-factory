@@ -21,7 +21,12 @@ export {
   type PushSubscription,
   type PushSubscriptions,
 } from "./push-subscriptions.ts";
-export { type RoutableInboxItem, routeNotification } from "./routing.ts";
+export {
+  type OnCallEscalationNotice,
+  type RoutableInboxItem,
+  routeNotification,
+  routeOnCallEscalation,
+} from "./routing.ts";
 export { createVapidSigner, type VapidSigner } from "./vapid.ts";
 export { createWebPushNotifier } from "./web-push.ts";
 export {

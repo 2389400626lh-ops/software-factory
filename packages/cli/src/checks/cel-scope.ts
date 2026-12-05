@@ -249,6 +249,12 @@ function stageScope(world: ScopeWorld, flow: Flow, info: StageInfo | undefined, 
   if (isLoopUntil && ownId !== undefined) loops.push(ownId);
   for (const id of loops) shapes[id] = BUILTIN.loop;
   if (field[0] === "event") shapes.event = BUILTIN.event;
+  if (info?.stage.kind === "wait") {
+    delete shapes.calendar;
+    if (field[0] === "until" && str(info.stage.calendar) !== undefined) {
+      shapes.calendar = { in_window: "bool" };
+    }
+  }
   addRunner(shapes, hints, world.ws, [runnerName(world.ws, flow, info?.stage)]);
   return { shapes, hints };
 }

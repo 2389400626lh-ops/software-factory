@@ -48,3 +48,42 @@ export function routeNotification(
     })),
   );
 }
+
+const REQUEST_REF = /^sha256:[0-9a-f]{64}$/;
+
+export interface OnCallEscalationNotice {
+  readonly kind: "sre.oncall_escalation";
+  readonly requestRef: string;
+}
+
+/** Route an opaque SRE on-call escalation reference to active recipients on allowed channels.
+ * Never carries incident details, logs, or hypotheses; deduplicates once per requestRef. */
+export function routeOnCallEscalation(
+  escalation: OnCallEscalationNotice,
+  target: RoutableInboxItem["owner"],
+  directory: DirectoryView,
+  channels: readonly NotificationChannel[],
+  seen?: Set<string>,
+): { channel: NotificationChannel; notification: Notification }[] {
+  if (escalation.kind !== "sre.oncall_escalation" || !REQUEST_REF.test(escalation.requestRef))
+    return [];
+  const validChannels = [...new Set(channels.filter((c) => notificationChannels.includes(c)))];
+  if (validChannels.length === 0) return [];
+  const recipients = new Set(ownerIds(directory, target));
+  if (recipients.size === 0) return [];
+  if (seen) {
+    if (seen.has(escalation.requestRef)) return [];
+    seen.add(escalation.requestRef);
+  }
+  return [...recipients].flatMap((userId) =>
+    validChannels.map((channel) => ({
+      channel,
+      notification: {
+        userId,
+        itemId: escalation.requestRef,
+        runId: escalation.requestRef,
+        kind: "approval",
+      },
+    })),
+  );
+}

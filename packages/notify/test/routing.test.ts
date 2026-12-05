@@ -4,7 +4,11 @@ import { directoryView, soloDirectory } from "@agentrail/directory";
 import { createProjection, toEvents } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
 import { demoAgent } from "../../server/src/demo-agent.ts";
-import { type NotificationChannel, routeNotification } from "../src/index.ts";
+import {
+  type NotificationChannel,
+  routeNotification,
+  routeOnCallEscalation,
+} from "../src/index.ts";
 
 const user = (id: string, roles: User["roles"], status: User["status"] = "active"): User => ({
   id,
@@ -141,5 +145,57 @@ describe("Inbox routing", () => {
         (route) => route.notification.userId,
       ),
     ).toEqual(["local-owner"]);
+  });
+
+  it("routes opaque SRE on-call escalation notices once per requestRef to active recipients only", () => {
+    const requestRef = `sha256:${"a".repeat(64)}`;
+    const seen = new Set<string>();
+    const first = routeOnCallEscalation(
+      { kind: "sre.oncall_escalation", requestRef },
+      "group:platform/sre",
+      directory,
+      ["slack", "mobile_push"],
+      seen,
+    );
+    expect(first).toEqual([
+      {
+        channel: "slack",
+        notification: {
+          userId: "alice.user",
+          itemId: requestRef,
+          runId: requestRef,
+          kind: "approval",
+        },
+      },
+      {
+        channel: "mobile_push",
+        notification: {
+          userId: "alice.user",
+          itemId: requestRef,
+          runId: requestRef,
+          kind: "approval",
+        },
+      },
+    ]);
+    // Duplicate escalation for the same requestRef is suppressed.
+    expect(
+      routeOnCallEscalation(
+        { kind: "sre.oncall_escalation", requestRef },
+        "group:platform/sre",
+        directory,
+        ["slack", "mobile_push"],
+        seen,
+      ),
+    ).toEqual([]);
+    // Malformed requestRef is refused.
+    expect(
+      routeOnCallEscalation(
+        { kind: "sre.oncall_escalation", requestRef: "not-a-digest" },
+        "group:platform/sre",
+        directory,
+        ["slack"],
+        seen,
+      ),
+    ).toEqual([]);
   });
 });
