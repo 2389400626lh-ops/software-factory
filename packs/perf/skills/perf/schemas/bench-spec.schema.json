@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/packs/perf/v1/bench-spec.schema.json",
+  "title": "Perf benchmark yardstick v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "benchmark",
+    "metric",
+    "units",
+    "warmup",
+    "seed",
+    "harnessHash",
+    "oracleHash",
+    "baselineHash",
+    "publicDatasetHash",
+    "reps",
+    "minimumEffect",
+    "guards",
+    "holdout"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "benchmark": {
+      "type": "string",
+      "minLength": 1
+    },
+    "metric": {
+      "type": "string",
+      "minLength": 1
+    },
+    "units": {
+      "type": "string",
+      "minLength": 1
+    },
+    "warmup": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "harnessHash": {
+      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+    },
+    "oracleHash": {
+      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+    },
+    "baselineHash": {
+      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+    },
+    "publicDatasetHash": {
+      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+    },
+    "reps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aa", "selection", "confirm"],
+      "properties": {
+        "aa": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "selection": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "confirm": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "minimumEffect": {
+      "$ref": "#/$defs/allowance"
+    },
+    "guards": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/allowance"
+      }
+    },
+    "holdout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "datasetHash"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "datasetHash": {
+          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "allowance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["numerator", "denominator"],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    }
+  }
+}
