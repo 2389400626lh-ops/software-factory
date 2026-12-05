@@ -952,7 +952,7 @@ export type ApprovalSatisfiedEvent = EventEnvelope & {
 export type ApprovalInvalidatedPayload = {
   runId: RunId;
   approvalId: Id;
-  cause: "new_artifact_version" | "base_changed";
+  cause: "new_artifact_version" | "base_changed" | "approver_ineligible";
   /** The binding the decisions were made on. */
   stale: Binding;
   currentHash: Sha256;

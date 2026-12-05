@@ -3942,7 +3942,7 @@
         },
         "cause": {
           "type": "string",
-          "enum": ["new_artifact_version", "base_changed"]
+          "enum": ["new_artifact_version", "base_changed", "approver_ineligible"]
         },
         "stale": {
           "description": "The binding the decisions were made on.",
