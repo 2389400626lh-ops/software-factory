@@ -19,6 +19,7 @@ import artifactManifestSchema from "../../../schemas/v1beta1/artifact-manifest.s
   type: "json",
 };
 import commonSchema from "../../../schemas/v1beta1/common.schema.json" with { type: "json" };
+import domainSchema from "../../../schemas/v1beta1/domain.schema.json" with { type: "json" };
 import eventEnvelopeSchema from "../../../schemas/v1beta1/event-envelope.schema.json" with {
   type: "json",
 };
@@ -152,6 +153,7 @@ const entry = (name: string, schema: JsonSchema, kind?: SchemaKind): SchemaEntry
 
 const SCHEMAS: readonly SchemaEntry[] = [
   entry("common", commonSchema),
+  entry("domain", domainSchema),
   entry("factory", factorySchema, "Factory"),
   entry("workflow-template", workflowTemplateSchema, "WorkflowTemplate"),
   entry("stage", stageSchema, "Stage"),

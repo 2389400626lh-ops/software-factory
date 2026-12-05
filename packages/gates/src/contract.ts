@@ -16,6 +16,9 @@ import type {
   GateKind,
   GateResult,
   GateSpec,
+  HandoffBinding,
+  RunnerSpec,
+  SignedBenchProof,
 } from "@agentrail/contracts";
 
 /** One changed file. `added`/`removed` are line counts (0 for binary files). */
@@ -99,6 +102,8 @@ export type ExecResult = {
  * execution-tier gate of a pass, shares it across that pass, and disposes it at the end.
  */
 export interface VerifierWorkspace {
+  /** Proof recorded by the trusted exclusive runner for this pass. */
+  benchProof?: SignedBenchProof;
   exec(
     rev: "base" | "head",
     command: {
@@ -132,11 +137,13 @@ export interface VerifierPass extends VerifierWorkspace {
 
 export type VerifierProvider = (
   change: Change,
-  options: { runner?: string; signal: AbortSignal },
+  options: { runner?: string; benchLease?: BenchLease; fresh?: true; signal: AbortSignal },
 ) => Promise<VerifierPass>;
 
 /** A gate as the engine resolved it from the workflow (`.factory/gates/*.yaml` or inline). */
 export type ResolvedGate = {
+  /** A confirming measurement bypasses both lookup and insertion in the gate cache. */
+  fresh?: true;
   name: string;
   spec: GateSpec;
   /** `sha256:<64 hex>` of the canonical JSON of `spec`. Part of the cache key. */
@@ -145,7 +152,48 @@ export type ResolvedGate = {
   timeoutMs: number;
 };
 
+/** Already bound to the caller, run, tenant and team. Recheck grants, retention, classification,
+ * digest, size and pinned schema at each read. Missing or revoked access returns null. */
+export interface DomainArtifactReader {
+  read(
+    binding: Pick<HandoffBinding, "name" | "type" | "schemaDigest" | "hash">,
+    signal: AbortSignal,
+  ): Promise<Uint8Array | null>;
+}
+
+export interface BenchLease {
+  runner: "bench";
+  exclusive: true;
+  pool: string;
+  hostId: string;
+  leaseId: string;
+  passId: string;
+  expiresAt: string;
+  release(): Promise<void>;
+}
+
+/** Acquire or refuse an exclusive lease on the pinned pool. Clean up before host reuse. */
+export interface BenchPlacement {
+  acquire(
+    request: {
+      runner: "bench";
+      runId: string;
+      passId: string;
+      pool: string;
+      cpuPinning: true;
+      cpuGovernor: NonNullable<RunnerSpec["cpu_governor"]>;
+      idleTimeout: string;
+    },
+    signal: AbortSignal,
+  ): Promise<
+    { ok: true; lease: BenchLease } | { ok: false; reason: "unavailable" | "unsupported" }
+  >;
+}
+
 export type GateContext = {
+  artifacts?: DomainArtifactReader;
+  /** Skip result-cache reads and writes for this measurement. */
+  fresh?: true;
   gate: ResolvedGate;
   change: Change;
   reader: ChangeReader;

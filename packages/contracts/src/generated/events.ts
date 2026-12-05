@@ -4,6 +4,7 @@ import type { EventEnvelope, EventId, NodeId } from "../envelope.ts";
 import type { ApprovalChannel, Decision } from "./approval-policy.ts";
 import type { ArtifactManifest, StageInstance } from "./artifact-manifest.ts";
 import type {
+  ArtifactType,
   AutonomyMode,
   Code,
   DottedName,
@@ -12,6 +13,7 @@ import type {
   Harness,
   Id,
   Identifier,
+  IntakeSourceKind,
   IsolationTier,
   Limits,
   Name,
@@ -25,12 +27,14 @@ import type {
   WorkItemId,
   WorkflowRef,
 } from "./common.ts";
+import type { LoopBranchIdentity, SignedBenchProof, SwitchTarget } from "./domain.ts";
 import type { Enforcement, GateKind } from "./gate.ts";
 import type { LedgerEntry } from "./ledger-entry.ts";
 import type { StageKind } from "./stage.ts";
-import type { TeamPolicy, TeamPolicyPin } from "./team-policy.ts";
+import type { AutonomyFloors, TeamPolicy, TeamPolicyPin } from "./team-policy.ts";
 import type {
   BudgetBlock,
+  ForgeIntakeIdentity,
   Group,
   GroupId,
   HostedDirectoryIdentity,
@@ -160,7 +164,24 @@ export type FactoryEvent =
   | DirectoryIdentityUnboundEvent
   | DirectoryUsersMergedEvent
   | DirectoryForgeGroupSetEvent
-  | DirectoryOrgMaterializedEvent;
+  | DirectoryOrgMaterializedEvent
+  | LoopIterationCompletedEvent
+  | WaitEnteredEvent
+  | WaitSignalReceivedEvent
+  | WaitCalendarObservedEvent
+  | WaitOverrideGrantedEvent
+  | WaitCompletedEvent
+  | AutonomyPromotedEvent
+  | AutonomyDemotedEvent
+  | AutonomySwitchChangedEvent
+  | AutonomyAuditSampledEvent
+  | AutonomyAuditCompletedEvent
+  | AutonomyIncidentRecordedEvent
+  | JudgeCalibrationRecordedEvent
+  | EffectFencedEvent
+  | DirectoryScimSyncedEvent
+  | DirectoryUserTombstonedEvent
+  | DirectoryRevocationBumpedEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -268,7 +289,24 @@ export type EventType =
   | "directory.identity_unbound"
   | "directory.users_merged"
   | "directory.forge_group_set"
-  | "directory.org_materialized";
+  | "directory.org_materialized"
+  | "loop.iteration_completed"
+  | "wait.entered"
+  | "wait.signal_received"
+  | "wait.calendar_observed"
+  | "wait.override_granted"
+  | "wait.completed"
+  | "autonomy.promoted"
+  | "autonomy.demoted"
+  | "autonomy.switch_changed"
+  | "autonomy.audit_sampled"
+  | "autonomy.audit_completed"
+  | "autonomy.incident_recorded"
+  | "judge.calibration_recorded"
+  | "effect.fenced"
+  | "directory.scim_synced"
+  | "directory.user_tombstoned"
+  | "directory.revocation_bumped";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -392,7 +430,7 @@ export type TimerPurpose =
 
 export type IntakeEventReceivedPayload = {
   deliveryId: Id;
-  sourceType: DottedName;
+  sourceType: IntakeSourceKind;
   sourceId?: Identifier;
   externalId?: string;
   outcome: "matched" | "ignored" | "rejected" | "duplicate";
@@ -402,6 +440,7 @@ export type IntakeEventReceivedPayload = {
   workItemId?: WorkItemId;
   /** The raw inbound payload, in the blob store. */
   payloadHash?: Sha256;
+  identity?: ForgeIntakeIdentity;
 };
 
 /** Every inbound event, with whether it matched and why. Nothing is dropped silently. */
@@ -472,6 +511,7 @@ export type RunCreatedPayload = {
   /** The earlier run this one retries. */
   retryOf?: RunId;
   retention?: RetentionPolicy;
+  inputs?: HandoffBinding[];
 };
 
 /**
@@ -698,6 +738,7 @@ export type GatePassStartedPayload = {
     enforcement: Enforcement;
     tier: "static" | "execution" | "external" | "judge";
   }>;
+  fresh?: true;
 };
 
 /** One pass of gates over one artifact version began. */
@@ -803,6 +844,7 @@ export type GatePassCompletedPayload = {
   outcome: "satisfied" | "failed" | "error" | "inconclusive";
   /** The first mandatory gate that did not pass. */
   stoppedAt?: Identifier;
+  benchProof?: SignedBenchProof;
 };
 
 /** A pass of gates ended. 'satisfied' means every mandatory gate passed or was waived. */
@@ -829,6 +871,8 @@ export type ApprovalRequestedPayload = {
   autonomyMode?: AutonomyMode;
   /** In shadow mode: what auto mode would have done. */
   wouldAutoApprove?: boolean;
+  authority?: DecisionAuthoritySnapshot;
+  reopensFencedApprovalId?: string;
 };
 
 /** A decision is needed on exact artifact hashes. */
@@ -877,6 +921,9 @@ export type ApprovalAutoApprovedPayload = {
   policy: Identifier;
   bindsTo: Bindings;
   sampledForAudit: boolean;
+  authority?: DecisionAuthoritySnapshot & {
+    mode?: "auto";
+  };
 };
 
 /** The autonomy policy approved without a person. Sampled for audit. */
@@ -1007,6 +1054,7 @@ export type EffectRequestedPayload = {
   approvalId?: Id;
   artifactHash?: Sha256;
   params?: { [key: string]: unknown };
+  authority?: AuthorityFence;
 };
 
 /**
@@ -1024,6 +1072,8 @@ export type EffectStartedPayload = {
   idempotencyKey: IdempotencyKey;
   effect: DottedName;
   kind: EffectKind;
+  calendar?: DispatchCalendarProof;
+  authority?: AuthorityFence;
 };
 
 /** An outbox worker began the effect. */
@@ -1288,6 +1338,8 @@ export type LoopIterationStartedPayload = {
   runId: RunId;
   stage: StageInstance;
   iteration: number;
+  inputHashes?: Sha256[];
+  previousBest?: Binding;
 };
 
 /** A loop began an iteration. */
@@ -1680,6 +1732,7 @@ export type ContextReservationRunHolder = {
   kind: "run";
   runId: RunId;
   branch?: Branch;
+  loopBranch?: LoopBranchIdentity;
 };
 
 export type ContextReservationUserHolder = {
@@ -2050,6 +2103,7 @@ export type SpawnPlannedPayload = {
     runId: RunId;
     /** Tasks whose change must merge first. */
     dependsOn: Identifier[];
+    inputs?: HandoffBinding[];
   }>;
 };
 
@@ -2640,4 +2694,442 @@ export type DirectoryOrgMaterializedPayload = {
       checkedAt: number;
       expiresAt: number;
     }>;
+};
+
+export type HandoffBinding = {
+  name: Identifier;
+  type: ArtifactType;
+  schemaDigest: Sha256;
+  hash: Sha256;
+  sourceHash: Sha256;
+  sizeBytes: number;
+  classification: "normal" | "restricted";
+  secretScan: {
+    result: "pass";
+    evidenceHash: Sha256;
+  };
+  sanitizationApprovalId?: string;
+};
+
+/**
+ * Current scoped transition and both monotonic kill-switch generations. teamSwitchGen identifies
+ * the workflow switch within its team.
+ */
+export type AuthorityFence = {
+  scopeKey: Sha256;
+  epoch: number;
+  transitionId: string;
+  transitionSeq: number;
+  teamSwitchGen: number;
+  globalSwitchGen: number;
+  policyDigest: Sha256;
+  mode: AutonomyMode;
+};
+
+export type ShadowPrediction = {
+  wouldAutoApprove: boolean;
+  vetoes: string[];
+};
+
+/**
+ * Journaled decision input. Approver surfaces omit this snapshot to blind wouldAutoApprove and its
+ * vetoes.
+ */
+export type DecisionAuthoritySnapshot = {
+  scopeKey: Sha256;
+  epoch: number;
+  transitionId: string;
+  transitionSeq: number;
+  teamSwitchGen: number;
+  globalSwitchGen: number;
+  policyDigest: Sha256;
+  mode: AutonomyMode;
+  shadowPrediction: ShadowPrediction;
+};
+
+export type CalendarEvidence = {
+  calendar: Identifier;
+  calendarVersion: string;
+  recordedAt: Timestamp;
+  inWindow: boolean;
+};
+
+export type CalendarEffectScope = {
+  runId: RunId;
+  stage: StageInstance;
+  planHash: Sha256;
+  effect: DottedName;
+};
+
+export type AutonomyCohort = {
+  cutoffSeq: number;
+  evaluatedAt: Timestamp;
+  cohortDigest: Sha256;
+  eligibleRuns: number;
+  agreements: number;
+  excludedRuns: number;
+  reverts14d: number;
+  falsePositives: number;
+  highFindings: number;
+  thresholds: AutonomyFloors;
+};
+
+export type LoopIterationCompletedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  iteration: number;
+  outputs: Array<{
+    stage: StageInstance;
+    binding: Binding;
+    parentHashes: Sha256[];
+  }>;
+  usage: Usage;
+  elapsedMs: number;
+  best?: Binding;
+};
+
+export type LoopIterationCompletedEvent = EventEnvelope & {
+  type: "loop.iteration_completed";
+  typeVersion: 1;
+  payload: LoopIterationCompletedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type WaitEnteredPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  entrySeq: number;
+  deadline: Timestamp;
+  owner: Principal;
+  correlationKey: string;
+  timerId: string;
+};
+
+export type WaitEnteredEvent = EventEnvelope & {
+  type: "wait.entered";
+  typeVersion: 1;
+  payload: WaitEnteredPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type WaitSignalReceivedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  deliveryId: string;
+  signalType: DottedName;
+  correlationKey: string;
+  recordedAt: Timestamp;
+  observationHash: Sha256;
+};
+
+export type WaitSignalReceivedEvent = EventEnvelope & {
+  type: "wait.signal_received";
+  typeVersion: 1;
+  payload: WaitSignalReceivedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type WaitCalendarObservedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  planHash: Sha256;
+  effect: DottedName;
+  evidence: CalendarEvidence;
+};
+
+export type WaitCalendarObservedEvent = EventEnvelope & {
+  type: "wait.calendar_observed";
+  typeVersion: 1;
+  payload: WaitCalendarObservedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+/**
+ * The envelope actor is the authenticated independent human. The authority writer checks current
+ * role and excludes the requester and all contributors. This grant supplies no approval vote.
+ */
+export type WaitOverrideGrantedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  planHash: Sha256;
+  effect: DottedName;
+  overrideId: string;
+  role: Role;
+  reason: string;
+  incidentRef: string;
+  expiresAt: Timestamp;
+  evidence: CalendarEvidence;
+  countsTowardQuorum: false;
+};
+
+export type WaitOverrideGrantedEvent = EventEnvelope & {
+  type: "wait.override_granted";
+  typeVersion: 1;
+  payload: WaitOverrideGrantedPayload;
+  actor: {
+    kind: "user";
+  };
+};
+
+/** Closing a wait records its evidence. Only the submission transaction may spend an override. */
+export type WaitCompletedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  resolution: "duration" | "condition" | "signal" | "timeout" | "calendar" | "override";
+  recordedAt: Timestamp;
+  overrideId?: string;
+  evidence?: CalendarEvidence;
+  planHash?: Sha256;
+  effect?: DottedName;
+};
+
+export type WaitCompletedEvent = EventEnvelope & {
+  type: "wait.completed";
+  typeVersion: 1;
+  payload: WaitCompletedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type AutonomyPromotedPayload = {
+  fence: AuthorityFence & {
+    mode?: "shadow" | "auto";
+  };
+  cohort: AutonomyCohort;
+};
+
+export type AutonomyPromotedEvent = EventEnvelope & {
+  type: "autonomy.promoted";
+  typeVersion: 1;
+  payload: AutonomyPromotedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type AutonomyDemotedPayload = {
+  fence: AuthorityFence & {
+    mode?: "approve";
+  };
+  reason:
+    | "revert"
+    | "incident"
+    | "failed_audit"
+    | "policy_tightening"
+    | "audit_backlog"
+    | "operator"
+    | "kill_switch";
+  evidenceId: string;
+};
+
+export type AutonomyDemotedEvent = EventEnvelope & {
+  type: "autonomy.demoted";
+  typeVersion: 1;
+  payload: AutonomyDemotedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type AutonomySwitchChangedPayload = {
+  target: SwitchTarget;
+  enabled: boolean;
+  reason: string;
+  generation: number;
+};
+
+export type AutonomySwitchChangedEvent = EventEnvelope & {
+  type: "autonomy.switch_changed";
+  typeVersion: 1;
+  payload: AutonomySwitchChangedPayload;
+  actor: {
+    kind: "user";
+  };
+};
+
+export type AutonomyAuditSampledPayload = {
+  runId: RunId;
+  lineageId: string;
+  scopeKey: Sha256;
+  keyId: string;
+  samplerVersion: number;
+  draw: string;
+  rate: number;
+  sampledForAudit: boolean;
+};
+
+export type AutonomyAuditSampledEvent = EventEnvelope & {
+  type: "autonomy.audit_sampled";
+  typeVersion: 1;
+  payload: AutonomyAuditSampledPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type AutonomyAuditCompletedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  scopeKey: Sha256;
+  effect: DottedName;
+  artifactHash: Sha256;
+  auditId: string;
+  outcome: "pass" | "fail";
+  reason: string;
+  idempotencyKey: IdempotencyKey;
+};
+
+export type AutonomyAuditCompletedEvent = EventEnvelope & {
+  type: "autonomy.audit_completed";
+  typeVersion: 1;
+  payload: AutonomyAuditCompletedPayload;
+  actor: {
+    kind: "user";
+  };
+};
+
+export type AutonomyIncidentRecordedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  scopeKey: Sha256;
+  effect: DottedName;
+  artifactHash: Sha256;
+  incidentRef: string;
+  reason: string;
+};
+
+export type AutonomyIncidentRecordedEvent = EventEnvelope & {
+  type: "autonomy.incident_recorded";
+  typeVersion: 1;
+  payload: AutonomyIncidentRecordedPayload;
+  actor: {
+    kind: "user";
+  };
+};
+
+export type JudgeCalibrationRecordedPayload = {
+  workflow: string;
+  rubricVersion: string;
+  model: string;
+  threshold: number;
+  cohort: "routine" | "targeted";
+  cohortDigest: Sha256;
+  truePositive: number;
+  trueNegative: number;
+  falsePositive: number;
+  falseNegative: number;
+  missing: number;
+  abstained: number;
+};
+
+export type JudgeCalibrationRecordedEvent = EventEnvelope & {
+  type: "judge.calibration_recorded";
+  typeVersion: 1;
+  payload: JudgeCalibrationRecordedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type EffectFencedPayload = {
+  runId: RunId;
+  stage: StageInstance;
+  scopeKey: Sha256;
+  effect: DottedName;
+  artifactHash: Sha256;
+  approvalId: string;
+  authority: AuthorityFence;
+  reason: string;
+  humanApprovalId: string;
+  idempotencyKey: IdempotencyKey;
+};
+
+export type EffectFencedEvent = EventEnvelope & {
+  type: "effect.fenced";
+  typeVersion: 1;
+  payload: EffectFencedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type DirectoryScimSyncedPayload = {
+  tenantId: string;
+  connectionId: string;
+  externalId: string;
+  resourceVersion: string;
+  resource:
+    | {
+      kind: "User";
+      id: UserId;
+      active: boolean;
+    }
+    | {
+      kind: "Group";
+      id: GroupId;
+      memberIds: UserId[];
+    };
+};
+
+export type DirectoryScimSyncedEvent = EventEnvelope & {
+  type: "directory.scim_synced";
+  typeVersion: 1;
+  payload: DirectoryScimSyncedPayload;
+  actor: {
+    kind: "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryUserTombstonedPayload = {
+  tenantId: string;
+  connectionId: string;
+  externalId: string;
+  resourceVersion: string;
+  userId: UserId;
+  revocationGeneration: number;
+};
+
+export type DirectoryUserTombstonedEvent = EventEnvelope & {
+  type: "directory.user_tombstoned";
+  typeVersion: 1;
+  payload: DirectoryUserTombstonedPayload;
+  actor: {
+    kind: "system";
+  };
+  stream: "directory";
+};
+
+export type DirectoryRevocationBumpedPayload = {
+  tenantId: string;
+  connectionId: string;
+  externalId: string;
+  resourceVersion: string;
+  userId: UserId;
+  revocationGeneration: number;
+};
+
+export type DirectoryRevocationBumpedEvent = EventEnvelope & {
+  type: "directory.revocation_bumped";
+  typeVersion: 1;
+  payload: DirectoryRevocationBumpedPayload;
+  actor: {
+    kind: "system";
+  };
+  stream: "directory";
+};
+
+export type DispatchCalendarProof = {
+  scope: CalendarEffectScope;
+  evidence: CalendarEvidence;
+  consumedOverrideId?: string;
 };

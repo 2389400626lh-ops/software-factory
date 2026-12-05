@@ -276,3 +276,19 @@ export type BitbucketIdentity = {
 };
 
 export type HostedDirectoryIdentity = OidcIdentity | SamlIdentity | GitlabIdentity | BitbucketIdentity;
+
+export type AzureDevOpsIdentity = {
+  kind: "azure_devops";
+  origin: string;
+  userId: string;
+  login?: string;
+};
+
+export type ForgejoIdentity = {
+  kind: "forgejo";
+  origin: string;
+  userId: string;
+  login?: string;
+};
+
+export type ForgeIntakeIdentity = AzureDevOpsIdentity | ForgejoIdentity;

@@ -38,6 +38,8 @@ export const exampleCard = readYaml<EvidenceCard>(
 export const exampleInbox = readYaml<InboxItem>("read-models/inbox-items.yaml");
 export const exampleEvents = [
   ...readYaml<FactoryEvent>("events/run-lifecycle.yaml"),
+  ...readYaml<FactoryEvent>("events/domains-and-autonomy.yaml"),
+  ...readYaml<FactoryEvent>("events/scim.yaml"),
   ...readYaml<FactoryEvent>("events/fanout-and-exceptions.yaml"),
 ];
 

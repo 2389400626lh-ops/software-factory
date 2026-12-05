@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/domain.schema.json",
+  "title": "DomainContracts",
+  "description": "Operator API, behavioral scope, placement and benchmark proof wire contracts (ADR-0026).",
+  "$defs": {
+    "SwitchTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "global"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "tenantId", "teamId", "workflow"],
+          "properties": {
+            "kind": {
+              "const": "workflow"
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "teamId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "workflow": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "SetAutonomySwitchRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "expectedGeneration", "enabled", "reason"],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/SwitchTarget"
+        },
+        "expectedGeneration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SwitchReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "enabled", "generation", "eventId"],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/SwitchTarget"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "eventId": {
+          "$ref": "event-envelope.schema.json#/$defs/EventId"
+        }
+      }
+    },
+    "DemoteAutonomyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expectedFence", "reason"],
+      "properties": {
+        "expectedFence": {
+          "$ref": "events.schema.json#/$defs/AuthorityFence"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AuditQueueEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "auditId",
+        "scopeKey",
+        "runId",
+        "effect",
+        "artifactHash",
+        "enqueuedAt",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "auditId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "enqueuedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "idempotencyKey": {
+          "$ref": "events.schema.json#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "AutonomyScopeView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fence",
+        "teamSwitchActive",
+        "globalSwitchActive",
+        "eligible",
+        "reasons",
+        "pendingAudits"
+      ],
+      "properties": {
+        "fence": {
+          "$ref": "events.schema.json#/$defs/AuthorityFence"
+        },
+        "cohort": {
+          "$ref": "events.schema.json#/$defs/AutonomyCohort"
+        },
+        "teamSwitchActive": {
+          "type": "boolean"
+        },
+        "globalSwitchActive": {
+          "type": "boolean"
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "pendingAudits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "oldestPendingAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "ReplayComparisonView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baselineDigest",
+        "candidateDigest",
+        "caseSetDigest",
+        "evidenceDigest",
+        "passed",
+        "regressions"
+      ],
+      "properties": {
+        "baselineDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "candidateDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "caseSetDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "evidenceDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "passed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "regressions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "BehavioralConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "agents",
+        "profiles",
+        "stages",
+        "gates",
+        "rubrics",
+        "contextRecords"
+      ],
+      "properties": {
+        "template": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        },
+        "profiles": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        },
+        "stages": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "harness"],
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "harness": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "gates": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        },
+        "rubrics": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        },
+        "contextRecords": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        }
+      }
+    },
+    "AutonomyScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenantId",
+        "teamId",
+        "behavioralConfigDigest",
+        "action",
+        "riskTier",
+        "taskClass",
+        "policyDigest"
+      ],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "teamId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "behavioralConfigDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "action": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "riskTier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "taskClass": {
+          "type": "string",
+          "minLength": 1
+        },
+        "policyDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "LoopBranchIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "loopId", "iteration", "branch"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "loopId": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "iteration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "branch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "BenchEnvironment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hardware",
+        "cpu",
+        "cores",
+        "governor",
+        "os",
+        "kernel",
+        "imageDigest",
+        "toolchainDigest"
+      ],
+      "properties": {
+        "hardware": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cores": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "governor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "os": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kernel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "imageDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "toolchainDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "BenchManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "environment",
+        "environmentFingerprint",
+        "passId",
+        "leaseId",
+        "expiresAt",
+        "harnessHash",
+        "oracleHash",
+        "inputHash",
+        "seed",
+        "measurementOrder",
+        "baselineHash",
+        "candidateHash"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "environment": {
+          "$ref": "#/$defs/BenchEnvironment"
+        },
+        "environmentFingerprint": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "passId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "leaseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "harnessHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "oracleHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "inputHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "measurementOrder": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["base", "head"]
+          },
+          "minItems": 1
+        },
+        "baselineHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "candidateHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "SignedBenchProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest", "algorithm", "keyId", "signature"],
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/BenchManifest"
+        },
+        "algorithm": {
+          "const": "Ed25519"
+        },
+        "keyId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
+        }
+      },
+      "description": "Ed25519 signature (base64) over the canonical UTF-8 JSON manifest. Hash only the canonical environment for the stable fingerprint."
+    }
+  }
+}

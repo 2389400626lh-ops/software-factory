@@ -1056,3 +1056,19 @@ export type EventDisclosure = "as_stored" | "omitted" | "identities_removed";
  * applies. Event types the table doesn't name are `as_stored`.
  */
 export type EventDisclosureRule = { type: string; withoutRestricted: EventDisclosure };
+
+/** Remove these fields for every approver, including privileged users, on cards, REST
+ * timelines and SSE. Removing authority hides shadowPrediction (wouldAutoApprove and vetoes)
+ * and keeps historical wire readers compatible. Paths are relative to the approval payload. */
+export const APPROVER_REDACTED_FIELDS = ["wouldAutoApprove", "authority"] as const;
+
+/** Operator response and mutation DTOs. All mutations require authenticated authorization. */
+export type {
+  AuditQueueEntry,
+  AutonomyScopeView,
+  DemoteAutonomyRequest,
+  ReplayComparisonView,
+  SetAutonomySwitchRequest,
+  SwitchReceipt,
+} from "./generated/domain.ts";
+export type { JudgeCalibrationRecordedPayload as CalibrationView } from "./generated/events.ts";

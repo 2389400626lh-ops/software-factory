@@ -1604,6 +1604,244 @@
       "then": {
         "$ref": "#/$defs/DirectoryOrgMaterializedEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "loop.iteration_completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LoopIterationCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "wait.entered"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitEnteredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "wait.signal_received"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitSignalReceivedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "wait.calendar_observed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitCalendarObservedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "wait.override_granted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitOverrideGrantedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "wait.completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.promoted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomyPromotedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.demoted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomyDemotedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.switch_changed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomySwitchChangedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.audit_sampled"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomyAuditSampledEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.audit_completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomyAuditCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "autonomy.incident_recorded"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/AutonomyIncidentRecordedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "judge.calibration_recorded"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/JudgeCalibrationRecordedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "effect.fenced"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectFencedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.scim_synced"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryScimSyncedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.user_tombstoned"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryUserTombstonedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.revocation_bumped"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryRevocationBumpedEvent"
+      }
     }
   ],
   "$defs": {
@@ -1715,7 +1953,24 @@
         "directory.identity_unbound",
         "directory.users_merged",
         "directory.forge_group_set",
-        "directory.org_materialized"
+        "directory.org_materialized",
+        "loop.iteration_completed",
+        "wait.entered",
+        "wait.signal_received",
+        "wait.calendar_observed",
+        "wait.override_granted",
+        "wait.completed",
+        "autonomy.promoted",
+        "autonomy.demoted",
+        "autonomy.switch_changed",
+        "autonomy.audit_sampled",
+        "autonomy.audit_completed",
+        "autonomy.incident_recorded",
+        "judge.calibration_recorded",
+        "effect.fenced",
+        "directory.scim_synced",
+        "directory.user_tombstoned",
+        "directory.revocation_bumped"
       ]
     },
     "TemplatePin": {
@@ -1962,7 +2217,7 @@
           "$ref": "common.schema.json#/$defs/Id"
         },
         "sourceType": {
-          "$ref": "common.schema.json#/$defs/DottedName"
+          "$ref": "common.schema.json#/$defs/IntakeSourceKind"
         },
         "sourceId": {
           "$ref": "common.schema.json#/$defs/Identifier"
@@ -1988,6 +2243,9 @@
         "payloadHash": {
           "description": "The raw inbound payload, in the blob store.",
           "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/ForgeIntakeIdentity"
         }
       },
       "allOf": [
@@ -2156,6 +2414,13 @@
         },
         "retention": {
           "$ref": "common.schema.json#/$defs/RetentionPolicy"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HandoffBinding"
+          },
+          "maxItems": 16
         }
       }
     },
@@ -2976,6 +3241,9 @@
               }
             }
           }
+        },
+        "fresh": {
+          "const": true
         }
       }
     },
@@ -3296,6 +3564,9 @@
         "stoppedAt": {
           "description": "The first mandatory gate that did not pass.",
           "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "benchProof": {
+          "$ref": "domain.schema.json#/$defs/SignedBenchProof"
         }
       },
       "allOf": [
@@ -3396,6 +3667,13 @@
         "wouldAutoApprove": {
           "description": "In shadow mode: what auto mode would have done.",
           "type": "boolean"
+        },
+        "authority": {
+          "$ref": "#/$defs/DecisionAuthoritySnapshot"
+        },
+        "reopensFencedApprovalId": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -3566,6 +3844,21 @@
         },
         "sampledForAudit": {
           "type": "boolean"
+        },
+        "authority": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/DecisionAuthoritySnapshot"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "const": "auto"
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -3939,6 +4232,9 @@
         },
         "params": {
           "type": "object"
+        },
+        "authority": {
+          "$ref": "#/$defs/AuthorityFence"
         }
       },
       "allOf": [
@@ -3995,6 +4291,12 @@
         },
         "kind": {
           "$ref": "#/$defs/EffectKind"
+        },
+        "calendar": {
+          "$ref": "#/$defs/DispatchCalendarProof"
+        },
+        "authority": {
+          "$ref": "#/$defs/AuthorityFence"
         }
       }
     },
@@ -4990,6 +5292,15 @@
         "iteration": {
           "type": "integer",
           "minimum": 1
+        },
+        "inputHashes": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Sha256"
+          }
+        },
+        "previousBest": {
+          "$ref": "#/$defs/Binding"
         }
       }
     },
@@ -6089,6 +6400,9 @@
         },
         "branch": {
           "$ref": "#/$defs/Branch"
+        },
+        "loopBranch": {
+          "$ref": "domain.schema.json#/$defs/LoopBranchIdentity"
         }
       }
     },
@@ -7013,6 +7327,13 @@
                   "$ref": "common.schema.json#/$defs/Identifier"
                 },
                 "uniqueItems": true
+              },
+              "inputs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/HandoffBinding"
+                },
+                "maxItems": 16
               }
             }
           },
@@ -8525,8 +8846,14 @@
           "additionalProperties": false,
           "required": ["checkedAt", "expiresAt"],
           "properties": {
-            "checkedAt": { "type": "integer", "minimum": 0 },
-            "expiresAt": { "type": "integer", "minimum": 0 }
+            "checkedAt": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "expiresAt": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         },
         "id": {
@@ -8951,6 +9278,1602 @@
           }
         }
       }
+    },
+    "HandoffBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type",
+        "schemaDigest",
+        "hash",
+        "sourceHash",
+        "sizeBytes",
+        "classification",
+        "secretScan"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "type": {
+          "$ref": "common.schema.json#/$defs/ArtifactType"
+        },
+        "schemaDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "sourceHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "classification": {
+          "type": "string",
+          "enum": ["normal", "restricted"]
+        },
+        "secretScan": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "evidenceHash"],
+          "properties": {
+            "result": {
+              "const": "pass"
+            },
+            "evidenceHash": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            }
+          }
+        },
+        "sanitizationApprovalId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "restricted"
+          }
+        }
+      },
+      "then": {
+        "required": ["sanitizationApprovalId"]
+      }
+    },
+    "AuthorityFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scopeKey",
+        "epoch",
+        "transitionId",
+        "transitionSeq",
+        "teamSwitchGen",
+        "globalSwitchGen",
+        "policyDigest",
+        "mode"
+      ],
+      "properties": {
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "transitionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transitionSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "teamSwitchGen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "globalSwitchGen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "policyDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "mode": {
+          "$ref": "common.schema.json#/$defs/AutonomyMode"
+        }
+      },
+      "description": "Current scoped transition and both monotonic kill-switch generations. teamSwitchGen identifies the workflow switch within its team."
+    },
+    "ShadowPrediction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wouldAutoApprove", "vetoes"],
+      "properties": {
+        "wouldAutoApprove": {
+          "type": "boolean"
+        },
+        "vetoes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "DecisionAuthoritySnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scopeKey",
+        "epoch",
+        "transitionId",
+        "transitionSeq",
+        "teamSwitchGen",
+        "globalSwitchGen",
+        "policyDigest",
+        "mode",
+        "shadowPrediction"
+      ],
+      "properties": {
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "transitionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transitionSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "teamSwitchGen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "globalSwitchGen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "policyDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "mode": {
+          "$ref": "common.schema.json#/$defs/AutonomyMode"
+        },
+        "shadowPrediction": {
+          "$ref": "#/$defs/ShadowPrediction"
+        }
+      },
+      "description": "Journaled decision input. Approver surfaces omit this snapshot to blind wouldAutoApprove and its vetoes."
+    },
+    "CalendarEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["calendar", "calendarVersion", "recordedAt", "inWindow"],
+      "properties": {
+        "calendar": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "calendarVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recordedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "inWindow": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CalendarEffectScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "planHash", "effect"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "planHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        }
+      }
+    },
+    "AutonomyCohort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cutoffSeq",
+        "evaluatedAt",
+        "cohortDigest",
+        "eligibleRuns",
+        "agreements",
+        "excludedRuns",
+        "reverts14d",
+        "falsePositives",
+        "highFindings",
+        "thresholds"
+      ],
+      "properties": {
+        "cutoffSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "evaluatedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "cohortDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "eligibleRuns": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "agreements": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "excludedRuns": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reverts14d": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "falsePositives": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "highFindings": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "thresholds": {
+          "$ref": "team-policy.schema.json#/$defs/AutonomyFloors"
+        }
+      }
+    },
+    "LoopIterationCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "iteration", "outputs", "usage", "elapsedMs"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "iteration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stage", "binding", "parentHashes"],
+            "properties": {
+              "stage": {
+                "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+              },
+              "binding": {
+                "$ref": "#/$defs/Binding"
+              },
+              "parentHashes": {
+                "type": "array",
+                "items": {
+                  "$ref": "common.schema.json#/$defs/Sha256"
+                }
+              }
+            }
+          }
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "best": {
+          "$ref": "#/$defs/Binding"
+        }
+      }
+    },
+    "LoopIterationCompletedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "loop.iteration_completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LoopIterationCompletedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "WaitEnteredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "entrySeq", "deadline", "owner", "correlationKey", "timerId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "entrySeq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deadline": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "owner": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "correlationKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timerId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "WaitEnteredEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "wait.entered"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WaitEnteredPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "WaitSignalReceivedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "deliveryId",
+        "signalType",
+        "correlationKey",
+        "recordedAt",
+        "observationHash"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "deliveryId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signalType": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "correlationKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recordedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "observationHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "WaitSignalReceivedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "wait.signal_received"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WaitSignalReceivedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "WaitCalendarObservedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "planHash", "effect", "evidence"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "planHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "evidence": {
+          "$ref": "#/$defs/CalendarEvidence"
+        }
+      }
+    },
+    "WaitCalendarObservedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "wait.calendar_observed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WaitCalendarObservedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "WaitOverrideGrantedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "planHash",
+        "effect",
+        "overrideId",
+        "role",
+        "reason",
+        "incidentRef",
+        "expiresAt",
+        "evidence",
+        "countsTowardQuorum"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "planHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "overrideId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "$ref": "user.schema.json#/$defs/Role"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "incidentRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "evidence": {
+          "$ref": "#/$defs/CalendarEvidence"
+        },
+        "countsTowardQuorum": {
+          "const": false
+        }
+      },
+      "description": "The envelope actor is the authenticated independent human. The authority writer checks current role and excludes the requester and all contributors. This grant supplies no approval vote."
+    },
+    "WaitOverrideGrantedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "wait.override_granted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WaitOverrideGrantedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "WaitCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "resolution", "recordedAt"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["duration", "condition", "signal", "timeout", "calendar", "override"]
+        },
+        "recordedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "overrideId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/CalendarEvidence"
+        },
+        "planHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "resolution": {
+                "const": "override"
+              }
+            }
+          },
+          "then": {
+            "required": ["overrideId", "evidence", "planHash", "effect"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resolution": {
+                "const": "calendar"
+              }
+            }
+          },
+          "then": {
+            "required": ["evidence", "planHash", "effect"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resolution": {
+                "const": "calendar"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "inWindow": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["overrideId"]
+          },
+          "then": {
+            "properties": {
+              "resolution": {
+                "const": "override"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Closing a wait records its evidence. Only the submission transaction may spend an override."
+    },
+    "WaitCompletedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "wait.completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WaitCompletedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomyPromotedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fence", "cohort"],
+      "properties": {
+        "fence": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/AuthorityFence"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": ["shadow", "auto"]
+                }
+              }
+            }
+          ]
+        },
+        "cohort": {
+          "$ref": "#/$defs/AutonomyCohort"
+        }
+      }
+    },
+    "AutonomyPromotedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.promoted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomyPromotedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomyDemotedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fence", "reason", "evidenceId"],
+      "properties": {
+        "fence": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/AuthorityFence"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "const": "approve"
+                }
+              }
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "revert",
+            "incident",
+            "failed_audit",
+            "policy_tightening",
+            "audit_backlog",
+            "operator",
+            "kill_switch"
+          ]
+        },
+        "evidenceId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AutonomyDemotedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.demoted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomyDemotedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomySwitchChangedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "enabled", "reason", "generation"],
+      "properties": {
+        "target": {
+          "$ref": "domain.schema.json#/$defs/SwitchTarget"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "AutonomySwitchChangedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.switch_changed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomySwitchChangedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomyAuditSampledPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "lineageId",
+        "scopeKey",
+        "keyId",
+        "samplerVersion",
+        "draw",
+        "rate",
+        "sampledForAudit"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "lineageId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "keyId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "samplerVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "draw": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "sampledForAudit": {
+          "type": "boolean"
+        }
+      }
+    },
+    "AutonomyAuditSampledEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.audit_sampled"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomyAuditSampledPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomyAuditCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "scopeKey",
+        "effect",
+        "artifactHash",
+        "auditId",
+        "outcome",
+        "reason",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "auditId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["pass", "fail"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "AutonomyAuditCompletedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.audit_completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomyAuditCompletedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "AutonomyIncidentRecordedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "scopeKey", "effect", "artifactHash", "incidentRef", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "incidentRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AutonomyIncidentRecordedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "autonomy.incident_recorded"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/AutonomyIncidentRecordedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "JudgeCalibrationRecordedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workflow",
+        "rubricVersion",
+        "model",
+        "threshold",
+        "cohort",
+        "cohortDigest",
+        "truePositive",
+        "trueNegative",
+        "falsePositive",
+        "falseNegative",
+        "missing",
+        "abstained"
+      ],
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rubricVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "threshold": {
+          "type": "number"
+        },
+        "cohort": {
+          "type": "string",
+          "enum": ["routine", "targeted"]
+        },
+        "cohortDigest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "truePositive": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "trueNegative": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "falsePositive": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "falseNegative": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "abstained": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "JudgeCalibrationRecordedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "judge.calibration_recorded"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/JudgeCalibrationRecordedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "EffectFencedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "scopeKey",
+        "effect",
+        "artifactHash",
+        "approvalId",
+        "authority",
+        "reason",
+        "humanApprovalId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "scopeKey": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority": {
+          "$ref": "#/$defs/AuthorityFence"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "humanApprovalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "EffectFencedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "effect.fenced"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/EffectFencedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        }
+      }
+    },
+    "DirectoryScimSyncedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tenantId", "connectionId", "externalId", "resourceVersion", "resource"],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resourceVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resource": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "id", "active"],
+              "properties": {
+                "kind": {
+                  "const": "User"
+                },
+                "id": {
+                  "$ref": "user.schema.json#/$defs/UserId"
+                },
+                "active": {
+                  "type": "boolean"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "id", "memberIds"],
+              "properties": {
+                "kind": {
+                  "const": "Group"
+                },
+                "id": {
+                  "$ref": "user.schema.json#/$defs/GroupId"
+                },
+                "memberIds": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "user.schema.json#/$defs/UserId"
+                  },
+                  "uniqueItems": true
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "DirectoryScimSyncedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.scim_synced"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryScimSyncedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryUserTombstonedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenantId",
+        "connectionId",
+        "externalId",
+        "resourceVersion",
+        "userId",
+        "revocationGeneration"
+      ],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resourceVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "userId": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "revocationGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "DirectoryUserTombstonedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.user_tombstoned"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryUserTombstonedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryRevocationBumpedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenantId",
+        "connectionId",
+        "externalId",
+        "resourceVersion",
+        "userId",
+        "revocationGeneration"
+      ],
+      "properties": {
+        "tenantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resourceVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "userId": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "revocationGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "DirectoryRevocationBumpedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.revocation_bumped"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryRevocationBumpedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": ["kind"]
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DispatchCalendarProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "evidence"],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/CalendarEffectScope"
+        },
+        "evidence": {
+          "$ref": "#/$defs/CalendarEvidence"
+        },
+        "consumedOverrideId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "inWindow": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": ["consumedOverrideId"]
+          },
+          "else": {
+            "not": {
+              "required": ["consumedOverrideId"]
+            }
+          }
+        }
+      ]
     }
   }
 }

@@ -476,6 +476,9 @@
         "on_timeout": {
           "type": "string",
           "enum": ["continue", "expire", "fail"]
+        },
+        "calendar": {
+          "$ref": "common.schema.json#/$defs/Identifier"
         }
       },
       "oneOf": [
@@ -491,7 +494,8 @@
       ],
       "dependentRequired": {
         "until": ["timeout"],
-        "event": ["timeout"]
+        "event": ["timeout"],
+        "calendar": ["until", "timeout"]
       },
       "unevaluatedProperties": false
     },
@@ -589,7 +593,14 @@
         },
         "max_iterations": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Required for compilation. Omission is readable in historical v1beta1 documents."
+        },
+        "iteration_budget": {
+          "$ref": "#/$defs/LoopBudget"
+        },
+        "total_budget": {
+          "$ref": "#/$defs/LoopBudget"
         }
       },
       "unevaluatedProperties": false
@@ -911,6 +922,15 @@
         "max_iterations": {
           "type": "integer",
           "minimum": 1
+        },
+        "iteration_budget": {
+          "$ref": "#/$defs/LoopBudget"
+        },
+        "total_budget": {
+          "$ref": "#/$defs/LoopBudget"
+        },
+        "calendar": {
+          "$ref": "common.schema.json#/$defs/Identifier"
         }
       },
       "minProperties": 2
@@ -927,6 +947,20 @@
       },
       "else": {
         "$ref": "#/$defs/StagePatch"
+      }
+    },
+    "LoopBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "max_cost_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_duration": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        }
       }
     }
   }

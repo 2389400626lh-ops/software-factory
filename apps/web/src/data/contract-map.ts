@@ -636,6 +636,23 @@ export const NARRATED_EVENT_TYPES = [
   "fanout.integrated",
   "loop.iteration_started",
   "loop.completed",
+  "loop.iteration_completed",
+  "wait.entered",
+  "wait.signal_received",
+  "wait.calendar_observed",
+  "wait.override_granted",
+  "wait.completed",
+  "autonomy.promoted",
+  "autonomy.demoted",
+  "autonomy.switch_changed",
+  "autonomy.audit_sampled",
+  "autonomy.audit_completed",
+  "autonomy.incident_recorded",
+  "judge.calibration_recorded",
+  "effect.fenced",
+  "directory.scim_synced",
+  "directory.user_tombstoned",
+  "directory.revocation_bumped",
   "blackboard.note_appended",
   "change.resolved",
   "change.reverted",
@@ -737,6 +754,40 @@ const PREVIEW_CLOSED: Record<string, string> = {
  */
 export function narrate(e: FactoryEvent): Narrative {
   switch (e.type) {
+    case "loop.iteration_completed":
+      return { kind: "system", text: "Loop iteration finished" };
+    case "wait.entered":
+      return { kind: "system", text: "Wait started" };
+    case "wait.signal_received":
+      return { kind: "system", text: "Wait signal received" };
+    case "wait.calendar_observed":
+      return { kind: "system", text: "Change calendar checked" };
+    case "wait.override_granted":
+      return { kind: "system", text: "Calendar override granted" };
+    case "wait.completed":
+      return { kind: "system", text: "Wait finished" };
+    case "autonomy.promoted":
+      return { kind: "system", text: "Autonomy promoted" };
+    case "autonomy.demoted":
+      return { kind: "system", text: "Autonomy demoted" };
+    case "autonomy.switch_changed":
+      return { kind: "system", text: "Autonomy switch changed" };
+    case "autonomy.audit_sampled":
+      return { kind: "system", text: "Audit sample drawn" };
+    case "autonomy.audit_completed":
+      return { kind: "system", text: "Human audit completed" };
+    case "autonomy.incident_recorded":
+      return { kind: "system", text: "Incident recorded" };
+    case "judge.calibration_recorded":
+      return { kind: "system", text: "Judge calibration recorded" };
+    case "effect.fenced":
+      return { kind: "system", text: "Effect returned for human approval" };
+    case "directory.scim_synced":
+      return { kind: "system", text: "Directory synchronized through SCIM" };
+    case "directory.user_tombstoned":
+      return { kind: "system", text: "Directory user tombstoned" };
+    case "directory.revocation_bumped":
+      return { kind: "system", text: "Directory revocation generation advanced" };
     case "intake.event_received":
       return {
         kind: "system",

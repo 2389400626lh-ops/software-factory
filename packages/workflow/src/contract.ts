@@ -74,21 +74,26 @@ import type {
   AutonomyMode,
   Binding,
   Budgets,
+  CalendarEffectScope,
   ContextRecordKind,
   ContextReservationHolder,
   CostEstimate,
   Decision,
+  DecisionAuthoritySnapshot,
   DirectoryAuthentication,
   ErrorInfo,
   EventEnvelope,
   EventId,
   EvidenceRef,
+  FencedHumanFallback,
   Group,
+  HandoffBinding,
   Identifier,
   Identity,
   IntakeEventReceivedPayload,
   LedgerEntry,
   Limits,
+  LoopBranchIdentity,
   NodeId,
   Permissions,
   PoolSpec,
@@ -109,7 +114,7 @@ import type {
   WorkItem,
 } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
-import type { GatePassOutcome } from "@agentrail/gates";
+import type { BenchLease, DomainArtifactReader, GatePassOutcome } from "@agentrail/gates";
 import type { HarnessEvent, ResumeBundle } from "@agentrail/harness";
 
 export type Result<T, E = ErrorInfo> = { ok: true; value: T } | { ok: false; error: E };
@@ -187,6 +192,7 @@ export type AgentDefinition = {
 
 /** One attempt of one agent stage: everything the executor needs, already resolved. */
 export type AgentStageRequest = {
+  loopBranch?: LoopBranchIdentity;
   runId: string;
   stage: StageInstance;
   agent: AgentDefinition;
@@ -403,6 +409,7 @@ export interface AgentStageExecutor {
  * the upstream credential on the way out, so the sandbox never holds one.
  */
 export type GitSessionRequest = {
+  loopBranch?: LoopBranchIdentity;
   /**
    * Phase 2 (P2-20 blocker 5): the session id, chosen by the caller. The dispatcher derives it from
    * the lease (`gs:<leaseId>`), so a writer that lost the reply to `open` (a timeout, a restart)
@@ -562,6 +569,9 @@ export interface ConnectionPreflight {
 
 /** One gate pass over a submitted change, run by the 1a gate engine in a fresh verifier box. */
 export type GatePassRequest = {
+  fresh?: true;
+  artifacts?: DomainArtifactReader;
+  benchLease?: BenchLease;
   runId: string;
   stage: StageInstance;
   /** Unique per pass; the gate.* events carry it. */
@@ -602,6 +612,7 @@ export type ApprovalParties = {
 };
 
 export type ApprovalOpenInput = {
+  authority?: DecisionAuthoritySnapshot;
   runId: string;
   stage: StageInstance;
   approvalId: string;
@@ -652,6 +663,7 @@ export type ApprovalOpened = {
 
 /** The state of one approval, folded from its approval.* events. Plain JSON. */
 export type ApprovalState = {
+  fallback?: FencedHumanFallback;
   approvalId: string;
   bindsTo: Binding[];
   opened: ApprovalOpened;
@@ -728,7 +740,20 @@ export interface ApprovalPolicies {
  * token); agents never do. Built-in effectors in 1b: `github.open_pull_request`,
  * `github.comment`, `github.mark_ready`, `github.merge_pull_request`, `github.revert`.
  */
+/** Serialize the live authority check, calendar recheck/override consumption and actual
+ * external submission. A retry reconciles any previously accepted submission first. */
+export interface EffectSubmissionFence {
+  submit(
+    request: EffectRequest & { authority: DecisionAuthoritySnapshot; artifactHash: Sha256 },
+    signal: AbortSignal,
+  ): Promise<Result<EffectResult | FencedHumanFallback>>;
+}
+
 export type EffectRequest = {
+  authority?: DecisionAuthoritySnapshot;
+  /** Resolve from team floors, re-observe at dispatch and consume an override only once.
+   * Verify the grant actor independently of requester/contributors and exclude it from quorum. */
+  calendar?: { scope: CalendarEffectScope; overrideId?: string };
   runId: string;
   stage: StageInstance;
   /**
@@ -1073,6 +1098,7 @@ export type WorkClaim = {
 
 /** A lease as the worker holds it. The fence goes back with every renewal and report. */
 export type LeaseGrant = {
+  loopBranch?: LoopBranchIdentity;
   leaseId: LeaseId;
   fence: Fence;
   /** The coordinator's clock; informational. The worker times the lease on its own clocks. */
@@ -1808,6 +1834,7 @@ export interface PathReservations {
       repository: string;
       paths: readonly string[];
       holder: ContextReservationHolder;
+      loopBranch?: LoopBranchIdentity;
       ttlMs: number;
       purpose?: string;
     },
@@ -1847,6 +1874,7 @@ export type SpawnLimits = { maxChildren: 50; defaultChildren: 10; maxDepth: 3 };
  * without merging leaves it blocked for a person to cancel or retry.
  */
 export type SpawnOrigin = {
+  inputs?: HandoffBinding[];
   parentRunId: string;
   parentWorkItemId: string;
   stage: StageInstance;

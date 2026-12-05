@@ -9,7 +9,7 @@
  *
  * Don't change this file in a task branch. If your task needs a change, say so in your report.
  */
-import type { GatePassOutcome } from "@agentrail/gates";
+import type { BenchPlacement, DomainArtifactReader, GatePassOutcome } from "@agentrail/gates";
 
 /** A pull request to verify. */
 export type VerifyTarget = {
@@ -21,6 +21,9 @@ export type VerifyTarget = {
 };
 
 export type VerifyOptions = {
+  artifacts?: DomainArtifactReader;
+  fresh?: true;
+  benchPlacement?: BenchPlacement;
   signal: AbortSignal;
   /**
    * Re-run these gates even when a cached result exists (the `rerun_gate` action). Omitted:

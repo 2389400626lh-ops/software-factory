@@ -1,0 +1,58 @@
+id: scim:1
+node: scim
+seq: 1
+hlc: 001795424405000:0001:scim
+type: directory.scim_synced
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: scim
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  tenantId: acme
+  connectionId: corporate
+  externalId: staff-34
+  resourceVersion: v2
+  resource:
+    kind: User
+    id: alex.chen
+    active: true
+---
+id: scim:2
+node: scim
+seq: 2
+hlc: 001795424405000:0002:scim
+type: directory.user_tombstoned
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: scim
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  tenantId: acme
+  connectionId: corporate
+  externalId: staff-34
+  resourceVersion: v2
+  userId: alex.chen
+  revocationGeneration: 2
+---
+id: scim:3
+node: scim
+seq: 3
+hlc: 001795424405000:0003:scim
+type: directory.revocation_bumped
+typeVersion: 1
+stream: directory
+actor:
+  kind: system
+  component: scim
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  tenantId: acme
+  connectionId: corporate
+  externalId: staff-34
+  resourceVersion: v2
+  userId: alex.chen
+  revocationGeneration: 2

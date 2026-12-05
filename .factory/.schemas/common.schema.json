@@ -214,7 +214,7 @@
           "$ref": "#/$defs/Identifier"
         },
         "type": {
-          "$ref": "#/$defs/DottedName"
+          "$ref": "#/$defs/IntakeSourceKind"
         },
         "filter": {
           "description": "Source-specific match fields, such as a label or a team.",
@@ -472,6 +472,17 @@
           "minProperties": 1
         }
       }
+    },
+    "IntakeSourceKind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DottedName"
+        },
+        {
+          "type": "string",
+          "enum": ["azure_devops", "forgejo"]
+        }
+      ]
     }
   }
 }
