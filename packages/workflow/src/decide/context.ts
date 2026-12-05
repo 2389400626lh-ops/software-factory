@@ -43,6 +43,7 @@ export type DecisionContext = {
   key?: string;
   /** Core's lease rows as this command's transaction read them (P2-F77): live guidance reads them. */
   leases?: LeaseRows;
+  waitClock?: import("../wait.ts").RunClock | undefined;
   facts: Fact[];
   /** Continues stage traversal after a command handler completes a stage. */
   advance(context: DecisionContext, from: string): void;

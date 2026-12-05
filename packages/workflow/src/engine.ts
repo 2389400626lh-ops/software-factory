@@ -56,6 +56,7 @@ import type {
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
+import { Refused } from "./decide/context.ts";
 import {
   ConfigUnavailable,
   connectionNeeds,
@@ -97,6 +98,7 @@ import {
   resolveRestrictedOutputs,
   TERMINAL,
 } from "./state.ts";
+import { clockFor } from "./wait.ts";
 
 /** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
 function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
@@ -120,6 +122,7 @@ export type WorkflowEngineOptions = {
    * `lookup` effector's redeliveries wait `EffectAmbiguityMs` (ADR-0018); undeclared is `lookup`.
    */
   effectors: readonly Pick<Effector, "name" | "requiresApproval" | "guarantee">[];
+  calendars?: DomainDeps["calendars"];
   identity: DomainDeps["identity"];
   /** The paths and size of a change, for the risk rules and approval resolvers. */
   describeChange?: (change: GitChange) => Promise<ChangeStats | undefined>;
@@ -235,6 +238,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
   let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
+    ...(options.calendars && { calendars: options.calendars }),
     configs,
     contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
     lineage: { get: (runId) => lineage.get(runId) },
@@ -604,6 +608,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
       if (error instanceof ConfigUnavailable)
         return { ok: false, error: "config-unavailable" } as const;
+      if (error instanceof Refused)
+        return { ok: false, error: "wait-refused", refusal: error.refusal } as const;
       if (error instanceof StalePolicy) return { ok: false, error: "stale-policy" } as const;
       throw error;
     }
@@ -682,7 +688,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         clock(),
         deps,
         deps.directory?.view(views),
-        { ...(policy ? { teamPolicy: policy } : {}), book: budgetBookOf(views[BUDGET_BOOK]) },
+        {
+          waitClock: clockFor(views.waitClocks, runStream(runId)),
+          ...(policy ? { teamPolicy: policy } : {}),
+          book: budgetBookOf(views[BUDGET_BOOK]),
+        },
       );
     },
     /**

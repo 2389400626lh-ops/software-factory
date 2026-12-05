@@ -101,6 +101,7 @@ import { onSpawned, startRun, waitsOnDependency } from "./spawn.ts";
 import { advance } from "./stages.ts";
 import { status, wait } from "./status.ts";
 import { timerFired } from "./timers.ts";
+import { handleWait } from "./wait.ts";
 
 const ENDED: CompiledWorkflow = {
   pin: { name: "ended", version: 1, digest: "" },
@@ -139,6 +140,7 @@ export function decideRun(
    * has one) and the budget book.
    */
   extra: {
+    waitClock?: DecisionContext["waitClock"];
     reviews?: ReviewRecord[];
     teamPolicy?: TeamPolicyView;
     book?: BudgetBook;
@@ -195,6 +197,7 @@ export function decideRun(
     ...(extra.book ? { book: extra.book } : {}),
     ...(extra.key === undefined ? {} : { key: extra.key }),
     ...(extra.leases === undefined ? {} : { leases: extra.leases }),
+    waitClock: extra.waitClock,
     facts: [],
     advance,
   };
@@ -382,6 +385,11 @@ export function decideRun(
         }
         break;
       }
+      case "wait_observe":
+      case "wait_signal":
+      case "wait_override":
+        handleWait(m, body);
+        break;
       case "effect_started":
         if (m.s) effectStarted(m, body.key);
         break;
