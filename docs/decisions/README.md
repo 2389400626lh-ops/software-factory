@@ -24,4 +24,10 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | 0018 | Coordinator identity and restart: one writer, the migration, effect guarantees (promotion deferred to Phase 3) | P2-00b, P2-00c | proposed: go with conditions |
 | 0019 | Team policy floors and group budgets: a versioned policy on the coordinator, floors raised or refused at compile, admission reserved at run start | P2-00d | proposed: go with conditions |
 | 0020 | Previews and joining a running session: a preview gate on the worker per attempt, guidance as a new turn on the session; take control deferred to Phase 3 | P2-00d | proposed: go with conditions |
+| [0021](0021-coordinator-promotion-recovery-backup.md) | Coordinator promotion, recovery and backup | P3-D21 | accepted: go with conditions |
+| [0022](0022-review-previews-take-control-https-workers.md) | On-demand review previews, take control/release and HTTPS worker transport | P3-D22 | accepted: go with conditions |
+| [0023](0023-restricted-artifacts-retention-filtered-replicas.md) | Restricted artifacts, retention and filtered replicas | P3-D23 | accepted: go with conditions |
+| [0024](0024-hosted-beta-architecture.md) | Hosted Beta architecture | P3-D24 | accepted: go with conditions |
 | [0025](0025-mobile-apps.md) | Native mobile review, device sessions, approval channels and push privacy | PR-M0 | accepted: go with conditions |
+| [0026](0026-phase-4-domains-and-autonomy.md) | Phase 4: Domain packs, replayable control stages, earned autonomy and self-improvement | P4-D26 | accepted: go with conditions |
+| [0027](0027-phase-5-scale-and-enterprise.md) | Phase 5: Scale & enterprise adapters (NATS, Kubernetes, native runners, forges, governance, Temporal) | P5-D27 | accepted: go with conditions |
