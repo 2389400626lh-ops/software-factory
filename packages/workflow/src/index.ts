@@ -1,3 +1,4 @@
+export { dispatchGatePass } from "./bench-dispatch.ts";
 export * from "./blob-ledger.ts";
 export * from "./blob-refs.ts";
 export * from "./canonical.ts";
@@ -13,6 +14,8 @@ export * from "./domain.ts";
 export * from "./engine.ts";
 export * from "./factory-dir.ts";
 export * from "./fanout.ts";
+export { branchResources } from "./loop.ts";
+export { type ProxyReservation, proxyReservationBook } from "./loop-reservation.ts";
 export * from "./memory-store.ts";
 export * from "./observe.ts";
 export * from "./overlay.ts";

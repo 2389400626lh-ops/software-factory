@@ -39,7 +39,9 @@
  */
 import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
+import type { BenchPlacement } from "@agentrail/gates";
 import type { StoreTransaction } from "@agentrail/store";
+import { dispatchGatePass } from "./bench-dispatch.ts";
 import { gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
@@ -91,6 +93,7 @@ export type SchedulerOptions = {
   engine: WorkflowEngine;
   executor: AgentStageExecutor;
   gates: GatePassRunner;
+  benchPlacement?: BenchPlacement;
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
@@ -400,7 +403,7 @@ export function createScheduler(options: SchedulerOptions) {
           baseRef: first.baseRef,
           baseSha: first.baseSha,
           branches,
-          targetRef: integrateRef(v.runId, def.id),
+          targetRef: integrateRef(v.runId, def.id, f.stage.iteration),
           output: branches[0]?.change.name ?? "change",
         },
         observeStop.signal,
@@ -652,7 +655,10 @@ export function createScheduler(options: SchedulerOptions) {
     // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
     const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
     const done = (async () => {
-      const result = await options.gates.run(
+      const result = await dispatchGatePass(
+        config,
+        options.gates,
+        options.benchPlacement,
         {
           runId: v.runId,
           stage: pass.stage,

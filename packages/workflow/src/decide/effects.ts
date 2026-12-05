@@ -1,6 +1,7 @@
 import type { EffectStage, ErrorInfo } from "@agentrail/contracts";
 import { renderValue } from "../cel.ts";
 import type { EffectAmbiguityMs, EffectGuarantee, OutcomeUnknown } from "../contract.ts";
+import { loopOutput } from "../loop.ts";
 import {
   type ApprovalRecord,
   type EffectRecord,
@@ -34,7 +35,7 @@ export function startEffect(
     .filter((a) => a.status === "satisfied")
     .at(-1);
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
-  const artifact = m.s.artifacts[inputName];
+  const artifact = loopOutput(m.s, inputName);
   // Every gate kind the pinned team policy requires checked exactly this change (P2-R1 H1), by a
   // result of its own (P2-R1b 1).
   const unchecked = artifact?.type === "git/change" ? uncheckedKind(m, artifact.hash) : undefined;
@@ -106,7 +107,7 @@ export function startEffect(
   emit(m, "effect.requested", {
     runId: m.s.runId,
     stage: instance,
-    idempotencyKey: `${m.s.runId}:${stage.id}:${attempt}:${stage.effector}`,
+    idempotencyKey: `${m.s.runId}:${stage.id}${m.s.loop ? ".i" + m.s.loop.iteration : ""}:${attempt}:${stage.effector}`,
     effect: stage.effector,
     kind: requires ? "effector" : "outbox",
     ...(approval ? { approvalId: approval.approvalId } : {}),

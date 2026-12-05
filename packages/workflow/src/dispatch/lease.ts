@@ -11,6 +11,7 @@ import {
 } from "../dispatch-records.ts";
 import { runStream } from "../engine.ts";
 import { isBranchLease } from "../fanout.ts";
+import { iterationPath } from "../loop.ts";
 import { agentAttempt, type RunView, sameStageInstance } from "../state.ts";
 import type { DispatchContext } from "./context.ts";
 import { ok, refuse } from "./refusals.ts";
@@ -23,7 +24,7 @@ type LeaseCheck = (tx: StoreTransaction) => Promise<string | undefined>;
  * stage part (`<fanout id>.b<n>`), since each branch's lease counts its own epochs.
  */
 export const leaseIdOf = (runId: string, stage: StageInstance, fence: Fence): LeaseId =>
-  `${runId}:${stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`}:${stage.attempt}:g${fence.generation}e${fence.epoch}`;
+  `${runId}:${stage.branch === undefined ? iterationPath(stage) : `${iterationPath(stage)}.${stage.branch}`}:${stage.attempt}:g${fence.generation}e${fence.epoch}`;
 
 const same = sameStageInstance;
 

@@ -62,7 +62,13 @@ export function settleFanout(m: DecisionContext, f: FanoutRecord, def: FanoutSta
       options,
     );
   }
-  keepBranches(m, f, def, select.strategy, rankCandidates(select, ranked));
+  keepBranches(
+    m,
+    f,
+    def,
+    select.strategy,
+    rankCandidates(select, ranked, f.stage.iteration !== undefined),
+  );
 }
 
 /**
@@ -305,7 +311,7 @@ export function onIntegrated(
   const first = changes[0];
   const change = v.change;
   const output = first?.name ?? "change";
-  const expected = integrateRef(m.s.runId, def.id);
+  const expected = integrateRef(m.s.runId, def.id, f.stage.iteration);
   const git = change?.git;
   const wrong =
     !git || change.type !== "git/change"

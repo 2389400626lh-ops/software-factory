@@ -97,7 +97,7 @@ export function startAgent(
   stage: AgentStage,
   attempt: number,
 ): "started" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   const spent = budgetOf(m);
   if (spent.exceeded) {
     block(

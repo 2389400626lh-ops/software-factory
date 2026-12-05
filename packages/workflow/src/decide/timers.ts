@@ -17,11 +17,37 @@ import {
   requestAgain,
 } from "./effects.ts";
 import { queueTimedOut, rollbackTimedOut, windowClosed } from "./live-effects.ts";
+import {
+  expiryTimer,
+  finishIterationTimer,
+  iterationFinished,
+  nextIterationTimer,
+  startIteration,
+  stopLoopForBudget,
+} from "./loop.ts";
 import { status, WAITING } from "./status.ts";
 
 export function timerFired(m: DecisionContext, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   const t = m.s.timers[cmd.timerId];
   if (!t) return;
+  const loop = m.s.loop;
+  if (loop && cmd.timerId === expiryTimer(m.s.runId, loop.stage, loop.iteration)) {
+    if (
+      loop.completed < loop.iteration &&
+      (m.s.current.kind === "fanout" ||
+        m.s.current.kind === "agent" ||
+        m.s.current.kind === "gates")
+    )
+      stopLoopForBudget(m);
+    return;
+  }
+  if (loop && cmd.timerId === finishIterationTimer(m.s.runId, loop.stage, loop.iteration))
+    return iterationFinished(m);
+  if (loop && cmd.timerId === nextIterationTimer(m.s.runId, loop.stage, loop.iteration + 1)) {
+    const def = m.config.definition.spec.stages.find((s) => s.id === loop.stage.id);
+    if (def?.kind === "loop") startIteration(m, def, loop.stage, loop.iteration + 1);
+    return;
+  }
   // A connection check's timer: the check itself goes through the outbox (domain.ts), and its
   // result is decided on its own.
   if (parsePreflightTimer(cmd.timerId)) return;

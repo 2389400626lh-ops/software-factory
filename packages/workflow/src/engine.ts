@@ -68,7 +68,8 @@ import {
   StalePolicy,
 } from "./decide.ts";
 import { LEASE_COMMANDS, type RunViews, runDomain, SYSTEM } from "./domain.ts";
-import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
+import { branchAgent, isBranchLease, matchesBranchLease, runStreamOfLease } from "./fanout.ts";
+import { executionStages } from "./loop.ts";
 import {
   checkConnections,
   isPreflightJob,
@@ -435,7 +436,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     if (v.current.kind === "approval" && v.current.approvalId === undefined) {
       const config = configs.get(v.configDigest);
       const stageId = v.current.stage.id;
-      const stage = config?.definition.spec.stages.find((s) => s.id === stageId);
+      const stage = executionStages(config?.definition.spec.stages ?? []).find(
+        (s) => s.id === stageId,
+      );
       if (config && stage?.kind === "approval") {
         const policies = isTemplate(stage.policy)
           ? Object.values(config.approvals)
@@ -532,7 +535,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         },
       };
     const config = configs.get(v.configDigest);
-    const def = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
+    const def = executionStages(config?.definition.spec.stages ?? []).find(
+      (s) => s.id === p.stage.id,
+    );
     // A fanout checks its branches' connections once, before its branches start (P2-37).
     const stage =
       def?.kind === "agent" ? def : def?.kind === "fanout" ? branchAgent(def) : undefined;
@@ -627,7 +632,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         !LEASE_COMMANDS.has(body.type as string)) ||
       !isBranchLease(fence.stream) ||
       runStreamOfLease(fence.stream) !== command.stream ||
-      fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
+      !matchesBranchLease(command.stream, body.stage, fence.stream) ||
       typeof body.leaseId !== "string" ||
       !body.leaseId.endsWith(`:g${fence.generation}e${fence.epoch}`)
     )

@@ -74,6 +74,7 @@ import {
   isBranchLease,
   isIntegrateJob,
   leaseStreamOf,
+  matchesBranchLease,
   parseIntegrateTimer,
 } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
@@ -461,7 +462,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           LEASE_COMMANDS.has(body.type as string)) &&
         typeof branch === "string" &&
         isBranchLease(lease) &&
-        lease === `${command.stream}/${branch}`
+        matchesBranchLease(command.stream, body.stage, lease)
       );
     },
     accepts: (e) => validate("Event", e).ok,

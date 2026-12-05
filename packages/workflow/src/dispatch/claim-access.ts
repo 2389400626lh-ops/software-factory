@@ -316,6 +316,7 @@ export async function commit(
   return ok({
     lease: {
       leaseId: record.leaseId,
+      ...(record.request.loopBranch && { loopBranch: record.request.loopBranch }),
       fence: record.fence,
       expiresAt,
       ttlMs: ttl,
