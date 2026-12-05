@@ -13,7 +13,8 @@
     "./gateway": "./src/gateway.ts",
     "./preview": "./src/preview.ts",
     "./vercel": "./src/vercel.ts",
-    "./hosted-pool": "./src/hosted-pool.ts"
+    "./hosted-pool": "./src/hosted-pool.ts",
+    "./bench": "./src/bench/index.ts"
   },
   "version": "0.0.0",
   "devDependencies": {

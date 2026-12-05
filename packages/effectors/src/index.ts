@@ -93,5 +93,11 @@ export function createEffectors(options: EffectorsOptions): Effector[] {
   ];
 }
 
+export { createAzureDevOpsEffectors } from "./azure-devops/index.ts";
 export { createBitbucketEffectors } from "./bitbucket.ts";
+export {
+  createForgejoEffectors,
+  type ForgejoEffectorOptions,
+  type ForgejoMergeIntent,
+} from "./forgejo/effectors.ts";
 export { createGitLabEffectors } from "./gitlab.ts";

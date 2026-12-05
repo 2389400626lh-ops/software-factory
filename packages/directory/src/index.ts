@@ -5,5 +5,18 @@ export * from "./org.ts";
 export * from "./org-journal.ts";
 export { type PolicyCommand, PolicyError, policyDomain, validatePolicyPut } from "./policy.ts";
 export * from "./saml.ts";
+export {
+  createScimEngine,
+  memoryScimStore,
+  type Revocation,
+  type ScimEntry,
+  type ScimFact,
+  type ScimRequest,
+  type ScimResource,
+  type ScimResponse,
+  type ScimScope,
+  type ScimSnapshot,
+  type ScimStore,
+} from "./scim/index.ts";
 export * from "./sso.ts";
 export * from "./view.ts";
