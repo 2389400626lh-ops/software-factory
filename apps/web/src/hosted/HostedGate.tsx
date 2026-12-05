@@ -31,7 +31,8 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
   const [client] = useState(() => createHostedClient(env.fetch));
   const [workspace, setWorkspace] = useState(initial.activeWorkspace);
   const [creating, setCreating] = useState(false);
-  const handoff = initial.user ? parseWebRunHandoff(window.location.pathname) : undefined;
+  const [handoff] = useState(() => parseWebRunHandoff(window.location.pathname));
+  const [handoffError, setHandoffError] = useState<string | null>(null);
   const updateCount = useCallback((kind: ResourceCount, count: number) => {
     setWorkspace((current) =>
       current && current[kind] !== count ? { ...current, [kind]: count } : current,
@@ -48,19 +49,27 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
 
   useEffect(() => {
     if (!handoff || !initial.user) return;
+    if (
+      handoff.workspaceId &&
+      !initial.workspaces.some((row) => row.id === handoff.workspaceId)
+    ) {
+      setHandoffError("You do not have access to this workspace or it is unavailable.");
+      return;
+    }
     let active = true;
     const runPath = `/runs/${handoff.runId}`;
     const targetWorkspace =
-      handoff.workspaceId &&
-      initial.workspaces.some((row) => row.id === handoff.workspaceId) &&
-      workspace?.id !== handoff.workspaceId
+      handoff.workspaceId && workspace?.id !== handoff.workspaceId
         ? handoff.workspaceId
         : undefined;
     void (async () => {
       try {
         if (targetWorkspace) await client.selectWorkspace(targetWorkspace);
-      } finally {
         if (active) openApp(runPath);
+      } catch {
+        if (active) {
+          setHandoffError("Could not switch to the requested workspace. Please try again.");
+        }
       }
     })();
     return () => {
@@ -80,6 +89,15 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
           }}
         />
       </Suspense>
+    );
+  }
+  if (handoffError) {
+    return (
+      <div className="sf-page" style={{ padding: 24 }}>
+        <h2>Workspace unavailable</h2>
+        <p>{handoffError}</p>
+        <Button onClick={() => openApp("/")}>Return to Inbox</Button>
+      </div>
     );
   }
   if (handoff) return <HostedLoading />;

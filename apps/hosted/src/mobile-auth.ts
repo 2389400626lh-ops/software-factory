@@ -17,24 +17,57 @@ const accessLifetime = 15 * 60_000;
 const familyLifetime = 30 * 86_400_000;
 const retryGrace = 30_000;
 const MAX_THROTTLE_BUCKETS = 10_000;
+const THROTTLE_LIMIT = 10;
 // Run the same scrypt operation for a missing account as for a registered one.
 const dummyHash = `${"0".repeat(32)}.${"0".repeat(128)}`;
 const nonce = () => randomBytes(32).toString("base64url");
 const unauthorized = () => Response.json({ error: "Invalid credentials" }, { status: 401 });
 
+/** Canonicalizes IPv6 addresses to their /64 prefix so rotating addresses within a /64 share one bucket. */
+function normalizeThrottleIp(raw: string): string {
+  const ip = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (ip.startsWith("::ffff:")) return ip.slice("::ffff:".length);
+  if (!ip.includes(":")) return ip;
+  const parts = ip.split("::");
+  if (parts.length > 2) return ip;
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts[1] ? parts[1].split(":") : [];
+  const missing = 8 - (head.length + tail.length);
+  if (missing < 0) return ip;
+  const full = [...head, ...Array<string>(missing).fill("0"), ...tail].map((g) =>
+    g.padStart(4, "0"),
+  );
+  if (full.length !== 8) return ip;
+  return `${full.slice(0, 4).join(":")}::/64`;
+}
+
 export type MobileLoginThrottle = {
   checkAndCount(email: string, ip: string, now?: number): boolean;
+  clearEmail(email: string): void;
 };
 
 export function createMobileLoginThrottle(maxBuckets = MAX_THROTTLE_BUCKETS): MobileLoginThrottle {
   const buckets = new Map<string, { until: number; count: number }>();
+  function evictOneUnlocked(): boolean {
+    for (const [key, bucket] of buckets) {
+      if (bucket.count < THROTTLE_LIMIT) {
+        buckets.delete(key);
+        return true;
+      }
+    }
+    return false;
+  }
   return {
     checkAndCount(email, ip, now = Date.now()) {
       for (const [key, bucket] of buckets) {
         if (bucket.until <= now) buckets.delete(key);
       }
-      const keys = [digest(`email/${email}`), digest(`ip/${ip}`)];
-      if (keys.some((k) => (buckets.get(k)?.count ?? 0) >= 10)) return true;
+      const keys = [digest(`email/${email}`), digest(`ip/${normalizeThrottleIp(ip)}`)];
+      if (keys.some((k) => (buckets.get(k)?.count ?? 0) >= THROTTLE_LIMIT)) return true;
+      const missingCount = keys.filter((k) => !buckets.has(k)).length;
+      while (buckets.size + missingCount > maxBuckets) {
+        if (!evictOneUnlocked()) return true;
+      }
       for (const k of keys) {
         const existing = buckets.get(k);
         if (existing) {
@@ -43,15 +76,13 @@ export function createMobileLoginThrottle(maxBuckets = MAX_THROTTLE_BUCKETS): Mo
           buckets.delete(k);
           buckets.set(k, existing);
         } else {
-          while (buckets.size >= maxBuckets) {
-            const oldest = buckets.keys().next().value;
-            if (oldest === undefined) break;
-            buckets.delete(oldest);
-          }
           buckets.set(k, { until: now + accessLifetime, count: 1 });
         }
       }
       return false;
+    },
+    clearEmail(email) {
+      buckets.delete(digest(`email/${email}`));
     },
   };
 }
@@ -106,14 +137,16 @@ function tokens(
   } satisfies MobileAuthResponse);
 }
 
+export type VerifiedMobileLogin = { userId: string; passwordHash: string };
+
 export function verifyMobileLoginPassword(
   login: { email: string; password: string },
   users: readonly User[],
-): string | undefined {
+): VerifiedMobileLogin | undefined {
   const user = users.find((u) => u.email === login.email && u.passwordHash);
-  return matchesPassword(login.password, user?.passwordHash ?? dummyHash) && user
-    ? user.id
-    : undefined;
+  const hash = user?.passwordHash;
+  const ok = matchesPassword(login.password, hash ?? dummyHash);
+  return ok && user && hash ? { userId: user.id, passwordHash: hash } : undefined;
 }
 
 // Only possession of the predecessor permits reconstructing the pair during grace.
@@ -137,7 +170,7 @@ export async function mobileAuth(
   registrations: MobileDeviceTokenStore,
   throttle: MobileLoginThrottle,
   family?: DeviceFamily,
-  verifiedUserId?: string,
+  verifiedLogin?: VerifiedMobileLogin,
 ) {
   const now = Date.now();
   // A token-store failure must never restore a revoked access/refresh family.
@@ -165,11 +198,14 @@ export async function mobileAuth(
   if (path === routes.login && req.method === "POST") {
     const login = parseMobileLoginRequest(input);
     if (!login) fail(400, "Invalid login request");
-    if (verifiedUserId === undefined && throttle.checkAndCount(login.email, ip, now))
+    if (verifiedLogin === undefined && throttle.checkAndCount(login.email, ip, now))
       return Response.json({ error: "Too many login attempts" }, { status: 429 });
-    const userId = verifiedUserId ?? verifyMobileLoginPassword(login, s.users);
-    const user = userId ? s.users.find((u) => u.id === userId && u.passwordHash) : undefined;
+    const verified = verifiedLogin ?? verifyMobileLoginPassword(login, s.users);
+    const user = verified
+      ? s.users.find((u) => u.id === verified.userId && u.passwordHash === verified.passwordHash)
+      : undefined;
     if (!user) return unauthorized();
+    throttle.clearEmail(login.email);
     const access = nonce(),
       refresh = nonce(),
       stamp = new Date(now).toISOString();

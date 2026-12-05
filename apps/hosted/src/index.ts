@@ -235,7 +235,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         path === HOSTED_MOBILE_ROUTES.pushDevices ||
         path.startsWith(`${HOSTED_MOBILE_ROUTES.pushDevices}/`);
       const input = exchange || (pushRoute && req.method === "POST") ? await body(req) : undefined;
-      let verifiedUserId: string | undefined;
+      let verifiedLogin: ReturnType<typeof verifyMobileLoginPassword>;
       if (path === HOSTED_MOBILE_ROUTES.login && req.method === "POST") {
         const parsedLogin = parseMobileLoginRequest(input);
         if (!parsedLogin) fail(400, "Invalid login request");
@@ -243,8 +243,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
           return Response.json({ error: "Too many login attempts" }, { status: 429 });
         }
         const users = await catalog(false, async (s) => s.users);
-        verifiedUserId = verifyMobileLoginPassword(parsedLogin, users);
-        if (!verifiedUserId) return Response.json({ error: "Invalid credentials" }, { status: 401 });
+        verifiedLogin = verifyMobileLoginPassword(parsedLogin, users);
+        if (!verifiedLogin) return Response.json({ error: "Invalid credentials" }, { status: 401 });
       }
       return catalog(req.method !== "GET", async (s, tx) => {
         const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
@@ -264,7 +264,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
           push.tokens,
           loginThrottle,
           identity?.family,
-          verifiedUserId,
+          verifiedLogin,
         );
       });
     }
