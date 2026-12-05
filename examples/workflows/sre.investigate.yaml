@@ -1,65 +1,109 @@
-# Read-only until a person approves an action (architecture plan §4).
+# The schema pins identify canonical JSON, independent of file formatting.
 apiVersion: factory/v1beta1
 kind: WorkflowTemplate
-metadata: { name: sre.investigate, domain: sre, version: 2 }
+metadata: { name: sre.investigate, domain: sre, version: 3 }
 spec:
   intake:
     sources: [{ type: pagerduty.incident_triggered }, { type: sentry.issue_alert }]
-  defaults: { permissions: read_only, limits: { max_minutes: 20 } }
-
+  profiles: [sre-readonly]
+  defaults: { permissions: read_only, limits: { max_minutes: 60 } }
   artifacts:
     hypotheses:
-      type: sre/hypothesis_set
+      type: sre/incident_v1
       sensitivity: restricted
+      schema_digest: sha256:8f0e266081feaa5a15481e4fee4bcd93718dd66bb3b9b04f637db9ea443a2a6e
       schema:
         type: object
         properties:
-          top:
-            type: object
-            properties:
-              summary: { type: string }
-              confidence: { type: string, enum: [low, medium, high] }
+          confidence: { type: string, enum: [low, medium, high] }
+          needs_code_fix: { type: boolean }
     mitigation_plan:
-      type: sre/mitigation_plan
+      type: sre/runbook_v1
       sensitivity: restricted
-      schema: { type: object, properties: { needs_code_fix: { type: boolean } } }
-
+      schema_digest: sha256:33202987e2b264a7dcaac60593b7db57454c26cdde5c3237f22a59f767f52e30
+    reproduction:
+      type: sre/reproduction_v1
+      sensitivity: restricted
+      schema_digest: sha256:577fe9b4dfc0fac99bb489af890cba83d40e2e6472401f88d621e44d47fdf09e
   stages:
     - id: investigate
       kind: agent
+      agent: triage
       profile: sre-readonly
+      permissions: read_only
       outputs: [hypotheses]
       gates: [citations_resolve]
     - id: propose
       kind: agent
+      agent: plan
       profile: sre-readonly
+      permissions: read_only
       inputs: [hypotheses]
       outputs: [mitigation_plan]
-      # Confidence is a level, not a number: name the levels that qualify.
-      when: "hypotheses.top.confidence in ['medium', 'high']"
+      when: "hypotheses.confidence in ['medium', 'high']"
       gates: [dry_run]
-    # oncall_fast is a reusable policy in ../approvals/: on-call resolver, escalates after 10m.
-    - { id: approve, kind: approval, policy: oncall_fast }
-    # Credentials are minted only now, for the effector.
-    - { id: act, kind: effect, effector: runbook.exec }
-    - { id: confirm, kind: verify_live, gates: [slo_recovered], window: 30m }
-    - id: fix
-      kind: spawn
-      template: dev.issue-to-pr
+    - {
+        id: approve,
+        kind: approval,
+        policy: oncall_fast,
+        when: "hypotheses.confidence in ['medium', 'high']",
+      }
+    - {
+        id: act,
+        kind: effect,
+        effector: runbook.exec,
+        input: mitigation_plan,
+        when: "hypotheses.confidence in ['medium', 'high']",
+      }
+    - {
+        id: confirm,
+        kind: verify_live,
+        gates: [slo_recovered],
+        window: 30m,
+        on_fail: block,
+        when: "hypotheses.confidence in ['medium', 'high']",
+      }
+    - id: sanitize
+      kind: agent
+      agent: plan
+      profile: sre-readonly
+      permissions: read_only
       inputs: [hypotheses]
-      when: "mitigation_plan.needs_code_fix"
-
+      outputs: [reproduction]
+      when: "hypotheses.confidence in ['medium', 'high'] && hypotheses.needs_code_fix"
+      gates: [secret_scan]
+    - {
+        id: release,
+        kind: approval,
+        policy: derivative_review,
+        when: "hypotheses.confidence in ['medium', 'high'] && hypotheses.needs_code_fix",
+      }
+    - {
+        id: fix,
+        kind: spawn,
+        template: web.issue-to-pr@1,
+        inputs: [sanitize.reproduction],
+        when: "hypotheses.confidence in ['medium', 'high'] && hypotheses.needs_code_fix",
+      }
   gates:
-    # Pack-contributed gate kinds take their parameters under `with`.
-    citations_resolve:
-      kind: builtin.citations_resolve
-      description: Every claim cites a recorded query or log call.
-      enforcement: hard_mandatory
-    dry_run:
-      kind: builtin.runbook_dry_run
-      enforcement: hard_mandatory
-      timeout: 5m
-    slo_recovered:
-      kind: builtin.slo_recovered
-      enforcement: hard_mandatory
-      with: { slo: checkout-latency-p99, for: 10m }
+    citations_resolve: { kind: builtin.citations_resolve, enforcement: hard_mandatory }
+    dry_run: { kind: builtin.runbook_dry_run, enforcement: hard_mandatory }
+    secret_scan: { kind: builtin.sre_handoff_secret_scan, enforcement: hard_mandatory }
+    slo_recovered: { kind: external_check, name: slo_recovered, enforcement: hard_mandatory }
+  approvals:
+    oncall_fast:
+      approvers: { resolver: oncall, with: { schedule: checkout-primary } }
+      count: 1
+      exclude: [requester, run_initiator, contributor, agent, last_pusher]
+      binds_to: mitigation_plan
+      channels: [web]
+      timeout:
+        escalate_after: 10m
+        escalate_to: { resolver: oncall, with: { schedule: checkout-secondary } }
+        expire_after: 1h
+        on_expire: expire
+    derivative_review:
+      approvers: { static: ["team:sre"] }
+      count: 1
+      binds_to: reproduction
+      channels: [web]
