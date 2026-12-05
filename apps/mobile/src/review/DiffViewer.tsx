@@ -1,6 +1,7 @@
 import type { Result } from "@agentrail/sdk";
 import { type PropsWithChildren, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { createMobileStyles, useMobileStyles } from "../ui/theme.ts";
 import type { DiffFile, DiffHunk, DiffPreview } from "./diff-parser.ts";
 
 interface DiffViewerProps {
@@ -18,6 +19,7 @@ export function DiffViewer({
   loadDiff,
   onDiffViewed,
 }: DiffViewerProps) {
+  const { styles } = useMobileStyles(reviewStyles);
   const [expanded, setExpanded] = useState(false);
   const label = isDiff ? "Diff" : "Artifact";
   return (
@@ -45,6 +47,7 @@ function Preview({
   loadDiff,
   onDiffViewed,
 }: Omit<DiffViewerProps, "artifactName" | "isDiff">) {
+  const { colors, styles } = useMobileStyles(reviewStyles);
   const [preview, setPreview] = useState<DiffPreview>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
@@ -74,7 +77,7 @@ function Preview({
   if (error)
     return (
       <View style={styles.content}>
-        <Text accessibilityRole="alert" style={styles.muted}>
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
           {error}
         </Text>
         <Pressable
@@ -91,7 +94,11 @@ function Preview({
     );
   if (!preview)
     return (
-      <ActivityIndicator style={styles.loading} accessibilityLabel="Loading artifact preview" />
+      <ActivityIndicator
+        color={colors.accent}
+        style={styles.loading}
+        accessibilityLabel="Loading artifact preview"
+      />
     );
 
   return (
@@ -128,6 +135,7 @@ function Preview({
 }
 
 function FileSection({ file, wrap }: { file: DiffFile; wrap: boolean }) {
+  const { styles } = useMobileStyles(reviewStyles);
   const [expanded, setExpanded] = useState(false);
   return (
     <View style={styles.file}>
@@ -156,8 +164,13 @@ function FileSection({ file, wrap }: { file: DiffFile; wrap: boolean }) {
           )}
           {file.hunks.length ? (
             file.hunks.map((hunk, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: Hunks are immutable and headers may repeat.
-              <HunkSection key={`${index}-${hunk.header}`} hunk={hunk} wrap={wrap} />
+              <HunkSection
+                // biome-ignore lint/suspicious/noArrayIndexKey: Hunks are immutable and headers may repeat.
+                key={`${index}-${hunk.header}`}
+                path={file.path}
+                hunk={hunk}
+                wrap={wrap}
+              />
             ))
           ) : !file.meta?.length ? (
             <Text style={[styles.muted, styles.notice]}>No line changes in this preview.</Text>
@@ -168,12 +181,17 @@ function FileSection({ file, wrap }: { file: DiffFile; wrap: boolean }) {
   );
 }
 
-function HunkSection({ hunk, wrap }: { hunk: DiffHunk; wrap: boolean }) {
+function HunkSection({ path, hunk, wrap }: { path: string; hunk: DiffHunk; wrap: boolean }) {
+  const { styles } = useMobileStyles(reviewStyles);
   const [expanded, setExpanded] = useState(false);
+  const summary = hunk.header
+    .replace(/^@@ -([\d,]+) \+([\d,]+) @@\s*/, "old lines $1, new lines $2. ")
+    .trim();
   return (
     <View>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={`${expanded ? "Hide" : "Show"} hunk in ${path}, ${summary}`}
         accessibilityState={{ expanded }}
         style={styles.hunk}
         onPress={() => setExpanded(!expanded)}
@@ -207,6 +225,7 @@ function HunkSection({ hunk, wrap }: { hunk: DiffHunk; wrap: boolean }) {
 }
 
 function CodeBlock({ wrap, children }: PropsWithChildren<{ wrap: boolean }>) {
+  const { styles } = useMobileStyles(reviewStyles);
   return wrap ? (
     <View style={styles.codeBlock}>{children}</View>
   ) : (
@@ -216,47 +235,55 @@ function CodeBlock({ wrap, children }: PropsWithChildren<{ wrap: boolean }>) {
   );
 }
 
-const styles = StyleSheet.create({
-  card: { backgroundColor: "#FFFFFF", borderColor: "#D6E0EB", borderWidth: 1, borderRadius: 12 },
-  row: {
-    minHeight: 48,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  heading: { color: "#10223C", fontWeight: "700", fontSize: 16, flex: 1 },
-  content: { paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
-  control: {
-    minHeight: 44,
-    justifyContent: "center",
-    alignSelf: "flex-start",
-    paddingHorizontal: 8,
-  },
-  action: { color: "#1549A6", fontWeight: "700" },
-  warning: {
-    color: "#784901",
-    backgroundColor: "#FFF3D6",
-    padding: 8,
-    borderRadius: 6,
-    alignSelf: "flex-start",
-  },
-  muted: { color: "#44566E", fontSize: 14 },
-  loading: { padding: 16 },
-  file: { borderWidth: 1, borderRadius: 8, borderColor: "#D6E0EB" },
-  path: { flex: 1, color: "#10223C", fontSize: 14, fontWeight: "600" },
-  pill: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 3, fontWeight: "700" },
-  hunk: {
-    minHeight: 44,
-    justifyContent: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    backgroundColor: "#EAF1FB",
-  },
-  codeBlock: { backgroundColor: "#F4F7FB", padding: 8 },
-  code: { fontFamily: "monospace", fontSize: 13, lineHeight: 20, color: "#1E3353" },
-  added: { backgroundColor: "#DDF5E7", color: "#14532D" },
-  removed: { backgroundColor: "#FDE7E7", color: "#8B2222" },
-  notice: { padding: 10 },
-});
+const reviewStyles = createMobileStyles((colors) =>
+  StyleSheet.create({
+    card: {
+      backgroundColor: colors.surface,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 12,
+    },
+    row: {
+      minHeight: 48,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    heading: { color: colors.text, fontWeight: "700", fontSize: 16, flex: 1 },
+    content: { paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
+    control: {
+      minHeight: 44,
+      justifyContent: "center",
+      alignSelf: "flex-start",
+      paddingHorizontal: 8,
+    },
+    action: { color: colors.accent, fontWeight: "700" },
+    warning: {
+      color: colors.warning,
+      backgroundColor: colors.warningSurface,
+      padding: 8,
+      borderRadius: 6,
+      alignSelf: "flex-start",
+    },
+    muted: { color: colors.muted, fontSize: 14 },
+    error: { color: colors.danger, fontSize: 14 },
+    loading: { padding: 16 },
+    file: { borderWidth: 1, borderRadius: 8, borderColor: colors.border },
+    path: { flex: 1, color: colors.text, fontSize: 14, fontWeight: "600" },
+    pill: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 3, fontWeight: "700" },
+    hunk: {
+      minHeight: 44,
+      justifyContent: "center",
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      backgroundColor: colors.accentSurface,
+    },
+    codeBlock: { backgroundColor: colors.background, padding: 8 },
+    code: { fontFamily: "monospace", fontSize: 13, lineHeight: 20, color: colors.text },
+    added: { backgroundColor: colors.successSurface, color: colors.success },
+    removed: { backgroundColor: colors.dangerSurface, color: colors.danger },
+    notice: { padding: 10 },
+  }),
+);

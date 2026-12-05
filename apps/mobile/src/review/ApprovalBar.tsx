@@ -12,6 +12,7 @@ import {
   View,
 } from "react-native";
 import type { MobileApprovalState } from "../model/approval.ts";
+import { createMobileStyles, useMobileStyles } from "../ui/theme.ts";
 import type { ReviewDecision } from "./controller.ts";
 
 interface ApprovalBarProps {
@@ -19,12 +20,19 @@ interface ApprovalBarProps {
   refusal?: ClientError | undefined;
   submitting: boolean;
   requiresApprovalComment: boolean;
+  drafts: Partial<Record<ReviewDecision, string>>;
+  setDraft: (decision: ReviewDecision, value: string) => void;
   reload: () => Promise<void>;
   submit: (decision: ReviewDecision, comment?: string) => Promise<Result<{ ok: true }>>;
   openWebUrl: (url: string) => Promise<unknown>;
 }
 
 const labels = { approve: "Approve", request_changes: "Request changes", reject: "Reject" };
+const decisionFlags = {
+  approve: "canApprove",
+  request_changes: "canRequestChanges",
+  reject: "canReject",
+} as const;
 
 function refusalText(refusal: ClientError) {
   switch (refusal.code) {
@@ -46,19 +54,21 @@ export function ApprovalBar({
   refusal,
   submitting,
   requiresApprovalComment,
+  drafts,
+  setDraft,
   reload,
   submit,
   openWebUrl,
 }: ApprovalBarProps) {
+  const { colors, styles } = useMobileStyles(reviewStyles);
   const [decision, setDecision] = useState<ReviewDecision>();
-  const [comment, setComment] = useState("");
   const [browserError, setBrowserError] = useState(false);
   if (!approvalState) return null;
 
   if (approvalState.mode === "stale")
     return (
       <View style={[styles.bar, styles.stale]}>
-        <Text accessibilityRole="alert" style={styles.warning}>
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warning}>
           {refusal?.code === "event_stream_unavailable"
             ? "Live updates stopped. Reload the review."
             : "Artifact updated — reload diff"}
@@ -66,6 +76,7 @@ export function ApprovalBar({
         <DecisionButton
           label="Reload review"
           onPress={() => {
+            setDecision(undefined);
             void reload();
           }}
           disabled={submitting}
@@ -76,7 +87,9 @@ export function ApprovalBar({
   if (approvalState.mode === "web_only")
     return (
       <View style={styles.bar}>
-        <Text style={styles.body}>{refusal ? refusalText(refusal) : approvalState.reason}</Text>
+        <Text accessibilityLiveRegion="polite" style={refusal ? styles.error : styles.body}>
+          {refusal ? refusalText(refusal) : approvalState.reason}
+        </Text>
         {approvalState.webHandoffUrl && (
           <DecisionButton
             label="Review & Approve in Web App"
@@ -91,7 +104,7 @@ export function ApprovalBar({
           />
         )}
         {browserError && (
-          <Text accessibilityRole="alert" style={styles.error}>
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
             Could not open the web app. Try again.
           </Text>
         )}
@@ -100,22 +113,28 @@ export function ApprovalBar({
 
   function openComment(next: ReviewDecision) {
     setDecision(next);
-    setComment("");
+  }
+
+  function closeComment() {
+    if (decision) setDraft(decision, "");
+    setDecision(undefined);
   }
 
   const decisionsAllowed =
     approvalState.canApprove || approvalState.canRequestChanges || approvalState.canReject;
-  const modalVisible = decision !== undefined && decisionsAllowed;
+  const comment = decision ? (drafts[decision] ?? "") : "";
   return (
     <View style={styles.bar}>
       {approvalState.mode === "require_diff" && (
         <Text style={styles.body}>Open diff to unlock Approve. Review each bound artifact.</Text>
       )}
       {approvalState.mode === "not_eligible" && !refusal && (
-        <Text style={styles.body}>{approvalState.reason}</Text>
+        <Text accessibilityLiveRegion="polite" style={styles.body}>
+          {approvalState.reason}
+        </Text>
       )}
       {refusal && (
-        <Text accessibilityRole="alert" style={styles.error}>
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
           {refusalText(refusal)}
         </Text>
       )}
@@ -148,14 +167,15 @@ export function ApprovalBar({
           )}
         </View>
       )}
-      {submitting && <ActivityIndicator accessibilityLabel="Submitting decision" />}
-      {decision && (
+      {submitting && (
+        <ActivityIndicator color={colors.accent} accessibilityLabel="Submitting decision" />
+      )}
+      {decision && approvalState[decisionFlags[decision]] && (
         <Modal
-          visible={modalVisible}
           animationType="fade"
           transparent
           onRequestClose={() => {
-            if (!submitting) setDecision(undefined);
+            if (!submitting) closeComment();
           }}
         >
           <KeyboardAvoidingView
@@ -170,32 +190,32 @@ export function ApprovalBar({
               <TextInput
                 accessibilityLabel="Decision comment"
                 placeholder="Explain your decision"
-                placeholderTextColor="#526277"
+                placeholderTextColor={colors.muted}
                 multiline
                 autoFocus
                 editable={!submitting}
                 value={comment}
-                onChangeText={setComment}
+                onChangeText={(value) => setDraft(decision, value)}
                 style={styles.input}
               />
               {refusal && (
-                <Text accessibilityRole="alert" style={styles.error}>
+                <Text
+                  accessibilityRole="alert"
+                  accessibilityLiveRegion="polite"
+                  style={styles.error}
+                >
                   {refusalText(refusal)}
                 </Text>
               )}
               <View style={styles.actions}>
-                <DecisionButton
-                  label="Cancel"
-                  disabled={submitting}
-                  onPress={() => setDecision(undefined)}
-                />
+                <DecisionButton label="Cancel" disabled={submitting} onPress={closeComment} />
                 <DecisionButton
                   label={submitting ? "Sending…" : labels[decision]}
                   primary
                   disabled={submitting || !comment.trim()}
                   onPress={() => {
                     void submit(decision, comment).then((result) => {
-                      if (result.ok) setDecision(undefined);
+                      if (result.ok) closeComment();
                     });
                   }}
                 />
@@ -219,6 +239,7 @@ function DecisionButton({
   disabled?: boolean;
   primary?: boolean;
 }) {
+  const { styles } = useMobileStyles(reviewStyles);
   return (
     <Pressable
       accessibilityRole="button"
@@ -237,58 +258,60 @@ function DecisionButton({
   );
 }
 
-const styles = StyleSheet.create({
-  bar: {
-    backgroundColor: "#FFFFFF",
-    borderTopWidth: 1,
-    borderColor: "#D6E0EB",
-    padding: 12,
-    gap: 8,
-  },
-  stale: { backgroundColor: "#FFF3D6", borderColor: "#F0D698" },
-  body: { color: "#3E5169", fontSize: 14, lineHeight: 19 },
-  warning: { color: "#784901", fontWeight: "700", fontSize: 15 },
-  error: { color: "#8B2222", fontSize: 14, lineHeight: 19 },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  button: {
-    minHeight: 44,
-    justifyContent: "center",
-    alignItems: "center",
-    borderRadius: 8,
-    backgroundColor: "#EAF1FB",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  primary: { backgroundColor: "#1549A6" },
-  primaryText: { color: "#FFFFFF", fontWeight: "700", textAlign: "center" },
-  buttonText: { color: "#17438B", fontWeight: "700", textAlign: "center" },
-  disabled: { opacity: 0.62 },
-  pressed: { opacity: 0.78 },
-  overlay: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    padding: 20,
-    backgroundColor: "#101F3AC0",
-  },
-  modal: {
-    width: "100%",
-    maxWidth: 480,
-    gap: 12,
-    padding: 18,
-    borderRadius: 14,
-    backgroundColor: "#FFFFFF",
-  },
-  heading: { color: "#10223C", fontSize: 20, fontWeight: "700" },
-  input: {
-    minHeight: 110,
-    color: "#10223C",
-    backgroundColor: "#F4F7FB",
-    borderColor: "#CAD8EA",
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 12,
-    fontSize: 16,
-    textAlignVertical: "top",
-  },
-});
+const reviewStyles = createMobileStyles((colors) =>
+  StyleSheet.create({
+    bar: {
+      backgroundColor: colors.surface,
+      borderTopWidth: 1,
+      borderColor: colors.border,
+      padding: 12,
+      gap: 8,
+    },
+    stale: { backgroundColor: colors.warningSurface, borderColor: colors.warning },
+    body: { color: colors.muted, fontSize: 14, lineHeight: 19 },
+    warning: { color: colors.warning, fontWeight: "700", fontSize: 15 },
+    error: { color: colors.danger, fontSize: 14, lineHeight: 19 },
+    actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+    button: {
+      minHeight: 44,
+      justifyContent: "center",
+      alignItems: "center",
+      borderRadius: 8,
+      backgroundColor: colors.accentSurface,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+    },
+    primary: { backgroundColor: colors.accent },
+    primaryText: { color: colors.onAccent, fontWeight: "700", textAlign: "center" },
+    buttonText: { color: colors.accent, fontWeight: "700", textAlign: "center" },
+    disabled: { opacity: 0.62 },
+    pressed: { opacity: 0.78 },
+    overlay: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 20,
+      backgroundColor: colors.scrim,
+    },
+    modal: {
+      width: "100%",
+      maxWidth: 480,
+      gap: 12,
+      padding: 18,
+      borderRadius: 14,
+      backgroundColor: colors.surface,
+    },
+    heading: { color: colors.text, fontSize: 20, fontWeight: "700" },
+    input: {
+      minHeight: 110,
+      color: colors.text,
+      backgroundColor: colors.background,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 8,
+      padding: 12,
+      fontSize: 16,
+      textAlignVertical: "top",
+    },
+  }),
+);

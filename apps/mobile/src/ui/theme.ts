@@ -9,6 +9,8 @@ const light = {
   accent: "#075B66",
   accentSurface: "#DBF1F1",
   onAccent: "#FFFFFF",
+  success: "#14532D",
+  successSurface: "#DDF5E7",
   warning: "#814800",
   warningSurface: "#FFF0D8",
   danger: "#A32836",
@@ -25,6 +27,8 @@ const dark: typeof light = {
   accent: "#83DDDB",
   accentSurface: "#193C42",
   onAccent: "#0D272B",
+  success: "#ADF0C8",
+  successSurface: "#1B3D31",
   warning: "#FFD18B",
   warningSurface: "#47341C",
   danger: "#FFACB3",
@@ -96,4 +100,13 @@ const darkTheme = theme(dark);
 
 export function useMobileTheme() {
   return useColorScheme() === "dark" ? darkTheme : lightTheme;
+}
+
+export function createMobileStyles<T>(create: (colors: typeof light) => T) {
+  return { light: create(light), dark: create(dark) };
+}
+
+export function useMobileStyles<T>(variants: { light: T; dark: T }) {
+  const { colors } = useMobileTheme();
+  return { styles: colors === dark ? variants.dark : variants.light, colors };
 }
