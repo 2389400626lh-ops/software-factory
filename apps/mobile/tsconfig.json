@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "customConditions": ["react-native"],
+    "types": ["node", "react"]
+  },
+  "include": ["app", "src", "test", "app.config.ts"]
+}
