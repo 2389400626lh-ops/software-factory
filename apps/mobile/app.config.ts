@@ -24,8 +24,8 @@ const applicationId =
 const configuredOrigin = process.env.APP_SERVER_ORIGIN?.trim();
 if (
   !configuredOrigin &&
-  process.env.EXPO_OFFLINE !== "1" &&
-  (process.env.EAS_BUILD === "true" || appEnvironment !== "staging")
+  (process.env.EAS_BUILD === "true" ||
+    (process.env.EXPO_OFFLINE !== "1" && appEnvironment !== "staging"))
 ) {
   throw new Error(
     `APP_SERVER_ORIGIN is required for ${appEnvironment} builds (refusing placeholder origin).`,

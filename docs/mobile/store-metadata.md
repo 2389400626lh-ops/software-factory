@@ -36,7 +36,7 @@ Capture this set on each phone layout using the seeded demo workspace. Use relea
 2. **Diff** showing the changed file and a readable added/removed hunk.
 3. **Evidence** showing verification gate outcomes and the evidence list.
 4. **Approve** showing an eligible low-risk decision on the run.
-5. **High-risk review** showing the **Open in Web App** handoff.
+5. **High-risk review** showing the **Review & Approve in Web App** handoff.
 
 Export opaque PNGs. Upload the iPhone captures to the corresponding App Store Connect Media Manager slots and check the current required display sizes. Upload a consistent Android set in phone screenshots (2–8 accepted), with at least four 1080 × 1920 captures for Play's portrait recommendation. Keep the taller set for verifying UI coverage and use it where the console accepts it. Review the cropped/scaled listing previews before publishing. [Apple screenshot specifications](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/) · [Play preview assets](https://support.google.com/googleplay/android-developer/answer/9866151)
 
@@ -66,6 +66,6 @@ Paste this into App Store Connect **App Review Information** or **Beta App Revie
 >
 > In **Inbox**, open **[pending low-risk demo run title]**. Open **Diff** to see the proposed changes and **Evidence** to inspect the verification results. Tap **Approve** and confirm the run status. This account is an eligible reviewer who did not author the change. Available actions depend on workspace policy, reviewer eligibility, and the current artifact. Open the current diff first when a medium-risk review requires it.
 >
-> Open **[high-risk demo run title]** and tap **Open in Web App**. The browser may ask you to sign in with the same credentials. High-risk decisions are web-only and still require an eligible reviewer. Use the low-risk run for the end-to-end mobile approval.
+> Open **[high-risk demo run title]** and tap **Review & Approve in Web App**. The browser may ask you to sign in with the same credentials. High-risk decisions are web-only and still require an eligible reviewer. Use the low-risk run for the end-to-end mobile approval.
 >
 > Notifications are optional. If you need another pending sample or help accessing the demo, contact **[review contact]**.

@@ -5,6 +5,7 @@ import {
   createNotificationsController,
   type Navigation,
   type PushPermission,
+  resolvePushEnvironment,
 } from "../src/notifications/controller.ts";
 
 const origin = "https://factory.example.test";
@@ -200,5 +201,20 @@ describe("notification and app link navigation", () => {
     const path = "dev.agentrail.factory://runs/r_42?untrusted=true";
     expect(redirectSystemPath({ initial: true, path })).toBe("/");
     expect(redirectSystemPath({ initial: false, path })).toBeNull();
+  });
+
+  it("derives push environment from platform and signed APNs entitlement, not APP_ENV", () => {
+    expect(
+      resolvePushEnvironment({ platform: "ios", isDev: false, apnsEntitlement: "production" }),
+    ).toBe("production");
+    expect(
+      resolvePushEnvironment({ platform: "ios", isDev: false, apnsEntitlement: "development" }),
+    ).toBe("sandbox");
+    expect(
+      resolvePushEnvironment({ platform: "ios", isDev: true, apnsEntitlement: "production" }),
+    ).toBe("sandbox");
+    expect(
+      resolvePushEnvironment({ platform: "android", isDev: true, apnsEntitlement: "development" }),
+    ).toBe("production");
   });
 });

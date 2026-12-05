@@ -1,6 +1,6 @@
 # Mobile Apps Plan (iOS & Android)
 
-**Status:** Planning complete (2026-12-04); ready for Wave 0 (`PR-M0` / ADR-0025) and parallel store account enrollment.  
+**Status:** All 10 PRs (`PR-M0`–`PR-M10`) and all 4 cross-vendor reviews (`PR-M0-R`, `PR-W1-R`, `PR-W2-R`, `PR-W3-R`) implemented and integrated on `mobile/integration` (2026-12-04); ready for owner store enrollment, live APNs/FCM credentials, and physical-device QA (`docs/mobile/qa-checklist.md`).  
 **Target release:** Single Expo (React Native) app in `apps/mobile` shipping to Apple App Store (iOS) and Google Play Store (Android).  
 **Primary workflow (v1):** Tap native push notification -> inspect diff and verification evidence -> approve, request changes, or reject (with high-risk handoff to web).
 

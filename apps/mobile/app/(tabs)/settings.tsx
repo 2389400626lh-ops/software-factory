@@ -1,7 +1,7 @@
 import type { MobileSessionSummary } from "@agentrail/contracts";
 import Constants from "expo-constants";
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Alert, Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useMobileSession } from "../../src/auth/context.tsx";
 import { useMobileNotifications } from "../../src/notifications/context.tsx";
@@ -169,10 +169,18 @@ export default function SettingsScreen() {
                 busy: notifications.busy,
               }}
               style={[styles.button, styles.secondary]}
-              onPress={notifications.enable}
+              onPress={
+                notifications.permission === "denied"
+                  ? () => void Linking.openSettings()
+                  : notifications.enable
+              }
             >
               <Text style={styles.secondaryLabel}>
-                {notifications.busy ? "Checking notifications…" : "Enable Push Notifications"}
+                {notifications.busy
+                  ? "Checking notifications…"
+                  : notifications.permission === "denied"
+                    ? "Open Notification Settings"
+                    : "Enable Push Notifications"}
               </Text>
             </Pressable>
           )}

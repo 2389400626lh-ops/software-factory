@@ -4,17 +4,15 @@ import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 import type { MobileNavigationInput } from "../model/deep-link.ts";
-import type { PushAdapter } from "./controller.ts";
+import { type PushAdapter, resolvePushEnvironment } from "./controller.ts";
 
 export const serverOrigin = String(Constants.expoConfig?.extra?.serverOrigin ?? "");
 export const platform: MobilePlatform = Platform.OS === "ios" ? "ios" : "android";
-const developmentApns =
-  platform === "ios" &&
-  Constants.expoConfig?.ios?.entitlements?.["aps-environment"] === "development";
-export const environment: MobilePushEnvironment =
-  __DEV__ || developmentApns || Constants.expoConfig?.extra?.appEnvironment !== "production"
-    ? "sandbox"
-    : "production";
+export const environment: MobilePushEnvironment = resolvePushEnvironment({
+  platform,
+  isDev: __DEV__,
+  apnsEntitlement: Constants.expoConfig?.ios?.entitlements?.["aps-environment"],
+});
 
 export const nativePush: PushAdapter = {
   async getPermission() {

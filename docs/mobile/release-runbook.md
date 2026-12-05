@@ -21,7 +21,7 @@ Deploy preview and production on separate HTTPS origins using the [hosted deploy
 | `HOSTED_APNS_TEAM_ID` | Apple Developer team ID |
 | `HOSTED_APNS_KEY_ID` | APNs signing key ID |
 | `HOSTED_APNS_BUNDLE_ID` | Exact bundle ID for this deployment |
-| `HOSTED_APNS_ALLOWED_ENVIRONMENTS` | `production` for both TestFlight and App Store. Use `development` for a sandbox-signed staging device build. |
+| `HOSTED_APNS_ALLOWED_ENVIRONMENTS` | `production` for both TestFlight and App Store. Use `sandbox` (or `sandbox,production`) for a sandbox-signed staging device build. |
 | `HOSTED_IOS_APP_ID` | Signed application identifier, normally `<Team ID>.<bundle ID>` |
 
 **Android** · Register each package as a Firebase Android app. Supply its `google-services.json` to native prebuild, for example through an EAS file variable read by `android.googleServicesFile`. Enable Firebase Cloud Messaging API v1. Create a dedicated service account with permission to send FCM messages in that project and store its key in the hosted secret manager. Play submission uses a separate service account. [Expo Android push credentials](https://docs.expo.dev/push-notifications/fcm-credentials/) · [FCM HTTP v1 authorization](https://firebase.google.com/docs/cloud-messaging/auth-server)

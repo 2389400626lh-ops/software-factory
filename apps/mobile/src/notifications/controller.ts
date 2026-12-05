@@ -1,4 +1,8 @@
-import type { MobilePushDeviceRegistrationRequest } from "@agentrail/contracts";
+import type {
+  MobilePlatform,
+  MobilePushDeviceRegistrationRequest,
+  MobilePushEnvironment,
+} from "@agentrail/contracts";
 import type { HostedMobileClient } from "@agentrail/sdk";
 import {
   createPendingNavigation,
@@ -8,6 +12,19 @@ import {
 } from "../model/deep-link.ts";
 
 export type PushPermission = "undetermined" | "denied" | "granted";
+
+/**
+ * Resolves the hosted push environment from platform and signed APNs entitlement, never APP_ENV.
+ * TestFlight preview builds use production APNs tokens; Android FCM always uses "production".
+ */
+export function resolvePushEnvironment(input: {
+  platform: MobilePlatform;
+  isDev: boolean;
+  apnsEntitlement?: unknown;
+}): MobilePushEnvironment {
+  if (input.platform === "android") return "production";
+  return input.isDev || input.apnsEntitlement === "development" ? "sandbox" : "production";
+}
 
 export interface PushAdapter {
   getPermission(): Promise<PushPermission>;

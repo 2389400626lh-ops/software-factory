@@ -124,6 +124,7 @@ function parsePreview({ text, truncated }: TextPreview): DiffPreview {
     return file;
   };
 
+  let hasBinaryPatch = false;
   for (const [i, raw] of lines.entries()) {
     const line = raw.replace(/\r$/, "");
     if (hunk && line.startsWith("\\ No newline at end of file")) {
@@ -170,8 +171,10 @@ function parsePreview({ text, truncated }: TextPreview): DiffPreview {
         line.startsWith("deleted file mode ") ||
         line.startsWith("rename from ") ||
         line.startsWith("copy from ") ||
-        line.startsWith("Binary files "))
+        line.startsWith("Binary files ") ||
+        line === "GIT binary patch")
     ) {
+      if (line.startsWith("Binary files ") || line === "GIT binary patch") hasBinaryPatch = true;
       file.meta ??= [];
       file.meta.push(line);
     } else if (file && (line.startsWith("rename to ") || line.startsWith("copy to "))) {
@@ -188,7 +191,10 @@ function parsePreview({ text, truncated }: TextPreview): DiffPreview {
     }
   }
 
-  return files.length ? { files, truncated } : { files, text, truncated };
+  const effectiveTruncated = truncated || hasBinaryPatch;
+  return files.length
+    ? { files, truncated: effectiveTruncated }
+    : { files, text, truncated: effectiveTruncated };
 }
 
 export function parseUnifiedDiff(text: string, limits?: PreviewLimits): DiffPreview {

@@ -443,6 +443,12 @@ export function createRunReviewController(
       snapshot.detail?.events.some(({ id }) => id === event.id)
     )
       return;
+    if (
+      event.type === "approval.decided" &&
+      snapshot.approval &&
+      acceptedBinding === bindingKey(snapshot.approval)
+    )
+      return;
     if (snapshot.submitting) {
       bufferedEvents.push(event);
       return;

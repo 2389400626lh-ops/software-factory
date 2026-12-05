@@ -142,15 +142,28 @@ function FileSection({ file, wrap }: { file: DiffFile; wrap: boolean }) {
         <Text style={[styles.pill, styles.added]}>+{file.additions}</Text>
         <Text style={[styles.pill, styles.removed]}>−{file.deletions}</Text>
       </Pressable>
-      {expanded &&
-        (file.hunks.length ? (
-          file.hunks.map((hunk, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: Hunks are immutable and headers may repeat.
-            <HunkSection key={`${index}-${hunk.header}`} hunk={hunk} wrap={wrap} />
-          ))
-        ) : (
-          <Text style={[styles.muted, styles.notice]}>No line changes in this preview.</Text>
-        ))}
+      {expanded && (
+        <View>
+          {file.meta && file.meta.length > 0 && (
+            <View style={styles.hunk}>
+              {file.meta.map((entry, index) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: Metadata lines are immutable.
+                <Text key={`${index}-${entry}`} style={styles.muted}>
+                  {entry}
+                </Text>
+              ))}
+            </View>
+          )}
+          {file.hunks.length ? (
+            file.hunks.map((hunk, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: Hunks are immutable and headers may repeat.
+              <HunkSection key={`${index}-${hunk.header}`} hunk={hunk} wrap={wrap} />
+            ))
+          ) : !file.meta?.length ? (
+            <Text style={[styles.muted, styles.notice]}>No line changes in this preview.</Text>
+          ) : null}
+        </View>
+      )}
     </View>
   );
 }
