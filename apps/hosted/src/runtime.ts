@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import type { ApprovalChannel } from "@agentrail/contracts";
 import type { Notifier } from "@agentrail/notify";
 import { coreSource, createApp } from "@agentrail/server";
@@ -7,7 +6,8 @@ import { workflows } from "./events.ts";
 import { type Mode, pooledExecutor, simulatedExecutor } from "./executor.ts";
 import type { HostedOptions } from "./index.ts";
 import type { User, Workspace } from "./model.ts";
-import { type openStorage, workspaceBlobs } from "./storage.ts";
+import { hostedSinks } from "./placement.ts";
+import type { openStorage } from "./storage.ts";
 export async function runtime(
   w: Workspace,
   storage: Awaited<ReturnType<typeof openStorage>>,
@@ -17,20 +17,32 @@ export async function runtime(
   delay: number,
   version: string,
   notifier?: Notifier,
+  directory?: import("./scim.ts").HostedDirectory,
+  sinks = hostedSinks(options.placement),
 ) {
   const scope = { tenantId: w.tenantId, teamId: w.teamId },
     store = await storage.open(scope);
   try {
-    const blobs = workspaceBlobs(join(storage.path(scope), "blobs"), scope),
+    const blobs = storage.blobs(scope),
       source = await coreSource(store, { pollMs: storage.mode === "postgres" ? 1000 : 0 });
     const adapter =
       options.executor ??
       (mode === "simulated"
         ? simulatedExecutor()
         : (mode === "e2b" || mode === "vercel") && options.poolDriver
-          ? pooledExecutor(mode, storage.catalog, scope, options.poolDriver)
+          ? pooledExecutor(mode, sinks.store(scope, storage.catalog), scope, options.poolDriver)
           : undefined);
-    const worker = coordinator(store, source, blobs, getWorkspace, adapter, mode, delay, notifier);
+    const worker = coordinator(
+      store,
+      source,
+      blobs,
+      getWorkspace,
+      adapter,
+      mode,
+      delay,
+      notifier,
+      directory,
+    );
     const clients = new Map<string, ReturnType<typeof createApp>>();
     await worker.resume();
     return {

@@ -1,12 +1,8 @@
 import type { Binding, ErrorInfo, FanoutStage, StageInstance, Usage } from "@agentrail/contracts";
 import type { ProducedArtifact } from "../contract.ts";
-import {
-  branchAgent,
-  branchGates,
-  branchPushRef,
-  metricsOf,
-  partitionViolation,
-} from "../fanout.ts";
+import { branchAgent, branchGates, metricsOf, partitionViolation } from "../fanout.ts";
+import { remainingLoopBudget } from "../loop-reservation.ts";
+import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import { type BranchRecord, branchStage } from "../state.ts";
 import {
   connectionNeeds,
@@ -23,6 +19,7 @@ import { type DecisionContext, emit, iso, refuse } from "./context.ts";
 import { beginBranches, branchIn, liveFanout } from "./fanout-state.ts";
 import { firstGate, gatesOf } from "./gates.ts";
 import { settleFanout } from "./integration.ts";
+import { stopLoopForBudget } from "./loop.ts";
 import { expireLease, releaseLease } from "./session.ts";
 import { block, status } from "./status.ts";
 
@@ -37,7 +34,7 @@ export function startFanout(
   stage: FanoutStage,
   attempt: number,
 ): "started" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   const spent = budgetOf(m);
   if (spent.exceeded) {
     block(
@@ -149,7 +146,7 @@ function recordBranchArtifact(
       derivedFrom,
       ...(prev ? { supersedes: prev.hash } : {}),
       sizeBytes: a.sizeBytes ?? 0,
-      sensitivity: decl?.sensitivity ?? "normal",
+      sensitivity: spawnOutputSensitivity(m.s.inputs, decl?.sensitivity),
       ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
       ...(a.git
         ? {
@@ -191,13 +188,7 @@ export function onBranchOutcome(
   const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
     case "submitted": {
-      const invalid = invalidOutputs(
-        m,
-        body,
-        o.artifacts,
-        undefined,
-        branchPushRef(m.s.runId, b.branch),
-      );
+      const invalid = invalidOutputs(m, body, o.artifacts, undefined, `refs/heads/${b.gitBranch}`);
       if (invalid)
         return failBranch(
           m,
@@ -290,6 +281,8 @@ function failBranch(
   stageCompleted(m, instance, "failed", usage, error, resume);
   const at = branchIn(m, instance);
   if (!at) return;
+  const allowance = remainingLoopBudget(m.s, m.config, m.now);
+  if (allowance && allowance.maxCostUsd <= 0) return stopLoopForBudget(m);
   if (retryable && at.b.errorRetries < 1) {
     emit(m, "stage.retry_scheduled", {
       runId: m.s.runId,
@@ -331,6 +324,11 @@ function completeBranch(
   });
   const live = liveFanout(m);
   if (live?.f.branches.every((x) => x.phase === "done")) settleFanout(m, live.f, live.def);
+  else if (
+    live?.f.branches.some((b) => b.phase === "ready") &&
+    (remainingLoopBudget(m.s, m.config, m.now)?.maxCostUsd ?? Infinity) <= 0
+  )
+    stopLoopForBudget(m);
 }
 
 /** A branch's gates: satisfied makes it a candidate; anything else disqualifies it. */

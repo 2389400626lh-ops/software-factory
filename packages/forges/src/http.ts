@@ -56,9 +56,16 @@ export const statusKey = (run: string, stage: string) => `ar-${digest(run, stage
 export const effectMarker = (run: string, key: string) =>
   `<!-- factory:effect ${digest(run, key)} -->`;
 export function identityKey(identity: ForgeIdentity): string {
-  return identity.kind === "gitlab"
-    ? `user:gitlab/${encodeURIComponent(identity.origin)}/${identity.userId}`
-    : `user:bitbucket/${identity.accountUuid.replace(/^\{|\}$/g, "").toLowerCase()}`;
+  switch (identity.kind) {
+    case "gitlab":
+      return `user:gitlab/${encodeURIComponent(identity.origin)}/${identity.userId}`;
+    case "bitbucket":
+      return `user:bitbucket/${identity.accountUuid.replace(/^\{|\}$/g, "").toLowerCase()}`;
+    case "azure_devops":
+      return `user:azure_devops/${encodeURIComponent(identity.origin)}/${identity.userId}`;
+    case "forgejo":
+      return `user:forgejo/${encodeURIComponent(identity.origin)}/${identity.userId}`;
+  }
 }
 export function unresolvedCommitters(
   commits: readonly ForgeCommit[],

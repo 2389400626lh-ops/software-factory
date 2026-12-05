@@ -123,9 +123,10 @@ export function workspaceBlobs(dir: string, scope: TeamScope): BlobStore {
     },
   };
 }
+export const catalogScope = { tenantId: "00000000-0000-0000-0000-000000000001", teamId: "catalog" };
 export async function openStorage(dir: string) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const root = { tenantId: "00000000-0000-0000-0000-000000000001", teamId: "catalog" };
+  const root = catalogScope;
   const path = (s: TeamScope) => join(dir, "workspaces", s.tenantId, s.teamId);
   const mode = process.env.HOSTED_STORAGE;
   if (mode && mode !== "sqlite" && mode !== "postgres") throw Error("Invalid HOSTED_STORAGE");
@@ -148,6 +149,7 @@ export async function openStorage(dir: string) {
       return {
         mode: "postgres" as const,
         path,
+        blobs: (s: TeamScope) => workspaceBlobs(join(path(s), "blobs"), s),
         catalog: db.bind(root, verifyJournal),
         open: async (s: TeamScope) => db.bind(s, verifyJournal),
         provision: (s: TeamScope) => provisionHostedTeam(admin, s),
@@ -170,6 +172,7 @@ export async function openStorage(dir: string) {
   return {
     mode: "sqlite" as const,
     path,
+    blobs: (s: TeamScope) => workspaceBlobs(join(path(s), "blobs"), s),
     catalog: await openSqlite(open, join(dir, "catalog.sqlite")),
     open: workspace,
     provision: async (s: TeamScope) => {

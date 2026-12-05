@@ -4,6 +4,7 @@ export type * from "./agent.ts";
 export type * from "./approval-policy.ts";
 export type * from "./artifact-manifest.ts";
 export type * from "./common.ts";
+export type * from "./domain.ts";
 export type * from "./events.ts";
 export type * from "./evidence-card.ts";
 export type * from "./factory.ts";

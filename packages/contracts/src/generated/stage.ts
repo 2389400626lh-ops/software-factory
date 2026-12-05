@@ -175,6 +175,7 @@ export type WaitStage = StageCommon & {
   /** The longest the stage may wait. Required with 'until' and 'event'. */
   timeout?: Duration;
   on_timeout?: "continue" | "expire" | "fail";
+  calendar?: Identifier;
 } & Required<Pick<StageCommon, "id">>;
 
 /**
@@ -210,7 +211,10 @@ export type LoopStage = StageCommon & {
    */
   until: Cel;
   body: Stage[];
+  /** Required for compilation. Omission is readable in historical v1beta1 documents. */
   max_iterations?: number;
+  iteration_budget?: LoopBudget;
+  total_budget?: LoopBudget;
 } & Required<Pick<StageCommon, "id">>;
 
 /** The agent stage a fanout copies. Each copy gets the id '<fanout id>.b<n>'. */
@@ -292,6 +296,9 @@ export type StagePatch = {
   integrate?: { [key: string]: unknown };
   body?: StageOverlayEntry[];
   max_iterations?: number;
+  iteration_budget?: LoopBudget;
+  total_budget?: LoopBudget;
+  calendar?: Identifier;
 };
 
 /**
@@ -299,3 +306,8 @@ export type StagePatch = {
  * stage of the same id. Without 'kind' it patches that stage.
  */
 export type StageOverlayEntry = Stage | StagePatch;
+
+export type LoopBudget = {
+  max_cost_usd?: number;
+  max_duration?: Duration;
+};

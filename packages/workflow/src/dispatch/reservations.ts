@@ -63,6 +63,7 @@ export async function reservePaths(
     port.reserve(
       {
         key: leaseId,
+        ...(holder.kind === "run" && holder.loopBranch && { loopBranch: holder.loopBranch }),
         repository,
         paths,
         holder,

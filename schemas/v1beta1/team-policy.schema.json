@@ -61,6 +61,20 @@
         },
         "never_auto": {
           "$ref": "#/$defs/NeverAuto"
+        },
+        "autonomy": {
+          "$ref": "#/$defs/AutonomyFloors"
+        },
+        "calendar_protection": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "$ref": "common.schema.json#/$defs/DottedName"
+          },
+          "additionalProperties": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "description": "Required calendar by effect class. Refuse an unguarded effect at compile and recheck the calendar or consume a matching override at submission."
         }
       }
     },
@@ -251,6 +265,78 @@
           "$ref": "common.schema.json#/$defs/Sha256"
         }
       }
+    },
+    "AutonomyFloors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min_runs",
+        "human_agreement",
+        "reverts_14d",
+        "false_positives",
+        "high_findings",
+        "audit_sample",
+        "audit_backlog_max_age",
+        "audit_backlog_max_count",
+        "demote_on"
+      ],
+      "properties": {
+        "min_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "human_agreement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["comparator", "value"],
+          "properties": {
+            "comparator": {
+              "type": "string",
+              "enum": [">", ">="]
+            },
+            "value": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "reverts_14d": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "false_positives": {
+          "const": 0
+        },
+        "high_findings": {
+          "const": 0
+        },
+        "audit_sample": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "audit_backlog_max_age": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "audit_backlog_max_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "demote_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["revert", "incident", "failed_audit", "policy_tightening", "audit_backlog"]
+          },
+          "uniqueItems": true,
+          "minItems": 5
+        }
+      },
+      "description": "Apply after overlays and again at earned-state evaluation. Only raise min_runs, agreement and audit_sample, only lower reverts and backlog limits. At equal agreement values > is stricter than >=. Missing evidence or effective thresholds require human approval."
     }
   }
 }

@@ -129,7 +129,8 @@ function plan(input: GatePassInput, deps: GatePassDeps) {
   }
   const registry = byKind(deps.evaluators);
   const names = new Set<string>();
-  const gates: PlannedGate[] = input.gates.map((gate, index) => {
+  const gates: PlannedGate[] = input.gates.map((resolved, index) => {
+    const gate = input.fresh ? { ...resolved, fresh: true as const } : resolved;
     if (names.has(gate.name)) {
       throw new RangeError(`gate ${JSON.stringify(gate.name)} is listed twice`);
     }
@@ -298,6 +299,11 @@ export async function runGatePass(
 
   // ---- Verifier sandbox -----------------------------------------------------------------------
   // A pass workspace is started lazily for each runner. It can supply isolated gate workspaces.
+  const freshRunners = new Set(
+    gates
+      .filter(({ gate }) => gate.fresh)
+      .map(({ gate }) => gate.spec.runner ?? input.benchLease?.runner),
+  );
   const slots = new Map<string, WorkspaceSlot<VerifierPass>>();
   const everySlot: WorkspaceSlot[] = [];
   const startLimit = deps.verifierStartTimeoutMs ?? DEFAULT_VERIFIER_START_TIMEOUT_MS;
@@ -372,6 +378,9 @@ export async function runGatePass(
         () =>
           provider(change, {
             ...(runner !== undefined ? { runner } : {}),
+            ...(runner === "bench" &&
+              input.benchLease?.passId === input.passId && { benchLease: input.benchLease }),
+            ...(freshRunners.has(runner) ? { fresh: true } : {}),
             signal: pass.signal,
           }),
         execution,
@@ -439,8 +448,10 @@ export async function runGatePass(
       );
       const ctx: GateContext = {
         gate,
+        ...(gate.fresh ? { fresh: true } : {}),
         change,
         reader: deps.reader,
+        ...(input.artifacts && { artifacts: input.artifacts }),
         evidence: deps.evidence,
         signal: controller.signal,
         ...(workspace ? { workspace } : {}),
@@ -478,7 +489,11 @@ export async function runGatePass(
     }
     const startError = (message: string) =>
       finish(engineError(`The verifier sandbox did not start: ${message}`), { retryable: true });
-    const acquired = await acquireWorkspace(deps.verifier, gate.spec.runner, execution);
+    const acquired = await acquireWorkspace(
+      deps.verifier,
+      gate.spec.runner ?? input.benchLease?.runner,
+      execution,
+    );
     if (acquired === ABORTED || pass.signal.aborted) return ABORTED;
     if (!acquired.ok) return startError(acquired.message);
     const workspace = acquired.workspace;
@@ -503,7 +518,7 @@ export async function runGatePass(
 
   const runGate = async (planned: PlannedGate): Promise<GateRunDone | Aborted> => {
     const { gate, evaluator } = planned;
-    const policy = evaluator ? cachePolicyOf(evaluator) : "never";
+    const policy = evaluator && !gate.fresh ? cachePolicyOf(evaluator) : "never";
     const key: GateCacheKey = {
       definitionDigest: planned.definitionDigest,
       artifactHash,

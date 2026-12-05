@@ -39,7 +39,9 @@
  */
 import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
+import type { BenchPlacement } from "@agentrail/gates";
 import type { StoreTransaction } from "@agentrail/store";
+import { dispatchGatePass } from "./bench-dispatch.ts";
 import { gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
@@ -48,6 +50,7 @@ import type {
   Effector,
   EffectRequest,
   EffectResult,
+  GatePassRequest,
   GatePassRunner,
   IntegrationResult,
   Result,
@@ -91,6 +94,12 @@ export type SchedulerOptions = {
   engine: WorkflowEngine;
   executor: AgentStageExecutor;
   gates: GatePassRunner;
+  benchPlacement?: BenchPlacement;
+  /** The composition root binds a domain reader and measurement freshness to this run and stage. */
+  gatePassInputs?(
+    run: RunView,
+    stage: GatePassRequest["stage"],
+  ): Pick<GatePassRequest, "artifacts" | "fresh">;
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
@@ -287,7 +296,7 @@ export function createScheduler(options: SchedulerOptions) {
       };
     const actor = effectActor(fx);
     // One start per delivery attempt (ADR-0018): a redelivery is recorded too, under its own key.
-    await engine.handle({
+    const receipt = await engine.handle({
       key: `effect-start:${effect.key}:${effect.attempt.n}`,
       stream: runStream(job.runId),
       actor,
@@ -295,7 +304,15 @@ export function createScheduler(options: SchedulerOptions) {
     });
     const after = await engine.view(job.runId);
     const started = after?.effects[job.idempotencyKey];
-    if (!after || started?.status !== "started") return { skipped: true };
+    if (
+      !receipt.ok ||
+      !receipt.ids.length ||
+      !after ||
+      started?.status !== "started" ||
+      (started.calendarStartId && !receipt.ids.some((id) => id === started.calendarStartId)) ||
+      (fx.status === "started" && started.starts === fx.starts)
+    )
+      return { skipped: true };
     // A run that ended (a cancel accepted) makes no new write, even for an effect started before;
     // only its revert runs after the end.
     if (
@@ -310,6 +327,14 @@ export function createScheduler(options: SchedulerOptions) {
       runId: job.runId,
       stage: fx.stage,
       idempotencyKey: job.idempotencyKey,
+      ...(started.calendar && {
+        calendar: {
+          scope: started.calendar.scope,
+          ...(started.calendar.consumedOverrideId && {
+            overrideId: started.calendar.consumedOverrideId,
+          }),
+        },
+      }),
       effect: fx.effect,
       ...(approval
         ? { approval: { approvalId: approval.approvalId, bindsTo: approval.bindsTo } }
@@ -400,7 +425,7 @@ export function createScheduler(options: SchedulerOptions) {
           baseRef: first.baseRef,
           baseSha: first.baseSha,
           branches,
-          targetRef: integrateRef(v.runId, def.id),
+          targetRef: integrateRef(v.runId, def.id, f.stage.iteration),
           output: branches[0]?.change.name ?? "change",
         },
         observeStop.signal,
@@ -650,9 +675,13 @@ export function createScheduler(options: SchedulerOptions) {
     const controller = new AbortController();
     // A person's rerun bypasses the cache: the gates they named, or all of them. The pass's
     // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
+    const inputs = options.gatePassInputs?.(v, pass.stage);
     const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
     const done = (async () => {
-      const result = await options.gates.run(
+      const result = await dispatchGatePass(
+        config,
+        options.gates,
+        options.benchPlacement,
         {
           runId: v.runId,
           stage: pass.stage,
@@ -661,10 +690,12 @@ export function createScheduler(options: SchedulerOptions) {
           gates,
           workItem: v.workItem,
           ...(extra ? { rerun: extra } : {}),
+          ...(inputs?.artifacts && { artifacts: inputs.artifacts }),
+          ...((inputs?.fresh || extra?.length === 0) && { fresh: true }),
         },
         controller.signal,
       );
-      if (stopping && controller.signal.aborted) return;
+      if (controller.signal.aborted) return;
       let feedback: string | undefined;
       if (result.ok && result.value.feedback)
         feedback = await engine.options.blobs.put(result.value.feedback.text, "text/markdown");
@@ -790,7 +821,11 @@ export function createScheduler(options: SchedulerOptions) {
         at?.kind === "fanout" &&
         !TERMINAL.has(v?.status ?? "canceled") &&
         v?.fanout?.branches.some((b) => b.passId === passId && b.phase === "gates");
-      if (!branch && (at?.kind !== "gates" || at.passId !== passId)) pass.controller.abort();
+      if (
+        (v && TERMINAL.has(v.status)) ||
+        (!branch && (at?.kind !== "gates" || at.passId !== passId))
+      )
+        pass.controller.abort();
     }
     // The in-process worker takes what is ready, while it has free slots; a worker in another
     // process is woken to look.

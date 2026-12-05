@@ -16,4 +16,4 @@ spec:
   verify_commands:
     build: make build
   egress: { allow: [] }
-  lifetime: { ttl: 1h }
+  lifetime: { ttl: 1h, idle_timeout: 2m }

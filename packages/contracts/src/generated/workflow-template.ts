@@ -14,6 +14,7 @@ import type {
   PinnedWorkflowRef,
   PrincipalRef,
   RiskTier,
+  Sha256,
 } from "./common.ts";
 import type { GatePatch, GateSpec } from "./gate.ts";
 import type { Stage, StageOverlayEntry } from "./stage.ts";
@@ -82,6 +83,7 @@ export type ArtifactDecl = {
    * types those expressions from it.
    */
   schema?: ArtifactSchema;
+  schema_digest?: Sha256;
 };
 
 /**
@@ -125,7 +127,7 @@ export type AutonomyFields = {
     reverts_14d?: number;
   };
   /** Events that drop the mode back to 'approve' automatically. */
-  demote_on?: Array<"revert" | "incident">;
+  demote_on?: Array<"revert" | "incident" | "failed_audit" | "policy_tightening" | "audit_backlog">;
   /** The share of auto-approved runs sent to a review queue. */
   audit_sample?: number;
 };
@@ -151,6 +153,11 @@ export type WorkflowSpec = {
   approvals?: { [key: string]: ApprovalPolicySpec };
   autonomy?: Autonomy;
   profiles?: WorkflowProfiles;
+  inputs?: { [key: string]: {
+    type: ArtifactType;
+    schema_digest: Sha256;
+  } };
+  requires_capabilities?: string[];
 };
 
 /**
@@ -176,6 +183,11 @@ export type WorkflowOverlaySpec = {
   approvals?: { [key: string]: ApprovalPolicyPatch };
   autonomy?: AutonomyFields;
   profiles?: WorkflowProfiles;
+  inputs?: { [key: string]: {
+    type: ArtifactType;
+    schema_digest: Sha256;
+  } };
+  requires_capabilities?: string[];
 };
 
 /**

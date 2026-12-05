@@ -1,3 +1,7 @@
+import type { LoopCompletedPayload } from "@agentrail/contracts";
+import { iterationPath } from "./loop.ts";
+import { type ActiveLoop, foldLoop } from "./loop-state.ts";
+import { foldWait, type WaitJournal } from "./wait.ts";
 /**
  * The run projection: one row per run stream, folded from the run's catalog events and nothing
  * else, so `replay` rebuilds it exactly. The run domain decides against it, and decides *through*
@@ -20,6 +24,7 @@ import type {
   EventEnvelope,
   FactoryEvent,
   GitPointer,
+  HandoffBinding,
   Limits,
   Principal,
   RiskTier,
@@ -153,6 +158,8 @@ export type ApprovalRecord = {
 };
 
 export type EffectRecord = {
+  calendar?: import("@agentrail/contracts").DispatchCalendarProof;
+  calendarStartId?: string;
   key: string;
   stage: StageInstance;
   effect: string;
@@ -247,13 +254,14 @@ export type FanoutRecord = {
   partitioned: boolean;
   /** In branch order, `b1` first. */
   branches: BranchRecord[];
-  selected?: { strategy: string; kept: string[] };
+  selected?: { strategy: string; kept: string[]; objectives?: string[] };
   integrated?: { outcome: "merged" | "conflict"; artifactHash?: string; conflictPaths?: string[] };
   /** The latest merge asked of the outbox: its timer, and how many were asked. */
   integration?: { timer: string; n: number };
 };
 
 export type TimerRecord = {
+  waitFiredId?: string;
   timerId: string;
   purpose: TimerPurpose;
   fireAt: string;
@@ -332,6 +340,7 @@ export type SpawnPlan = {
     workItemId: string;
     runId: string;
     dependsOn: string[];
+    inputs?: HandoffBinding[];
   }[];
   /** The latest creation asked of the outbox: its timer, and how many were asked. */
   request?: { timer: string; n: number };
@@ -343,6 +352,7 @@ export type SpawnPlan = {
 export type Answer = { questionId: string; text: string; question?: string };
 
 export type Current =
+  | { kind: "wait"; stage: StageInstance }
   | {
       kind: "agent";
       stage: StageInstance;
@@ -407,7 +417,10 @@ export type Current =
     }
   | { kind: "none" };
 
-export type RunView = {
+export type RunView = WaitJournal & {
+  loop?: ActiveLoop;
+  loopResults?: Record<string, LoopCompletedPayload>;
+  iterationBoards?: Record<string, NonNullable<RunView["blackboard"]>>;
   approvalRecheck?: { approvalStage: string; effectStage: string };
   closedReviewHead?: string;
   contributors?: Principal[];
@@ -542,6 +555,7 @@ export type RunView = {
    */
   parentRunId?: string;
   riskFloor?: RiskTier;
+  inputs?: HandoffBinding[];
   /** Wave 4 (P2-40b): this run's spawn stages' plans, by stage id. */
   spawned?: Record<string, SpawnPlan>;
   /** Wave 4 (ADR-0020 §4): the previews open now, oldest first. Absent when none is. */
@@ -581,7 +595,7 @@ export const revertKeyOf = (runId: string) => `${runId}:revert:1:github.revert`;
 /** The timer that closes a `verify_live` pass's window. */
 export const windowTimerOf = (passId: string) => `${passId}:window`;
 
-export const stageKey = (s: StageInstance) => `${s.id}#${s.attempt}`;
+export const stageKey = (s: StageInstance) => `${iterationPath(s)}#${s.attempt}`;
 /** `stageKey`, and the fanout branch when there is one: one key per attempt of one branch. */
 export const attemptKey = (s: StageInstance) =>
   s.branch === undefined ? stageKey(s) : `${stageKey(s)}#${s.branch}`;
@@ -590,25 +604,32 @@ export const sameStageInstance = (a: StageInstance | undefined, b: StageInstance
   a !== undefined &&
   b !== undefined &&
   a.id === b.id &&
+  a.iteration === b.iteration &&
   a.attempt === b.attempt &&
   a.branch === b.branch;
 const same = sameStageInstance;
 
 export function passIdFor(runId: string, stage: StageInstance, n: number): string {
-  const id = stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`;
+  const id =
+    stage.branch === undefined ? iterationPath(stage) : `${iterationPath(stage)}.${stage.branch}`;
   return `${runId}:${id}:${stage.attempt}:pass${n}`;
 }
 
 /** A fanout branch's stage instance. */
 export const branchStage = (f: FanoutRecord, b: BranchRecord): StageInstance => ({
-  id: f.stage.id,
+  ...f.stage,
   attempt: b.attempt,
   branch: b.branch,
 });
 
 /** The run's fanout branch an event's stage names (any attempt of it). */
 function branchOf(s: RunView, stage: StageInstance | undefined): BranchRecord | undefined {
-  if (stage?.branch === undefined || s.fanout?.stage.id !== stage.id) return undefined;
+  if (
+    stage?.branch === undefined ||
+    s.fanout?.stage.id !== stage.id ||
+    s.fanout.stage.iteration !== stage.iteration
+  )
+    return undefined;
   return s.fanout.branches.find((b) => b.branch === stage.branch);
 }
 
@@ -914,7 +935,8 @@ export function reduceRun(
           ...(pending.answer ? { answer: pending.answer } : {}),
           ...(resume === undefined ? {} : { resume }),
         };
-      } else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
+      } else if (p.kind === "wait") s.current = { kind: "wait", stage: p.stage };
+      else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
       else if (p.kind === "effect") s.current = { kind: "effect", stage: p.stage };
       else if (p.kind === "fanout") s.current = { kind: "fanout", stage: p.stage };
       else if (p.kind === "spawn") s.current = { kind: "spawn", stage: p.stage };
@@ -929,7 +951,7 @@ export function reduceRun(
       const p = e.payload;
       s.spawned = {
         ...s.spawned,
-        [p.stage.id]: {
+        [iterationPath(p.stage)]: {
           stage: p.stage,
           template: p.template,
           ...(p.tasks === undefined ? {} : { tasks: p.tasks }),
@@ -939,6 +961,7 @@ export function reduceRun(
             workItemId: c.workItemId,
             runId: c.runId,
             dependsOn: [...c.dependsOn],
+            ...(c.inputs && { inputs: c.inputs }),
           })),
         },
       };
@@ -946,7 +969,7 @@ export function reduceRun(
     }
     case "stage.completed": {
       // A spawn stage that completed created every child it planned.
-      const plan = s.spawned?.[e.payload.stage.id];
+      const plan = s.spawned?.[iterationPath(e.payload.stage)];
       if (
         plan &&
         e.payload.outcome === "succeeded" &&
@@ -1333,6 +1356,10 @@ export function reduceRun(
     case "effect.started": {
       const fx = s.effects[e.payload.idempotencyKey];
       if (fx) {
+        if (e.payload.calendar) {
+          fx.calendar = e.payload.calendar;
+          fx.calendarStartId = e.id;
+        }
         fx.status = "started";
         fx.starts = (fx.starts ?? 0) + 1;
       }
@@ -1376,7 +1403,7 @@ export function reduceRun(
       const spawn = check || merge || paths ? undefined : parseSpawnTimer(p.timerId);
       if (spawn) {
         // A spawn stage's children, asked of the outbox; it bounds no wait.
-        const plan = s.spawned?.[spawn.stage.id];
+        const plan = s.spawned?.[iterationPath(spawn.stage)];
         if (plan) plan.request = { timer: p.timerId, n: spawn.n };
       } else if (paths) {
         // A branch waits for the reservation in its way to end; the timer bounds no wait of the
@@ -1398,7 +1425,15 @@ export function reduceRun(
         if (s.fanout && same(s.fanout.stage, merge.stage))
           s.fanout.integration = { timer: p.timerId, n: merge.n };
       } else if (p.purpose === "wait" || p.purpose === "input_expiry") {
-        if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
+        if (
+          p.approvalId === undefined &&
+          !p.timerId.includes(":retry:") &&
+          !p.timerId.includes(":stage-wait:") &&
+          !p.timerId.includes(":loop:") &&
+          !p.timerId.includes(":loop-finish:") &&
+          !p.timerId.includes(":loop-expiry:")
+        )
+          s.waitTimer = p.timerId;
       }
       if (p.purpose === "revert_watch")
         s.revertWatch = {
@@ -1455,7 +1490,11 @@ export function reduceRun(
       const p = e.payload;
       const f = s.fanout;
       if (!f || !same(f.stage, p.stage)) break;
-      f.selected = { strategy: p.strategy, kept: p.kept.map((k) => k.branch) };
+      f.selected = {
+        strategy: p.strategy,
+        kept: p.kept.map((k) => k.branch),
+        ...(f.stage.iteration !== undefined && p.objectives && { objectives: p.objectives }),
+      };
       for (const k of p.kept) {
         const b = f.branches.find((x) => x.branch === k.branch);
         if (b) b.kept = true;
@@ -1563,7 +1602,11 @@ export function reduceRun(
     case "timer.fired":
     case "timer.canceled": {
       const t = s.timers[e.payload.timerId];
-      if (t) t.open = false;
+      if (t) {
+        t.open = false;
+        if (e.type === "timer.fired" && t.timerId.startsWith("wait:stage-wait:"))
+          t.waitFiredId = e.id;
+      }
       if (s.waitTimer === e.payload.timerId) delete s.waitTimer;
       // The reservation in a branch's way has ended, or a person retried: it is offered again.
       const waited = s.fanout?.branches.find(
@@ -1575,6 +1618,8 @@ export function reduceRun(
     default:
       break;
   }
+  foldWait(s, e);
+  foldLoop(s, e);
   return s;
 }
 
@@ -1623,6 +1668,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
     ...(e.payload.groups === undefined ? {} : { groups: [...e.payload.groups] }),
     ...(e.payload.parentRunId === undefined ? {} : { parentRunId: e.payload.parentRunId }),
+    ...(e.payload.inputs && { inputs: e.payload.inputs }),
     ...(e.payload.riskFloor === undefined ? {} : { riskFloor: e.payload.riskFloor }),
   };
 }

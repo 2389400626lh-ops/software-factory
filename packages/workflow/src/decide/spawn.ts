@@ -1,7 +1,9 @@
 import type { SpawnStage, StageInstance } from "@agentrail/contracts";
+import { iterationPath } from "../loop.ts";
 import {
   checkTaskList,
   childCap,
+  outputOf,
   SPAWN_LIMITS,
   SPAWN_RETRY_MS,
   SPAWN_TRIES,
@@ -13,6 +15,7 @@ import {
   TASKS_TYPE,
   taskListOf,
 } from "../spawn.ts";
+import { authorizeSpawnInputs, scopedSpawnStage, spawnOutputSensitivity } from "../spawn-inputs.ts";
 import { stageCompleted } from "./artifacts.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, emit } from "./context.ts";
@@ -94,7 +97,8 @@ export function startSpawn(
   stage: SpawnStage,
   attempt: number,
 ): "started" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  stage = scopedSpawnStage(stage, m.config.definition.spec.stages);
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   status(m, "running", { reason: "stage_started", stage: instance });
   emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "spawn" });
   const refused = (detail: string): "blocked" => {
@@ -106,7 +110,7 @@ export function startSpawn(
   // The list the stage names: for `<stage>.<output>`, the one that stage wrote, whatever a later
   // stage wrote under the same name (P2-F77, M4).
   const list = stage.from === undefined ? undefined : taskListOf(m.s, stage.from);
-  const planned = m.s.spawned?.[stage.id];
+  const planned = m.s.spawned?.[iterationPath(instance)];
   if (planned) {
     if (planned.tasks !== list?.hash)
       return refused(
@@ -139,20 +143,47 @@ export function startSpawn(
       );
     tasks = checked.tasks;
   }
+  const target = m.config.spawns?.[stage.id];
+  const template = target?.workflow ?? stage.template;
+  const inherited = spawnOutputSensitivity(m.s.inputs);
+  if (inherited === "restricted" && !target?.inputs?.length)
+    return refused("A restricted run requires typed handoffs for its children.");
+  const inputs =
+    target?.inputs?.map((input) => ({
+      ...input,
+      sensitivity: spawnOutputSensitivity(m.s.inputs, input.sensitivity),
+    })) ?? [];
+  if (stage.inputs?.length && !target?.inputs?.length)
+    return refused("Missing compiled spawn inputs.");
+  const children = [];
+  for (const task of tasks) {
+    const ids = spawnedIds(spawnKey(m.s.runId, iterationPath(instance), task.id));
+    const bindings = authorizeSpawnInputs(
+      m.deps.handoffs,
+      {
+        parentRunId: m.s.runId,
+        childRunId: ids.runId,
+        workflow: template,
+        caller: m.s.workItem.requester,
+      },
+      inputs,
+      (input) => outputOf(m.s, input.ref),
+    );
+    if (!bindings.ok) return refused(bindings.error.message);
+    children.push({
+      ...ids,
+      task: task.id,
+      title: bindings.value.length ? task.id : task.title.slice(0, 200) || task.id,
+      dependsOn: [...(task.dependsOn ?? [])],
+      ...(bindings.value.length && { inputs: bindings.value }),
+    });
+  }
   emit(m, "spawn.planned", {
     runId: m.s.runId,
     stage: instance,
-    // The child workflow as this run's configuration resolved it (`name@version`, `RunConfig
-    // .spawns`), never the stage's selector: every child of the plan runs that version, whatever
-    // version is the latest when each is created (P2-F77, M4).
-    template: m.config.spawns?.[stage.id]?.workflow ?? stage.template,
+    template,
     ...(list === undefined ? {} : { tasks: list.hash }),
-    children: tasks.map((t) => ({
-      task: t.id,
-      title: t.title.slice(0, 200) || t.id,
-      ...spawnedIds(spawnKey(m.s.runId, stage.id, t.id)),
-      dependsOn: [...(t.dependsOn ?? [])],
-    })),
+    children,
   });
   requestChildren(m, instance, 1, 0);
   return "started";
@@ -166,7 +197,7 @@ export function startSpawn(
 export function onSpawned(m: DecisionContext, cmd: Extract<RunCommand, { type: "spawn_result" }>) {
   const cur = m.s.current;
   if (cur.kind !== "spawn") return;
-  const plan = m.s.spawned?.[cur.stage.id];
+  const plan = m.s.spawned?.[iterationPath(cur.stage)];
   const request = plan?.request;
   if (!plan || !request || request.timer !== cmd.timerId) return;
   const r: SpawnResultBody = cmd.result ?? {

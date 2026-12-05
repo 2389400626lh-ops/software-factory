@@ -42,6 +42,6 @@ export function appendNote(
     branch: b.branch,
     text,
     ...(board?.digest === undefined ? {} : { previousDigest: board.digest }),
-    digest: noteDigest(board?.digest, noteId, b.branch, text),
+    digest: noteDigest(board?.digest, noteId, m.s.loop ? b.gitBranch : b.branch, text),
   });
 }

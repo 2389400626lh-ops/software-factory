@@ -11,19 +11,18 @@
  *
  * Errors are values that name the file and the JSON Pointer of the offending value.
  *
- * Phase 2 (P2-37): `fanout` stages compile (fanout.ts). A workflow has at most one, since every
+ * Phase 2 (P2-37): `fanout` stages compile (fanout.ts). The top level has at most one, since its
  * fanout's branches push to `factory/<run>/b<n>`, and no other stage may be named like a branch.
  * Its branches are checked as an agent stage is; its gates, its selection's metrics and judge,
  * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
  * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
- * `loop` and `wait` are still refused.
+ * Each bounded loop body may have one additional fanout, scoped to its iteration.
  *
  * Wave 4 (P2-40b): `spawn` stages compile (spawn.ts). The workflow a stage spawns must be one of
  * this factory's, its `from` an earlier agent stage's `factory/tasks` output, and its `params`
  * ones the child workflow declares; the child's declared params are pinned in `RunConfig.spawns`,
  * so a task list's params are checked before any child is created. Workflows that spawn each other
- * in a cycle don't compile, whichever of them is asked for. A spawn's `inputs` are refused: no
- * contract hands an artifact to a child yet.
+ * in a cycle don't compile, whichever of them is asked for. Typed inputs pin the child declaration and producer output reference.
  *
  * Wave 4 (P2-40a, ADR-0019): compiled on the coordinator under a team policy
  * (`CompileOptions.teamPolicy`), each workflow is brought up to the policy's floors (floors.ts):
@@ -38,6 +37,7 @@ import {
   type ApprovalPolicySpec,
   type ArtifactDecl,
   type Budgets,
+  boundedLoop,
   type Defaults,
   type Factory,
   type FanoutStage,
@@ -53,16 +53,18 @@ import {
   type TeamPolicyPin,
   type TeamPolicySpec,
   type TemplatePin,
+  unguardedCalendarEffects,
   validate,
   type WorkflowDefinition,
   type WorkItem,
 } from "@agentrail/contracts";
-import { parseGlobs } from "@agentrail/gates";
+import { parseDuration, parseGlobs } from "@agentrail/gates";
 import { canonical, digestOf, hashBytes } from "./canonical.ts";
 import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
 import { applyFloors, type FloorRaise } from "./floors.ts";
+import { loopBody, loopLimits, loopScope, splitOutputRef } from "./loop.ts";
 import { type Retention, validRetention, withinRetentionCeiling } from "./retention.ts";
 
 // The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
@@ -71,7 +73,9 @@ export * from "./floors.ts";
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
 import { globsMayOverlap } from "./partition-overlap.ts";
 import { type ParamTypes, paramProblem, paramTypes, TASKS_TYPE, taskSource } from "./spawn.ts";
+import { compileSpawnInputs, type SpawnInput, scopedSpawnStage } from "./spawn-inputs.ts";
 import { builtinTemplates } from "./templates.ts";
+import { waitScope } from "./wait.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
 export type FactoryDocument = { file: string; data: unknown };
@@ -119,6 +123,8 @@ export type RunConfig = {
    * that need an approval, and the team budget admission checks. Present with `teamPolicy`.
    */
   policy?: TeamPolicySpec;
+  /** Registry classifications pinned for calendar-protected dispatch. */
+  effectClasses?: Record<string, string>;
   /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
   floors?: FloorRaise[];
   /**
@@ -133,7 +139,7 @@ export type RunConfig = {
    * it (`name@version`), and the JSON type of each param that workflow declares, so a task list's
    * params are checked whole before any child is created. Absent without a spawn stage.
    */
-  spawns?: Record<string, { workflow: string; params: ParamTypes }>;
+  spawns?: Record<string, { workflow: string; params: ParamTypes; inputs?: SpawnInput[] }>;
 };
 
 export type CompiledWorkflow = RunConfig & { configDigest: string };
@@ -176,6 +182,7 @@ export type CompileOptions = {
   loadAgent: LoadAgent;
   /** Effector names the factory has. When given, an effect stage naming another is an error. */
   effectors?: readonly string[];
+  effectClass?: (effector: string) => string | undefined;
   /** Include the built-in templates (dev.issue-to-pr) as bases and as workflows. Default true. */
   builtins?: boolean;
   /**
@@ -511,15 +518,21 @@ function checkSpawnCycles(
   defined: readonly Defined[],
   err: (file: string, path: ReadonlyArray<string | number>, code: string, message: string) => void,
 ) {
-  const edges = new Map<Defined, { to: Defined; index: number; id: string }[]>();
-  for (const d of defined)
-    edges.set(
-      d,
-      expandStages(d.definition.spec.stages).flatMap((s, index) => {
-        const to = s.kind === "spawn" ? resolveWorkflow(defined, s.template) : undefined;
-        return to ? [{ to, index, id: s.id }] : [];
-      }),
-    );
+  const edges = new Map<Defined, { to: Defined; path: (string | number)[]; id: string }[]>();
+  for (const d of defined) {
+    const links: { to: Defined; path: (string | number)[]; id: string }[] = [];
+    const visit = (stages: Stage[], prefix: (string | number)[]) => {
+      for (const [i, s] of stages.entries()) {
+        const path = [...prefix, i];
+        if (s.kind === "loop") visit(s.body, [...path, "body"]);
+        if (s.kind !== "spawn") continue;
+        const to = resolveWorkflow(defined, s.template);
+        if (to) links.push({ to, path, id: s.id });
+      }
+    };
+    visit(d.definition.spec.stages, ["spec", "stages"]);
+    edges.set(d, links);
+  }
   /** The way from `from` back to `target`, when there is one. */
   const wayBack = (from: Defined, target: Defined, seen: Set<Defined>): Defined[] | undefined => {
     if (from === target) return [from];
@@ -537,7 +550,7 @@ function checkSpawnCycles(
       if (!back) continue;
       err(
         d.entry.file,
-        ["spec", "stages", edge.index, "template"],
+        [...edge.path, "template"],
         "spawn-cycle",
         `stage ${edge.id} spawns ${refOf(edge.to)}, which leads back to this workflow: ${[d, ...back].map(refOf).join(" → ")}`,
       );
@@ -581,7 +594,8 @@ function expandStages(stages: Stage[]): Stage[] {
         policy: approval,
         ...(stage.when === undefined ? {} : { when: stage.when }),
       });
-    } else out.push(stage);
+    } else if (stage.kind === "loop") out.push({ ...stage, body: expandStages(stage.body) });
+    else out.push(stage);
   }
   return out;
 }
@@ -592,8 +606,15 @@ async function compileOne(
   ctx: Context,
 ): Promise<CompiledWorkflow | undefined> {
   const spec = raw.spec;
-  const stages = expandStages(spec.stages);
-  const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages } };
+  const top = expandStages(spec.stages);
+  const entries = top.flatMap((s, i) => [
+    { stage: s, path: [i] as (string | number)[] },
+    ...(s.kind === "loop" ? loopBody(s).map((stage, j) => ({ stage, path: [i, "body", j] })) : []),
+  ]);
+  const stages = entries.map(({ stage }) =>
+    stage.kind === "spawn" ? scopedSpawnStage(stage, top) : stage,
+  );
+  const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages: top } };
   const artifacts: Record<string, ArtifactDecl> = spec.artifacts ?? {};
   const gates: Record<string, GateSpec> = {};
   const approvals: Record<string, ApprovalPolicySpec> = {};
@@ -602,20 +623,56 @@ async function compileOne(
   const runners: Record<string, RunnerSpec> = {};
   const pools: Record<string, PoolSpec> = Object.fromEntries(ctx.pools);
   const spawns: NonNullable<RunConfig["spawns"]> = {};
-  const at = (i: number, ...rest: Array<string | number>) => ["spec", "stages", i, ...rest];
+  const at = (i: number, ...rest: Array<string | number>) => [
+    "spec",
+    "stages",
+    ...(entries[i]?.path ?? [i]),
+    ...rest,
+  ];
 
   // Stage ids are unique (expanded approval stages included).
   const seen = new Set<string>();
-  const fanouts = stages.filter((s) => s.kind === "fanout").length;
+  const fanouts = top.filter((s) => s.kind === "fanout").length;
   let fanoutsSeen = 0;
   stages.forEach((s, i) => {
-    if (["loop", "wait"].includes(s.kind))
-      ctx.err(
-        at(i, "kind"),
-        "unsupported-stage",
-        `stage kind ${s.kind} isn't supported by the 1b engine yet`,
-      );
-    if (s.kind === "fanout" && ++fanoutsSeen > 1)
+    if (s.kind === "loop") {
+      if (!boundedLoop(s))
+        ctx.err(
+          at(i, "max_iterations"),
+          "loop-bound",
+          "A loop requires a positive max_iterations.",
+        );
+      if (entries[i]?.path.length !== 1)
+        ctx.err(at(i, "kind"), "nested-loop", "Nested loops cannot be dispatched.");
+      if (s.body.filter((b) => b.kind === "fanout").length > 1)
+        ctx.err(at(i, "body"), "one-fanout", "A loop body may contain one fanout.");
+      const limits = loopLimits(s, { ...ctx.factoryDefaults.limits, ...spec.defaults?.limits });
+      if (!Object.values(limits).every((n) => Number.isFinite(n) && n > 0))
+        ctx.err(at(i), "loop-budget", "A loop requires finite positive cost and time limits.");
+    }
+    if (s.kind === "wait") {
+      if (
+        (s.calendar || s.until === "calendar.in_window") &&
+        !(s.calendar && s.until === "calendar.in_window")
+      )
+        ctx.err(
+          at(i, "until"),
+          "calendar-binding",
+          "A calendar wait requires a named calendar and until: calendar.in_window.",
+        );
+      if (s.calendar && s.on_timeout === "continue")
+        ctx.err(
+          at(i, "on_timeout"),
+          "calendar-timeout",
+          "A calendar wait cannot continue outside its window.",
+        );
+      for (const field of ["for", "timeout"] as const) {
+        const duration = s[field];
+        if (duration && (parseDuration(duration) ?? Infinity) > 8e15)
+          ctx.err(at(i, field), "wait-duration", "The wait deadline must fit in a UTC timestamp.");
+      }
+    }
+    if (s.kind === "fanout" && entries[i]?.path.length === 1 && ++fanoutsSeen > 1)
       ctx.err(
         at(i, "kind"),
         "one-fanout",
@@ -700,7 +757,13 @@ async function compileOne(
           `output ${out} isn't declared in spec.artifacts`,
         );
     for (const [j, input] of (stage.inputs ?? []).entries()) {
-      const { name, producer } = taskSource(input);
+      const { name, producer } = splitOutputRef(input);
+      if (
+        name === "best" &&
+        producer &&
+        stages.slice(0, stageIndex).some((s) => s.kind === "loop" && s.id === producer)
+      )
+        continue;
       if (!(name in artifacts)) {
         ctx.err(
           path("inputs", j),
@@ -873,6 +936,8 @@ async function compileOne(
       );
       checkFanout(stage, (...rest) => at(i, ...rest));
     } else if (stage.kind === "gate") {
+      const gateRunner = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
+      if (stage.runner || gateRunner === "bench") runner(gateRunner, at(i, "runner"));
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
     } else if (stage.kind === "spawn") {
       const target = resolveWorkflow(ctx.workflows, stage.template);
@@ -891,7 +956,18 @@ async function compileOne(
             "spawn-params",
             `${refOf(target)} is spawned with params: ${bad}`,
           );
-        spawns[stage.id] = { workflow: refOf(target), params };
+        const inputs = compileSpawnInputs(
+          stage.inputs ?? [],
+          artifacts,
+          stages.slice(0, i),
+          target.definition.spec.inputs,
+        );
+        if (!inputs.ok) ctx.err(at(i, "inputs"), "unsupported-spawn-inputs", inputs.error.message);
+        spawns[stage.id] = {
+          workflow: refOf(target),
+          params,
+          ...(inputs.ok && inputs.value.length ? { inputs: inputs.value } : {}),
+        };
       }
       if (stage.from !== undefined) {
         // `<output>`, or `<stage>.<output>`: a task list an earlier agent stage submits. Read as
@@ -918,12 +994,6 @@ async function compileOne(
             `stage ${stage.id} spawns from ${stage.from}, which no earlier agent stage outputs`,
           );
       }
-      if (stage.inputs !== undefined)
-        ctx.err(
-          at(i, "inputs"),
-          "unsupported-spawn-inputs",
-          `stage ${stage.id}'s inputs can't be handed to its children yet; put what a child needs in its task`,
-        );
     } else if (stage.kind === "approval") {
       if (isTemplate(stage.policy)) {
         // Any policy the template can name: every policy the workflow and .factory/ define.
@@ -937,7 +1007,11 @@ async function compileOne(
           "unknown-effector",
           `effector ${stage.effector} isn't installed`,
         );
-      if (stage.input !== undefined && !(stage.input in artifacts))
+      if (
+        stage.input !== undefined &&
+        !(stage.input in artifacts) &&
+        !stages.slice(0, i).some((s) => s.kind === "loop" && stage.input === s.id + ".best")
+      )
         ctx.err(
           at(i, "input"),
           "unknown-artifact",
@@ -995,8 +1069,23 @@ async function compileOne(
     if (!c.ok) ctx.err(["spec", "risk", "classify", i, "when"], "cel", c.error);
   }
   for (const [i, stage] of stages.entries()) {
+    if (stage.kind === "loop") {
+      const c = checkCel(stage.until, loopScope(scope, stage.id, 1, 0));
+      if (!c.ok) ctx.err(at(i, "until"), "cel", c.error);
+    }
+    if (stage.kind === "wait" && !stage.calendar) {
+      const parent = entries[i]?.path.length === 3 ? stage.id.split(".")[0] : undefined;
+      const base = parent ? loopScope(scope, parent, 1, 0) : scope;
+      const expression = stage.until ?? stage.event?.when;
+      if (expression) {
+        const checked = checkCel(expression, waitScope(base, stage.event ? {} : undefined));
+        if (!checked.ok)
+          ctx.err(at(i, ...(stage.event ? ["event", "when"] : ["until"])), "cel", checked.error);
+      }
+    }
     if (stage.when !== undefined) {
-      const c = checkCel(stage.when, scope);
+      const parent = entries[i]?.path.length === 3 ? stage.id.split(".")[0] : undefined;
+      const c = checkCel(stage.when, parent ? loopScope(scope, parent, 1, 0) : scope);
       if (!c.ok) ctx.err(at(i, "when"), "cel", c.error);
     }
   }
@@ -1082,7 +1171,22 @@ async function compileOne(
       ...(out.harnessModels === undefined ? {} : { harnessModels: out.harnessModels }),
     };
   }
+  const classes: Record<string, string> = Object.create(null);
+  const floors = floored.policy?.floors;
+  if (floors?.calendar_protection) {
+    for (const id of unguardedCalendarEffects(top, floors, (effector) => {
+      const classification = ctx.options.effectClass?.(effector);
+      if (classification) classes[effector] = classification;
+      return classification;
+    }))
+      ctx.err(
+        ["spec", "stages"],
+        "team_policy_calendar",
+        `Effect stage ${id} needs a trusted classification and a preceding unconditional wait on its required calendar.`,
+      );
+  }
   const config: RunConfig = {
+    ...(Object.keys(classes).length > 0 && { effectClasses: classes }),
     pin,
     source: {
       file: entry.file,

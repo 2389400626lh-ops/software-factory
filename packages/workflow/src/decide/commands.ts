@@ -83,6 +83,7 @@ export type EffectResultBody =
   | { ok: false; error: ErrorInfo; retryable: boolean };
 
 export type RunCommand =
+  | import("../wait.ts").WaitCommand
   | import("./review-previews.ts").ReviewBody
   | import("./control.ts").ControlBody
   | {
@@ -278,6 +279,8 @@ export type RunCommand =
     };
 
 export type DomainDeps = {
+  handoffs?: import("../spawn-inputs.ts").HandoffAuthority;
+  calendars?: import("../wait.ts").ChangeCalendars;
   restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
   configs: { get(digest: string): CompiledWorkflow | undefined };

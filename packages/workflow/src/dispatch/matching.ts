@@ -3,6 +3,7 @@ import type { StoreTransaction } from "@agentrail/store";
 import type { Result, WorkerHello, WorkerRefusal, WorkerWelcome } from "../contract.ts";
 import { MCP_PROVIDER, poolRunsMcp } from "../decide.ts";
 import { agentPool } from "../dispatch-request.ts";
+import { branchResources } from "../loop.ts";
 import { agentAttempts, type RunView } from "../state.ts";
 import { type DispatchContext, kick } from "./context.ts";
 import { DEFAULT_DENY, type WorkerGrant } from "./options.ts";
@@ -10,7 +11,9 @@ import { ok, refuse } from "./refusals.ts";
 
 /** One admission slot per attempt: a run's, or one of its fanout branches'. */
 export const slotOf = (runId: string, stage: StageInstance) =>
-  stage.branch === undefined ? runId : `${runId}/${stage.branch}`;
+  stage.branch === undefined
+    ? runId
+    : (branchResources(runId, stage)?.leaseKey ?? `${runId}/${stage.branch}`);
 
 export type MatchingGrant = Pick<WorkerGrant, "pools" | "tags" | "trusted">;
 

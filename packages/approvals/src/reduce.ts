@@ -69,7 +69,6 @@ function requested(
     timers: [],
   };
   if (p.expiresAt !== undefined) opened.expiresAt = time(p.expiresAt);
-  if (p.wouldAutoApprove !== undefined) opened.wouldAutoApprove = p.wouldAutoApprove;
   if (policy) {
     opened.exclude = effectiveExclusions(policy.exclude);
     opened.decisions = [...(policy.decisions ?? DEFAULT_DECISIONS)];

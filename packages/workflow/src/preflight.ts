@@ -89,15 +89,20 @@ export type PreflightResultBody =
   | { skipped: true };
 
 export const preflightTimerId = (runId: string, stage: StageInstance, n: number) =>
-  `${runId}:preflight:${stage.id}:${stage.attempt}:${n}`;
+  `${runId}:preflight:${stage.id}${stage.iteration ? ":i" + stage.iteration : ""}:${stage.attempt}:${n}`;
 
 /** The attempt and the check number a preflight timer names, or undefined for any other timer. */
 export function parsePreflightTimer(
   timerId: string,
 ): { stage: StageInstance; n: number } | undefined {
-  const m = /:preflight:([a-z][a-z0-9_]*):(\d+):(\d+)$/.exec(timerId);
+  const m = /:preflight:([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?)(?::i(\d+))?:(\d+):(\d+)$/.exec(
+    timerId,
+  );
   if (!m) return undefined;
-  return { stage: { id: m[1] as string, attempt: Number(m[2]) }, n: Number(m[3]) };
+  return {
+    stage: { id: m[1] as string, attempt: Number(m[3]), ...(m[2] && { iteration: Number(m[2]) }) },
+    n: Number(m[4]),
+  };
 }
 
 const NAME = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;

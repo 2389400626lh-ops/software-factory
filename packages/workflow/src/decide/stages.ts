@@ -1,5 +1,6 @@
 import type { GateStage, Stage } from "@agentrail/contracts";
 import { evalCondition, UNKNOWN_CHANGE } from "../cel.ts";
+import { remainingLoopBudget } from "../loop-reservation.ts";
 import { producedBy } from "../spawn.ts";
 import { type ArtifactRecord, currentChange } from "../state.ts";
 import { startAgent } from "./agent-attempt.ts";
@@ -7,8 +8,10 @@ import { changeStatsOf, type DecisionContext, emit, scope, stages } from "./cont
 import { startEffect } from "./effects.ts";
 import { startFanout } from "./fanout.ts";
 import { startLive } from "./live-effects.ts";
+import { iterationFinished, startIteration, stopLoopForBudget } from "./loop.ts";
 import { startSpawn } from "./spawn.ts";
 import { block, status } from "./status.ts";
+import { startWait } from "./wait.ts";
 
 /** Stages before `before` (exclusive) that were skipped and whose `when` holds now. */
 function owed(
@@ -51,7 +54,8 @@ export function advance(m: DecisionContext, from: string) {
       next = owed(m, -1, fromIdx) ?? list[fromIdx + 1];
     }
     if (next === undefined) {
-      finish(m);
+      if (m.s.loop) iterationFinished(m);
+      else finish(m);
       return;
     }
     const entered = enter(m, next);
@@ -71,7 +75,7 @@ export function enter(
   stage: Stage,
   attempt = (m.s.attempts[stage.id] ?? 0) + 1,
 ): "started" | "skipped" | "blocked" {
-  const instance = { id: stage.id, attempt };
+  const instance = { id: stage.id, attempt, ...(m.s.loop && { iteration: m.s.loop.iteration }) };
   if (stage.when !== undefined && !m.s.skipped.includes(stage.id)) {
     const holds = evalCondition(stage.when, scope(m));
     if (!holds.ok) {
@@ -87,14 +91,28 @@ export function enter(
     if (!holds.value) {
       emit(m, "stage.skipped", {
         runId: m.s.runId,
-        stage: { id: stage.id, attempt: Math.max(1, m.s.attempts[stage.id] ?? 1) },
+        stage: { ...instance, attempt: Math.max(1, m.s.attempts[stage.id] ?? 1) },
         reason: "when_false",
         kind: stage.kind,
       });
       return "skipped";
     }
   }
+  if (m.s.loop) {
+    const allowance = remainingLoopBudget(m.s, m.config, m.now);
+    if (allowance && (allowance.exhaustedTotal || allowance.exhaustedIteration)) {
+      stopLoopForBudget(m);
+      return "started";
+    }
+  }
   switch (stage.kind) {
+    case "wait":
+      startWait(m, stage, instance);
+      return "started";
+    case "loop":
+      emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "loop" });
+      startIteration(m, stage, instance, 1);
+      return "started";
     case "agent":
       return startAgent(m, stage, attempt);
     case "approval":
@@ -135,7 +153,7 @@ export function enter(
     case "spawn":
       return startSpawn(m, stage, attempt);
     default:
-      block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
+      block(m, "policy_denied", "Unsupported stage kind.", {
         stage: instance,
       });
       return "blocked";
@@ -151,6 +169,10 @@ export function enter(
  */
 function gateStageInput(m: DecisionContext, stage: GateStage): ArtifactRecord | string | undefined {
   if (stage.input === undefined) return undefined;
+  if (stage.input.endsWith(".best")) {
+    const binding = m.s.loopResults?.[stage.input.slice(0, -5)]?.best;
+    return m.s.versions.find((v) => v.hash === binding?.hash) ?? stage.input;
+  }
   const dot = stage.input.lastIndexOf(".");
   const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
   const producer = dot === -1 ? undefined : stage.input.slice(0, dot);

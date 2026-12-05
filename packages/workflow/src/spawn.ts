@@ -44,6 +44,17 @@ import type {
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
+import { executionStages, iterationPath } from "./loop.ts";
+import {
+  authorizeSpawnInputs,
+  type HandoffAuthority,
+  readSpawnInput,
+  scopedSpawnStage,
+  taskSource,
+} from "./spawn-inputs.ts";
+
+export * from "./spawn-inputs.ts";
+
 import type { ArtifactRecord, RunView, SpawnPlan } from "./state.ts";
 
 export const SPAWN_LIMITS: SpawnLimits = { maxChildren: 50, defaultChildren: 10, maxDepth: 3 };
@@ -78,16 +89,6 @@ export const childCap = (stage: Pick<SpawnStage, "max_children">) =>
   );
 
 // ─── The task list ────────────────────────────────────────────────────────────────────────────
-
-/**
- * What a spawn stage's `from` names (`OutputRef`): the output, and the stage that writes it when
- * the reference is qualified (`<stage>.<output>`). Compile checks the reference and the decider
- * resolves it through this one reading, so the two can't differ.
- */
-export function taskSource(from: string): { name: string; producer?: string } {
-  const [first, second] = from.split(".") as [string, string | undefined];
-  return second === undefined ? { name: first } : { name: second, producer: first };
-}
 
 /**
  * The version a qualified reference names (`<producer>.<name>`): what `producer` last produced
@@ -260,12 +261,15 @@ export function taskListJson(tasks: readonly SpawnTask[]): string {
 
 /** The timer that asks for a planned stage's children to be created: one per request. */
 export const spawnTimerId = (runId: string, stage: StageInstance, n: number) =>
-  `${runId}:spawn:${stage.id}:${stage.attempt}:${n}`;
+  `${runId}:spawn:${stage.id}${stage.iteration === undefined ? "" : `:i${stage.iteration}`}:${stage.attempt}:${n}`;
 
 export function parseSpawnTimer(timerId: string): { stage: StageInstance; n: number } | undefined {
-  const m = /:spawn:([a-z][a-z0-9_]*):(\d+):(\d+)$/.exec(timerId);
+  const m = /:spawn:([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?)(?::i(\d+))?:(\d+):(\d+)$/.exec(timerId);
   if (!m) return undefined;
-  return { stage: { id: m[1] as string, attempt: Number(m[2]) }, n: Number(m[3]) };
+  return {
+    stage: { id: m[1] as string, attempt: Number(m[3]), ...(m[2] && { iteration: Number(m[2]) }) },
+    n: Number(m[4]),
+  };
 }
 
 /** How often a creation that couldn't run is asked for, and how long the first retry waits. */
@@ -415,14 +419,17 @@ export function spawnedBy(
   });
   if (!spawn) return refused("The request names no spawn.");
   if (!parent) return refused(`There is no run ${String(spawn.parentRunId)} to spawn from.`);
-  const plan = parent.spawned?.[spawn.stage?.id ?? ""];
+  const plan = spawn.stage && parent.spawned?.[iterationPath(spawn.stage)];
   const ids = spawnedIds(request.dedupeKey);
   const child = plan?.children.find((c) => c.runId === ids.runId);
   if (!plan || !child || child.workItemId !== ids.workItemId)
     return refused(`Run ${parent.runId} planned no such child: only its spawn stage creates one.`);
-  if (request.dedupeKey !== spawnKey(parent.runId, plan.stage.id, child.task))
+  if (request.dedupeKey !== spawnKey(parent.runId, iterationPath(plan.stage), child.task))
     return refused("The request's dedupe key isn't the planned child's.");
-  if (parent.current.kind !== "spawn" || parent.current.stage.id !== plan.stage.id)
+  if (
+    parent.current.kind !== "spawn" ||
+    iterationPath(parent.current.stage) !== iterationPath(plan.stage)
+  )
     return refused(`Run ${parent.runId} is no longer at its spawn stage ${plan.stage.id}.`);
   if (depth > SPAWN_LIMITS.maxDepth)
     return refused(
@@ -440,6 +447,7 @@ export function spawnedBy(
         parentRunId: parent.runId,
         parentWorkItemId: parent.workItem.id,
         stage: plan.stage,
+        ...(child.inputs && { inputs: child.inputs }),
         task: child.task,
         ...(riskFloor === undefined ? {} : { riskFloor }),
         dependsOn,
@@ -456,6 +464,7 @@ export function spawnedBy(
 
 /** What the jobs use of the workflow engine (given by engine.ts, which this file can't import). */
 export type SpawnerDeps = {
+  handoffs?: HandoffAuthority;
   view: ReadRun;
   /** The run's pinned configuration, loaded. */
   config(run: RunView): Promise<CompiledWorkflow | undefined>;
@@ -484,7 +493,7 @@ const failure = (code: string, message: string, retryable: boolean): SpawnResult
 
 /** The one child of a stage without `from`: the parent's own work item, handed on. */
 export const singleTask = (parent: RunView, stage: SpawnStage): SpawnTask => ({
-  id: stage.id,
+  id: stage.id.split(".").at(-1) ?? stage.id,
   title: parent.workItem.title,
   ...(parent.workItem.body === undefined ? {} : { body: parent.workItem.body }),
   ...(parent.workItem.labels === undefined ? {} : { labels: parent.workItem.labels }),
@@ -500,20 +509,23 @@ export function childRequest(
   depth: number,
   riskFloor: RiskTier | undefined,
 ): WorkItemRequest {
-  const key = spawnKey(parent.runId, plan.stage.id, child.task);
-  const params = { ...(stage.params ?? {}), ...(task.params ?? {}) };
+  const key = spawnKey(parent.runId, iterationPath(plan.stage), child.task);
+  const typed = !!child.inputs?.length;
+  const params = { ...(stage.params ?? {}), ...(typed ? {} : (task.params ?? {})) };
   return {
     source: {
       type: SPAWN_SOURCE,
-      externalId: `${parent.runId}:${plan.stage.id}:${child.task}`,
-      ...(parent.workItem.source.url === undefined ? {} : { url: parent.workItem.source.url }),
+      externalId: `${parent.runId}:${iterationPath(plan.stage)}:${child.task}`,
+      ...(typed || parent.workItem.source.url === undefined
+        ? {}
+        : { url: parent.workItem.source.url }),
       deliveryId: key,
     },
-    title: task.title,
-    ...(task.body === undefined ? {} : { body: task.body }),
+    title: typed ? child.task : task.title,
+    ...(typed || task.body === undefined ? {} : { body: task.body }),
     requester: parent.workItem.requester,
     ...(parent.workItem.repo === undefined ? {} : { repo: parent.workItem.repo }),
-    ...(task.labels === undefined ? {} : { labels: [...task.labels] }),
+    ...(typed || task.labels === undefined ? {} : { labels: [...task.labels] }),
     ...(Object.keys(params).length === 0 ? {} : { params }),
     workflow: plan.template,
     dedupeKey: key,
@@ -522,6 +534,7 @@ export function childRequest(
       parentWorkItemId: parent.workItem.id,
       stage: plan.stage,
       task: child.task,
+      ...(child.inputs && { inputs: child.inputs }),
       ...(riskFloor === undefined ? {} : { riskFloor }),
       dependsOn: child.dependsOn.flatMap((t) => {
         const sibling = plan.children.find((c) => c.task === t);
@@ -533,7 +546,7 @@ export function childRequest(
 }
 
 /** What reading a plan's tasks uses of the engine: the run's pinned configuration, and the blobs. */
-export type PlanReader = Pick<SpawnerDeps, "config" | "blobs">;
+export type PlanReader = Pick<SpawnerDeps, "config" | "blobs" | "handoffs">;
 
 /**
  * What a planned stage's children are made from, as its plan pins it: the stage's definition in
@@ -546,6 +559,7 @@ export async function plannedTasks(
   deps: PlanReader,
   parent: RunView,
   plan: SpawnPlan,
+  selectedChild?: SpawnPlan["children"][number],
 ): Promise<
   | { ok: true; stage: SpawnStage; tasks: SpawnTask[] }
   | { ok: false; error: { code: string; message: string }; retryable: boolean }
@@ -556,19 +570,62 @@ export async function plannedTasks(
     retryable,
   });
   const config = await deps.config(parent);
-  const stage = config?.definition.spec.stages.find((s) => s.id === plan.stage.id);
-  if (stage?.kind !== "spawn")
-    return no("no_configuration", "the run's configuration isn't loaded", true);
+  const top = config?.definition.spec.stages ?? [];
+  const found = executionStages(top).find((s) => s.id === plan.stage.id);
+  const stage = found?.kind === "spawn" && scopedSpawnStage(found, top);
+  if (!stage) return no("no_configuration", "the run's configuration isn't loaded", true);
+  const target = config?.spawns?.[stage.id];
+  if (stage.inputs?.length || plan.children.some((c) => c.inputs !== undefined)) {
+    if (
+      !target?.inputs ||
+      target.workflow !== plan.template ||
+      canonical(target.inputs.map((x) => x.ref)) !== canonical(stage.inputs) ||
+      plan.children.length > childCap(stage) ||
+      !deps.handoffs
+    )
+      return no(
+        "spawn_refused",
+        "Missing pinned workflow, input contract or handoff authority.",
+        false,
+      );
+    for (const child of selectedChild ? [selectedChild] : plan.children) {
+      const scope = {
+        parentRunId: parent.runId,
+        caller: parent.workItem.requester,
+        workflow: plan.template,
+        childRunId: child.runId,
+      };
+      const inputs = child.inputs;
+      if (!inputs || inputs.length !== target.inputs.length)
+        return no("spawn_refused", "Missing planned bindings.", false);
+      const checked = authorizeSpawnInputs(
+        deps.handoffs,
+        scope,
+        target.inputs,
+        (_, index) => inputs[index],
+      );
+      if (!checked.ok || canonical(checked.value) !== canonical(inputs))
+        return no("spawn_refused", "The planned handoff lacks current authorization.", false);
+      for (const [i, input] of target.inputs.entries()) {
+        const binding = inputs[i];
+        if (!binding) return no("spawn_refused", "Missing binding.", false);
+        const read = await readSpawnInput(deps.handoffs, scope, input, binding);
+        if (!read.ok) return no("spawn_refused", read.error.message, false);
+      }
+    }
+  }
   if (plan.tasks === undefined) return { ok: true, stage, tasks: [singleTask(parent, stage)] };
   const blob = await deps.blobs.get(plan.tasks);
   if (!blob) return no("tasks_missing", `the task list ${plan.tasks} isn't stored`, true);
+  if (blob.content.byteLength > TASKS_BYTES)
+    return no("invalid_tasks", "Task list exceeds byte limit.", false);
   let content: unknown;
   try {
     content = JSON.parse(new TextDecoder().decode(blob.content));
   } catch {
     content = undefined;
   }
-  const checked = checkTaskList(content);
+  const checked = checkTaskList(content, childCap(stage), target?.params);
   if (!checked.ok) return no("invalid_tasks", checked.problems.join("; "), false);
   return { ok: true, stage, tasks: checked.tasks };
 }
@@ -600,11 +657,11 @@ export async function plannedRequest(
     error: { code, message },
   });
   const { stage: at, task: id, depth, riskFloor } = by.origin;
-  const plan = parent.spawned?.[at.id];
+  const plan = parent.spawned?.[iterationPath(at)];
   const child = plan?.children.find((c) => c.task === id);
   if (!plan || !child)
     return no("spawn_refused", `Run ${parent.runId} planned no such child of ${at.id}.`);
-  const made = await plannedTasks(deps, parent, plan);
+  const made = await plannedTasks(deps, parent, plan, child);
   if (!made.ok)
     return no(
       made.error.code,
@@ -613,6 +670,8 @@ export async function plannedRequest(
   const task = made.tasks.find((t) => t.id === child.task);
   if (!task) return no("invalid_tasks", `The planned list has no task ${child.task}.`);
   const planned = childRequest(parent, made.stage, plan, child, task, depth, riskFloor);
+  if (canonical(request.spawn?.inputs) !== canonical(planned.spawn?.inputs))
+    return no("spawn_refused", "The submitted handoff bindings differ from the plan.");
   const differs = WORK.filter((key) => canonical(request[key]) !== canonical(planned[key]));
   if (differs.length > 0)
     return no(
@@ -630,13 +689,13 @@ export async function plannedRequest(
 export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<SpawnResultBody> {
   const parent = await deps.view(job.runId);
   const timer = parseSpawnTimer(job.timerId);
-  const plan = timer ? parent?.spawned?.[timer.stage.id] : undefined;
+  const plan = timer ? parent?.spawned?.[iterationPath(timer.stage)] : undefined;
   if (
     !parent ||
     !plan ||
     plan.request?.timer !== job.timerId ||
     parent.current.kind !== "spawn" ||
-    parent.current.stage.id !== plan.stage.id
+    iterationPath(parent.current.stage) !== iterationPath(plan.stage)
   )
     return { skipped: true };
   const submit = deps.submit;
@@ -654,10 +713,16 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
       ? 0
       : (await loadLineage(deps.view, parent.runId, parent.workItem.parent.runId)).depth;
   const created: Extract<SpawnResultBody, { ok: true }>["children"] = [];
+  const requests = [];
   for (const child of inDependencyOrder(plan.children)) {
     const task = tasks.find((t) => t.id === child.task);
     if (!task) return failure("invalid_tasks", `the list has no task ${child.task}`, false);
-    const request = childRequest(parent, stage, plan, child, task, depth + 1, parent.risk?.tier);
+    requests.push({
+      child,
+      request: childRequest(parent, stage, plan, child, task, depth + 1, parent.risk?.tier),
+    });
+  }
+  for (const { child, request } of requests) {
     let answer: Result<WorkItemAccepted>;
     try {
       answer = await submit(request);
@@ -674,7 +739,10 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
       return failure("spawn_mismatch", `${child.task} was created under other ids`, false);
     // A run already there under the child's key is this child only if its work item says so:
     // made by this parent's spawn stage, for this task (RT4-03). Anything else squats the key.
-    if (answer.value.duplicate && !(await isPlannedChild(deps, parent, stage.id, child)))
+    if (
+      answer.value.duplicate &&
+      !(await isPlannedChild(deps, parent, iterationPath(plan.stage), child))
+    )
       return failure(
         "spawn_mismatch",
         `${child.task}: run ${child.runId} already exists under the child's key, and isn't run ${parent.runId}'s child for stage ${stage.id} and task ${child.task}`,

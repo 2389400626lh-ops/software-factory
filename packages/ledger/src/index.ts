@@ -1,3 +1,4 @@
+export * from "./autonomy.ts";
 export * from "./classify.ts";
 export * from "./entries.ts";
 export * from "./findings.ts";

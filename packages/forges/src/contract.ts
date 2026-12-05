@@ -1,9 +1,11 @@
 import type { EffectGuarantee, EffectRequest } from "@agentrail/workflow";
 
-export type ForgeKind = "github" | "gitlab" | "bitbucket";
+export type ForgeKind = "github" | "gitlab" | "bitbucket" | "azure_devops" | "forgejo";
 export type ForgeIdentity =
   | { kind: "gitlab"; origin: string; userId: string; login: string }
-  | { kind: "bitbucket"; accountUuid: string; login: string };
+  | { kind: "bitbucket"; accountUuid: string; login: string }
+  | { kind: "azure_devops"; origin: string; userId: string; login: string; uniqueName?: string }
+  | { kind: "forgejo"; origin: string; userId: string; login: string };
 export type ForgeBinding = {
   tenantId: string;
   teamId: string;

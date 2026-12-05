@@ -11,8 +11,10 @@ import type {
 } from "@agentrail/contracts";
 import type { GateCache } from "./cache.ts";
 import type {
+  BenchLease,
   Change,
   ChangeReader,
+  DomainArtifactReader,
   Enforcement,
   EvidenceSink,
   GateEvaluator,
@@ -52,6 +54,10 @@ export type InconclusiveResolution = {
 };
 
 export type GatePassInput = {
+  /** Require new measurements for every gate in this pass. */
+  fresh?: true;
+  benchLease?: BenchLease;
+  artifacts?: DomainArtifactReader;
   runId: string;
   stage: StageInstance;
   /** An id for this pass, minted by the caller. */

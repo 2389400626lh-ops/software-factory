@@ -264,6 +264,10 @@ export function foldDirectory(
   const patch = (id: string, update: (u: User) => User) =>
     state.users.map((u) => (u.id === id ? update(u) : u));
   switch (event.type) {
+    case "directory.scim_synced":
+    case "directory.user_tombstoned":
+    case "directory.revocation_bumped":
+      throw new Error("SCIM directory replay requires a SCIM-capable coordinator");
     case "directory.sso_provisioned": {
       const { id, identity, grant } = event.payload;
       const prior = jitGrant(state, id);

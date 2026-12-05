@@ -129,6 +129,9 @@
         "schema": {
           "description": "The artifact's structured fields, as CEL expressions read them (for example 'plan.touches_iam'). Required for an artifact that any expression reads: factory validate types those expressions from it.",
           "$ref": "#/$defs/ArtifactSchema"
+        },
+        "schema_digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
         }
       }
     },
@@ -276,7 +279,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["revert", "incident"]
+            "enum": ["revert", "incident", "failed_audit", "policy_tightening", "audit_backlog"]
           },
           "uniqueItems": true,
           "minItems": 1
@@ -359,6 +362,34 @@
         },
         "profiles": {
           "$ref": "#/$defs/WorkflowProfiles"
+        },
+        "inputs": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "schema_digest"],
+            "properties": {
+              "type": {
+                "$ref": "common.schema.json#/$defs/ArtifactType"
+              },
+              "schema_digest": {
+                "$ref": "common.schema.json#/$defs/Sha256"
+              }
+            }
+          }
+        },
+        "requires_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
         }
       }
     },
@@ -456,6 +487,34 @@
         },
         "profiles": {
           "$ref": "#/$defs/WorkflowProfiles"
+        },
+        "inputs": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "schema_digest"],
+            "properties": {
+              "type": {
+                "$ref": "common.schema.json#/$defs/ArtifactType"
+              },
+              "schema_digest": {
+                "$ref": "common.schema.json#/$defs/Sha256"
+              }
+            }
+          }
+        },
+        "requires_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
         }
       }
     },

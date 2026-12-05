@@ -1,3 +1,4 @@
+import { approverApprovalPayload } from "@agentrail/contracts";
 /**
  * Read models derived from the event log: RunSummary, EvidenceCard and InboxItem.
  *
@@ -586,7 +587,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         break;
       }
       case "approval.requested": {
-        const p = e.payload;
+        const p = approverApprovalPayload(e.payload);
         if (run.approvals.has(p.approvalId)) break;
         run.approvals.set(p.approvalId, {
           requestedAt: e.occurredAt,

@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type FactoryEvent,
   type MobilePushDeviceRegistrationResponse,
   type MobilePushEnvironment,
+  type OpaqueMobilePushPayload,
   parseMobilePushDeviceRegistrationRequest,
   type RunDetailResponse,
   HOSTED_MOBILE_ROUTES as routes,
@@ -11,10 +13,12 @@ import {
 import {
   createApnsDriver,
   createFcmDriver,
+  createHttp2NotificationTransport,
   createMobilePushNotifier,
   type MobileDeviceToken,
   type MobileDeviceTokenStore,
   type MobilePushDriver,
+  type NotificationTransport,
   type Notifier,
 } from "@agentrail/notify";
 import type { CatalogFact } from "@agentrail/server";
@@ -22,6 +26,7 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { DeviceFamily } from "./mobile-auth.ts";
 import { fail, type Workspace } from "./model.ts";
 
+import type { HostedDirectory } from "./scim.ts";
 export interface MobilePushOptions {
   tokens?: MobileDeviceTokenStore;
   notifier?: Notifier;
@@ -119,16 +124,50 @@ async function withRegistrations<T>(
   return result;
 }
 
+function eligibleDevice(
+  directory: HostedDirectory,
+  device: MobileDeviceToken & { generation?: string },
+) {
+  return directory.eligible(device.userId, device.generation);
+}
+/** Preserve registrations for cleanup while excluding stale credentials on every lookup. */
+export function eligiblePushTokens(
+  tokens: MobileDeviceTokenStore,
+  directory: HostedDirectory,
+): MobileDeviceTokenStore {
+  return {
+    removeByDevice: (...args) => tokens.removeByDevice(...args),
+    removeBySession: (...args) => tokens.removeBySession(...args),
+    removeByToken: (...args) => tokens.removeByToken(...args),
+    register(device) {
+      const stamped = { ...device, generation: directory.capture(device.userId) };
+      return tokens.register(stamped);
+    },
+    listForUser(userId, workspaceId) {
+      return tokens
+        .listForUser(userId, workspaceId)
+        .filter((device) => eligibleDevice(directory, device));
+    },
+  };
+}
 export function hostedPush(
   store: EventStore,
   options: MobilePushOptions = {},
   canSend: (device: MobileDeviceToken) => Promise<boolean>,
+  directory?: HostedDirectory,
+  guardDelivery?: <T>(
+    payload: { workspaceId?: string | undefined },
+    work: () => Promise<T>,
+  ) => Promise<T>,
 ) {
   const env = process.env;
   const withTokens = <T>(
     tx: StoreTransaction,
     work: (tokens: MobileDeviceTokenStore) => Promise<T>,
-  ) => withRegistrations(tx, options.tokens, work);
+  ) =>
+    withRegistrations(tx, options.tokens, (tokens) =>
+      work(directory ? eligiblePushTokens(tokens, directory) : tokens),
+    );
   const tokenTransaction = <T>(work: (tokens: MobileDeviceTokenStore) => Promise<T>) =>
     store.transaction((tx) => withTokens(tx, work));
   const configured =
@@ -162,6 +201,20 @@ export function hostedPush(
           projectId: env.HOSTED_FCM_PROJECT_ID,
         }
       : undefined);
+  // FCM may wait for an OAuth response before issuing the actual device POST.
+  // Carry each send's scope to every transport invocation, including retries.
+  const deliveryContext = new AsyncLocalStorage<OpaqueMobilePushPayload>();
+  function transportFor(config: { transport?: NotificationTransport }) {
+    if (!guardDelivery) return config;
+    const transport = config.transport ?? createHttp2NotificationTransport();
+    return {
+      transport: (url: URL, init: RequestInit) => {
+        const payload = deliveryContext.getStore();
+        if (!payload) throw Error("Missing delivery placement");
+        return guardDelivery(payload, () => transport(url, init));
+      },
+    };
+  }
   // Check live membership, family expiry and token takeover again before each provider attempt.
   function guarded(driver: MobilePushDriver): MobilePushDriver {
     return {
@@ -176,7 +229,22 @@ export function hostedPush(
             ))
           )
             return { ok: true };
-          const result = await driver.send(device, payload, signal);
+          if (directory && !eligibleDevice(directory, device)) return { ok: true };
+          // FCM can await OAuth before posting to the device. Abort that pending send on disable.
+          const revoked = new AbortController();
+          const off = directory?.onRevoked(device.userId, () => revoked.abort());
+          const deliverySignal = signal
+            ? AbortSignal.any([signal, revoked.signal])
+            : revoked.signal;
+          const send = (): ReturnType<MobilePushDriver["send"]> => {
+            if (directory && !eligibleDevice(directory, device))
+              return Promise.resolve({ ok: true } as const);
+            return driver.send(device, payload, deliverySignal);
+          };
+          const result = await (guardDelivery
+            ? deliveryContext.run(payload, () => guardDelivery(payload, send))
+            : send()
+          ).finally(off);
           if (!result.ok && result.pruneToken) {
             await tokenTransaction(async (tokens) =>
               tokens.removeByToken(
@@ -196,8 +264,8 @@ export function hostedPush(
   }
   const drivers = {
     allowedEnvironments,
-    ...(apns && { apns: guarded(createApnsDriver(apns)) }),
-    ...(fcm && { fcm: guarded(createFcmDriver(fcm)) }),
+    ...(apns && { apns: guarded(createApnsDriver({ ...apns, ...transportFor(apns) })) }),
+    ...(fcm && { fcm: guarded(createFcmDriver({ ...fcm, ...transportFor(fcm) })) }),
   };
   const notifier: Notifier | undefined =
     options.notifier ??
@@ -247,7 +315,22 @@ export function hostedPush(
     }
     return fail(404, "Unknown push route");
   }
-  return { withTokens, notifier, device };
+  const guardedNotifier: Notifier | undefined =
+    options.notifier && (directory || guardDelivery)
+      ? {
+          ...options.notifier,
+          async deliver(message, signal) {
+            const send = () =>
+              directory && !directory.active(message.userId)
+                ? Promise.resolve({ ok: true } as const)
+                : options.notifier!.deliver(message, signal);
+            const { workspaceId, runId, approvalId, kind } = message;
+            const payload = { v: 1, workspaceId, runId, kind, ...(approvalId && { approvalId }) };
+            return guardDelivery ? guardDelivery(payload, send) : send();
+          },
+        }
+      : notifier;
+  return { withTokens, notifier: guardedNotifier, device };
 }
 
 type Requested = Extract<FactoryEvent, { type: "approval.requested" }>["payload"];

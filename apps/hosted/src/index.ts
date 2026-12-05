@@ -51,9 +51,11 @@ import {
   summary,
   type Workspace,
 } from "./model.ts";
+import { type HostedPlacement, hostedSinks } from "./placement.ts";
 import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
 import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
+import { catalogScimStore, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 import {
   bearerCredential,
   clientIp,
@@ -62,18 +64,22 @@ import {
   type TransportPeer,
   workspaceName,
 } from "./security.ts";
-import { kmsProvider, openStorage } from "./storage.ts";
+import { catalogScope, kmsProvider, openStorage } from "./storage.ts";
 import { type MobileLinks, wellKnown } from "./well-known.ts";
 
-export type { PoolDriver } from "./executor.ts";
+export { ApplyRefused, type PoolDriver } from "./executor.ts";
+export * from "./owner-authority.ts";
+export { type HostedDirectory, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 export interface HostedExecutor extends BaseExecutor {
-  prepare(task: Task): Promise<ReviewChange>;
+  prepare(task: Task, signal?: AbortSignal): Promise<ReviewChange>;
 }
 export interface HostedOptions {
+  placement?: HostedPlacement;
   dataDir?: string;
   webDir?: string;
   mobileLinks?: MobileLinks;
   mobileSso?: MobileSsoOptions;
+  scim?: HostedScimOptions;
   mobilePush?: MobilePushOptions;
   delayMs?: number;
   executorMode?: Mode;
@@ -99,11 +105,25 @@ export async function createHostedApp(options: HostedOptions = {}) {
     throw Error("Missing credentials for hosted executor");
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+
   const loginThrottle = createMobileLoginThrottle();
   const ssoThrottle = createMobileLoginThrottle();
-  const kms = options.kms ?? kmsProvider(dir);
-  const storage = await openStorage(dir);
+  const sinks = hostedSinks(options.placement);
+  if (!options.placement) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let provider = options.kms ?? (options.placement ? undefined : kmsProvider(dir));
+  const kms = sinks.kms(() => (provider ??= kmsProvider(dir)));
+  const db = await sinks.call(catalogScope, { sink: "database" }, () => openStorage(dir));
+  const storage = {
+    ...db,
+    blobs: (scope: import("@agentrail/store").TeamScope) => sinks.blobs(scope, db.blobs(scope)),
+    catalog: sinks.store(catalogScope, db.catalog),
+    open: async (scope: import("@agentrail/store").TeamScope) =>
+      sinks.store(scope, await sinks.call(scope, { sink: "database" }, () => db.open(scope))),
+    provision: (scope: import("@agentrail/store").TeamScope) =>
+      sinks.call(scope, { sink: "database" }, () => db.provision(scope)),
+  };
+  const directory =
+    options.scim && hostedDirectory(options.scim, catalogScimStore(storage.catalog, sinks));
   const sso: MobileSsoOptions = {
     ...(process.env.HOSTED_MOBILE_HTTPS_CALLBACK && {
       httpsCallback: process.env.HOSTED_MOBILE_HTTPS_CALLBACK,
@@ -111,31 +131,63 @@ export async function createHostedApp(options: HostedOptions = {}) {
     ...options.mobileSso,
   };
   if (!options.mobilePush?.tokens) await importLegacyPushDevices(dir, storage.catalog);
-  const push = hostedPush(storage.catalog, options.mobilePush, (device) =>
-    catalog(
-      false,
-      async (s) =>
-        !!s.deviceFamilies?.some(
-          (f) =>
-            f.userId === device.userId &&
-            f.device.deviceSessionId === device.deviceSessionId &&
-            f.until > Date.now(),
-        ) &&
-        s.workspaces.some(
-          (w) =>
-            w.id === device.workspaceId &&
-            w.members.some((m) => m.userId === device.userId && m.role !== "viewer"),
-        ),
-    ),
+  const push = hostedPush(
+    storage.catalog,
+    options.mobilePush,
+    (device) =>
+      catalog(
+        false,
+        async (s) =>
+          !!s.deviceFamilies?.some(
+            (f) =>
+              f.userId === device.userId &&
+              (!directory || directory.eligible(f.userId, f.generation)) &&
+              f.device.deviceSessionId === device.deviceSessionId &&
+              f.until > Date.now(),
+          ) &&
+          s.workspaces.some(
+            (w) =>
+              w.id === device.workspaceId &&
+              w.members.some(
+                (m) =>
+                  m.userId === device.userId &&
+                  (directory?.role(w, m.userId, m.role) ?? m.role) !== "viewer",
+              ),
+          ),
+      ),
+    directory,
+    options.placement
+      ? async (payload, work) => {
+          const w = await catalog(false, async (s) =>
+            s.workspaces.find((w) => w.id === payload.workspaceId),
+          );
+          if (!w) fail(404, "Workspace unavailable");
+          return sinks.call(w, { sink: "push_delivery", payload }, work);
+        }
+      : undefined,
   );
   async function catalog<T>(write: boolean, fn: (s: Catalog, tx: StoreTransaction) => Promise<T>) {
     return storage.catalog.transaction(async (tx) => {
       const raw = await tx.get("checkpoint", "hosted-catalog"),
         s: Catalog = raw ? JSON.parse(raw) : { users: [], workspaces: [] };
+      await directory?.refresh(tx, s.users);
+      // The account catalog is cell-scoped. Workspace mutations also carry the
+      // affected tenant fence until the catalog write starts.
+      const previous =
+        write && options.placement
+          ? new Map(s.workspaces.map((w) => [w.id, JSON.stringify(w)]))
+          : undefined;
       const result = await fn(s, tx);
       if (write) {
         const next = JSON.stringify(s);
-        if (raw !== next) await tx.put("checkpoint", "hosted-catalog", next);
+        if (raw !== next) {
+          let writer = tx;
+          if (previous)
+            for (const w of s.workspaces) {
+              if (previous.get(w.id) !== JSON.stringify(w)) writer = sinks.transaction(w, writer);
+            }
+          await writer.put("checkpoint", "hosted-catalog", next);
+        }
       }
       return result;
     });
@@ -143,7 +195,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const session = (s: Catalog, who: Identity) => {
     const workspaces = s.workspaces.flatMap((w) => {
       const m = w.members.find((m) => m.userId === who.user?.id);
-      return m ? [summary(w, m.role)] : [];
+      return m ? [summary(w, directory?.role(w, m.userId, m.role) ?? m.role)] : [];
     });
     return {
       hosted: true,
@@ -173,13 +225,23 @@ export async function createHostedApp(options: HostedOptions = {}) {
           catalog(false, async (s) => {
             const current = s.workspaces.find((row) => row.id === w.id);
             if (!current) fail(404, "Workspace unavailable");
-            return current;
+            return directory
+              ? {
+                  ...current,
+                  members: current.members.map((m) => ({
+                    ...m,
+                    role: directory.role(current, m.userId, m.role),
+                  })),
+                }
+              : current;
           }),
         w.appReviewDemo ? { ...options, executor: simulatedExecutor() } : options,
         w.appReviewDemo ? "simulated" : mode,
         delay,
         version,
         push.notifier,
+        directory,
+        sinks,
       );
       runtimes.set(w.id, value);
       value.catch(() => runtimes.delete(w.id));
@@ -208,17 +270,24 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|report)$/.exec(path)?.[1];
     const exchange = credentialExchange(req.method, path);
     const hasAuth = req.headers.has("authorization");
+    const scimRoute = directory && path.startsWith("/api/hosted/scim/v2/");
     const origin = guard.origin(
       req,
-      Boolean(protocol) || hasAuth || exchange || Boolean(hook) || path === "/api/v0/sso/saml/acs",
+      Boolean(protocol) ||
+        Boolean(scimRoute) ||
+        hasAuth ||
+        exchange ||
+        Boolean(hook) ||
+        path === "/api/v0/sso/saml/acs",
     );
+    if (scimRoute) return directory.route(req, path);
     if (protocol) {
       const auth = req.headers.get("authorization");
-      await catalog(false, async (s) => identifyRunner(s, auth));
+      await catalog(false, async (s) => identifyRunner(s, auth, directory));
       if (req.method !== "POST") fail(405, "Unsupported method");
       const b = await body(req, protocol === "report" ? 16 * 1024 * 1024 : 65536);
       const { w, runner } = await catalog(protocol !== "report", async (s) => {
-        const identity = identifyRunner(s, auth);
+        const identity = identifyRunner(s, auth, directory);
         if (protocol !== "report") {
           if (protocol === "heartbeat") updateCapabilities(identity.runner, b.capabilities);
           identity.runner.lastSeenAt = now();
@@ -259,7 +328,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
             req.headers,
             bytes,
             repo,
-            vaultFor(workspace, kms, tx),
+            vaultFor(workspace, kms, sinks.transaction(workspace, tx)),
           ),
         };
       });
@@ -281,7 +350,9 @@ export async function createHostedApp(options: HostedOptions = {}) {
       selected = guard.read(req, workspaceName);
     const workspaceHeader = req.headers.get(MOBILE_WORKSPACE_HEADER);
     const who = (s: Catalog, tx: StoreTransaction) =>
-      bearer ? mobileIdentity(s, bearer, workspaceHeader) : identify(s, tx, token, selected);
+      bearer
+        ? mobileIdentity(s, bearer, workspaceHeader, directory)
+        : identify(s, tx, token, selected, directory);
     if (path === callbackPath && req.method === "GET") {
       const transactionId = new URL(req.url).searchParams.get("transactionId");
       if (!transactionId) fail(401, "Provider authentication required");
@@ -302,7 +373,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const userId = await provider.authenticate(req, transactionId);
       if (!userId) return denyRedirect();
       return catalog(true, (s, tx) =>
-        completeMobileSsoTransaction(tx, s, transactionId, userId, provider.id),
+        completeMobileSsoTransaction(tx, s, transactionId, userId, provider.id, directory),
       );
     }
     if (path.startsWith("/api/hosted/mobile/")) {
@@ -323,7 +394,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         if (!verifiedLogin) return Response.json({ error: "Invalid credentials" }, { status: 401 });
       }
       return catalog(req.method !== "GET", async (s, tx) => {
-        const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
+        const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader, directory) : undefined;
         if (bearer && !identity?.user) fail(401, "Invalid device session");
         let handleSso: (() => Promise<Response>) | undefined;
         if (exchange && path === HOSTED_MOBILE_ROUTES.ssoStart)
@@ -334,7 +405,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
             return startMobileSso(tx, input, origin, sso);
           };
         if (exchange && path === HOSTED_MOBILE_ROUTES.ssoExchange)
-          handleSso = () => exchangeMobileSso(tx, s, input);
+          handleSso = () => exchangeMobileSso(tx, s, input, directory);
         return push.withTokens(tx, async (tokens) => {
           if (pushRoute) {
             if (!identity?.family) fail(401, "Device session required");
@@ -353,6 +424,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
             identity?.family,
             verifiedLogin,
             handleSso,
+            directory,
           );
         });
       });
@@ -363,7 +435,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         if (!user) fail(401, "Sign in first");
         const w = s.workspaces.find((v) => v.id === activeId),
           role = w?.members.find((m) => m.userId === user.id)?.role;
-        return { user, w, role };
+        return { user, w, role: role && w && directory ? directory.role(w, user.id, role) : role };
       });
       if (bearer && workspaceHeader && !role) fail(403, "Workspace membership required");
       if (!w || !role)
@@ -399,8 +471,10 @@ export async function createHostedApp(options: HostedOptions = {}) {
         bearer ? "mobile_push" : "web",
       );
       if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
-        return sessionStream(response, () =>
-          catalog(false, async (s, tx) => (await who(s, tx)).activeId === w.id),
+        return sessionStream(
+          response,
+          () => catalog(false, async (s, tx) => (await who(s, tx)).activeId === w.id),
+          directory && ((close) => directory.onRevoked(user.id, close)),
         );
       }
       return response;
@@ -417,7 +491,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       if (path === "/api/hosted/session" && method === "GET")
         return Response.json(session(s, whoAmI));
       if (p[0] === "auth" && p.length === 2 && method === "POST")
-        return auth(p[1]!, b, s, tx, token, cookie, session);
+        return auth(p[1]!, b, s, tx, token, cookie, session, directory);
       const u = whoAmI.user;
       if (!u) fail(401, "Sign in first");
       if (p[0] !== "workspaces") fail(404, "Unknown route");
@@ -432,24 +506,28 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const w = s.workspaces.find((v) => v.id === p[1]),
         member = w?.members.find((m) => m.userId === u.id);
       if (!w || !member) fail(404, "Workspace unavailable");
-      if (p.length === 3 && p[2] === "select" && method === "POST") {
-        cookie(workspaceName, w.id);
-        return Response.json({ workspace: summary(w, member.role) });
-      }
-      if (p.length === 3 && p[2] === "members")
-        return members(s, w, b, method, ["owner", "admin"].includes(member.role));
-      if (p[2] === "runners") return manageRunners(w, member.role, p.slice(3), method, b, origin);
-      return credentials(
-        w,
-        member.role,
-        tx,
-        kms,
-        p.slice(2),
-        method,
-        b,
-        origin,
-        options.verifyCredential,
-      );
+      return sinks.call(w, { sink: "database" }, async () => {
+        const role = directory?.role(w, u.id, member.role) ?? member.role;
+        if (p.length === 3 && p[2] === "select" && method === "POST") {
+          cookie(workspaceName, w.id);
+          return Response.json({ workspace: summary(w, role) });
+        }
+        if (p.length === 3 && p[2] === "members")
+          return members(s, w, b, method, ["owner", "admin"].includes(role));
+        if (p[2] === "runners")
+          return manageRunners(w, role, p.slice(3), method, b, origin, u.id, directory);
+        return credentials(
+          w,
+          role,
+          sinks.transaction(w, tx),
+          kms,
+          p.slice(2),
+          method,
+          b,
+          origin,
+          options.verifyCredential,
+        );
+      });
     });
     for (const cookie of cookies) response.headers.append("set-cookie", cookie);
     return response;
@@ -468,10 +546,18 @@ export async function createHostedApp(options: HostedOptions = {}) {
     }
   }
   return {
+    directory,
     seedAppReviewDemo: seedDemo,
     completeMobileSsoTransaction(transactionId: string, authenticatedUserId: string) {
       return catalog(true, (s, tx) =>
-        completeMobileSsoTransaction(tx, s, transactionId, authenticatedUserId),
+        completeMobileSsoTransaction(
+          tx,
+          s,
+          transactionId,
+          authenticatedUserId,
+          undefined,
+          directory,
+        ),
       );
     },
     async fetch(req: Request, peer?: TransportPeer) {

@@ -254,6 +254,14 @@ export function act(
         if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
       if (cur.kind === "fanout") cancelBranches(m);
+      if (s.loop)
+        emit(m, "loop.completed", {
+          runId: s.runId,
+          stage: s.loop.stage,
+          iterations: s.loop.completed,
+          stoppedBy: "canceled",
+          ...(s.loop.best && { best: s.loop.best }),
+        });
       status(m, "canceled", {
         reason: "canceled",
         ...(action.reason?.trim() ? { detail: action.reason.trim().slice(0, 500) } : {}),

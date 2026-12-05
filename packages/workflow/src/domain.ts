@@ -56,6 +56,7 @@
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
 import { BUDGET_BOOK, bookIn, budgetBookProjection } from "./budget-book.ts";
+import { Refused } from "./decide/context.ts";
 import {
   CONFIG_UNAVAILABLE,
   ConfigUnavailable,
@@ -74,6 +75,7 @@ import {
   isBranchLease,
   isIntegrateJob,
   leaseStreamOf,
+  matchesBranchLease,
   parseIntegrateTimer,
 } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
@@ -93,8 +95,10 @@ import {
   resolveRestrictedOutputs,
   TERMINAL,
 } from "./state.ts";
+import { clockFor, waitClocks } from "./wait.ts";
 
 export type RunViews = {
+  waitClocks: Record<string, import("./wait.ts").RunClock>;
   controlLosses: Json;
   reviewQueue: Json;
   run: Json;
@@ -164,6 +168,7 @@ function landed(e: { type: string; payload: unknown }): boolean {
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
     projections: {
+      waitClocks,
       run: {
         perStream: true,
         appliesTo: (e) => e.stream.startsWith("run:"),
@@ -264,6 +269,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           book: bookIn(read),
           reviews:
             views.reviewQueue as unknown as import("./decide/review-previews.ts").ReviewRecord[],
+          waitClock: clockFor(views.waitClocks, command.stream),
           key: command.key,
           ...(leases ? { leases: { get: (key: string) => leases[key] } } : {}),
         },
@@ -280,6 +286,14 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       // coordinator compiles again and resubmits under the same key.
       if ("refusal" in decision && decision.refusal.code === STALE_POLICY)
         throw new StalePolicy(decision.refusal.message);
+      const body = command.body as { type?: string };
+      if (
+        "refusal" in decision &&
+        (body.type === "wait_signal" ||
+          body.type === "wait_observe" ||
+          body.type === "wait_override")
+      )
+        throw new Refused(decision.refusal.code, decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {
@@ -461,7 +475,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           LEASE_COMMANDS.has(body.type as string)) &&
         typeof branch === "string" &&
         isBranchLease(lease) &&
-        lease === `${command.stream}/${branch}`
+        matchesBranchLease(command.stream, body.stage, lease)
       );
     },
     accepts: (e) => validate("Event", e).ok,

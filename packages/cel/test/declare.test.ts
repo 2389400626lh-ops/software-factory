@@ -113,7 +113,7 @@ describe("shapes to engine declarations", () => {
     const { variables, open } = toVariables({
       work: fromJsonSchema(workItemSchema, { base: workItemSchema.$id, schemas }),
     });
-    expect(open).toEqual(["work.params.*"]);
+    expect(open).toEqual(["work.source.identity", "work.params.*"]);
     const check = (expression: string) =>
       checkExpression({ expression, site: "condition", expect: "bool", variables });
     expect(

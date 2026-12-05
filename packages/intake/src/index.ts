@@ -425,7 +425,15 @@ export function createWorkIntake(options: WorkIntakePollOptions) {
   return { poll: poller.poll, close: poller.close };
 }
 
+export {
+  type AzureDevOpsPollCursor,
+  type AzureDevOpsVerifiedDelivery,
+  type AzureDevOpsWebhookOptions,
+  createAzureDevOpsForge,
+  createAzureDevOpsWebhook,
+} from "./azure-devops/index.ts";
 export { createBitbucketForge, createBitbucketWebhook } from "./bitbucket.ts";
+export { createForgejoIntake } from "./forgejo/intake.ts";
 export {
   createGitLabForge,
   createGitLabWebhook,

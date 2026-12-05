@@ -3,9 +3,11 @@
 import type { Exclusion } from "./approval-policy.ts";
 import type {
   ApiVersion,
+  Duration,
   EffectorRef,
   Glob,
   Harness,
+  Identifier,
   ModelSelector,
   Name,
   RetentionPolicy,
@@ -48,6 +50,12 @@ export type PolicyFloors = {
   gates?: GateFloor[];
   approvals?: ApprovalFloors;
   never_auto?: NeverAuto;
+  autonomy?: AutonomyFloors;
+  /**
+   * Required calendar by effect class. Refuse an unguarded effect at compile and recheck the
+   * calendar or consume a matching override at submission.
+   */
+  calendar_protection?: { [key: string]: Identifier };
 };
 
 /**
@@ -133,4 +141,24 @@ export type TeamBudgets = {
 export type TeamPolicyPin = {
   version: number;
   digest: Sha256;
+};
+
+/**
+ * Apply after overlays and again at earned-state evaluation. Only raise min_runs, agreement and
+ * audit_sample, only lower reverts and backlog limits. At equal agreement values > is stricter
+ * than >=. Missing evidence or effective thresholds require human approval.
+ */
+export type AutonomyFloors = {
+  min_runs: number;
+  human_agreement: {
+    comparator: ">" | ">=";
+    value: number;
+  };
+  reverts_14d: number;
+  false_positives: 0;
+  high_findings: 0;
+  audit_sample: number;
+  audit_backlog_max_age: Duration;
+  audit_backlog_max_count: number;
+  demote_on: Array<"revert" | "incident" | "failed_audit" | "policy_tightening" | "audit_backlog">;
 };

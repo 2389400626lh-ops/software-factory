@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { BenchPlacement } from "@agentrail/gates";
+import { parseDuration } from "@agentrail/gates";
 import {
   type Placement,
   type PlacementQuota,
@@ -333,5 +335,101 @@ export function workerPlacements(options: {
       return current();
     },
     reap,
+  };
+}
+
+/** The host row stays occupied through cleanup, including when cleanup fails. The runner's
+ * reaper may release a crashed claim only after fencing its workload and cleaning the host. */
+export function exclusiveBenchPlacement(
+  store: EventStore,
+  hosts: readonly {
+    hostId: string;
+    pool: string;
+    cpuGovernor: string;
+    /** Fence expired owners and verify the requested CPU controls before returning. */
+    prepare(
+      request: Parameters<BenchPlacement["acquire"]>[0] & { leaseId: string; expiresAt: string },
+      signal: AbortSignal,
+    ): Promise<void>;
+    /** Idempotently fence and clean only this lease, including an interrupted prepare. */
+    clean(leaseId: string): Promise<void>;
+  }[],
+  now: () => number = Date.now,
+  /** Crash-recovery deadline. The host enforces idleTimeout while idle. */
+  ttlMs = 60 * 60_000,
+): BenchPlacement & { reap(): Promise<void> } {
+  const hostKey = (hostId: string) => JSON.stringify(["bench-host", hostId]);
+  async function clear(key: string, id: string) {
+    await store.transaction(async (tx) => {
+      const held = await tx.get("lease", key);
+      if (held && JSON.parse(held).leaseId === id) await tx.put("lease", key, "");
+    });
+  }
+  return {
+    async reap() {
+      for (const host of hosts) {
+        const key = hostKey(host.hostId);
+        const raw = await store.transaction((tx) => tx.get("lease", key));
+        if (!raw) continue;
+        const row = JSON.parse(raw) as { leaseId: string; expiresAt: string };
+        if (Date.parse(row.expiresAt) > now()) continue;
+        await host.clean(row.leaseId);
+        await clear(key, row.leaseId);
+      }
+    },
+    async acquire(request, signal) {
+      const idle = parseDuration(request.idleTimeout);
+      if (!idle || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647)
+        return { ok: false, reason: "unsupported" };
+      const eligible = hosts.filter(
+        (h) => h.pool === request.pool && h.cpuGovernor === request.cpuGovernor,
+      );
+      if (!eligible.length) return { ok: false, reason: "unsupported" };
+      const leaseId = randomBytes(16).toString("hex");
+      const claim = await store.transaction(async (tx) => {
+        for (const host of eligible) {
+          const key = hostKey(host.hostId);
+          if (await tx.get("lease", key)) continue;
+          const expiresAt = new Date(now() + ttlMs).toISOString();
+          await tx.put(
+            "lease",
+            key,
+            JSON.stringify({ leaseId, expiresAt, passId: request.passId }),
+          );
+          return { host, key, expiresAt };
+        }
+      });
+      if (!claim) return { ok: false, reason: "unavailable" };
+      let releasePromise: Promise<void> | undefined;
+      const release = () =>
+        (releasePromise ??= (async () => {
+          await claim.host.clean(leaseId);
+          await clear(claim.key, leaseId);
+        })().catch((error) => {
+          releasePromise = undefined;
+          throw error;
+        }));
+      try {
+        signal.throwIfAborted();
+        await claim.host.prepare({ ...request, leaseId, expiresAt: claim.expiresAt }, signal);
+        signal.throwIfAborted();
+      } catch {
+        await release();
+        return { ok: false, reason: "unavailable" };
+      }
+      return {
+        ok: true,
+        lease: {
+          leaseId,
+          runner: "bench",
+          exclusive: true,
+          hostId: claim.host.hostId,
+          pool: request.pool,
+          passId: request.passId,
+          expiresAt: claim.expiresAt,
+          release,
+        },
+      };
+    },
   };
 }

@@ -3,6 +3,7 @@ import type { Fact, Json } from "@agentrail/core";
 import { type ChangeStats, NO_CHANGE, scopeOf, UNKNOWN_CHANGE } from "../cel.ts";
 import type { CompiledWorkflow } from "../compile.ts";
 import type { ApprovalPolicies, BudgetBook, DirectoryView, TeamPolicyView } from "../contract.ts";
+import { loopBody, loopScope } from "../loop.ts";
 import {
   currentChange,
   foldRun,
@@ -42,6 +43,7 @@ export type DecisionContext = {
   key?: string;
   /** Core's lease rows as this command's transaction read them (P2-F77): live guidance reads them. */
   leases?: LeaseRows;
+  waitClock?: import("../wait.ts").RunClock | undefined;
   facts: Fact[];
   /** Continues stage traversal after a command handler completes a stage. */
   advance(context: DecisionContext, from: string): void;
@@ -78,6 +80,14 @@ export function synthetic(m: DecisionContext, type: string, payload: unknown): E
 }
 
 export function emit(m: DecisionContext, type: string, payload: Record<string, unknown>) {
+  const stage = payload.stage as StageInstance | undefined;
+  if (
+    stage &&
+    m.s.loop &&
+    stage.iteration === undefined &&
+    stage.id.startsWith(m.s.loop.stage.id + ".")
+  )
+    payload = { ...payload, stage: { ...stage, iteration: m.s.loop.iteration } };
   const clean = JSON.parse(JSON.stringify(payload)) as Json;
   const first =
     m.facts.length === 0 &&
@@ -112,7 +122,9 @@ export const sameAccount = (a: Principal | undefined, b: Principal | undefined) 
 export const sameStage = (a: StageInstance, b: StageInstance) => sameStageInstance(a, b);
 
 export function stages(m: DecisionContext): Stage[] {
-  return m.config.definition.spec.stages;
+  const top = m.config.definition.spec.stages;
+  const loop = m.s.loop && top.find((s) => s.id === m.s.loop?.stage.id);
+  return loop?.kind === "loop" ? loopBody(loop) : top;
 }
 
 export function stageDef(m: DecisionContext, id: string): Stage | undefined {
@@ -184,7 +196,10 @@ export function changeStatsOf(
   return changeStats(view, deps, head.hash, reread) ?? UNKNOWN_CHANGE;
 }
 
-export const scope = (m: DecisionContext, change?: ChangeStats | typeof UNKNOWN_CHANGE) =>
-  runScope(m.s, m.config, m.deps, change ?? changeStatsOf(m.s, m.deps, m.reread));
+export function scope(m: DecisionContext, change?: ChangeStats | typeof UNKNOWN_CHANGE) {
+  const base = runScope(m.s, m.config, m.deps, change ?? changeStatsOf(m.s, m.deps, m.reread));
+  const active = m.s.loop;
+  return active ? loopScope(base, active.stage.id, active.iteration, active.withoutGain) : base;
+}
 
 export const MIN_REASON = 10;

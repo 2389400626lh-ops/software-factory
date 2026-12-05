@@ -1,0 +1,377 @@
+id: coordinator:1
+node: coordinator
+seq: 1
+hlc: 001795424405000:0001:coordinator
+type: loop.iteration_completed
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: search
+    attempt: 1
+  iteration: 1
+  outputs:
+    - stage:
+        id: search.generate
+        attempt: 1
+        iteration: 1
+        branch: b1
+      binding:
+        name: candidate
+        hash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      parentHashes:
+        - sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  usage:
+    costUsd: 0.02
+  elapsedMs: 100
+---
+id: coordinator:2
+node: coordinator
+seq: 2
+hlc: 001795424405000:0002:coordinator
+type: wait.entered
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  entrySeq: 2
+  deadline: "2026-12-05T13:00:00Z"
+  owner:
+    kind: user
+    id: alex.chen
+  correlationKey: change-5
+  timerId: timer-5
+---
+id: coordinator:3
+node: coordinator
+seq: 3
+hlc: 001795424405000:0003:coordinator
+type: wait.signal_received
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  deliveryId: signal-2
+  signalType: ops.ready
+  correlationKey: change-5
+  recordedAt: "2026-12-05T12:00:00Z"
+  observationHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+id: coordinator:4
+node: coordinator
+seq: 4
+hlc: 001795424405000:0004:coordinator
+type: wait.calendar_observed
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  planHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  evidence:
+    calendar: changes
+    calendarVersion: v3
+    recordedAt: "2026-12-05T12:00:00Z"
+    inWindow: false
+---
+id: coordinator:5
+node: coordinator
+seq: 5
+hlc: 001795424405000:0005:coordinator
+type: wait.override_granted
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: user
+  id: alex.chen
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  planHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  overrideId: override-3
+  role: maintainer
+  reason: Emergency repair
+  incidentRef: inc-42
+  expiresAt: "2026-12-05T13:00:00Z"
+  evidence:
+    calendar: changes
+    calendarVersion: v3
+    recordedAt: "2026-12-05T12:00:00Z"
+    inWindow: false
+  countsTowardQuorum: false
+---
+id: coordinator:6
+node: coordinator
+seq: 6
+hlc: 001795424405000:0006:coordinator
+type: wait.completed
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  planHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  resolution: override
+  overrideId: override-3
+  recordedAt: "2026-12-05T12:00:00Z"
+  evidence:
+    calendar: changes
+    calendarVersion: v3
+    recordedAt: "2026-12-05T12:00:00Z"
+    inWindow: false
+---
+id: coordinator:7
+node: coordinator
+seq: 7
+hlc: 001795424405000:0007:coordinator
+type: autonomy.promoted
+typeVersion: 1
+stream: autonomy
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  fence:
+    scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    epoch: 2
+    transitionId: transition-3
+    transitionSeq: 3
+    teamSwitchGen: 1
+    globalSwitchGen: 0
+    policyDigest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    mode: auto
+  cohort:
+    cutoffSeq: 2
+    evaluatedAt: "2026-12-05T12:00:00Z"
+    cohortDigest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    eligibleRuns: 30
+    agreements: 30
+    excludedRuns: 0
+    reverts14d: 0
+    falsePositives: 0
+    highFindings: 0
+    thresholds:
+      min_runs: 30
+      human_agreement:
+        comparator: ">="
+        value: 0.95
+      reverts_14d: 0
+      false_positives: 0
+      high_findings: 0
+      audit_sample: 0.1
+      audit_backlog_max_age: 1d
+      audit_backlog_max_count: 10
+      demote_on:
+        - revert
+        - incident
+        - failed_audit
+        - policy_tightening
+        - audit_backlog
+---
+id: coordinator:8
+node: coordinator
+seq: 8
+hlc: 001795424405000:0008:coordinator
+type: autonomy.demoted
+typeVersion: 1
+stream: autonomy
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  fence:
+    scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    epoch: 3
+    transitionId: transition-4
+    transitionSeq: 4
+    teamSwitchGen: 1
+    globalSwitchGen: 0
+    policyDigest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    mode: approve
+  reason: failed_audit
+  evidenceId: audit-3
+---
+id: coordinator:9
+node: coordinator
+seq: 9
+hlc: 001795424405000:0009:coordinator
+type: autonomy.switch_changed
+typeVersion: 1
+stream: autonomy
+actor:
+  kind: user
+  id: alex.chen
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  target:
+    kind: workflow
+    tenantId: acme
+    teamId: ops
+    workflow: devops.plan-apply
+  enabled: true
+  reason: Suspend automatic approval
+  generation: 2
+---
+id: coordinator:10
+node: coordinator
+seq: 10
+hlc: 001795424405000:0010:coordinator
+type: autonomy.audit_sampled
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  lineageId: ticket-1
+  scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  keyId: sample-key-1
+  samplerVersion: 1
+  draw: "0000000000000001"
+  rate: 0.1
+  sampledForAudit: true
+---
+id: coordinator:11
+node: coordinator
+seq: 11
+hlc: 001795424405000:0011:coordinator
+type: autonomy.audit_completed
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: user
+  id: alex.chen
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  artifactHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  idempotencyKey: r_demo:window:1:devops.apply
+  auditId: audit-3
+  outcome: fail
+  reason: Human review required
+---
+id: coordinator:12
+node: coordinator
+seq: 12
+hlc: 001795424405000:0012:coordinator
+type: autonomy.incident_recorded
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: user
+  id: alex.chen
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  artifactHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  incidentRef: inc-42
+  reason: Linked regression
+---
+id: coordinator:13
+node: coordinator
+seq: 13
+hlc: 001795424405000:0013:coordinator
+type: judge.calibration_recorded
+typeVersion: 1
+stream: autonomy
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  workflow: dev.issue-to-pr
+  model: test-model
+  rubricVersion: v2
+  threshold: 0.8
+  cohort: routine
+  cohortDigest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  truePositive: 2
+  trueNegative: 3
+  falsePositive: 0
+  falseNegative: 1
+  missing: 1
+  abstained: 0
+---
+id: coordinator:14
+node: coordinator
+seq: 14
+hlc: 001795424405000:0014:coordinator
+type: effect.fenced
+typeVersion: 1
+stream: run:r_demo
+actor:
+  kind: system
+  component: authority
+occurredAt: "2026-12-05T12:00:00Z"
+payload:
+  runId: r_demo
+  stage:
+    id: window
+    attempt: 1
+  effect: devops.apply
+  scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  artifactHash: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  approvalId: auto-3
+  idempotencyKey: r_demo:window:1:devops.apply
+  humanApprovalId: human-3
+  reason: switch_changed
+  authority:
+    scopeKey: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    epoch: 2
+    transitionId: transition-3
+    transitionSeq: 3
+    teamSwitchGen: 1
+    globalSwitchGen: 0
+    policyDigest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    mode: auto

@@ -12,6 +12,7 @@
  * with Last-Event-ID). The queue never holds more than the high-water mark plus one page.
  */
 import type { EventId, FactoryEvent } from "@agentrail/contracts";
+import { approverRunEvent } from "@agentrail/contracts";
 import type { ReadModelSource } from "./source.ts";
 
 export interface SseOptions {
@@ -174,7 +175,9 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
                   if (visible) {
                     if (done) return;
                     emitted = true;
-                    controller.enqueue(encoder.encode(frame(event.id, JSON.stringify(shown))));
+                    controller.enqueue(
+                      encoder.encode(frame(event.id, JSON.stringify(approverRunEvent(shown)))),
+                    );
                   }
                 }
                 if (emitted) return;

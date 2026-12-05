@@ -180,7 +180,7 @@ describe("compiling a fanout", () => {
     );
   });
 
-  it("still refuses loop, spawn and wait", async () => {
+  it("admits valid Phase 4 wait stages", async () => {
     expect(
       await problems(
         flow([
@@ -188,6 +188,6 @@ describe("compiling a fanout", () => {
           { id: "pause", kind: "wait", for: "1h" },
         ]),
       ),
-    ).toEqual(expect.arrayContaining([["/spec/stages/1/kind", "unsupported-stage"]]));
+    ).toEqual([]);
   });
 });

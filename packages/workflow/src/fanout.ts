@@ -31,6 +31,7 @@ import type {
 import { parseGlobs } from "@agentrail/gates";
 import { canonical, sha256Hex } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
+import { branchResources, executionStages, iterationPath } from "./loop.ts";
 
 /** A fanout branch, as the catalog names it (`Branch` in events.schema.json). */
 export const BRANCH = /^b[1-9][0-9]*$/;
@@ -45,8 +46,8 @@ export const branchPushRef = (runId: string, branch: string) =>
   `refs/heads/${branchGitBranch(runId, branch)}`;
 
 /** Where `integrate` pushes the merged branches: the fanout stage's own ref. */
-export const integrateRef = (runId: string, stageId: string) =>
-  `refs/heads/factory/${runId}/${stageId}`;
+export const integrateRef = (runId: string, stageId: string, iteration?: number) =>
+  `refs/heads/factory/${runId}/${stageId}${iteration ? "/i" + iteration : ""}`;
 
 /**
  * The key of a branch's lease in core's lease table. Core keys a lease by its stream, and a run
@@ -56,18 +57,25 @@ export const integrateRef = (runId: string, stageId: string) =>
 export const branchLeaseStream = (runId: string, branch: string) => `run:${runId}/${branch}`;
 
 /** The run's stream a lease key belongs to: itself, or the run's for a branch's key. */
-export const runStreamOfLease = (leaseStream: string) => leaseStream.replace(/\/b[1-9][0-9]*$/, "");
+export const runStreamOfLease = (leaseStream: string) =>
+  leaseStream.replace(/(?:\/[a-z][a-z0-9_]*\/i[1-9][0-9]*)?\/b[1-9][0-9]*$/, "");
 
 /** Whether a lease key is a fanout branch's (its fence never admits a command on its own). */
 export const isBranchLease = (leaseStream: string) => /\/b[1-9][0-9]*$/.test(leaseStream);
 
 /** The lease key of an attempt: the run's stream, or its branch's key. */
 export const leaseStreamOf = (runId: string, stage: StageInstance) =>
-  stage.branch === undefined ? `run:${runId}` : branchLeaseStream(runId, stage.branch);
+  stage.branch === undefined
+    ? `run:${runId}`
+    : branchLeaseStream(
+        runId,
+        branchResources(runId, stage)?.leaseKey.slice(("factory/" + runId + "/").length) ??
+          stage.branch,
+      );
 
 /** The fanout stage `id` names in a workflow's stages, if it is one. */
 export function fanoutOf(stages: readonly Stage[], id: string): FanoutStage | undefined {
-  const st = stages.find((s) => s.id === id);
+  const st = executionStages(stages).find((s) => s.id === id);
   return st?.kind === "fanout" ? st : undefined;
 }
 
@@ -90,7 +98,7 @@ export function agentStageOf(
   stages: readonly Stage[],
   stage: StageInstance,
 ): AgentStage | undefined {
-  const st = stages.find((s) => s.id === stage.id);
+  const st = executionStages(stages).find((s) => s.id === stage.id);
   if (st?.kind === "agent") return stage.branch === undefined ? st : undefined;
   if (st?.kind === "fanout" && stage.branch !== undefined) return branchAgent(st);
   return undefined;
@@ -108,7 +116,7 @@ export function effectiveStage(
   workflow: { definition: { spec: { stages: readonly Stage[] } } },
   stage: StageInstance,
 ): Stage | undefined {
-  const def = workflow.definition.spec.stages.find((s) => s.id === stage.id);
+  const def = executionStages(workflow.definition.spec.stages).find((s) => s.id === stage.id);
   if (!def) return undefined;
   if (stage.branch === undefined) return def;
   if (def.kind !== "fanout" || !BRANCH.test(stage.branch)) return undefined;
@@ -146,7 +154,7 @@ export function mergedGates(fanout: FanoutStage): string[] {
 
 /** The gates a pass over `stage`'s change runs, by the stage's kind. */
 export function passGatesOf(stages: readonly Stage[], stage: StageInstance): string[] {
-  const st = stages.find((s) => s.id === stage.id);
+  const st = executionStages(stages).find((s) => s.id === stage.id);
   if (st?.kind === "fanout") return stage.branch === undefined ? mergedGates(st) : branchGates(st);
   return st && (st.kind === "agent" || st.kind === "gate") ? [...(st.gates ?? [])] : [];
 }
@@ -200,9 +208,18 @@ const JUDGED: Record<string, number> = { pass: 2, inconclusive: 1 };
  * number, so the ranking depends on nothing but its inputs. `human` is ranked by a person, not
  * here: it keeps the candidates in branch order.
  */
-export function rankCandidates(select: SelectPolicy, candidates: readonly Candidate[]): Ranking {
+export function rankCandidates(
+  select: SelectPolicy,
+  candidates: readonly Candidate[],
+  hashTies = false,
+): Ranking {
   const keep = Math.max(1, select.keep ?? 1);
-  const byBranch = (a: Candidate, b: Candidate) => branchIndex(a.branch) - branchIndex(b.branch);
+  const byBranch = (a: Candidate, b: Candidate) =>
+    hashTies && a.artifactHash !== b.artifactHash
+      ? a.artifactHash < b.artifactHash
+        ? -1
+        : 1
+      : branchIndex(a.branch) - branchIndex(b.branch);
   const cut = (ranked: Candidate[], objectives?: string[]): Ranking => ({
     kept: ranked.slice(0, keep),
     dropped: ranked.slice(keep).map((c) => ({ branch: c.branch, reason: "not_selected" })),
@@ -272,7 +289,7 @@ export function metricsOf(
 // ─── A person's pick ───────────────────────────────────────────────────────────────────────────
 
 export const selectionQuestionId = (runId: string, stage: StageInstance) =>
-  `${runId}:${stage.id}:${stage.attempt}:select`;
+  `${runId}:${iterationPath(stage)}:${stage.attempt}:select`;
 
 /** The choice offered for a candidate: its branch first, so the answer names it. */
 export function selectionOption(c: Candidate, summary?: string): string {
@@ -393,12 +410,13 @@ export function partitionBrief(
   fanout: FanoutStage,
   partition: Partition,
   branch: string,
+  gitBranch = branchGitBranch(runId, branch),
 ): string {
   const others = (fanout.partitions ?? []).filter((p) => p.id !== partition.id);
   const lines = [
     `# Your slice: ${partition.id}`,
     "",
-    `This run splits the work into ${(fanout.partitions ?? []).length} partitions, each on its own branch. Yours is ${partition.id}, on ${branchGitBranch(runId, branch)}.`,
+    `This run splits the work into ${(fanout.partitions ?? []).length} partitions, each on its own branch. Yours is ${partition.id}, on ${gitBranch}.`,
     "",
     "Change only paths matching:",
     ...partition.paths.map((p) => `- ${p}`),
@@ -460,14 +478,19 @@ export function partitionViolation(
 
 /** The timer that asks for a merge of the branches through the outbox (domain.ts). */
 export const integrateTimerId = (runId: string, stage: StageInstance, n: number) =>
-  `${runId}:integrate:${stage.id}:${stage.attempt}:${n}`;
+  `${runId}:integrate:${stage.id}${stage.iteration ? ":i" + stage.iteration : ""}:${stage.attempt}:${n}`;
 
 export function parseIntegrateTimer(
   timerId: string,
 ): { stage: StageInstance; n: number } | undefined {
-  const m = /:integrate:([a-z][a-z0-9_]*):(\d+):(\d+)$/.exec(timerId);
+  const m = /:integrate:([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?)(?::i(\d+))?:(\d+):(\d+)$/.exec(
+    timerId,
+  );
   if (!m) return undefined;
-  return { stage: { id: m[1] as string, attempt: Number(m[2]) }, n: Number(m[3]) };
+  return {
+    stage: { id: m[1] as string, attempt: Number(m[3]), ...(m[2] && { iteration: Number(m[2]) }) },
+    n: Number(m[4]),
+  };
 }
 
 /** The outbox row that merges a fanout's branches (delivered by the scheduler). */
@@ -479,3 +502,19 @@ export const isIntegrateJob = (job: unknown): job is IntegrateJob =>
 /** How often a merge that couldn't run is tried, and how long the first retry waits. */
 export const INTEGRATE_TRIES = 3;
 export const INTEGRATE_RETRY_MS = 30_000;
+
+/** A command must name the exact branch scope carried by its fence. The body is untrusted. */
+export function matchesBranchLease(stream: string, stage: unknown, lease: string) {
+  if (!stream.startsWith("run:") || typeof stage !== "object" || !stage) return false;
+  const s = stage as Partial<StageInstance>;
+  if (typeof s.branch !== "string" || !BRANCH.test(s.branch)) return false;
+  if (s.iteration === undefined) return lease === stream + "/" + s.branch;
+  if (
+    !Number.isSafeInteger(s.iteration) ||
+    s.iteration < 1 ||
+    typeof s.id !== "string" ||
+    !/^([a-z][a-z0-9_]*)\.[a-z][a-z0-9_]*$/.test(s.id)
+  )
+    return false;
+  return lease === stream + "/" + s.id.split(".")[0] + "/i" + s.iteration + "/" + s.branch;
+}

@@ -11,10 +11,11 @@ import {
   runnerStatus,
   type Workspace,
 } from "./model.ts";
+import type { HostedDirectory } from "./scim.ts";
 import { digest } from "./storage.ts";
 
 export function runnerView(r: RunnerRecord): LocalRunnerView {
-  const { tokenHash: _, ...view } = r;
+  const { tokenHash: _, ownerId: _owner, generation: _generation, ...view } = r;
   return { ...view, status: runnerStatus(r) };
 }
 
@@ -25,6 +26,8 @@ export function manageRunners(
   method: string,
   b: Record<string, unknown>,
   origin: string,
+  ownerId: string,
+  directory?: HostedDirectory,
 ) {
   w.runners ??= [];
   const runners = w.runners;
@@ -37,6 +40,8 @@ export function manageRunners(
       id: id(),
       name,
       tokenHash: digest(token),
+      ownerId,
+      generation: directory?.capture(ownerId),
       createdAt: now(),
       capabilities: { docker: false, claude: false, codex: false },
     };
@@ -59,13 +64,16 @@ export function manageRunners(
   return fail(404, "Unknown runner route");
 }
 
-export function identifyRunner(s: Catalog, auth: string | null) {
+export function runnerEligible(runner: RunnerRecord, directory?: HostedDirectory) {
+  return !directory || (!!runner.ownerId && directory.eligible(runner.ownerId, runner.generation));
+}
+export function identifyRunner(s: Catalog, auth: string | null, directory?: HostedDirectory) {
   const token = /^Bearer (sfr_[A-Za-z0-9_-]{43})$/.exec(auth ?? "")?.[1];
   if (!token) fail(401, "Invalid runner token");
   const hash = Buffer.from(digest(token));
   for (const w of s.workspaces) {
     const runner = w.runners?.find((r) => timingSafeEqual(hash, Buffer.from(r.tokenHash)));
-    if (runner) return { w, runner };
+    if (runner && runnerEligible(runner, directory)) return { w, runner };
   }
   return fail(401, "Invalid runner token");
 }

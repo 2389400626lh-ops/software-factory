@@ -56,6 +56,7 @@ import type {
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
+import { Refused } from "./decide/context.ts";
 import {
   ConfigUnavailable,
   connectionNeeds,
@@ -68,7 +69,8 @@ import {
   StalePolicy,
 } from "./decide.ts";
 import { LEASE_COMMANDS, type RunViews, runDomain, SYSTEM } from "./domain.ts";
-import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
+import { branchAgent, isBranchLease, matchesBranchLease, runStreamOfLease } from "./fanout.ts";
+import { executionStages } from "./loop.ts";
 import {
   checkConnections,
   isPreflightJob,
@@ -85,6 +87,7 @@ import {
   type Lineage,
   loadLineage,
   notifyDependents,
+  readSpawnInput,
   type SpawnerDeps,
   TASKS_TYPE,
 } from "./spawn.ts";
@@ -96,6 +99,7 @@ import {
   resolveRestrictedOutputs,
   TERMINAL,
 } from "./state.ts";
+import { clockFor } from "./wait.ts";
 
 /** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
 function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
@@ -119,6 +123,8 @@ export type WorkflowEngineOptions = {
    * `lookup` effector's redeliveries wait `EffectAmbiguityMs` (ADR-0018); undeclared is `lookup`.
    */
   effectors: readonly Pick<Effector, "name" | "requiresApproval" | "guarantee">[];
+  calendars?: DomainDeps["calendars"];
+  handoffs?: DomainDeps["handoffs"];
   identity: DomainDeps["identity"];
   /** The paths and size of a change, for the risk rules and approval resolvers. */
   describeChange?: (change: GitChange) => Promise<ChangeStats | undefined>;
@@ -234,6 +240,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
   let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
+    ...(options.handoffs && { handoffs: options.handoffs }),
+    ...(options.calendars && { calendars: options.calendars }),
     configs,
     contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
     lineage: { get: (runId) => lineage.get(runId) },
@@ -435,7 +443,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     if (v.current.kind === "approval" && v.current.approvalId === undefined) {
       const config = configs.get(v.configDigest);
       const stageId = v.current.stage.id;
-      const stage = config?.definition.spec.stages.find((s) => s.id === stageId);
+      const stage = executionStages(config?.definition.spec.stages ?? []).find(
+        (s) => s.id === stageId,
+      );
       if (config && stage?.kind === "approval") {
         const policies = isTemplate(stage.policy)
           ? Object.values(config.approvals)
@@ -483,6 +493,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
 
   /** What the spawn jobs use of this engine (spawn.ts). */
   const spawner: SpawnerDeps = {
+    ...(options.handoffs && { handoffs: options.handoffs }),
     view,
     async config(run) {
       await loadConfig(run.configDigest);
@@ -532,7 +543,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         },
       };
     const config = configs.get(v.configDigest);
-    const def = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
+    const def = executionStages(config?.definition.spec.stages ?? []).find(
+      (s) => s.id === p.stage.id,
+    );
     // A fanout checks its branches' connections once, before its branches start (P2-37).
     const stage =
       def?.kind === "agent" ? def : def?.kind === "fanout" ? branchAgent(def) : undefined;
@@ -599,6 +612,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
       if (error instanceof ConfigUnavailable)
         return { ok: false, error: "config-unavailable" } as const;
+      if (error instanceof Refused)
+        return { ok: false, error: "wait-refused", refusal: error.refusal } as const;
       if (error instanceof StalePolicy) return { ok: false, error: "stale-policy" } as const;
       throw error;
     }
@@ -627,7 +642,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         !LEASE_COMMANDS.has(body.type as string)) ||
       !isBranchLease(fence.stream) ||
       runStreamOfLease(fence.stream) !== command.stream ||
-      fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
+      !matchesBranchLease(command.stream, body.stage, fence.stream) ||
       typeof body.leaseId !== "string" ||
       !body.leaseId.endsWith(`:g${fence.generation}e${fence.epoch}`)
     )
@@ -651,6 +666,34 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     handle,
     handleBranch,
     config: (digest: string) => configs.get(digest),
+    /** Trusted callers pass the authenticated reader. Only a binding from this child's
+     * creation event can be read, under the current parent/child grants. */
+    async readChildInput(runId: string, name: string, caller: Principal): Promise<Result<unknown>> {
+      const child = await view(runId);
+      const binding = child?.inputs?.find((input) => input.name === name);
+      if (!binding || !child?.parentRunId || !child.template || !options.handoffs)
+        return {
+          ok: false,
+          error: { code: "spawn_refused", message: "No authorized child input." },
+        };
+      return readSpawnInput(
+        options.handoffs,
+        {
+          parentRunId: child.parentRunId,
+          childRunId: runId,
+          caller,
+          workflow: `${child.template.name}@${child.template.version}`,
+        },
+        {
+          ref: name,
+          name,
+          type: binding.type,
+          schemaDigest: binding.schemaDigest,
+          sensitivity: binding.classification,
+        },
+        binding,
+      );
+    },
     /**
      * Wave 4 (P2-40b): how spawn stages' children are created: through `submit`, the
      * coordinator's `submitWorkItem` (`createCoordinator` attaches itself). Until one is attached
@@ -677,7 +720,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         clock(),
         deps,
         deps.directory?.view(views),
-        { ...(policy ? { teamPolicy: policy } : {}), book: budgetBookOf(views[BUDGET_BOOK]) },
+        {
+          waitClock: clockFor(views.waitClocks, runStream(runId)),
+          ...(policy ? { teamPolicy: policy } : {}),
+          book: budgetBookOf(views[BUDGET_BOOK]),
+        },
       );
     },
     /**
