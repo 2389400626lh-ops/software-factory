@@ -13,6 +13,30 @@ import {
 } from "@agentrail/forges";
 import type { EffectGuarantee, Effector, EffectRequest, EffectResult } from "@agentrail/workflow";
 
+export type AzureDevOpsMergeIntent = {
+  key: string;
+  binding: ForgeClient["binding"];
+  runId: string;
+  effectKey: string;
+  number: number;
+  approvedHead: string;
+  approvedBase: string;
+  headRef: string;
+  baseRef: string;
+  artifactHash: string;
+  approvalId: string;
+  authority?: NonNullable<EffectRequest["authority"]>;
+};
+
+export type AzureDevOpsEffectorOptions = ForgeEffectorOptions & {
+  /** Coordinator-owned. Look up by intent key and atomically persist a single reservation
+   * under the live authority fence. Retain reservations across retries and restarts. */
+  mergeJournal?: {
+    has(intent: AzureDevOpsMergeIntent, signal: AbortSignal): Promise<boolean>;
+    reserve(intent: AzureDevOpsMergeIntent, signal: AbortSignal): Promise<boolean>;
+  };
+};
+
 type Client = ForgeClient & {
   readChangeState: ForgeClient["readChange"];
   publishChangeStatus(key: ChangeKey, status: ForgeStatus, signal?: AbortSignal): Promise<string>;
@@ -25,14 +49,14 @@ const failure = (code: string, message: string, retryable = false): EffectResult
   retryable,
 });
 const unknownMerge = () =>
-  failure("outcome_unknown", "Azure DevOps has not proved the approved merge landed");
-const success = (change: ForgeChange): EffectResult => ({
+  failure("outcome_unknown", "Azure DevOps has not proved the approved merge landed", true);
+const success = (change: ForgeChange, head = change.head): EffectResult => ({
   ok: true,
   externalUrl: change.url,
   result: {
     number: change.number,
     url: change.url,
-    headSha: change.head,
+    headSha: head,
     status: change.state,
     ...(change.landed && { mergeSha: change.landed }),
   },
@@ -56,7 +80,7 @@ const marker = (request: EffectRequest) => effectMarker(request.runId, request.i
 
 export function createAzureDevOpsEffectors(
   client: Client,
-  options: ForgeEffectorOptions,
+  options: AzureDevOpsEffectorOptions,
 ): Effector[] {
   const { binding, guarantees } = client;
   if (
@@ -249,8 +273,51 @@ export function createAzureDevOpsEffectors(
         base = sha(git.baseSha);
       const headRef = ref(git.ref),
         baseRef = ref(git.baseRef);
-      function reconcile(change: ForgeChange): EffectResult | undefined {
-        if (change.number !== key.number || !matchRefs(change, headRef, baseRef))
+      const intent: AzureDevOpsMergeIntent = {
+        key: digest(
+          binding.tenantId,
+          binding.teamId,
+          binding.projectId,
+          binding.sourceId,
+          binding.origin,
+          binding.repoId,
+          request.runId,
+          request.idempotencyKey,
+        ),
+        binding,
+        runId: request.runId,
+        effectKey: request.idempotencyKey,
+        number: key.number,
+        approvedHead: head,
+        approvedBase: base,
+        headRef,
+        baseRef,
+        artifactHash: artifact.hash,
+        approvalId: request.approval.approvalId,
+        ...(request.authority && { authority: request.authority }),
+      };
+      const journal = options.mergeJournal;
+      const matchesChange = (change: ForgeChange) =>
+        change.number === key.number && matchRefs(change, headRef, baseRef);
+      const provesLanding = (change: ForgeChange) =>
+        matchesChange(change) && change.state === "merged" && change.landed === head;
+
+      async function readMergeOutcome() {
+        try {
+          const observed = await client.readChangeState(key, signal);
+          if (provesLanding(observed)) return success(observed, head);
+        } catch {
+          // An unavailable canonical read leaves the reserved write unsettled.
+        }
+        return unknownMerge();
+      }
+      async function settlePreflight(result: EffectResult) {
+        // Another delivery can reserve while these preflight reads are in flight.
+        if (!result.ok && (await journal?.has(intent, signal))) return readMergeOutcome();
+        return result;
+      }
+      function preflight(change: ForgeChange): EffectResult | undefined {
+        if (!matchesChange(change))
           return failure("change_mismatch", "The Azure DevOps pull request or refs differ");
         if (change.head !== head) return failure("head_moved", "The approved head does not match");
         if (change.state === "merged") {
@@ -267,44 +334,47 @@ export function createAzureDevOpsEffectors(
           return failure("not_mergeable", "The Azure DevOps pull request is closed or draft");
         if (change.base !== base) return failure("base_moved", "The approved target has moved");
       }
+      if (await journal?.has(intent, signal)) return readMergeOutcome();
       const initial = await client.readChangeState(key, signal);
-      const known = reconcile(initial);
-      if (known) return known;
+      const known = preflight(initial);
+      if (known) return settlePreflight(known);
       const permit = await options.authorizeMerge?.(request, initial, signal);
-      if (permit?.base !== "provider_fenced" || permit.source !== "durably_fenced_factory_only")
-        return failure(
-          "merge_policy",
-          "Azure DevOps merge requires certified source and target fencing",
+      if (
+        !journal ||
+        permit?.base !== "provider_fenced" ||
+        permit.source !== "durably_fenced_factory_only"
+      )
+        return settlePreflight(
+          failure(
+            "merge_policy",
+            "Azure DevOps merge requires a durable journal and certified ref fencing",
+          ),
         );
 
       const current = await client.readChange(key, signal);
-      const updated = reconcile(current);
-      if (updated) return updated;
+      const updated = preflight(current);
+      if (updated) return settlePreflight(updated);
       if (current.checks !== "passed")
-        return failure("checks_required", "The approved head's required checks have not passed");
+        return settlePreflight(
+          failure("checks_required", "The approved head's required checks have not passed"),
+        );
       const [source, destination] = await Promise.all([
         client.readBranch(headRef, signal),
         client.readBranch(baseRef, signal),
       ]);
-      if (source !== head) return failure("head_moved", "The source branch moved before merge");
-      if (destination !== base) return failure("base_moved", "The destination moved before merge");
+      if (source !== head)
+        return settlePreflight(failure("head_moved", "The source branch moved before merge"));
+      if (destination !== base)
+        return settlePreflight(failure("base_moved", "The destination moved before merge"));
 
+      if (!(await journal.reserve(intent, signal))) return readMergeOutcome();
       try {
         const receipt = await client.merge(current, signal);
-        if (receipt.state === "merged") {
-          const result = reconcile(receipt);
-          if (result?.ok) return result;
-        }
+        if (provesLanding(receipt)) return success(receipt, head);
       } catch {
-        // Completion can be asynchronous. Only a canonical receipt can settle a lost response.
+        // The same canonical read handles lost replies and queued completions.
       }
-      try {
-        const observed = await client.readChangeState(key, signal);
-        if (observed.state === "merged") return reconcile(observed) ?? unknownMerge();
-        return unknownMerge();
-      } catch {
-        return unknownMerge();
-      }
+      return readMergeOutcome();
     },
     true,
   );

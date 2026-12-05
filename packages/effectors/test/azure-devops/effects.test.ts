@@ -2,7 +2,10 @@ import type { ForgeChange, ForgeClient, ForgeIdentity } from "@agentrail/forges"
 import { base, gitlabBinding, head, other } from "@agentrail/forges/testing";
 import type { EffectRequest } from "@agentrail/workflow";
 import { expect, it, vi } from "vitest";
-import { createAzureDevOpsEffectors } from "../../src/azure-devops/index.ts";
+import {
+  type AzureDevOpsMergeIntent,
+  createAzureDevOpsEffectors,
+} from "../../src/azure-devops/index.ts";
 
 const binding = { ...gitlabBinding, origin: "https://dev.azure.com", sourceId: "azure" };
 const bot: ForgeIdentity = {
@@ -88,7 +91,7 @@ function fixture() {
       notes.push({ id: 1, body, author: bot });
       throw Error("lost after comment");
     }),
-    merge: vi.fn(async () => {
+    merge: vi.fn(async (): Promise<ForgeChange> => {
       destination = other;
       throw Error("lost after merge");
     }),
@@ -97,7 +100,16 @@ function fixture() {
     readChangeState: ForgeClient["readChange"];
     publishChangeStatus: unknown;
   };
-  const get = (name: string) => {
+  const reservations = new Map<string, AzureDevOpsMergeIntent>();
+  const mergeJournal = {
+    has: async (intent: AzureDevOpsMergeIntent) => reservations.has(intent.key),
+    reserve: vi.fn(async (intent: AzureDevOpsMergeIntent) => {
+      if (reservations.has(intent.key)) return false;
+      reservations.set(intent.key, intent);
+      return true;
+    }),
+  };
+  const get = (name: string, withJournal = true) => {
     const effector = createAzureDevOpsEffectors(client, {
       bot,
       authorizeMerge: async () => ({
@@ -105,6 +117,7 @@ function fixture() {
         source: "durably_fenced_factory_only",
       }),
       prepareRevert: staged,
+      ...(withJournal && { mergeJournal }),
     }).find((item) => item.name === `azure_devops.${name}`);
     if (!effector) throw Error("Missing effector");
     return effector;
@@ -112,6 +125,7 @@ function fixture() {
   return {
     client,
     get,
+    mergeJournal,
     staged,
     setCurrent: (change: ForgeChange) => {
       current = change;
@@ -119,32 +133,100 @@ function fixture() {
   };
 }
 
+const mergePending = {
+  ok: false,
+  error: { code: "outcome_unknown" },
+  retryable: true,
+};
+
 it("refuses a second merge after a lost reply and target advance until the PR proves the landed SHA", async () => {
   const fake = fixture();
   const effect = request("merge_pull_request");
-  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject({
-    ok: false,
-    error: { code: "outcome_unknown" },
-    retryable: false,
-  });
-  // A fresh effector instance must reach the same decision from canonical provider state.
-  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject({
-    ok: false,
-    error: { code: "base_moved" },
-  });
+  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject(mergePending);
+  fake.setCurrent({ ...active, base: other });
+  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject(mergePending);
   expect(fake.client.merge).toHaveBeenCalledTimes(1);
 
   fake.setCurrent({ ...active, state: "merged", landed: other });
-  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject({
-    ok: false,
-    error: { code: "merge_conflict" },
-  });
-  fake.setCurrent({ ...active, state: "merged", landed: head });
+  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject(mergePending);
+  fake.setCurrent({ ...active, base: other, state: "merged", landed: head });
   expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject({
     ok: true,
     result: { mergeSha: head },
   });
   expect(fake.client.merge).toHaveBeenCalledTimes(1);
+});
+
+it("uses the journal on restart after a lost reply even when the open PR and both refs are unchanged", async () => {
+  const fake = fixture();
+  const effect = request("merge_pull_request");
+  let reservedAtDispatch = false;
+  fake.client.merge.mockImplementation(async () => {
+    reservedAtDispatch = fake.mergeJournal.reserve.mock.calls.length === 1;
+    throw Error("lost completion reply before the PR changed");
+  });
+  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject(mergePending);
+  expect(reservedAtDispatch).toBe(true);
+  expect(fake.mergeJournal.reserve).toHaveBeenCalledWith(
+    expect.objectContaining({
+      effectKey: effect.idempotencyKey,
+      approvedHead: head,
+      approvedBase: base,
+    }),
+    signal,
+  );
+  const restarted = fake.get("merge_pull_request");
+  expect(await restarted.apply(effect, signal)).toMatchObject(mergePending);
+  expect(fake.client.merge).toHaveBeenCalledTimes(1);
+  expect(fake.mergeJournal.reserve).toHaveBeenCalledTimes(1);
+
+  fake.setCurrent({ ...active, state: "merged", landed: head });
+  expect(await restarted.apply(effect, signal)).toMatchObject({
+    ok: true,
+    result: { mergeSha: head },
+  });
+  expect(fake.client.merge).toHaveBeenCalledTimes(1);
+});
+
+it("returns retryable outcome_unknown for a queued completion and reconciles on restart", async () => {
+  const fake = fixture();
+  const effect = request("merge_pull_request");
+  const queued = { ...active, autoMerge: true };
+  fake.client.merge.mockResolvedValueOnce(queued);
+  expect(await fake.get("merge_pull_request").apply(effect, signal)).toMatchObject(mergePending);
+
+  fake.setCurrent(queued);
+  const restarted = fake.get("merge_pull_request");
+  expect(await restarted.apply(effect, signal)).toMatchObject(mergePending);
+  fake.setCurrent({ ...active, state: "merged", landed: head });
+  expect(await restarted.apply(effect, signal)).toMatchObject({
+    ok: true,
+    result: { mergeSha: head },
+  });
+  expect(fake.client.merge).toHaveBeenCalledTimes(1);
+});
+
+it("allows only one concurrent delivery to dispatch completion", async () => {
+  const fake = fixture();
+  const effect = request("merge_pull_request");
+  fake.client.merge.mockResolvedValue(active);
+  const results = await Promise.all([
+    fake.get("merge_pull_request").apply(effect, signal),
+    fake.get("merge_pull_request").apply(effect, signal),
+  ]);
+  expect(results).toMatchObject([mergePending, mergePending]);
+  expect(fake.mergeJournal.reserve).toHaveBeenCalledTimes(2);
+  expect(fake.client.merge).toHaveBeenCalledTimes(1);
+});
+
+it("requires a durable journal before dispatching a new completion", async () => {
+  const fake = fixture();
+  const effector = fake.get("merge_pull_request", false);
+  expect(await effector.apply(request("merge_pull_request"), signal)).toMatchObject({
+    ok: false,
+    error: { code: "merge_policy" },
+  });
+  expect(fake.client.merge).not.toHaveBeenCalled();
 });
 
 it("reconciles a lost reply immediately when the completed PR proves the approved SHA", async () => {
