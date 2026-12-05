@@ -2,6 +2,8 @@ import type { InboxItemKind } from "./generated/inbox-item.ts";
 
 export const HOSTED_MOBILE_ROUTES = {
   login: "/api/hosted/mobile/auth/login",
+  ssoStart: "/api/hosted/mobile/auth/sso/start",
+  ssoExchange: "/api/hosted/mobile/auth/sso/exchange",
   refresh: "/api/hosted/mobile/auth/refresh",
   logout: "/api/hosted/mobile/auth/logout",
   sessions: "/api/hosted/mobile/sessions",
@@ -305,4 +307,113 @@ export function buildMobileWebHandoffUrl(
     return `${expected.origin}${MOBILE_WEB_HANDOFF_PREFIX}/workspaces/${target.workspaceId}/runs/${target.runId}`;
   }
   return `${expected.origin}${MOBILE_WEB_HANDOFF_PREFIX}/runs/${target.runId}`;
+}
+
+export interface HostedSsoProviderSummary {
+  id: string;
+  label: string;
+  kind: "oidc" | "saml";
+  surface: "mobile" | "web";
+  startUrl?: string;
+}
+
+export interface MobileSsoStartRequest
+  extends Pick<MobileLoginRequest, "deviceId" | "deviceName" | "platform"> {
+  providerId: string;
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+  state: string;
+  redirectUri: string;
+}
+
+export interface MobileSsoExchangeRequest {
+  code: string;
+  codeVerifier: string;
+  state: string;
+  deviceId: string;
+}
+
+function isCallback(uri: unknown, httpsCallback?: string): uri is string {
+  if (uri === `${MOBILE_URL_SCHEME}://auth/callback`) return true;
+  if (typeof uri !== "string" || uri !== httpsCallback || !URL.canParse(uri)) return false;
+  const url = new URL(uri);
+  return (
+    url.protocol === "https:" &&
+    !url.username &&
+    !url.password &&
+    !url.search &&
+    !url.hash &&
+    url.href === uri
+  );
+}
+
+function isState(state: unknown): state is string {
+  return isBoundedText(state, 128) && state.length >= 16;
+}
+
+export function parseMobileSsoStartRequest(
+  value: unknown,
+  httpsCallback?: string,
+): MobileSsoStartRequest | undefined {
+  if (
+    !isPlainClosedRecord(value, [
+      "providerId",
+      "codeChallenge",
+      "codeChallengeMethod",
+      "state",
+      "redirectUri",
+      "deviceId",
+      "deviceName",
+      "platform",
+    ])
+  )
+    return;
+  const {
+    providerId,
+    codeChallenge,
+    codeChallengeMethod,
+    state,
+    redirectUri,
+    deviceId,
+    deviceName,
+    platform,
+  } = value;
+  if (
+    !isId(providerId) ||
+    typeof codeChallenge !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) ||
+    codeChallengeMethod !== "S256" ||
+    !isState(state) ||
+    !isCallback(redirectUri, httpsCallback) ||
+    !isId(deviceId) ||
+    !isBoundedText(deviceName, 120) ||
+    !isPlatform(platform)
+  )
+    return;
+  return {
+    providerId,
+    codeChallenge,
+    codeChallengeMethod,
+    state,
+    redirectUri,
+    deviceId,
+    deviceName: deviceName.trim(),
+    platform,
+  };
+}
+
+export function parseMobileSsoExchangeRequest(
+  value: unknown,
+): MobileSsoExchangeRequest | undefined {
+  if (!isPlainClosedRecord(value, ["code", "codeVerifier", "state", "deviceId"])) return;
+  const { code, codeVerifier, state, deviceId } = value;
+  if (
+    !isId(code) ||
+    typeof codeVerifier !== "string" ||
+    !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier) ||
+    !isState(state) ||
+    !isId(deviceId)
+  )
+    return;
+  return { code, codeVerifier, state, deviceId };
 }

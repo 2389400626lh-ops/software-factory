@@ -7,6 +7,7 @@ import {
   type MobilePushDeviceRegistrationResponse,
   type MobileRefreshRequest,
   type MobileSessionsResponse,
+  type MobileSsoExchangeRequest,
   type MobileWorkspaceSummary,
   HOSTED_MOBILE_ROUTES as routes,
 } from "@agentrail/contracts";
@@ -115,8 +116,19 @@ export class HostedMobileClient {
   }
 
   async login(input: MobileLoginRequest): Promise<Result<MobileAuthResponse>> {
+    return this.authenticate(routes.login, input);
+  }
+
+  exchangeSsoCode(input: MobileSsoExchangeRequest): Promise<Result<MobileAuthResponse>> {
+    return this.authenticate(routes.ssoExchange, input);
+  }
+
+  private async authenticate(
+    path: string,
+    input: MobileLoginRequest | MobileSsoExchangeRequest,
+  ): Promise<Result<MobileAuthResponse>> {
     try {
-      const result = await this.send<MobileAuthResponse>(routes.login, "POST", input);
+      const result = await this.send<MobileAuthResponse>(path, "POST", input);
       if (result.ok) await this.persist(result.value);
       return result;
     } catch (error) {

@@ -10,6 +10,7 @@ import { coreSource } from "@agentrail/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { simulatedExecutor } from "../src/executor.ts";
 import { createHostedApp } from "../src/index.ts";
+import { createMobileLoginThrottle } from "../src/mobile-auth.ts";
 import { openStorage } from "../src/storage.ts";
 import { type Fixture, fixture, model, repo } from "./fixture.ts";
 
@@ -341,4 +342,63 @@ it("refuses mobile decisions for a legacy run without a classification", async (
   } finally {
     await app.close();
   }
+});
+
+it("keeps locked buckets at capacity and admits fresh pairs after expiry", () => {
+  const throttle = createMobileLoginThrottle(2);
+  for (let i = 0; i < 9; i++) expect(throttle.checkAndCount("email", "original", 0)).toBe(false);
+  expect(throttle.checkAndCount("email", "new", 0)).toBe(false);
+  expect(throttle.checkAndCount("email", "original", 0)).toBe(true);
+  expect(throttle.checkAndCount("other", "another", 0)).toBe(true);
+  expect(throttle.checkAndCount("email", "original", 0)).toBe(true);
+  expect(throttle.checkAndCount("other", "another", 900_000)).toBe(false);
+});
+
+it("prunes spent digests and shares registration cleanup across catalog instances", async () => {
+  const w = await browser.workspace();
+  const session = await login();
+  const rotated = (await (await refresh(session.refreshToken)).json()) as MobileAuthResponse;
+  const headers = { ...bearer(rotated), [MOBILE_WORKSPACE_HEADER]: w.id };
+  expect(
+    (
+      await call(
+        "POST",
+        routes.pushDevices,
+        {
+          deviceId: "phone",
+          platform: "ios",
+          environment: "sandbox",
+          token: "test-token-registration",
+        },
+        headers,
+      )
+    ).status,
+  ).toBe(200);
+  // A SQLite instance holds an exclusive lock until it closes. PostgreSQL supports overlapping replicas.
+  if (process.env.HOSTED_STORAGE !== "postgres") await f.stop();
+  async function checkpoints() {
+    const storage = await openStorage(f.dir);
+    try {
+      return await storage.catalog.transaction(async (tx) => ({
+        spent: JSON.parse((await tx.get("checkpoint", "mobile-spent-index")) ?? "{}"),
+        devices: JSON.parse((await tx.get("checkpoint", "mobile-push-devices")) ?? "[]"),
+      }));
+    } finally {
+      await storage.catalog.close();
+      await storage.close();
+    }
+  }
+  const before = await checkpoints();
+  expect(Object.keys(before.spent)).toHaveLength(1);
+  expect(before.devices).toMatchObject([{ deviceSessionId: session.deviceSessionId }]);
+  const second = await createHostedApp({ dataDir: f.dir });
+  try {
+    expect(
+      (await second.fetch(new Request(f.origin + routes.logout, { method: "POST", headers })))
+        .status,
+    ).toBe(204);
+  } finally {
+    await second.close();
+  }
+  expect(await checkpoints()).toEqual({ spent: {}, devices: [] });
 });

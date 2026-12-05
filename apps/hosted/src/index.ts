@@ -13,12 +13,14 @@ import type { StoreTransaction } from "@agentrail/store";
 import { Hono } from "hono";
 import { auth, createWorkspace, type Identity, identify, members } from "./accounts.ts";
 import { credentials, type Verifier, vaultFor } from "./credentials.ts";
+import { type DemoOptions, seedAppReviewDemo } from "./demo-seed.ts";
 import type { ReviewChange } from "./events.ts";
 import {
   type HostedExecutor as BaseExecutor,
   executorMode,
   type Mode,
   type PoolDriver,
+  simulatedExecutor,
   type Task,
 } from "./executor.ts";
 import { authenticateDelivery } from "./ingress.ts";
@@ -32,6 +34,14 @@ import {
   verifyMobileLoginPassword,
 } from "./mobile-auth.ts";
 import {
+  callbackPath,
+  completeMobileSsoTransaction,
+  exchangeMobileSso,
+  type MobileSsoOptions,
+  pendingMobileSso,
+  startMobileSso,
+} from "./mobile-sso.ts";
+import {
   body,
   type Catalog,
   fail,
@@ -41,7 +51,7 @@ import {
   summary,
   type Workspace,
 } from "./model.ts";
-import { hostedPush, type MobilePushOptions } from "./push.ts";
+import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
 import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
 import {
@@ -63,6 +73,7 @@ export interface HostedOptions {
   dataDir?: string;
   webDir?: string;
   mobileLinks?: MobileLinks;
+  mobileSso?: MobileSsoOptions;
   mobilePush?: MobilePushOptions;
   delayMs?: number;
   executorMode?: Mode;
@@ -90,7 +101,17 @@ export async function createHostedApp(options: HostedOptions = {}) {
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const loginThrottle = createMobileLoginThrottle();
-  const push = hostedPush(dir, options.mobilePush, (device) =>
+  const ssoThrottle = createMobileLoginThrottle();
+  const kms = options.kms ?? kmsProvider(dir);
+  const storage = await openStorage(dir);
+  const sso: MobileSsoOptions = {
+    ...(process.env.HOSTED_MOBILE_HTTPS_CALLBACK && {
+      httpsCallback: process.env.HOSTED_MOBILE_HTTPS_CALLBACK,
+    }),
+    ...options.mobileSso,
+  };
+  if (!options.mobilePush?.tokens) await importLegacyPushDevices(dir, storage.catalog);
+  const push = hostedPush(storage.catalog, options.mobilePush, (device) =>
     catalog(
       false,
       async (s) =>
@@ -107,8 +128,6 @@ export async function createHostedApp(options: HostedOptions = {}) {
         ),
     ),
   );
-  const kms = options.kms ?? kmsProvider(dir);
-  const storage = await openStorage(dir);
   async function catalog<T>(write: boolean, fn: (s: Catalog, tx: StoreTransaction) => Promise<T>) {
     return storage.catalog.transaction(async (tx) => {
       const raw = await tx.get("checkpoint", "hosted-catalog"),
@@ -134,7 +153,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
       user: who.user ? publicUser(who.user) : null,
       activeWorkspace: workspaces.find((w) => w.id === who.activeId) ?? null,
       workspaces,
-      ssoProviders: [],
+      ssoProviders:
+        sso.providers?.map(({ id, label, kind }) => ({
+          id,
+          label,
+          kind,
+          surface: "mobile" as const,
+        })) ?? [],
     };
   };
   const runtimes = new Map<string, ReturnType<typeof runtime>>();
@@ -150,8 +175,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
             if (!current) fail(404, "Workspace unavailable");
             return current;
           }),
-        options,
-        mode,
+        w.appReviewDemo ? { ...options, executor: simulatedExecutor() } : options,
+        w.appReviewDemo ? "simulated" : mode,
         delay,
         version,
         push.notifier,
@@ -257,6 +282,29 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const workspaceHeader = req.headers.get(MOBILE_WORKSPACE_HEADER);
     const who = (s: Catalog, tx: StoreTransaction) =>
       bearer ? mobileIdentity(s, bearer, workspaceHeader) : identify(s, tx, token, selected);
+    if (path === callbackPath && req.method === "GET") {
+      const transactionId = new URL(req.url).searchParams.get("transactionId");
+      if (!transactionId) fail(401, "Provider authentication required");
+      const pending = await storage.catalog.transaction((tx) =>
+        pendingMobileSso(tx, transactionId),
+      );
+      const denyRedirect = () => {
+        const redirect = new URL(pending.input.redirectUri);
+        redirect.searchParams.set("error", "access_denied");
+        redirect.searchParams.set("state", pending.input.state);
+        return new Response(null, {
+          status: 302,
+          headers: { location: redirect.href, "referrer-policy": "no-referrer" },
+        });
+      };
+      const provider = sso.providers?.find((p) => p.id === pending.input.providerId);
+      if (!provider) return denyRedirect();
+      const userId = await provider.authenticate(req, transactionId);
+      if (!userId) return denyRedirect();
+      return catalog(true, (s, tx) =>
+        completeMobileSsoTransaction(tx, s, transactionId, userId, provider.id),
+      );
+    }
     if (path.startsWith("/api/hosted/mobile/")) {
       if (!exchange && !bearer) fail(401, "Device session required");
       const pushRoute =
@@ -277,23 +325,36 @@ export async function createHostedApp(options: HostedOptions = {}) {
       return catalog(req.method !== "GET", async (s, tx) => {
         const identity = bearer ? mobileIdentity(s, bearer, workspaceHeader) : undefined;
         if (bearer && !identity?.user) fail(401, "Invalid device session");
-        if (pushRoute) {
-          if (!identity?.family) fail(401, "Device session required");
-          if (!identity.activeId) fail(403, "Workspace membership required");
-          return push.device(req.method, path, input, identity.family, identity.activeId);
-        }
-        return mobileAuth(
-          s,
-          tx,
-          req,
-          path,
-          input,
-          clientIp(req, peer),
-          push.tokens,
-          loginThrottle,
-          identity?.family,
-          verifiedLogin,
-        );
+        let handleSso: (() => Promise<Response>) | undefined;
+        if (exchange && path === HOSTED_MOBILE_ROUTES.ssoStart)
+          handleSso = async () => {
+            if (ssoThrottle.checkAndCountIp(clientIp(req, peer))) {
+              return Response.json({ error: "Too many SSO attempts" }, { status: 429 });
+            }
+            return startMobileSso(tx, input, origin, sso);
+          };
+        if (exchange && path === HOSTED_MOBILE_ROUTES.ssoExchange)
+          handleSso = () => exchangeMobileSso(tx, s, input);
+        return push.withTokens(tx, async (tokens) => {
+          if (pushRoute) {
+            if (!identity?.family) fail(401, "Device session required");
+            if (!identity.activeId) fail(403, "Workspace membership required");
+            return push.device(tokens, req.method, path, input, identity.family, identity.activeId);
+          }
+          return mobileAuth(
+            s,
+            tx,
+            req,
+            path,
+            input,
+            clientIp(req, peer),
+            tokens,
+            loginThrottle,
+            identity?.family,
+            verifiedLogin,
+            handleSso,
+          );
+        });
       });
     }
     if (path.startsWith("/api/v0/")) {
@@ -393,7 +454,26 @@ export async function createHostedApp(options: HostedOptions = {}) {
     for (const cookie of cookies) response.headers.append("set-cookie", cookie);
     return response;
   }
+  const seedDemo = (options: DemoOptions) => seedAppReviewDemo({ catalog, storage }, options);
+  if (process.env.HOSTED_SEED_DEMO_WORKSPACE === "1") {
+    try {
+      await seedDemo({
+        reviewerEmail: process.env.HOSTED_DEMO_REVIEWER_EMAIL ?? "",
+        reviewerPassword: process.env.HOSTED_DEMO_REVIEWER_PASSWORD ?? "",
+      });
+    } catch (err) {
+      await storage.catalog.close();
+      await storage.close();
+      throw err;
+    }
+  }
   return {
+    seedAppReviewDemo: seedDemo,
+    completeMobileSsoTransaction(transactionId: string, authenticatedUserId: string) {
+      return catalog(true, (s, tx) =>
+        completeMobileSsoTransaction(tx, s, transactionId, authenticatedUserId),
+      );
+    },
     async fetch(req: Request, peer?: TransportPeer) {
       const path = new URL(req.url).pathname;
       let res: Response;

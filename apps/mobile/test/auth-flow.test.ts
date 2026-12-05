@@ -1,4 +1,8 @@
-import { MOBILE_WORKSPACE_HEADER, HOSTED_MOBILE_ROUTES as routes } from "@agentrail/contracts";
+import {
+  MOBILE_URL_SCHEME,
+  MOBILE_WORKSPACE_HEADER,
+  HOSTED_MOBILE_ROUTES as routes,
+} from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import { createMobileAuthController, normalizeServerOrigin } from "../src/auth/controller.ts";
 import { createMemorySessionStorage } from "../src/model/session-store.ts";
@@ -29,7 +33,7 @@ const login = {
   platform: "ios",
 } as const;
 
-function setup() {
+function setup(ssoStartStatus = 200) {
   const storage = createMemorySessionStorage();
   const requests: { path: string; init: RequestInit }[] = [];
   const revoked = new Set<string>();
@@ -46,10 +50,27 @@ function setup() {
     fetch: async (url, init) => {
       const path = new URL(url).pathname;
       requests.push({ path, init });
-      if (path === routes.login || path === routes.refresh) {
+      if (path === "/api/hosted/session") {
+        return Response.json({
+          ssoProviders: [{ id: "workspace-sso", label: "Workspace SSO", kind: "oidc" }],
+        });
+      }
+      if (path === "/api/hosted/mobile/auth/sso/start") {
+        if (ssoStartStatus !== 200) return new Response(null, { status: ssoStartStatus });
+        return Response.json({
+          authorizeUrl: "https://idp.example/authorize",
+          transactionId: "test-sso-transaction",
+          expiresAt: timestamp,
+        });
+      }
+      if (
+        path === routes.login ||
+        path === routes.refresh ||
+        path === "/api/hosted/mobile/auth/sso/exchange"
+      ) {
         if (expired) return Response.json({ error: "Expired" }, { status: 401 });
         return Response.json({
-          ...(path === routes.login ? tokens : rotated),
+          ...(path === routes.refresh ? rotated : tokens),
           user,
           workspaces,
           activeWorkspace: workspaces[0],
@@ -97,6 +118,105 @@ function setup() {
 }
 
 describe("mobile auth", () => {
+  it("exchanges a validated SSO callback and saves the device session for refresh", async () => {
+    const { storage, requests, controller, restart } = setup();
+    await controller.hydrate();
+    expect(await controller.listSsoProviders(serverOrigin)).toEqual({
+      ok: true,
+      value: [{ id: "workspace-sso", label: "Workspace SSO" }],
+    });
+    const redirectUri = `${MOBILE_URL_SCHEME}://auth/callback`;
+    const result = await controller.signInWithSso({
+      serverOrigin,
+      providerId: "workspace-sso",
+      deviceName: login.deviceName,
+      platform: login.platform,
+      openAuthSession: async (authorizeUrl, redirect) => {
+        expect(authorizeUrl).toBe("https://idp.example/authorize");
+        expect(redirect).toBe(redirectUri);
+        const start = JSON.parse(String(requests.at(-1)?.init.body));
+        return `${redirect}?code=test-sso-code&state=${start.state}`;
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(controller.getSnapshot()).toMatchObject({
+      status: "signed_in",
+      deviceId: "test-device-1",
+      activeWorkspace: workspaces[0],
+    });
+    expect(await storage.load()).toEqual({
+      serverOrigin,
+      deviceId: "test-device-1",
+      activeWorkspaceId: "one",
+      tokens,
+    });
+    const start = JSON.parse(String(requests[1]?.init.body));
+    const exchange = JSON.parse(String(requests[2]?.init.body));
+    expect(requests.map(({ path }) => path)).toEqual([
+      "/api/hosted/session",
+      "/api/hosted/mobile/auth/sso/start",
+      "/api/hosted/mobile/auth/sso/exchange",
+    ]);
+    expect(start).toEqual({
+      providerId: "workspace-sso",
+      codeChallenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      codeChallengeMethod: "S256",
+      state: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      redirectUri,
+      deviceId: "test-device-1",
+      deviceName: login.deviceName,
+      platform: login.platform,
+    });
+    expect(exchange).toEqual({
+      code: "test-sso-code",
+      codeVerifier: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      state: start.state,
+      deviceId: start.deviceId,
+    });
+    const restored = restart();
+    await restored.hydrate();
+    expect(restored.getSnapshot()).toMatchObject({ status: "signed_in" });
+    expect((await storage.load())?.tokens).toEqual(rotated);
+  });
+
+  it("leaves the user signed out and skips exchange on a mismatched SSO callback", async () => {
+    const { storage, requests, controller } = setup();
+    await controller.hydrate();
+    expect(
+      await controller.signInWithSso({
+        serverOrigin,
+        providerId: "workspace-sso",
+        deviceName: login.deviceName,
+        platform: login.platform,
+        openAuthSession: async (_url, redirect) => `${redirect}?code=test-sso-code&state=wrong`,
+      }),
+    ).toMatchObject({ ok: false, error: { code: "invalid_sso_callback" } });
+    expect(requests.map(({ path }) => path)).toEqual(["/api/hosted/mobile/auth/sso/start"]);
+    expect(controller.getSnapshot()).toMatchObject({ status: "signed_out" });
+    expect(await storage.load()).toBeNull();
+  });
+
+  it.each([404, 501])(
+    "handles an unavailable SSO start (%s) without opening the browser",
+    async (status) => {
+      const { storage, requests, controller } = setup(status);
+      await controller.hydrate();
+      expect(
+        await controller.signInWithSso({
+          serverOrigin,
+          providerId: "workspace-sso",
+          deviceName: login.deviceName,
+          platform: login.platform,
+          openAuthSession: async () => {
+            throw new Error("Unexpected browser session");
+          },
+        }),
+      ).toMatchObject({ ok: false, error: { code: "sso_unavailable" } });
+      expect(requests.map(({ path }) => path)).toEqual(["/api/hosted/mobile/auth/sso/start"]);
+      expect(controller.getSnapshot()).toMatchObject({ status: "signed_out" });
+      expect(await storage.load()).toBeNull();
+    },
+  );
   it("accepts only HTTPS origins or explicitly enabled HTTP loopback", () => {
     expect(normalizeServerOrigin(" https://factory.example/ ")).toBe(serverOrigin);
     expect(normalizeServerOrigin("http://127.0.0.1:7347", true)).toBe("http://127.0.0.1:7347");

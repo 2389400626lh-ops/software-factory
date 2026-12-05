@@ -8,6 +8,7 @@ import type { SelectEnv } from "@/data/select";
 import { router } from "../router.tsx";
 import { createHostedClient, type HostedSessionResponse, missingSetupSteps } from "./client.ts";
 import { HostedContext, type ResourceCount, useHostedAction } from "./context.tsx";
+import { parseWebRunHandoff, resolveWebRunHandoff } from "./handoff.ts";
 import "./hosted.css";
 
 const HostedAuthScreen = lazy(() => import("./HostedAuthScreen.tsx"));
@@ -17,15 +18,6 @@ type FactoryEnv = Pick<SelectEnv, "fetch" | "EventSource">;
 
 // A new document discards run data, pending queries and SSE connections from the old workspace.
 const openApp = (path: string) => window.location.replace(path);
-
-function parseWebRunHandoff(pathname: string): { workspaceId?: string; runId: string } | undefined {
-  const withWorkspace =
-    /^\/(?:web\/)?workspaces\/([A-Za-z0-9_-]{1,128})\/runs\/(r_[A-Za-z0-9]{1,40})$/.exec(pathname);
-  if (withWorkspace) return { workspaceId: withWorkspace[1]!, runId: withWorkspace[2]! };
-  const activeOnly = /^\/web\/runs\/(r_[A-Za-z0-9]{1,40})$/.exec(pathname);
-  if (activeOnly) return { runId: activeOnly[1]! };
-  return undefined;
-}
 
 export function HostedGate({ initial, env }: { initial: HostedSessionResponse; env: FactoryEnv }) {
   const [client] = useState(() => createHostedClient(env.fetch));
@@ -49,20 +41,16 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
 
   useEffect(() => {
     if (!handoff || !initial.user) return;
-    if (handoff.workspaceId && !initial.workspaces.some((row) => row.id === handoff.workspaceId)) {
+    const target = resolveWebRunHandoff(handoff, initial.workspaces, workspace?.id);
+    if (target.status === "workspace_unavailable") {
       setHandoffError("You do not have access to this workspace or it is unavailable.");
       return;
     }
     let active = true;
-    const runPath = `/runs/${handoff.runId}`;
-    const targetWorkspace =
-      handoff.workspaceId && workspace?.id !== handoff.workspaceId
-        ? handoff.workspaceId
-        : undefined;
     void (async () => {
       try {
-        if (targetWorkspace) await client.selectWorkspace(targetWorkspace);
-        if (active) openApp(runPath);
+        if (target.workspaceToSelect) await client.selectWorkspace(target.workspaceToSelect);
+        if (active) openApp(target.path);
       } catch {
         if (active) {
           setHandoffError("Could not switch to the requested workspace. Please try again.");
@@ -79,7 +67,9 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
       <Suspense fallback={<HostedLoading />}>
         <HostedAuthScreen
           client={client}
-          providers={initial.ssoProviders}
+          providers={initial.ssoProviders.filter(
+            ({ startUrl }) => typeof startUrl === "string" && startUrl.length > 0,
+          )}
           onSignedIn={() => {
             // Preserve links to a run across sign-in. The gate still handles first-workspace setup.
             window.location.reload();

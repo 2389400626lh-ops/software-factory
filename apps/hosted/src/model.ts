@@ -55,6 +55,7 @@ export function runnerStatus(r: RunnerRecord): LocalRunnerView["status"] {
   return Date.now() - Date.parse(r.lastSeenAt) <= 45_000 ? "online" : "offline";
 }
 export interface Workspace {
+  appReviewDemo?: true;
   runners?: RunnerRecord[];
   id: string;
   tenantId: string;
