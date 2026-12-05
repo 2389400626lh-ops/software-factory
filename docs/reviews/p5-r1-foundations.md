@@ -23,3 +23,12 @@ Targeted verification passed on both Node 24.22.3 (216 pass, 7 skip) and Bun 1.4
 - **M4:** Exclude tombstoned/deleted SCIM entries from `externalId` 409 conflict checks.
 - **M5:** Do not drop custom injected notifiers in `apps/hosted/src/push.ts`.
 - **L1–L7:** Recheck every counted approver in `approvalEligible`; emit `approval.invalidated` + push on `requestFresh`; evict revoked runner leases and ignore in `queueLocal`; SCIM string `active`/enterprise schema/`remove` members value array/body limit; fail import-graph test on non-literal dynamic imports; generic login error for deactivated users.
+
+---
+
+## P5-R1r Recheck (`fb2f46b5`)
+
+- **Reviewer:** `claude-sonnet-5-5`
+- **Verdict:** **GO**
+- Verified B1, H1–H5, M1–M5, and L1–L7 resolved cleanly (`e3eb503b`, `76f405c2`, `f9d40276`, `9e2c4e84`, `cdfc8561`, `556a42b3` merged at `fb2f46b5`), with 251/251 targeted recheck tests (7 skips for unsupported sandbox capabilities) passing on Bun 1.4.5 and 330/330 Phase 5 Wave 1 tests passing on both Node 24 & Bun.
+- Enterprise adapters remain opt-in/disabled by default until real-infrastructure qualification and Wave 2/3 composition-root integration.

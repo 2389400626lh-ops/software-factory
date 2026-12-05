@@ -24,3 +24,12 @@ The targeted suite passes on both runtimes (128/128 on Bun 1.4.5 and Node 24.22.
 - **L1:** Check `exhaustedTotal` (not `exhaustedIteration`) in `iterationFinished` (`decide/loop.ts:96`).
 - **L2:** Avoid falling back `best` to an arbitrary branch output on partitioned fanouts (`decide/loop.ts:77`).
 - **L3–L7 & Nits:** Document/track ref GC retention, crashed bench lock recovery, nonzero bench exit behavior, broker-side risk/binding checks, unscorable missing cassette coverage, `wait-until` CEL site alignment, and derived sub-seed for `interleavedOrder` vs `pairedBootstrap`.
+
+---
+
+## P4-R1r Recheck (`fb2f46b5`)
+
+- **Reviewer:** `claude-opus-5-5`
+- **Verdict:** **GO**
+- Verified H1–H3, M1–M6, N2/M7 redaction, and L1–L2 resolved cleanly (`556a42b3`, merged at `fb2f46b5`), with 109/109 targeted recheck tests passing on Bun 1.4.5 and 225/225 passing across Node 24 & Bun.
+- Wave 2 (`P4-07`–`P4-11`) cleared to proceed.
