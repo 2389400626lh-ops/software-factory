@@ -10,7 +10,12 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useNode, useViewer, useWorkflows } from "@/data/react";
-import { canStartHostedWork, type ModelKeyView, missingSetupSteps } from "@/hosted/client";
+import {
+  canStartHostedWork,
+  type HostedSessionResponse,
+  type ModelKeyView,
+  missingSetupSteps,
+} from "@/hosted/client";
 import {
   modelProviders,
   readModelKeys,
@@ -59,20 +64,25 @@ export function NewWorkItemScreen() {
 }
 
 function HostedWorkItemForm() {
-  const { client, workspace } = useHostedWorkspace();
+  const { client, workspace, executorMode } = useHostedWorkspace();
   const keys = useWorkspaceQuery(client, workspace.id, readModelKeys);
   const repos = useWorkspaceQuery(client, workspace.id, readRepos);
+  const onlineRunnerCount = workspace.onlineRunnerCount ?? 0;
   const missing = missingSetupSteps({
     modelKeyCount: keys.data?.length ?? workspace.modelKeyCount,
     repoCount: repos.data?.length ?? workspace.repoCount,
+    onlineRunnerCount,
   });
+  const setupMessage = missing.includes("model key")
+    ? `Add a model credential or connect a local runner${missing.includes("repository") ? ", and connect a repository" : ""}.`
+    : "Connect a repository before starting a run.";
   if (missing.length > 0) {
     return (
       <div className="sf-page sf-page--narrow">
         <h1>New work item</h1>
         <EmptyState
           title="Finish workspace setup"
-          text={`${missing[0] === "repository" ? "Connect a repository" : "Add a model key"}${missing.length === 2 ? " and connect a repository" : ""} before starting a run.`}
+          text={setupMessage}
           action={
             <Link className="sf-linkbutton" to="/setup">
               Open workspace setup
@@ -109,16 +119,32 @@ function HostedWorkItemForm() {
     );
   }
   const repositories = [...new Set(repos.data.map((repo) => repo.fullName))];
-  // The hosted coordinator estimates and runs with the first workspace model credential.
-  return <NewWorkItemForm repositories={repositories} modelKey={keys.data[0]} />;
+  return (
+    <NewWorkItemForm
+      repositories={repositories}
+      modelKey={keys.data[0]}
+      execution={onlineRunnerCount > 0 ? "local_runner" : executorMode}
+    />
+  );
 }
+
+type ExecutionMode = HostedSessionResponse["executorMode"] | "local_runner";
+const executionLabels: Record<ExecutionMode, string> = {
+  local_runner: "Local runner (online)",
+  simulated: "Simulated preview",
+  e2b: "E2B sandbox",
+  vercel: "Vercel sandbox",
+  byo_worker: "BYO worker",
+};
 
 function NewWorkItemForm({
   repositories,
   modelKey,
+  execution,
 }: {
   repositories?: readonly string[];
   modelKey?: ModelKeyView;
+  execution?: ExecutionMode;
 }) {
   const { client } = useFactory();
   const navigate = useNavigate();
@@ -174,9 +200,21 @@ function NewWorkItemForm({
         <h1>New work item</h1>
       </header>
       <p className="sf-muted">
-        An agent triages it, plans it when it isn't small, and implements it in a sandbox. Gates
-        check the result, and nothing is merged without an approval.
+        An agent triages the work, plans it when needed, and implements the change. Verification
+        gates check the result before you approve it for merging.
       </p>
+      {execution && (
+        <div className="sf-hosted-actions">
+          <Badge tone={execution === "local_runner" ? "success" : "info"}>
+            {executionLabels[execution]}
+          </Badge>
+          {execution === "local_runner" && (
+            <span className="sf-muted">
+              Uses a signed-in Claude / Codex CLI or a workspace key.
+            </span>
+          )}
+        </div>
+      )}
       {modelKey && (
         <div className="sf-hosted-actions">
           <span className="sf-muted">Model credential</span>

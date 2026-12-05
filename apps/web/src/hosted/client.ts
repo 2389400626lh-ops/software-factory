@@ -12,6 +12,7 @@ export type WorkspaceSummary = {
   role: WorkspaceRole;
   modelKeyCount: number;
   repoCount: number;
+  onlineRunnerCount?: number;
   createdAt: string;
 };
 export type HostedSessionResponse = {
@@ -39,6 +40,26 @@ export type ModelKeyView = Omit<ModelKeyInput, "secret" | "label"> & {
   status: "active" | "verified";
   updatedAt: string;
   verifiedAt?: string;
+};
+
+export type RunnerCapabilities = {
+  docker: boolean;
+  claude: boolean;
+  codex: boolean;
+  os?: string;
+};
+export type LocalRunnerView = {
+  id: string;
+  name: string;
+  status: "pending" | "online" | "offline";
+  capabilities: RunnerCapabilities;
+  createdAt: string;
+  lastSeenAt?: string;
+};
+export type CreatedRunnerResponse = {
+  runner: LocalRunnerView;
+  token: string;
+  setupCommand: string;
 };
 
 export type RepoInput = {
@@ -206,6 +227,12 @@ export function createHostedClient(fetch: FetchLike) {
       ),
     disconnectRepo: (id: string, repoId: string) =>
       request<Ok>("DELETE", `${workspacePath(id)}/repos/${encodeURIComponent(repoId)}`),
+    runners: (id: string) =>
+      request<{ runners: LocalRunnerView[] }>("GET", `${workspacePath(id)}/runners`),
+    createRunner: (id: string, body: { name: string }) =>
+      request<CreatedRunnerResponse>("POST", `${workspacePath(id)}/runners`, body),
+    revokeRunner: (id: string, runnerId: string) =>
+      request<Ok>("DELETE", `${workspacePath(id)}/runners/${encodeURIComponent(runnerId)}`),
   };
 }
 
@@ -214,9 +241,10 @@ export type HostedClient = ReturnType<typeof createHostedClient>;
 export function missingSetupSteps({
   modelKeyCount,
   repoCount,
-}: Pick<WorkspaceSummary, "modelKeyCount" | "repoCount">) {
+  onlineRunnerCount = 0,
+}: Pick<WorkspaceSummary, "modelKeyCount" | "repoCount" | "onlineRunnerCount">) {
   const missing = [];
-  if (!modelKeyCount) missing.push("model key");
+  if (modelKeyCount <= 0 && onlineRunnerCount <= 0) missing.push("model key");
   if (!repoCount) missing.push("repository");
   return missing;
 }

@@ -7,7 +7,8 @@ import { useHostedWorkspace } from "./context.tsx";
 export function OnboardingBanner() {
   const { workspace } = useHostedWorkspace();
   const [dismissed, setDismissed] = useState(false);
-  if (dismissed || missingSetupSteps(workspace).length === 0) return null;
+  const missing = missingSetupSteps(workspace);
+  if (dismissed || missing.length === 0) return null;
   return (
     <aside className="sf-hosted-banner" aria-label="Workspace onboarding">
       <ol>
@@ -18,15 +19,15 @@ export function OnboardingBanner() {
           </span>
         </li>
         <li>
-          {workspace.modelKeyCount ? (
+          {missing.includes("model key") ? (
+            <Link to="/setup">Add a credential or connect a local runner</Link>
+          ) : (
             <>
-              Model key{" "}
+              {workspace.modelKeyCount > 0 ? "Model credential" : "Local runner"}{" "}
               <span role="img" aria-label="complete">
                 ✓
               </span>
             </>
-          ) : (
-            <Link to="/setup">Add model key</Link>
           )}
         </li>
         <li>

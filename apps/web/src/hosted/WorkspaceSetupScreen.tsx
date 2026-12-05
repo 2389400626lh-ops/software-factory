@@ -3,6 +3,7 @@ import { type FormEvent, type ReactNode, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { TextField } from "@/components/ui/text-field";
 import { toast } from "@/components/ui/toaster";
 import { NotAvailableYet } from "@/screens/Gated";
@@ -23,6 +24,7 @@ import {
   useHostedWorkspace,
   useWorkspaceQuery,
 } from "./context.tsx";
+import { LocalRunnerSetup } from "./LocalRunnerSetup.tsx";
 
 export default function WorkspaceSetupScreen() {
   const hosted = useHosted();
@@ -41,6 +43,7 @@ export default function WorkspaceSetupScreen() {
       </header>
       <ModelKeys />
       <ConnectedRepos />
+      <LocalRunnerSetup key={hosted.workspace.id} />
       <Members />
       {canStartHostedWork(hosted.workspace.role) &&
         missingSetupSteps(hosted.workspace).length === 0 && (
@@ -107,6 +110,86 @@ function upsert<T>(rows: T[], row: T, id: (row: T) => string): T[] {
 }
 const byId = (row: { id: string }) => row.id;
 
+const credentialTypes = [
+  { value: "subscription", label: "Claude / Codex Subscription" },
+  { value: "api_key", label: "API key" },
+] satisfies { value: ModelKeyInput["authKind"]; label: string }[];
+
+const apiKeyDetails = {
+  anthropic: {
+    href: "https://console.anthropic.com/settings/keys",
+    consoleName: "Anthropic Console",
+    prefix: "sk-ant-…",
+  },
+  openai: {
+    href: "https://platform.openai.com/api-keys",
+    consoleName: "OpenAI API Keys",
+    prefix: "sk-…",
+  },
+  gemini: {
+    href: "https://aistudio.google.com/apikey",
+    consoleName: "Google AI Studio",
+    prefix: "AIza…",
+  },
+};
+
+const subscriptionPlaceholders = {
+  anthropic: "sk-ant-oat01-…",
+  openai: "Codex / OpenAI token",
+  gemini: "Gemini token",
+};
+
+function CredentialHelp({ provider, authKind }: Pick<ModelKeyInput, "provider" | "authKind">) {
+  const { href, consoleName, prefix } = apiKeyDetails[provider];
+  const consoleLink = (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {consoleName}
+    </a>
+  );
+  const runnerLink = <a href="#local-runner">Local runner in Step 3</a>;
+  if (authKind === "api_key") {
+    return (
+      <p>
+        Create an API key in {consoleLink}. It starts with <code>{prefix}</code>.
+      </p>
+    );
+  }
+  if (provider === "anthropic") {
+    return (
+      <>
+        <TextField label="Claude setup command" value="claude setup-token" readOnly copyable />
+        <ol>
+          <li>
+            Run <code>claude auth login</code> on your machine and sign in with Claude Pro or Max.
+          </li>
+          <li>
+            Run <code>claude setup-token</code> in your terminal to generate a long-lived OAuth
+            token (<code>sk-ant-oat01-…</code>).
+          </li>
+          <li>
+            Paste the token below and click <strong>Save subscription token</strong>.
+          </li>
+        </ol>
+        <p>Connect a {runnerLink} to use the signed-in Claude CLI on your machine directly.</p>
+      </>
+    );
+  }
+  if (provider === "openai") {
+    return (
+      <p>
+        Run <code>codex login</code> on your {runnerLink} to use your ChatGPT Plus or Pro
+        subscription directly, or paste a Codex / OpenAI token below.
+      </p>
+    );
+  }
+  return (
+    <p>
+      Use the signed-in Gemini CLI on your {runnerLink}, or switch to API key and create a key in{" "}
+      {consoleLink}.
+    </p>
+  );
+}
+
 function ModelKeys() {
   const { client, workspace, updateCount } = useHostedWorkspace();
   const { id } = workspace;
@@ -115,7 +198,9 @@ function ModelKeys() {
   const keys = query.data;
   const canManage = workspace.role === "owner" || workspace.role === "admin";
   const [modelAttempt, setModelAttempt] = useState(0);
-  const [authKind, setAuthKind] = useState<ModelKeyInput["authKind"]>("api_key");
+  const [authKind, setAuthKind] = useState<ModelKeyInput["authKind"]>("subscription");
+  const [provider, setProvider] = useState<ModelKeyInput["provider"]>("anthropic");
+  const isSubscription = authKind === "subscription";
 
   const add = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -128,7 +213,7 @@ function ModelKeys() {
     void action.run(async () => {
       if (!secret) throw Error("Enter your credential.");
       const { key } = await client.putModelKey(id, {
-        provider: data.get("provider") as ModelKeyInput["provider"],
+        provider,
         authKind,
         ...(label ? { label } : {}),
         secret,
@@ -145,33 +230,17 @@ function ModelKeys() {
     <Section
       title="Model keys & subscriptions"
       step={1}
-      status={keys?.length ? "Done ✓" : "Required"}
+      status={keys?.length || (workspace.onlineRunnerCount ?? 0) > 0 ? "Done ✓" : "Required"}
     >
-      <div className="sf-hosted-setup-help sf-muted">
-        <p>
-          Use an API key from{" "}
-          <a
-            href="https://console.anthropic.com/settings/keys"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Anthropic Console
-          </a>{" "}
-          (<code>sk-ant-…</code>),{" "}
-          <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">
-            OpenAI API Keys
-          </a>{" "}
-          (<code>sk-…</code>), or{" "}
-          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
-            Google AI Studio
-          </a>{" "}
-          (<code>AIza…</code>), or use a Claude or Codex subscription token.
-        </p>
-        <p>Keys are KMS-sealed at rest and never enter sandboxes. Platform markup is $0.</p>
-      </div>
       {keys ? (
         <>
-          {keys.length === 0 && <p className="sf-muted">No model credentials added yet.</p>}
+          {keys.length === 0 && (
+            <p className="sf-muted">
+              {(workspace.onlineRunnerCount ?? 0) > 0
+                ? "Your online local runner satisfies this step."
+                : "No model credentials added yet."}
+            </p>
+          )}
           {keys.length > 0 && (
             <ul className="sf-hosted-list">
               {keys.map((key) => (
@@ -230,35 +299,44 @@ function ModelKeys() {
           )}
           {canManage && (
             <form className="sf-form" onSubmit={add}>
-              <div className="sf-form__row">
-                <label className="sf-form__select">
-                  <span>Provider</span>
-                  <select name="provider" disabled={action.busy}>
-                    {Object.entries(modelProviders).map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="sf-form__select">
-                  <span>Credential type</span>
-                  <select
-                    value={authKind}
-                    disabled={action.busy}
-                    onChange={(e) => setAuthKind(e.target.value as ModelKeyInput["authKind"])}
-                  >
-                    <option value="api_key">API key</option>
-                    <option value="subscription">Subscription token</option>
-                  </select>
-                </label>
+              <SegmentedControl
+                aria-label="Credential type"
+                options={credentialTypes}
+                value={authKind}
+                onChange={setAuthKind}
+                disabled={action.busy}
+                fullWidth
+                size="lg"
+              />
+              <label className="sf-form__select">
+                <span>Provider</span>
+                <select
+                  value={provider}
+                  onChange={(event) => setProvider(event.target.value as ModelKeyInput["provider"])}
+                  disabled={action.busy}
+                >
+                  {Object.entries(modelProviders).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="sf-hosted-setup-help sf-muted">
+                <CredentialHelp provider={provider} authKind={authKind} />
+                <p>Credentials are KMS-sealed at rest. Platform markup is $0.</p>
               </div>
               <TextField name="label" label="Label" disabled={action.busy} optional />
               <TextField
-                key={`${authKind}-${modelAttempt}`}
+                key={`${provider}-${authKind}-${modelAttempt}`}
                 name="secret"
                 minLength={8}
-                label={authKind === "api_key" ? "API key" : "Subscription token"}
+                label={isSubscription ? "Subscription token" : "API key"}
+                placeholder={
+                  isSubscription
+                    ? subscriptionPlaceholders[provider]
+                    : apiKeyDetails[provider].prefix
+                }
                 type="password"
                 autoComplete="new-password"
                 disabled={action.busy}
@@ -266,7 +344,7 @@ function ModelKeys() {
               />
               <div className="sf-hosted-actions">
                 <Button type="submit" disabled={action.busy}>
-                  Add model credential
+                  {isSubscription ? "Save subscription token" : "Save API key"}
                 </Button>
               </div>
             </form>
@@ -501,11 +579,11 @@ function Members() {
   const canInvite = workspace.role === "owner" || workspace.role === "admin";
 
   return (
-    <Section title="Workspace & members" step={3} status="Optional">
-      {executorMode === "simulated" && (
+    <Section title="Workspace & members" step={4} status="Optional">
+      {executorMode === "simulated" && (workspace.onlineRunnerCount ?? 0) === 0 && (
         <p className="sf-hosted-simulated">
-          Runs use simulated E2E verification with an instant preview of diffs, gates, and approvals
-          until live E2B or Vercel sandboxes are configured on the host.
+          Runs use a simulated preview of diffs, gates, and approvals while no local runner is
+          online.
         </p>
       )}
       <dl className="sf-hosted-scope">
