@@ -26,6 +26,7 @@ export {
   type RoutableInboxItem,
   routeNotification,
   routeOnCallEscalation,
+  routeRestrictedInbox,
 } from "./routing.ts";
 export { createVapidSigner, type VapidSigner } from "./vapid.ts";
 export { createWebPushNotifier } from "./web-push.ts";

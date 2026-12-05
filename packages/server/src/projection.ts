@@ -336,6 +336,7 @@ interface ProjectionSnapshot {
   runs: [string, ReturnType<typeof snapshotRun>][];
   workItems: [string, WorkItem][];
   artifacts: [string, ArtifactManifest][];
+  restrictedRuns: string[];
   restricted: string[];
   blobReferences: string[];
   tombstones: string[];
@@ -356,6 +357,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
   let content = blobLedger();
   let folded = 0;
+  const restrictedRuns = new Set(saved?.restrictedRuns);
   const restricted = new Set<string>(saved?.restricted);
   const blobReferences = new Set<string>(saved?.blobReferences);
   const tombstones = new Set<string>(saved?.tombstones);
@@ -871,6 +873,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     return content;
   }
   function restrictedEvent(event: FactoryEvent) {
+    const runId = runIdOf(event);
+    if (runId && restrictedRuns.has(runId)) return true;
     const refs = classifiedContent();
     if (event.type === "artifact.tombstoned")
       return (
@@ -894,6 +898,28 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       ledgerEntries = undefined;
     }
     history.add(event);
+    const privateInput = (input: { classification: string; type: string }) =>
+      input.classification === "restricted" || input.type.startsWith("sre/");
+    if (
+      event.type === "run.created" &&
+      (event.payload.template.name.startsWith("sre.") || event.payload.inputs?.some(privateInput))
+    )
+      restrictedRuns.add(event.payload.runId);
+    if (event.type === "spawn.planned")
+      for (const child of event.payload.children)
+        if (child.inputs?.some(privateInput)) {
+          restrictedRuns.add(child.runId);
+          restrictedRuns.add(event.payload.runId);
+        }
+    if (
+      event.type === "artifact.recorded" &&
+      (event.typeVersion === 2 ||
+        event.payload.manifest.sensitivity === "restricted" ||
+        event.payload.manifest.type.startsWith("sre/"))
+    ) {
+      const id = runIdOf(event);
+      if (id) restrictedRuns.add(id);
+    }
     if (
       event.type === "artifact.recorded" &&
       event.typeVersion === 1 &&
@@ -1367,6 +1393,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       runs: [...runs].map(([id, run]) => [id, snapshotRun(run)]),
       workItems: [...workItems],
       artifacts: [...artifacts],
+      restrictedRuns: [...restrictedRuns],
       restricted: [...restricted],
       blobReferences: [...blobReferences],
       tombstones: [...tombstones],
@@ -1463,6 +1490,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       if (!refEvent && !blobReferences.has(key)) return { state: "missing" } as const;
       return content.read(key, { restricted, now: now(), ...(refEvent && { refEvent }) });
     },
+    restrictedRun: (id: string) => restrictedRuns.has(id),
     restrictedEvent,
     restrictedBlob: (hash: string) =>
       restricted.has(hash) || classifiedContent().classification(hash) === "restricted",

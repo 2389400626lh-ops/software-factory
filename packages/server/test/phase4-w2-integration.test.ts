@@ -44,7 +44,8 @@ import {
   type ReadModelSource,
   type TeamOptions,
 } from "../src/index.ts";
-import { ORIGIN, OWNER, PORT } from "./helpers.ts";
+import { resolveEscalationRef } from "../src/restricted-access.ts";
+import { demoEvents, ORIGIN, OWNER, PORT } from "./helpers.ts";
 
 const sqlite = (
   process.versions.bun
@@ -199,10 +200,45 @@ describe("Phase 4 Wave 2 server integration", () => {
       },
     ];
 
-    const base = memorySource([], { owner: OWNER });
+    const created = demoEvents().find((e) => e.type === "run.created")!;
+    const fixtures = ["r_sre", "r_child", "r_public"].map((runId, i) => ({
+      ...created,
+      id: `fixture:${i + 1}` as const,
+      stream: `run:${runId}`,
+      payload: {
+        ...created.payload,
+        runId,
+        template: {
+          ...created.payload.template,
+          name: i === 0 ? "sre.investigate" : "web.issue-to-pr",
+        },
+        ...(i === 1 && {
+          inputs: [
+            {
+              name: "trace",
+              type: "text/plain",
+              classification: "restricted" as const,
+              hash: restrictedHash,
+              sourceHash: restrictedHash,
+              schemaDigest: restrictedHash,
+              sizeBytes: 1,
+              secretScan: { result: "pass" as const, evidenceHash: restrictedHash },
+            },
+          ],
+        }),
+      },
+    }));
+    const base = memorySource(fixtures, { owner: OWNER, validateEvents: false });
+    const childItems = ["question", "blocked", "returned", "approval"].map((kind) => ({
+      ...items[1],
+      id: `child-${kind}`,
+      kind,
+      run: { id: "r_child", status: "blocked" },
+      workflow: { name: "web.issue-to-pr", version: 1 },
+    })) as InboxItem[];
     const source: ReadModelSource = {
       ...base,
-      inbox: async () => items,
+      inbox: async () => [...items, ...childItems],
       restrictedBlob: async (hash) => hash === restrictedHash,
     };
 
@@ -219,10 +255,21 @@ describe("Phase 4 Wave 2 server integration", () => {
     const adminRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.inbox));
     expect(adminRes.status).toBe(200);
     const adminItems = (await adminRes.json()) as InboxItem[];
-    expect(adminItems.map((i) => i.id)).toEqual(["appr-sre-1", "appr-dev-1"]);
+    expect(adminItems.map((i) => i.id)).toEqual([
+      "appr-sre-1",
+      "appr-dev-1",
+      ...childItems.map((i) => i.id),
+    ]);
+    const fetchPath = (path: string) => app.fetchOn("tailnet")(tailnetRequest(path));
+    expect(await (await fetchPath(API_ROUTES.runs)).json()).toHaveLength(3);
+    for (const id of ["r_sre", "r_child"])
+      expect((await fetchPath(API_ROUTES.run.replace(":id", id))).status).toBe(200);
 
     // Revoking restricted role immediately hides the SRE card while keeping the normal card.
     snapshot = makeSnapshot(["viewer"]);
+    expect(await (await fetchPath(API_ROUTES.runs)).json()).toHaveLength(1);
+    for (const id of ["r_sre", "r_child"])
+      expect((await fetchPath(API_ROUTES.run.replace(":id", id))).status).toBe(404);
     const viewerRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.inbox));
     expect(viewerRes.status).toBe(200);
     const viewerItems = (await viewerRes.json()) as InboxItem[];
@@ -746,4 +793,18 @@ describe("Phase 4 Wave 2 server integration", () => {
       await store.close();
     }
   });
+});
+
+it("withholds escalation resolution when restricted access is revoked during lookup", async () => {
+  let restricted = true;
+  expect(
+    await resolveEscalationRef(
+      digest("ref"),
+      async () => ({ read: true, restricted }),
+      async () => {
+        restricted = false;
+        return { runId: "r_child", approvalId: "approval" };
+      },
+    ),
+  ).toBeUndefined();
 });

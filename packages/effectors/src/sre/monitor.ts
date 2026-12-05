@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { digestOf, type LiveCheckResult } from "@agentrail/workflow";
 
 export const onCallEscalationMs = 600_000;
@@ -15,6 +16,7 @@ export function onCallEscalation(
     escalated: boolean;
   },
   recordedAtMs: number,
+  hmacKey?: Uint8Array | string,
 ) {
   if (
     request.state !== "pending" ||
@@ -29,15 +31,19 @@ export function onCallEscalation(
     !request.approvalId
   )
     return undefined;
+  const digest = digestOf([
+    "sre.oncall_escalation.v1",
+    request.tenant,
+    request.team,
+    request.runId,
+    request.approvalId,
+  ]);
   return {
     kind: "sre.oncall_escalation" as const,
-    requestRef: digestOf([
-      "sre.oncall_escalation.v1",
-      request.tenant,
-      request.team,
-      request.runId,
-      request.approvalId,
-    ]),
+    requestRef:
+      hmacKey === undefined
+        ? digest
+        : `sha256:${createHmac("sha256", hmacKey).update(digest).digest("hex")}`,
   };
 }
 

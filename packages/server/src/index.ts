@@ -57,6 +57,7 @@ export {
   tierOfKind,
 } from "./projection.ts";
 export { type PushOptions, parseSubscription, pushRoutes } from "./push-routes.ts";
+export { resolveEscalationRef } from "./restricted-access.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";
 export { type LiveLeases, type LiveSessionRing, sessionFromRing } from "./session-ring.ts";

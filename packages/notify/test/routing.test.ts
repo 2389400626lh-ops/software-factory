@@ -8,6 +8,7 @@ import {
   type NotificationChannel,
   routeNotification,
   routeOnCallEscalation,
+  routeRestrictedInbox,
 } from "../src/index.ts";
 
 const user = (id: string, roles: User["roles"], status: User["status"] = "active"): User => ({
@@ -163,7 +164,8 @@ describe("Inbox routing", () => {
         notification: {
           userId: "alice.user",
           itemId: requestRef,
-          runId: requestRef,
+          ref: requestRef,
+          runId: "opaque",
           kind: "approval",
         },
       },
@@ -172,7 +174,8 @@ describe("Inbox routing", () => {
         notification: {
           userId: "alice.user",
           itemId: requestRef,
-          runId: requestRef,
+          ref: requestRef,
+          runId: "opaque",
           kind: "approval",
         },
       },
@@ -198,4 +201,23 @@ describe("Inbox routing", () => {
       ),
     ).toEqual([]);
   });
+});
+
+it("routes a restricted child question using only its reference", () => {
+  const ref = `sha256:${"b".repeat(64)}`;
+  const child = { ...item, kind: "question" as const, owner: "user:alice.user" as const };
+  const routes = [{ channels: ["web_push" as const] }];
+  expect(routeRestrictedInbox(child, ref, directory, routes)).toEqual([
+    {
+      channel: "web_push",
+      notification: { kind: "question", userId: "alice.user", ref, itemId: ref, runId: "opaque" },
+    },
+  ]);
+  expect(
+    routeNotification(
+      { ...child, workflow: { name: "sre.investigate", version: 1 } },
+      directory,
+      routes,
+    ),
+  ).toEqual([]);
 });

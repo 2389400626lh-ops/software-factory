@@ -141,6 +141,7 @@ export interface SlackApp {
     channel: string,
     item: ApprovalInboxItem,
     deliveryKey?: string,
+    privacy?: { restricted?: boolean; requestRef?: string },
   ): Promise<SlackApiResult<MessageRef>>;
   /** Render from the current approval and refresh the card for a recorded vote. */
   refreshApproval(vote: SlackApprovalVote): Promise<SlackApiResult<void>>;
@@ -484,8 +485,8 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
           return { ack: true };
       }
     },
-    postApproval(channel, item, deliveryKey) {
-      const card = approvalCard(item, { webBaseUrl: options.webBaseUrl });
+    postApproval(channel, item, deliveryKey, privacy) {
+      const card = approvalCard(item, { webBaseUrl: options.webBaseUrl, ...privacy });
       return options.web.postMessage({ channel, ...card, ...(deliveryKey && { deliveryKey }) });
     },
     async refreshApproval(vote) {

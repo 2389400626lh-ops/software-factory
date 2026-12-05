@@ -377,3 +377,14 @@ describe("Web API client", () => {
     expect(await api.openConnection()).toEqual({ ok: false, error: "network" });
   });
 });
+
+it("renders only an opaque reference for a restricted approval", () => {
+  const approval = item();
+  const card = approvalCard(
+    { ...approval, workflow: { ...approval.workflow, name: "sre.investigate" } },
+    { webBaseUrl: "https://factory.example", requestRef: "opaque-ref" },
+  );
+  expect(JSON.stringify(card)).not.toContain(approval.title);
+  expect(JSON.stringify(card)).not.toContain(approval.why);
+  expect(card.text).toContain("opaque-ref");
+});

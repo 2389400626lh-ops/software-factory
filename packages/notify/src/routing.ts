@@ -11,6 +11,8 @@ export type RoutableInboxItem = Pick<InboxItem, "id" | "kind" | "run"> & {
   /** The recorded owner, or a role/group reference when the owner is a team assignment. */
   owner: Principal | PrincipalRef;
   assignees?: readonly Principal[];
+  workflow?: InboxItem["workflow"];
+  approval?: Pick<Extract<InboxItem, { kind: "approval" }>["approval"], "approving">;
 };
 
 function ownerIds(directory: DirectoryView, owner: RoutableInboxItem["owner"]): string[] {
@@ -31,7 +33,14 @@ export function routeNotification(
   item: RoutableInboxItem,
   directory: DirectoryView,
   routes: readonly NotificationRoute[],
+  privacy?: { restricted: boolean; requestRef?: string },
 ): { channel: NotificationChannel; notification: Notification }[] {
+  const restricted =
+    privacy?.restricted ||
+    item.workflow?.name.startsWith("sre.") ||
+    item.approval?.approving.some((a) => a.type.startsWith("sre/"));
+  const ref = restricted ? privacy?.requestRef : undefined;
+  if (restricted && (!ref || !REQUEST_REF.test(ref))) return [];
   const channels = new Set(
     routes
       .filter((route) => !route.kinds || route.kinds.includes(item.kind))
@@ -44,7 +53,13 @@ export function routeNotification(
   return [...recipients].flatMap((userId) =>
     Array.from(channels, (channel) => ({
       channel,
-      notification: { userId, itemId: item.id, runId: item.run.id, kind: item.kind },
+      notification: {
+        userId,
+        itemId: ref ?? item.id,
+        runId: ref ? "opaque" : item.run.id,
+        kind: item.kind,
+        ...(ref && { ref }),
+      },
     })),
   );
 }
@@ -81,9 +96,19 @@ export function routeOnCallEscalation(
       notification: {
         userId,
         itemId: escalation.requestRef,
-        runId: escalation.requestRef,
+        ref: escalation.requestRef,
+        runId: "opaque",
         kind: "approval",
       },
     })),
   );
+}
+
+export function routeRestrictedInbox(
+  item: RoutableInboxItem,
+  requestRef: string,
+  directory: DirectoryView,
+  routes: readonly NotificationRoute[],
+) {
+  return routeNotification(item, directory, routes, { restricted: true, requestRef });
 }

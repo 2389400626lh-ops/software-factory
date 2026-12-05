@@ -135,3 +135,14 @@ export function mayReadProjectContent(
     return false;
   return mayReadContent(grant, sensitivity, ownerProject);
 }
+
+/** Resolve within the caller's directory scope and recheck after the store read. */
+export async function resolveEscalationRef(
+  ref: string,
+  rights: () => Promise<ReaderGrant>,
+  lookup: (ref: string) => Promise<{ runId: string; approvalId: string } | undefined>,
+) {
+  if (!/^sha256:[0-9a-f]{64}$/.test(ref) || !mayReadContent(await rights(), "restricted")) return;
+  const target = await lookup(ref);
+  return mayReadContent(await rights(), "restricted") ? target : undefined;
+}
