@@ -1,6 +1,16 @@
 export const EVALS_PACKAGE = "@agentrail/evals" as const;
 export { requestDigest as manifestDigest } from "@agentrail/core";
 export {
+  appendCaseToBenchmarkSuite,
+  type BenchmarkExecuteInput,
+  type BenchmarkExecutor,
+  type BenchmarkObservation,
+  computeParetoFrontier,
+  type ExternalBenchmarkEvaluator,
+  recommendBenchmarkVariants,
+  runBenchmarkSuite,
+} from "./benchmark.ts";
+export {
   type CassetteStore,
   cassetteKey,
   loadCassettes,

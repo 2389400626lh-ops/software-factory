@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BenchmarkSuite",
+  "description": "A declarative benchmark suite stored under .factory/benchmarks/<name>.yaml. Compares up to six workflow/model/router/harness variants across pinned cases and computes Pareto-optimal tradeoffs across quality, cost, and latency.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "BenchmarkSuite"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/Metadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/BenchmarkSuiteSpec"
+    }
+  },
+  "$defs": {
+    "BenchmarkVariant": {
+      "description": "One candidate configuration evaluated across the benchmark suite.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "baseline": {
+          "type": "boolean"
+        },
+        "harness": {
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "model": {
+          "$ref": "common.schema.json#/$defs/ConcreteModel"
+        },
+        "router": {
+          "$ref": "common.schema.json#/$defs/RouterRef"
+        },
+        "agent": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "profile": {
+          "$ref": "common.schema.json#/$defs/ProfileRef"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        }
+      },
+      "not": {
+        "required": ["model", "router"]
+      }
+    },
+    "BenchmarkCaseSpec": {
+      "description": "A pinned evaluation case, either captured from a historical run or authored explicitly.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "expected_gates"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "base_sha": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "risk_tier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "split": {
+          "type": "string",
+          "enum": ["test", "holdout"]
+        },
+        "expected_gates": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "enum": ["pass", "fail"]
+          }
+        },
+        "success_criteria": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      }
+    },
+    "BenchmarkEvaluatorRef": {
+      "description": "Optional external evaluator integration (such as AgentRail Evaluations) combined with deterministic gates.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider"],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["builtin_gates", "agentrail_evaluations", "custom"]
+        },
+        "suite_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "BenchmarkSuiteSpec": {
+      "description": "Pinned cases, candidate variants, repetitions, and evaluation settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow", "variants"],
+      "properties": {
+        "workflow": {
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        },
+        "repetitions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "manifest_ref": {
+          "description": "Relative path to a pinned replay CaseManifest JSON file inside .factory/benchmarks/.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/BenchmarkCaseSpec"
+          }
+        },
+        "variants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/BenchmarkVariant"
+          }
+        },
+        "evaluators": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/BenchmarkEvaluatorRef"
+          }
+        }
+      }
+    }
+  }
+}

@@ -111,6 +111,12 @@ export const FIELDS: CelField[] = [
     site: "condition",
     schema: ["IntakeSourceFields.when"],
   },
+  {
+    kind: "ModelRouter",
+    pattern: p("spec.rules.*.when"),
+    site: "condition",
+    schema: ["ModelRouterRule.when"],
+  },
 ];
 
 /** Kinds that can hold CEL. Runtime records are data, not definitions. */
@@ -122,6 +128,7 @@ const CHECKED: ReadonlySet<Kind> = new Set([
   "TaskProfile",
   "Runner",
   "Pool",
+  "ModelRouter",
 ]);
 
 /** The name a checker error is about: `undeclared reference to 'plan'`, `undefined field 'x'`. */

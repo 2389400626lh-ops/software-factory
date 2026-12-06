@@ -64,6 +64,22 @@ export type RunnerSpec = {
     | "conservative"
     | "schedutil"
     | "userspace";
+  /**
+   * Heavy dependency/build directories cloned via copy-on-write (APFS/reflink) or symlinked across
+   * parallel worktrees and fanout sandboxes.
+   */
+  shared_caches?: SharedCache[];
+};
+
+/** One relative workspace directory shared across parallel worktrees/sandboxes. */
+export type SharedCache = {
+  path: string;
+  /**
+   * 'cow' (default) uses APFS/reflink copy-on-write with copy fallback; 'symlink' links read-only
+   * caches; 'copy' performs a regular copy.
+   */
+  strategy?: "cow" | "symlink" | "copy";
+  read_only?: boolean;
 };
 
 /**

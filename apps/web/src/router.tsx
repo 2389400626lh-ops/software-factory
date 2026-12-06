@@ -13,8 +13,14 @@ import { Shell } from "@/shell/Shell";
 import type { OrgAuditProps } from "./screens/OrgAuditScreen.tsx";
 
 // Keep the Inbox eager and load other screens only when their route renders.
+const BenchmarksScreen = lazy(() =>
+  import("./screens/BenchmarksScreen.tsx").then((m) => ({ default: m.BenchmarksScreen })),
+);
 const BudgetsScreen = lazy(() =>
   import("./screens/BudgetsScreen.tsx").then((m) => ({ default: m.BudgetsScreen })),
+);
+const ConfigStudioScreen = lazy(() =>
+  import("./screens/ConfigStudioScreen.tsx").then((m) => ({ default: m.ConfigStudioScreen })),
 );
 const ConnectionsRoute = lazy(() =>
   import("./screens/ConnectionsScreen.tsx").then((m) => ({ default: m.ConnectionsRoute })),
@@ -153,15 +159,47 @@ const orgAuditRoute = createRoute({
   },
 });
 
+const configRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/config",
+  validateSearch: (s: Record<string, unknown>): { promote?: string } =>
+    typeof s.promote === "string" && s.promote.length > 0 && s.promote.length <= 200
+      ? { promote: s.promote }
+      : {},
+  component: function ConfigStudio() {
+    const { promote } = configRoute.useSearch();
+    return <ConfigStudioScreen {...(promote ? { promote } : {})} />;
+  },
+});
+
+const newWorkItemRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/work-items/new",
+  validateSearch: (s: Record<string, unknown>): { quick?: string } =>
+    typeof s.quick === "string" && s.quick.length > 0 && s.quick.length <= 64
+      ? { quick: s.quick }
+      : {},
+  component: gated(
+    function NewWorkItemRoute() {
+      const { quick } = newWorkItemRoute.useSearch();
+      return <NewWorkItemScreen {...(quick ? { initialQuickCommandId: quick } : {})} />;
+    },
+    "workItems",
+    "New work item",
+  ),
+});
+
 const routeTree = rootRoute.addChildren([
   inboxRoute,
   runsRoute,
   runRoute,
   planRoute,
   orgAuditRoute,
+  configRoute,
+  page("/benchmarks", BenchmarksScreen),
   page("/operator", OperatorScreen),
   page("/work-items", gated(WorkItemsScreen, "workItems", "Work items")),
-  page("/work-items/new", gated(NewWorkItemScreen, "workItems", "New work item")),
+  newWorkItemRoute,
   page("/workflows", gated(WorkflowsScreen, "workflows", "Workflows")),
   page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),

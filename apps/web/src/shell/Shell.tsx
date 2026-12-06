@@ -125,6 +125,22 @@ function navIconPaths(to: NavPath) {
           <path d="M5.5 4h5M4.8 5.3L7.2 10.7M11.2 5.3L8.8 10.7" />
         </>
       );
+    case "/config":
+      return (
+        <>
+          <path d="M5.5 4.5L2.5 8l3 3.5M10.5 4.5L13.5 8l-3 3.5M9 3.5L7 12.5" />
+        </>
+      );
+    case "/benchmarks":
+      return (
+        <>
+          <path d="M2.5 13h11M2.5 3v10" />
+          <circle cx="5.5" cy="9.5" r="1.2" fill="currentColor" />
+          <circle cx="8.5" cy="6.2" r="1.2" fill="currentColor" />
+          <circle cx="12" cy="4.2" r="1.2" fill="currentColor" />
+          <path d="M5.5 9.5L8.5 6.2L12 4.2" />
+        </>
+      );
     case "/review":
       return <path d="M3 8.2L6.2 11.4L13 4.6" />;
     case "/insights":

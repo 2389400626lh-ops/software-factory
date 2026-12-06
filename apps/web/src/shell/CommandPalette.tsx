@@ -1,7 +1,8 @@
 /**
  * ⌘K: affectUI's CommandMenu in a native modal <dialog> (focus stays inside, Esc closes).
  */
-import { useEffect, useMemo, useRef } from "react";
+import type { QuickCommandView } from "@agentrail/contracts";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type CommandGroup, CommandMenu } from "@/components/ui/command-menu";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useMe, usePeople, useRuns, useViewer } from "@/data/react";
@@ -22,6 +23,18 @@ export function CommandPalette({
   const viewer = useViewer();
   const { client, controls } = useFactory();
   const { toggleTheme, scope, setScope } = usePrefs();
+  const [quickCommands, setQuickCommands] = useState<QuickCommandView[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!client.listQuickCommands) return;
+    void client.listQuickCommands().then((res) => {
+      if (!cancelled && res.ok) setQuickCommands(res.value.commands);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
 
   useEffect(() => {
     const d = ref.current;
@@ -61,6 +74,18 @@ export function CommandPalette({
         })),
       },
     ];
+    if (quickCommands.length > 0 && client.capabilities.workItems) {
+      g.splice(1, 0, {
+        id: "quick-commands",
+        label: "Quick commands",
+        commands: quickCommands.map((qc) => ({
+          id: `qc:${qc.id}`,
+          label: qc.label,
+          ...(qc.workflow ? { hint: qc.workflow } : {}),
+          keywords: `${qc.id} ${(qc.labels ?? []).join(" ")} ${qc.description ?? ""}`,
+        })),
+      });
+    }
     if (controls) {
       g.push({
         id: "fixtures",
@@ -107,11 +132,12 @@ export function CommandPalette({
       });
     }
     return g;
-  }, [runs.data, people, me.id, controls, scope, client.capabilities, viewer]);
+  }, [runs.data, people, me.id, controls, scope, client.capabilities, viewer, quickCommands]);
 
   const run = (id: string) => {
     const [kind, arg] = id.split(/:(.*)/s) as [string, string | undefined];
     if (kind === "go" && arg) return navigate(arg as NavPath);
+    if (kind === "qc" && arg) return navigate(`/work-items/new?quick=${encodeURIComponent(arg)}`);
     if (kind === "run" && arg) return navigate(`/runs/${arg}`);
     if (kind === "theme") toggleTheme();
     if (kind === "scope") setScope(scope === "team" ? "mine" : "team");

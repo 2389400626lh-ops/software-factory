@@ -54,6 +54,7 @@ import {
   sessionEvents,
   withDemoGroups,
 } from "./demo/wave4-team.ts";
+import { createFixtureStudio } from "./fixture-studio.ts";
 import { createFixtureTeam } from "./fixture-team.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
@@ -920,6 +921,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     simulateNewVersion,
     simulateRebase,
     fixtureNow: () => fixtures.now,
+    ...createFixtureStudio(),
   };
   return client;
 }

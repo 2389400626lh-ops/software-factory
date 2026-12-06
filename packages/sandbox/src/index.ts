@@ -149,3 +149,15 @@ export class SandboxError extends Error {
     this.code = code;
   }
 }
+
+export {
+  type CacheExecFn,
+  dirSizeBytes,
+  materializeSharedCaches,
+  normalizeCacheRelPath,
+  type ParsedWorktree,
+  parseWorktreePorcelain,
+  pruneStaleWorktrees,
+  type SharedCacheEntryResult,
+  scanWorktreesAndDisk,
+} from "./shared-caches.ts";

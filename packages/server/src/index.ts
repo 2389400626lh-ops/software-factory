@@ -12,7 +12,15 @@ export {
 } from "./app.ts";
 export * from "./audit-export.ts";
 export * from "./autonomy/index.ts";
+export { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
+export {
+  type ConfigStudioOptions,
+  configStudioRoutes,
+  normalizeConfigRelPath,
+  type ProposeConfigPrInput,
+  type ProposeConfigPrResult,
+} from "./config-routes.ts";
 export {
   type ConnectionsOptions,
   connectionRoutes,
@@ -58,6 +66,7 @@ export {
   tierOfKind,
 } from "./projection.ts";
 export { type PushOptions, parseSubscription, pushRoutes } from "./push-routes.ts";
+export { type ResourceRoutesOptions, resourceRoutes } from "./resource-routes.ts";
 export { resolveEscalationRef } from "./restricted-access.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";

@@ -76,6 +76,11 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9*][A-Za-z0-9.*:_-]*$"
     },
+    "ConcreteModel": {
+      "description": "A concrete model as '<vendor>/<model>' without wildcards. Required for model router targets and benchmark variants.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9.:_-]*$"
+    },
     "Harness": {
       "description": "An agent harness, such as 'claude-code' or 'codex'.",
       "type": "string",
@@ -132,6 +137,9 @@
         },
         "model": {
           "$ref": "#/$defs/ModelSelector"
+        },
+        "router": {
+          "$ref": "#/$defs/RouterRef"
         }
       }
     },
@@ -284,6 +292,12 @@
       "type": "string",
       "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
       "x-ref": "runner"
+    },
+    "RouterRef": {
+      "description": "The name of a ModelRouter defined under .factory/routers/.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+      "x-ref": "router"
     },
     "PoolRef": {
       "description": "The name of a pool.",

@@ -45,24 +45,51 @@ export function agentFiles(ws: Workspace): Map<string, string> {
 
 /** Parses every agent file and reports what is wrong with it, with the line. */
 export function checkAgentFiles(ws: Workspace, problems: Problem[]): void {
+  const knownRouters = new Set(
+    entriesOf(ws, "ModelRouter").flatMap((e) => (e.name ? [e.name] : [])),
+  );
   for (const [name, file] of agentFiles(ws)) {
     const parsed = parseAgent(readFileSync(join(ws.root, "agents", `${name}.md`)), {
       file,
       name,
     });
-    if (parsed.ok) continue;
-    const code = `agent-${parsed.error.code.replace(/^agent_/, "").replaceAll("_", "-")}`;
-    for (const p of parsed.error.problems) {
+    if (!parsed.ok) {
+      const code = `agent-${parsed.error.code.replace(/^agent_/, "").replaceAll("_", "-")}`;
+      for (const p of parsed.error.problems) {
+        problems.push({
+          severity: "error",
+          code,
+          message: p.field ? `${p.field} ${p.message}` : p.message,
+          file,
+          line: p.line ?? null,
+          column: p.line === undefined ? null : 1,
+          ...(p.field
+            ? { pointer: `/${p.field.replace(/\[(\d+)\]/g, ".$1").replaceAll(".", "/")}` }
+            : {}),
+        });
+      }
+      continue;
+    }
+    if (parsed.value.meta.model !== undefined && parsed.value.meta.router !== undefined) {
       problems.push({
         severity: "error",
-        code,
-        message: p.field ? `${p.field} ${p.message}` : p.message,
+        code: "model-and-router",
+        message: `agent ${JSON.stringify(name)} cannot set both 'model' and 'router'`,
         file,
-        line: p.line ?? null,
-        column: p.line === undefined ? null : 1,
-        ...(p.field
-          ? { pointer: `/${p.field.replace(/\[(\d+)\]/g, ".$1").replaceAll(".", "/")}` }
-          : {}),
+        line: null,
+        column: null,
+        pointer: "/router",
+      });
+    }
+    if (parsed.value.meta.router !== undefined && !knownRouters.has(parsed.value.meta.router)) {
+      problems.push({
+        severity: "error",
+        code: "unknown-router",
+        message: `unknown model router ${JSON.stringify(parsed.value.meta.router)}: no file in .factory/routers/ has that metadata.name`,
+        file,
+        line: null,
+        column: null,
+        pointer: "/router",
       });
     }
   }

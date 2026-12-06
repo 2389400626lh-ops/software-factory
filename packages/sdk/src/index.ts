@@ -293,6 +293,52 @@ export class FactoryClient {
   listConnections() {
     return this.json<Api.ConnectionsResponse>(routes.connections);
   }
+  getConfigTree() {
+    return this.json<Api.ConfigTreeResponse>(routes.configTree);
+  }
+  getConfigFile(path: string) {
+    return this.json<Api.ConfigFileResponse>(
+      `${routes.configFile}?path=${encodeURIComponent(path)}`,
+    );
+  }
+  validateConfig(request: Api.ConfigValidateRequest) {
+    return this.json<Api.ConfigValidateResponse>(routes.configValidate, request);
+  }
+  testConfigFilter(request: Api.ConfigTestFilterRequest) {
+    return this.json<Api.ConfigTestFilterResponse>(routes.configTestFilter, request);
+  }
+  applyConfigFiles(request: Api.ConfigApplyRequest) {
+    return this.json<Api.ConfigApplyResponse>(routes.configApply, request);
+  }
+  listBenchmarks() {
+    return this.json<Api.BenchmarkListResponse>(routes.benchmarks);
+  }
+  getBenchmarkSuite(suite: string) {
+    return this.json<Api.BenchmarkDetailResponse>(
+      routes.benchmarkSuite.replace(":suite", encodeURIComponent(suite)),
+    );
+  }
+  runBenchmarkSuite(suite: string) {
+    return this.json<Api.BenchmarkReportView>(
+      routes.benchmarkRun.replace(":suite", encodeURIComponent(suite)),
+      {},
+    );
+  }
+  addBenchmarkCase(suite: string, request: Api.AddBenchmarkCaseRequest) {
+    return this.json<Api.BenchmarkDetailResponse>(
+      routes.benchmarkCases.replace(":suite", encodeURIComponent(suite)),
+      request,
+    );
+  }
+  getResources() {
+    return this.json<Api.ResourcesResponse>(routes.resources);
+  }
+  pruneResources(request: Api.PruneResourcesRequest = {}) {
+    return this.json<Api.PruneResourcesResponse>(routes.resourcesPrune, request);
+  }
+  listQuickCommands() {
+    return this.json<Api.QuickCommandsResponse>(routes.quickCommands);
+  }
   async getBlob(hash: string): Promise<Result<Uint8Array>> {
     const result = await this.request(routes.blob.replace(":hash", encodeURIComponent(hash)));
     if (!result.ok) return result;

@@ -1,0 +1,368 @@
+/* Styles for Config Studio (/config) and Benchmarks Pareto UI (/benchmarks).
+ * Uses tokens from tokens.css exclusively so light and dark themes stay harmonious. */
+
+.sf-studio {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .sf-studio {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sf-studio__sidebar,
+.sf-studio__panel,
+.sf-bench__card {
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  padding: 14px;
+}
+
+.sf-studio__sidebar {
+  display: grid;
+  gap: 12px;
+}
+
+.sf-studio__group-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--sf-muted);
+  margin-bottom: 4px;
+}
+
+.sf-studio__file-list {
+  display: grid;
+  gap: 2px;
+}
+
+.sf-studio__file-btn {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--sf-radius-sm);
+  background: transparent;
+  color: var(--sf-ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.sf-studio__file-btn:hover {
+  background: var(--sf-tray);
+}
+
+.sf-studio__file-btn[data-active="true"] {
+  background: var(--sf-selected-bg);
+  border-color: var(--sf-accent);
+  font-weight: 600;
+}
+
+.sf-studio__toolbar,
+.sf-bench__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.sf-studio__tabs {
+  display: inline-flex;
+  gap: 4px;
+  background: var(--sf-tray);
+  padding: 3px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid var(--sf-border);
+}
+
+.sf-studio__tab {
+  border: 0;
+  background: transparent;
+  color: var(--sf-muted);
+  padding: 5px 10px;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sf-studio__tab[data-active="true"] {
+  background: var(--sf-surface);
+  color: var(--sf-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.sf-studio__editor {
+  width: 100%;
+  min-height: 360px;
+  padding: 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-sm);
+  background: var(--sf-sunken);
+  color: var(--sf-ink);
+  font-family: var(--sf-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.sf-studio__form {
+  display: grid;
+  gap: 12px;
+}
+
+.sf-studio__grid2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.sf-studio__field {
+  display: grid;
+  gap: 4px;
+}
+
+.sf-studio__field label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sf-muted);
+}
+
+.sf-studio__input,
+.sf-studio__select {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-sm);
+  background: var(--sf-surface);
+  color: var(--sf-ink);
+  font: inherit;
+}
+
+.sf-studio__rule-card {
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-sm);
+  padding: 10px;
+  background: var(--sf-tray);
+  display: grid;
+  gap: 8px;
+}
+
+.sf-studio__diff {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--sf-radius-sm);
+  background: var(--sf-sunken);
+  border: 1px solid var(--sf-border);
+  font-family: var(--sf-mono);
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.sf-studio__diag {
+  padding: 8px 10px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid var(--sf-fail-border);
+  background: var(--sf-fail-bg);
+  color: var(--sf-fail-fg);
+  font-size: 12px;
+}
+
+.sf-studio__banner-ok {
+  padding: 8px 10px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid var(--sf-pass-fg);
+  background: var(--sf-pass-bg);
+  color: var(--sf-pass-fg);
+  font-size: 12.5px;
+}
+
+.sf-studio__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.sf-studio__btn {
+  padding: 6px 12px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid var(--sf-border-strong);
+  background: var(--sf-surface);
+  color: var(--sf-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sf-studio__btn:hover:not(:disabled) {
+  background: var(--sf-tray);
+}
+
+.sf-studio__btn--primary {
+  background: var(--sf-ink);
+  color: var(--sf-surface);
+  border-color: var(--sf-ink);
+}
+
+.sf-studio__btn--primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.sf-studio__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---------- Benchmarks & Pareto ---------- */
+
+.sf-bench__recs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.sf-bench__rec {
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  padding: 12px 14px;
+  display: grid;
+  gap: 6px;
+}
+
+.sf-bench__rec-eyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--sf-muted);
+}
+
+.sf-bench__plot-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .sf-bench__plot-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sf-pareto__svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.sf-pareto__grid-line {
+  stroke: var(--sf-border);
+  stroke-dasharray: 3 3;
+}
+
+.sf-pareto__axis-text {
+  fill: var(--sf-muted);
+  font-size: 11px;
+  font-family: var(--sf-mono);
+}
+
+.sf-pareto__axis-title {
+  fill: var(--sf-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.sf-pareto__frontier {
+  fill: none;
+  stroke: var(--sf-accent);
+  stroke-width: 2;
+}
+
+.sf-pareto__area {
+  fill: var(--sf-accent);
+  fill-opacity: 0.08;
+}
+
+.sf-pareto__ci {
+  stroke: var(--sf-muted);
+  stroke-width: 1.5;
+  opacity: 0.6;
+}
+
+.sf-pareto__point {
+  cursor: pointer;
+}
+
+.sf-pareto__label {
+  fill: var(--sf-ink);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sf-bench__table-wrap {
+  overflow-x: auto;
+}
+
+.sf-bench__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.sf-bench__table th,
+.sf-bench__table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--sf-border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.sf-bench__table th {
+  font-size: 11.5px;
+  color: var(--sf-muted);
+  font-weight: 600;
+}
+
+.sf-bench__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--sf-neutral-bg);
+  color: var(--sf-neutral-fg);
+}
+
+.sf-bench__pill--pareto {
+  background: var(--sf-running-bg);
+  color: var(--sf-running-fg);
+}
+
+.sf-bench__pill--pass {
+  background: var(--sf-pass-bg);
+  color: var(--sf-pass-fg);
+}
+
+.sf-bench__pill--fail {
+  background: var(--sf-fail-bg);
+  color: var(--sf-fail-fg);
+}

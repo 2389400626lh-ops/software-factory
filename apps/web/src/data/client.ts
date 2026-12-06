@@ -8,8 +8,20 @@
  */
 import type {
   ActionRefusal,
+  AddBenchmarkCaseRequest,
+  BenchmarkDetailResponse,
+  BenchmarkListResponse,
+  BenchmarkReportView,
   Binding,
   BudgetsResponse,
+  ConfigApplyRequest,
+  ConfigApplyResponse,
+  ConfigFileResponse,
+  ConfigTestFilterRequest,
+  ConfigTestFilterResponse,
+  ConfigTreeResponse,
+  ConfigValidateRequest,
+  ConfigValidateResponse,
   ConnectionsResponse,
   ContextRecordChange,
   ContextRecordCreate,
@@ -28,9 +40,13 @@ import type {
   NodeTokenResponse,
   NodeView,
   PlanComment,
+  PruneResourcesRequest,
+  PruneResourcesResponse,
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
+  QuickCommandsResponse,
+  ResourcesResponse,
   RunPreviewsResponse,
   SessionEvent,
   Sha256,
@@ -311,6 +327,37 @@ export interface FactoryClient {
   watchSession(runId: string, handlers: SessionHandlers): Unsubscribe;
   /** The findings reports, newest first */
   listFindingsReports(): Promise<Result<FindingsReportsResponse>>;
+  /** ADR-0028: Turnkey Web Config Studio over `.factory/`. */
+  configStudio?: ConfigStudioClient;
+  /** ADR-0028: Multi-variant Benchmark Suites & Pareto Frontier API. */
+  benchmarks?: BenchmarksClient;
+  /** Worktree & Disk Resource Manager API (CoW shared caches + stale worktree pruner). */
+  resources?: ResourcesClient;
+  /** Repo-scoped quick-launch presets (`FactorySpec.quick_commands`). */
+  listQuickCommands?(): Promise<Result<QuickCommandsResponse>>;
+}
+
+export interface ResourcesClient {
+  get(): Promise<Result<ResourcesResponse>>;
+  prune(request?: PruneResourcesRequest): Promise<Result<PruneResourcesResponse>>;
+}
+
+export interface ConfigStudioClient {
+  tree(): Promise<Result<ConfigTreeResponse>>;
+  readFile(path: string): Promise<Result<ConfigFileResponse>>;
+  validate(request: ConfigValidateRequest): Promise<Result<ConfigValidateResponse>>;
+  testFilter(request: ConfigTestFilterRequest): Promise<Result<ConfigTestFilterResponse>>;
+  apply(request: ConfigApplyRequest): Promise<Result<ConfigApplyResponse>>;
+}
+
+export interface BenchmarksClient {
+  list(): Promise<Result<BenchmarkListResponse>>;
+  get(suite: string): Promise<Result<BenchmarkDetailResponse>>;
+  run(suite: string): Promise<Result<BenchmarkReportView>>;
+  addCase(
+    suite: string,
+    request: AddBenchmarkCaseRequest,
+  ): Promise<Result<BenchmarkDetailResponse>>;
 }
 
 /** The ledger's query (`group`: directory group ids, any of which owned the run's repository). */

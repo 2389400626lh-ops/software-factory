@@ -60,6 +60,12 @@ export type IsolationTier = "microvm" | "container" | "vm" | "direct";
  */
 export type ModelSelector = string;
 
+/**
+ * A concrete model as '<vendor>/<model>' without wildcards. Required for model router targets and
+ * benchmark variants.
+ */
+export type ConcreteModel = string;
+
 /** An agent harness, such as 'claude-code' or 'codex'. */
 export type Harness = string;
 
@@ -83,6 +89,7 @@ export type Defaults = {
   runner?: RunnerRef;
   harness?: Harness;
   model?: ModelSelector;
+  router?: RouterRef;
 };
 
 export type Labels = { [key: string]: string };
@@ -142,6 +149,9 @@ export type ProfileRef = string;
 
 /** The name of a Runner. */
 export type RunnerRef = string;
+
+/** The name of a ModelRouter defined under .factory/routers/. */
+export type RouterRef = string;
 
 /** The name of a pool. */
 export type PoolRef = string;

@@ -76,6 +76,8 @@ function AgentSandbox({ run }: { run: RunDetail }) {
         running={running}
         now={now}
         error={previews.data ? undefined : previews.error}
+        runId={run.id}
+        canGuide={steerer}
       />
       <Section title="Sandbox">
         {sb ? (

@@ -1,3 +1,4 @@
+/// <reference path="./tar-stream.d.ts" />
 import { extract } from "tar-stream";
 
 /** Read members in memory. An archive can never create filesystem links or special files. */

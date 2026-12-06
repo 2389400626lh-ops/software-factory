@@ -3,7 +3,7 @@
  * submitted. The estimate is shown before anything starts, so Submit waits for an estimate of
  * exactly the request on screen (or for the server to say it has none).
  */
-import type { CostEstimate, WorkItemCreateRequest } from "@agentrail/contracts";
+import type { CostEstimate, QuickCommandView, WorkItemCreateRequest } from "@agentrail/contracts";
 import type { Availability } from "./decisions.ts";
 
 export type WorkItemDraft = {
@@ -79,4 +79,23 @@ export function canSubmit(d: WorkItemDraft, e: EstimateState): Availability {
     return { enabled: false, reason: "See the cost estimate first: nothing starts before you do" };
   if (now.status === "loading") return { enabled: false, reason: "Estimating…" };
   return { enabled: true };
+}
+
+/** Applies a repo-declared quick command preset onto a work item draft. */
+export function applyQuickCommand(
+  current: WorkItemDraft,
+  cmd: QuickCommandView,
+  allowedWorkflows?: readonly string[],
+): WorkItemDraft {
+  const workflow =
+    cmd.workflow && (!allowedWorkflows || allowedWorkflows.includes(cmd.workflow))
+      ? cmd.workflow
+      : current.workflow;
+  return {
+    ...current,
+    title: cmd.titleTemplate?.trim() ? cmd.titleTemplate : cmd.label,
+    body: cmd.prompt,
+    labels: cmd.labels && cmd.labels.length > 0 ? cmd.labels.join(", ") : current.labels,
+    workflow,
+  };
 }

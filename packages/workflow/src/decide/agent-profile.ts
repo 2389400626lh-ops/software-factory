@@ -1,9 +1,24 @@
-import type { AgentStage } from "@agentrail/contracts";
-import { evalCondition, isTemplate, renderTemplate } from "../cel.ts";
+import type { AgentStage, RouterDecisionView } from "@agentrail/contracts";
+import { evalCondition, isTemplate, NO_CHANGE, renderTemplate } from "../cel.ts";
 import type { CompiledWorkflow } from "../compile.ts";
+import { resolveModelRouterSync } from "../router.ts";
 import type { RunView } from "../state.ts";
 import type { DomainDeps } from "./commands.ts";
 import { runScope } from "./context.ts";
+
+function pickModelOrRouter(
+  stage: AgentStage,
+  agentMeta: { model?: string; router?: string } | undefined,
+  wf: { model?: string; router?: string },
+  fd: { model?: string; router?: string },
+): { model?: string; router?: string } {
+  for (const layer of [stage, agentMeta, wf, fd]) {
+    if (!layer) continue;
+    if (layer.model !== undefined) return { model: layer.model };
+    if (layer.router !== undefined) return { router: layer.router };
+  }
+  return {};
+}
 
 /** What an agent stage runs with, resolved by precedence: stage → agent → workflow → factory. */
 export function resolveAgent(
@@ -16,11 +31,58 @@ export function resolveAgent(
   const agent = config.agents[agentName];
   const wf = config.definition.spec.defaults ?? {};
   const fd = config.factoryDefaults;
-  const harness = stage.harness ?? agent?.meta.harness ?? wf.harness ?? fd.harness ?? "claude-code";
-  const model = stage.model ?? agent?.meta.model ?? wf.model ?? fd.model;
+  let harness = stage.harness ?? agent?.meta.harness ?? wf.harness ?? fd.harness ?? "claude-code";
+  const picked = pickModelOrRouter(stage, agent?.meta, wf, fd);
+  let model = picked.model;
+  let routerDecision: RouterDecisionView | undefined;
+  let routerError: string | undefined;
   const permissions =
     stage.permissions ?? agent?.meta.permissions ?? wf.permissions ?? fd.permissions ?? "read_only";
   const sc = runScope(view, config, deps);
+  if (picked.router !== undefined) {
+    const routerSpec = config.routers?.[picked.router];
+    if (routerSpec === undefined) {
+      routerError = `Stage ${stage.id} references unknown model router ${JSON.stringify(picked.router)}.`;
+    } else {
+      const rawChange = sc.bindings.change as
+        | { paths?: string[]; lines_changed?: number; files_changed?: number }
+        | undefined;
+      const change = rawChange
+        ? {
+            paths: rawChange.paths ?? [],
+            linesChanged: rawChange.lines_changed ?? 0,
+            filesChanged: rawChange.files_changed ?? 0,
+          }
+        : NO_CHANGE;
+      const attempt = Math.max(1, (view.attempts[stage.id] ?? 0) + 1);
+      const retryCount = Math.max(0, attempt - 1);
+      const resolved = resolveModelRouterSync({
+        name: picked.router,
+        spec: routerSpec,
+        defaultHarness: harness,
+        ...(config.policy?.allow === undefined ? {} : { policyAllow: config.policy.allow }),
+        policyLabel: `team policy v${config.teamPolicy?.version ?? 0}`,
+        context: {
+          workItem: view.workItem,
+          ...(view.risk?.tier === undefined ? {} : { risk: view.risk.tier }),
+          change,
+          stage: {
+            id: stage.id,
+            attempt,
+            retryCount,
+            priorGateFailures: retryCount,
+          },
+        },
+      });
+      if (resolved.ok) {
+        routerDecision = resolved.value;
+        model = resolved.value.resolvedModel;
+        if (resolved.value.resolvedHarness !== undefined) harness = resolved.value.resolvedHarness;
+      } else {
+        routerError = resolved.error;
+      }
+    }
+  }
   const choice = chooseProfile(view, config, stage, sc);
   const profile = choice.profile;
   const runner =
@@ -45,6 +107,8 @@ export function resolveAgent(
     agentName,
     harness,
     model,
+    ...(routerDecision === undefined ? {} : { routerDecision }),
+    ...(routerError === undefined ? {} : { routerError }),
     permissions,
     profile,
     ...(choice.by === undefined ? {} : { profileBy: choice.by }),

@@ -6,9 +6,11 @@
  */
 
 import type { ArtifactView } from "@agentrail/contracts";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Hash, Section } from "../../components/bits.tsx";
+import { Badge } from "../../components/ui/badge.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { Card, CardContent, CardHeader } from "../../components/ui/card.tsx";
 import { FanoutGrid, type FanoutTask } from "../../components/ui/fan-out-grid.tsx";
 import { type Attempt, ParallelAttempts } from "../../components/ui/parallel-attempts.tsx";
 import { SegmentedControl } from "../../components/ui/segmented-control.tsx";
@@ -17,7 +19,44 @@ import { useNow } from "../../data/react.tsx";
 import { money } from "../../lib/format.ts";
 import type { Candidate, FanoutState, RunDetail } from "../../model/types.ts";
 
-type View = "table" | "race" | "all";
+type View = "table" | "race" | "compare" | "all";
+type BranchView = "table" | "compare";
+
+export type CandidateComparison = {
+  costDeltaUsd: number;
+  diffLinesDelta: number;
+  gatesDelta: number;
+  speedupDelta?: number;
+  cheaperId?: string;
+  smallerDiffId?: string;
+  fasterId?: string;
+};
+
+/** Computes objective side-by-side metric deltas between two fanout candidates/branches. */
+export function compareCandidates(left: Candidate, right: Candidate): CandidateComparison {
+  const costDeltaUsd = Math.round((right.costUsd - left.costUsd) * 1000) / 1000;
+  const diffLinesDelta = right.diffLines - left.diffLines;
+  const gatesDelta = right.gatesPassed - left.gatesPassed;
+  const speedupDelta =
+    left.speedup !== undefined && right.speedup !== undefined
+      ? Math.round((right.speedup - left.speedup) * 100) / 100
+      : undefined;
+  return {
+    costDeltaUsd,
+    diffLinesDelta,
+    gatesDelta,
+    ...(speedupDelta !== undefined ? { speedupDelta } : {}),
+    ...(left.costUsd !== right.costUsd
+      ? { cheaperId: left.costUsd < right.costUsd ? left.id : right.id }
+      : {}),
+    ...(left.diffLines !== right.diffLines
+      ? { smallerDiffId: left.diffLines < right.diffLines ? left.id : right.id }
+      : {}),
+    ...(left.speedup !== undefined && right.speedup !== undefined && left.speedup !== right.speedup
+      ? { fasterId: left.speedup > right.speedup ? left.id : right.id }
+      : {}),
+  };
+}
 
 const speed = (c: Candidate) =>
   c.speedup !== undefined
@@ -103,6 +142,210 @@ export function artifactsByBranch(
   return out;
 }
 
+function BranchComparePanel({
+  candidates,
+  byBranch,
+}: {
+  candidates: readonly Candidate[];
+  byBranch: Map<string, ArtifactView[]>;
+}) {
+  const leftSelectId = useId();
+  const rightSelectId = useId();
+  const [leftId, setLeftId] = useState(candidates[0]?.id ?? "");
+  const [rightId, setRightId] = useState(candidates[1]?.id ?? candidates[0]?.id ?? "");
+
+  if (candidates.length < 2) {
+    return (
+      <p className="sf-muted">Side-by-side comparison needs at least two branches or candidates.</p>
+    );
+  }
+
+  const left = candidates.find((c) => c.id === leftId) ?? candidates[0]!;
+  const right = candidates.find((c) => c.id === rightId) ?? candidates[1] ?? left;
+  const cmp = compareCandidates(left, right);
+
+  const renderCard = (c: Candidate, side: "left" | "right") => {
+    const artifacts = byBranch.get(c.id) ?? [];
+    const st = BRANCH_STATE[c.status];
+    return (
+      <Card key={`${side}-${c.id}`} data-compare-side={side}>
+        <CardHeader
+          title={
+            <span>
+              <code>{c.id}</code>
+              {c.runner ? <span className="sf-muted"> · on {c.runner}</span> : null}
+            </span>
+          }
+          description={c.summary ?? c.idea}
+          titleAs="h3"
+          action={
+            <Badge
+              tone={
+                st.s === "pass"
+                  ? "success"
+                  : st.s === "fail"
+                    ? "danger"
+                    : st.s === "running"
+                      ? "info"
+                      : "neutral"
+              }
+            >
+              {st.text}
+            </Badge>
+          }
+        />
+        <CardContent>
+          <dl className="sf-kv">
+            <dt>Gates</dt>
+            <dd>
+              {c.disqualifiedBy ? (
+                <span className="sf-s" data-s="fail">
+                  ✕ {c.disqualifiedBy.gate}
+                  {c.disqualifiedBy.reason ? ` (${c.disqualifiedBy.reason})` : ""}
+                </span>
+              ) : (
+                <span className="sf-mono">
+                  {c.gatesPassed}/{c.gatesTotal} passed
+                </span>
+              )}
+            </dd>
+            {c.speedup !== undefined && (
+              <>
+                <dt>Speedup</dt>
+                <dd className="sf-mono">{speed(c)}</dd>
+              </>
+            )}
+            <dt>Diff size</dt>
+            <dd className="sf-mono">
+              {c.diffLines} lines
+              {cmp.smallerDiffId === c.id && (
+                <>
+                  {" "}
+                  <Badge tone="success">smaller diff</Badge>
+                </>
+              )}
+            </dd>
+            <dt>Spend</dt>
+            <dd className="sf-mono">
+              {money(c.costUsd)}
+              {cmp.cheaperId === c.id && (
+                <>
+                  {" "}
+                  <Badge tone="success">lower cost</Badge>
+                </>
+              )}
+            </dd>
+          </dl>
+          {artifacts.length > 0 && (
+            <div style={{ marginTop: "0.75rem" }}>
+              <strong style={{ fontSize: "0.8rem" }}>Artifacts</strong>
+              <ul className="sf-plain sf-artifacts" style={{ marginTop: "0.25rem" }}>
+                {artifacts.map((a) => (
+                  <li key={`${a.name}:${a.hash}`}>
+                    <code>{a.name}</code> <span className="sf-muted">{a.type}</span>{" "}
+                    <Hash value={a.hash} />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
+
+  return (
+    <div className="sf-stack" data-branch-compare>
+      <div
+        className="sf-ops-strip"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: "1rem",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+          <label htmlFor={leftSelectId} style={{ fontSize: "0.8rem", fontWeight: 600 }}>
+            Left branch
+          </label>
+          <select
+            id={leftSelectId}
+            value={left.id}
+            onChange={(e) => setLeftId(e.target.value)}
+            style={{
+              padding: "0.25rem 0.5rem",
+              borderRadius: "var(--radius)",
+              border: "1px solid var(--border)",
+              background: "var(--background)",
+              color: "var(--foreground)",
+              fontFamily: "var(--font-mono)",
+            }}
+          >
+            {candidates.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.id} ({BRANCH_STATE[c.status].text})
+              </option>
+            ))}
+          </select>
+        </div>
+        <span className="sf-muted">vs</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+          <label htmlFor={rightSelectId} style={{ fontSize: "0.8rem", fontWeight: 600 }}>
+            Right branch
+          </label>
+          <select
+            id={rightSelectId}
+            value={right.id}
+            onChange={(e) => setRightId(e.target.value)}
+            style={{
+              padding: "0.25rem 0.5rem",
+              borderRadius: "var(--radius)",
+              border: "1px solid var(--border)",
+              background: "var(--background)",
+              color: "var(--foreground)",
+              fontFamily: "var(--font-mono)",
+            }}
+          >
+            {candidates.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.id} ({BRANCH_STATE[c.status].text})
+              </option>
+            ))}
+          </select>
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginLeft: "auto" }}>
+          <Badge tone="neutral">
+            Δ diff: {cmp.diffLinesDelta > 0 ? `+${cmp.diffLinesDelta}` : cmp.diffLinesDelta} lines
+          </Badge>
+          <Badge tone="neutral">
+            Δ cost: {cmp.costDeltaUsd > 0 ? `+${money(cmp.costDeltaUsd)}` : money(cmp.costDeltaUsd)}
+          </Badge>
+          {cmp.speedupDelta !== undefined && (
+            <Badge tone="info">
+              Δ speedup:{" "}
+              {cmp.speedupDelta > 0
+                ? `+${cmp.speedupDelta.toFixed(2)}×`
+                : `${cmp.speedupDelta.toFixed(2)}×`}
+            </Badge>
+          )}
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+          gap: "0.75rem",
+        }}
+      >
+        {renderCard(left, "left")}
+        {renderCard(right, "right")}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Any fanout that isn't a scored search (independent, blackboard or partitioned): each branch
  * with what it reported, its gates, and what it produced. A branch's artifacts are its own
@@ -110,6 +353,7 @@ export function artifactsByBranch(
  * for a partitioned fanout, `integrate`) has made one the run's.
  */
 function BranchesView({ run, f }: { run: RunDetail; f: FanoutState }) {
+  const [view, setView] = useState<BranchView>("table");
   const byBranch = artifactsByBranch(run.branchArtifacts);
   const rows = [...f.candidates].sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
   return (
@@ -123,58 +367,74 @@ function BranchesView({ run, f }: { run: RunDetail; f: FanoutState }) {
         {f.share === "blackboard" && <span>branches share a blackboard</span>}
         <span className="sf-mono">{money(run.costUsd)} so far</span>
       </p>
+      {rows.length >= 2 && (
+        <SegmentedControl<BranchView>
+          size="sm"
+          aria-label="Branches view"
+          value={view}
+          onChange={setView}
+          options={[
+            { value: "table", label: "Branches", count: rows.length },
+            { value: "compare", label: "Compare side-by-side" },
+          ]}
+        />
+      )}
       <div className="sf-fanout__grid">
         <div className="sf-fanout__main">
-          <div className="sf-scroll-x">
-            <table className="sf-table sf-cands">
-              <caption className="sf-sr">Fanout branches</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Branch</th>
-                  <th scope="col">What it reports (not verified)</th>
-                  <th scope="col">State</th>
-                  <th scope="col">Gates</th>
-                  <th scope="col">Diff</th>
-                  <th scope="col">Spent</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((c) => (
-                  <tr key={c.id} data-branch={c.id} data-status={c.status}>
-                    <th scope="row">
-                      <code>{c.id}</code>
-                      {c.runner && <span className="sf-muted"> · on {c.runner}</span>}
-                    </th>
-                    <td>{c.summary ?? <span className="sf-muted">–</span>}</td>
-                    <td>
-                      <span className="sf-s" data-s={BRANCH_STATE[c.status].s}>
-                        {BRANCH_STATE[c.status].text}
-                      </span>
-                    </td>
-                    <td>
-                      {c.disqualifiedBy ? (
-                        <span className="sf-s" data-s="fail">
-                          ✕ {c.disqualifiedBy.gate}
-                          {c.disqualifiedBy.reason && (
-                            <>
-                              <br />
-                              <span className="sf-mono">{c.disqualifiedBy.reason}</span>
-                            </>
-                          )}
-                        </span>
-                      ) : (
-                        <span className="sf-mono">
-                          {c.gatesPassed}/{c.gatesTotal}
-                        </span>
-                      )}
-                    </td>
-                    <td className="sf-mono">{c.diffLines}</td>
-                    <td className="sf-mono">{money(c.costUsd)}</td>
+          {view === "compare" ? (
+            <BranchComparePanel candidates={rows} byBranch={byBranch} />
+          ) : (
+            <div className="sf-scroll-x">
+              <table className="sf-table sf-cands">
+                <caption className="sf-sr">Fanout branches</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Branch</th>
+                    <th scope="col">What it reports (not verified)</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Gates</th>
+                    <th scope="col">Diff</th>
+                    <th scope="col">Spent</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {rows.map((c) => (
+                    <tr key={c.id} data-branch={c.id} data-status={c.status}>
+                      <th scope="row">
+                        <code>{c.id}</code>
+                        {c.runner && <span className="sf-muted"> · on {c.runner}</span>}
+                      </th>
+                      <td>{c.summary ?? <span className="sf-muted">–</span>}</td>
+                      <td>
+                        <span className="sf-s" data-s={BRANCH_STATE[c.status].s}>
+                          {BRANCH_STATE[c.status].text}
+                        </span>
+                      </td>
+                      <td>
+                        {c.disqualifiedBy ? (
+                          <span className="sf-s" data-s="fail">
+                            ✕ {c.disqualifiedBy.gate}
+                            {c.disqualifiedBy.reason && (
+                              <>
+                                <br />
+                                <span className="sf-mono">{c.disqualifiedBy.reason}</span>
+                              </>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="sf-mono">
+                            {c.gatesPassed}/{c.gatesTotal}
+                          </span>
+                        )}
+                      </td>
+                      <td className="sf-mono">{c.diffLines}</td>
+                      <td className="sf-mono">{money(c.costUsd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           <Section title="What each branch produced">
             {byBranch.size === 0 ? (
               <p className="sf-muted">No branch has produced anything yet.</p>
@@ -272,6 +532,7 @@ function SearchView({ run, f }: { run: RunDetail; f: FanoutState }) {
         options={[
           { value: "table", label: "Candidates" },
           { value: "race", label: "Race" },
+          { value: "compare", label: "Compare" },
           { value: "all", label: "All generations", count: f.candidates.length },
         ]}
       />
@@ -357,6 +618,12 @@ function SearchView({ run, f }: { run: RunDetail; f: FanoutState }) {
                     "Fixture only. Confirm re-measures on held-out inputs, 50 interleaved runs.",
                 })
               }
+            />
+          )}
+          {view === "compare" && (
+            <BranchComparePanel
+              candidates={current}
+              byBranch={artifactsByBranch(run.branchArtifacts)}
             />
           )}
           {view === "all" && (

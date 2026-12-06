@@ -51,6 +51,8 @@ const DIR_KINDS: Record<string, Kind> = {
   profiles: "TaskProfile",
   runners: "Runner",
   pools: "Pool",
+  routers: "ModelRouter",
+  benchmarks: "BenchmarkSuite",
 };
 
 /**

@@ -388,6 +388,13 @@ export async function startUp(
         ...(agents?.team
           ? { ownerSocket: ownerSocketPath(dirname(storePath)), team: agents.team }
           : {}),
+        ...(isDir(join(dirname(defaultStateDir(rt.cwd)), ".factory"))
+          ? {
+              configStudio: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
+              benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
+              resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
+            }
+          : {}),
         version: VERSION,
         me: owner,
         port: args.port,

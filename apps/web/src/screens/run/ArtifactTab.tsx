@@ -6,7 +6,8 @@
  */
 import { Link } from "@tanstack/react-router";
 import { useEffect } from "react";
-import { DiffView, Hash, Section } from "@/components/bits";
+import { AnnotatableDiffView } from "@/components/agent/AnnotatableDiffView";
+import { Hash, Section } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { DiffTimeline } from "@/components/ui/diff-timeline";
 import { useFactory } from "@/data/react";
@@ -143,11 +144,9 @@ export function ArtifactTab({ run }: { run: RunDetail }) {
         />
       )}
 
-      {run.files
-        .filter((f) => f.diff)
-        .map((f) => (
-          <DiffView key={f.path} path={f.path} diff={f.diff ?? ""} />
-        ))}
+      {run.files.some((f) => f.diff) && (
+        <AnnotatableDiffView run={run} files={run.files.filter((f) => f.diff)} />
+      )}
 
       {!run.artifact && !run.plan && !run.hypotheses && !run.question && (
         <p className="sf-muted">No artifact yet.</p>

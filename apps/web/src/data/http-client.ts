@@ -15,7 +15,19 @@
  */
 import type {
   AccessError,
+  AddBenchmarkCaseRequest,
   ApiError,
+  BenchmarkDetailResponse,
+  BenchmarkListResponse,
+  BenchmarkReportView,
+  ConfigApplyRequest,
+  ConfigApplyResponse,
+  ConfigFileResponse,
+  ConfigTestFilterRequest,
+  ConfigTestFilterResponse,
+  ConfigTreeResponse,
+  ConfigValidateRequest,
+  ConfigValidateResponse,
   DirectoryResponse,
   EstimateResponse,
   FactoryEvent,
@@ -26,6 +38,10 @@ import type {
   NodeSummary,
   NodesResponse,
   NodeView,
+  PruneResourcesRequest,
+  PruneResourcesResponse,
+  QuickCommandsResponse,
+  ResourcesResponse,
   RunActionRequest,
   RunActionResponse,
   RunDetailResponse,
@@ -826,7 +842,174 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       refusalListeners.add(listener);
       return () => refusalListeners.delete(listener);
     },
+    configStudio: {
+      async tree() {
+        try {
+          const res = await fetchFn(url(ROUTES.configTree), {
+            headers: { accept: "application/json" },
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigTreeResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async readFile(path: string) {
+        try {
+          const res = await fetchFn(`${url(ROUTES.configFile)}?path=${encodeURIComponent(path)}`, {
+            headers: { accept: "application/json" },
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigFileResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async validate(req: ConfigValidateRequest) {
+        try {
+          const res = await fetchFn(url(ROUTES.configValidate), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigValidateResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async testFilter(req: ConfigTestFilterRequest) {
+        try {
+          const res = await fetchFn(url(ROUTES.configTestFilter), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigTestFilterResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async apply(req: ConfigApplyRequest) {
+        try {
+          const res = await fetchFn(url(ROUTES.configApply), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigApplyResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+    },
+    benchmarks: {
+      async list() {
+        try {
+          const res = await fetchFn(url(ROUTES.benchmarks), {
+            headers: { accept: "application/json" },
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as BenchmarkListResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async get(suite: string) {
+        try {
+          const res = await fetchFn(
+            url(ROUTES.benchmarkSuite.replace(":suite", encodeURIComponent(suite))),
+            { headers: { accept: "application/json" } },
+          );
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as BenchmarkDetailResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async run(suite: string) {
+        try {
+          const res = await fetchFn(
+            url(ROUTES.benchmarkRun.replace(":suite", encodeURIComponent(suite))),
+            {
+              method: "POST",
+              headers: { accept: "application/json", "content-type": "application/json" },
+              body: "{}",
+            },
+          );
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as BenchmarkReportView };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async addCase(suite: string, req: AddBenchmarkCaseRequest) {
+        try {
+          const res = await fetchFn(
+            url(ROUTES.benchmarkCases.replace(":suite", encodeURIComponent(suite))),
+            {
+              method: "POST",
+              headers: { accept: "application/json", "content-type": "application/json" },
+              body: JSON.stringify(req),
+            },
+          );
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as BenchmarkDetailResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+    },
+    resources: {
+      async get() {
+        try {
+          const res = await fetchFn(url(ROUTES.resources), {
+            headers: { accept: "application/json" },
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ResourcesResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async prune(req: PruneResourcesRequest = {}) {
+        try {
+          const res = await fetchFn(url(ROUTES.resourcesPrune), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as PruneResourcesResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+    },
+    async listQuickCommands() {
+      try {
+        const res = await fetchFn(url(ROUTES.quickCommands), {
+          headers: { accept: "application/json" },
+        });
+        if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+        return { ok: true, value: (await res.json()) as QuickCommandsResponse };
+      } catch (e) {
+        return failure(e);
+      }
+    },
   };
+}
+
+async function readHttpErr(res: Response): Promise<string> {
+  try {
+    const data = (await res.json()) as { error?: unknown };
+    if (typeof data?.error === "string" && data.error) return data.error;
+  } catch {
+    // ignore non-json error bodies
+  }
+  return `HTTP ${res.status}`;
 }
 
 /** `Idempotency-Key` values: a UUID where the runtime has one, random hex otherwise. */

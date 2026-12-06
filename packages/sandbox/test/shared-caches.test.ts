@@ -1,0 +1,113 @@
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  materializeSharedCaches,
+  parseWorktreePorcelain,
+  pruneStaleWorktrees,
+  scanWorktreesAndDisk,
+} from "../src/shared-caches.ts";
+
+const temps: string[] = [];
+afterEach(() => {
+  for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("CoW shared_caches materialization", () => {
+  it("clones via CoW/copy, symlinks read-only caches, skips missing, and blocks traversal", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sf-cow-test-"));
+    temps.push(root);
+    const src = join(root, "source");
+    const dst = join(root, "target");
+    mkdirSync(join(src, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(src, ".cache"), { recursive: true });
+    mkdirSync(dst, { recursive: true });
+    writeFileSync(join(src, "node_modules", "pkg", "index.js"), "export const x = 1;\n");
+    writeFileSync(join(src, ".cache", "state.json"), '{"ok":true}');
+
+    const results = await materializeSharedCaches({
+      sourceRoot: src,
+      targetRoot: dst,
+      caches: [
+        { path: "node_modules", strategy: "cow" },
+        { path: ".cache", strategy: "symlink", read_only: true },
+        { path: "missing_dir", strategy: "cow" },
+        { path: "../escape", strategy: "cow" },
+      ],
+    });
+
+    expect(results[0]?.strategyUsed === "cow" || results[0]?.strategyUsed === "copy").toBe(true);
+    expect(readFileSync(join(dst, "node_modules", "pkg", "index.js"), "utf8")).toContain("x = 1");
+    expect(results[1]?.strategyUsed).toBe("symlink");
+    expect(lstatSync(join(dst, ".cache")).isSymbolicLink()).toBe(true);
+    expect(results[2]?.strategyUsed).toBe("skipped");
+    expect(results[3]?.strategyUsed).toBe("skipped");
+    expect(results[3]?.reason).toContain("unsafe");
+  });
+});
+
+describe("Worktree disk scanner & safe pruner", () => {
+  it("parses git worktree porcelain output", () => {
+    const parsed = parseWorktreePorcelain(
+      `worktree /repo/main\nHEAD 1111\nbranch refs/heads/main\n\nworktree /repo/wt-1\nHEAD 2222\nbranch refs/heads/feat/a\nprunable gitdir file points to non-existent location\n`,
+    );
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.branch).toBe("main");
+    expect(parsed[1]?.prunable).toBe(true);
+  });
+
+  it("scans real git worktrees, protects active runs and main, and prunes stale ones", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sf-wt-test-"));
+    temps.push(root);
+    const repo = join(root, "repo");
+    const wtStale = join(root, "wt-stale");
+    const wtActive = join(root, "wt-active");
+    mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, "README.md"), "hello\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "stale-br", wtStale], { cwd: repo });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "active-br", wtActive], { cwd: repo });
+
+    const active = new Map([[wtActive, "r_active_1"]]);
+    const scan = await scanWorktreesAndDisk({
+      repoRoot: repo,
+      activeRunPaths: active,
+      staleAfterMs: 0, // treat any unprotected secondary worktree as stale
+    });
+    expect(scan.totalWorktrees).toBe(3);
+    expect(scan.staleWorktrees).toBe(1);
+
+    const dry = await pruneStaleWorktrees({
+      repoRoot: repo,
+      activeRunPaths: active,
+      staleAfterMs: 0,
+      dryRun: true,
+    });
+    expect(dry.pruned).toEqual([wtStale]);
+    expect(existsSync(wtStale)).toBe(true);
+
+    const real = await pruneStaleWorktrees({
+      repoRoot: repo,
+      activeRunPaths: active,
+      staleAfterMs: 0,
+      dryRun: false,
+    });
+    expect(real.pruned).toEqual([wtStale]);
+    expect(existsSync(wtStale)).toBe(false);
+    expect(existsSync(wtActive)).toBe(true);
+  });
+});

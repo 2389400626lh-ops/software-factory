@@ -447,6 +447,17 @@ export function scopeAt(
           ? { shapes: { event: BUILTIN.event, work: work() }, hints: new Map() }
           : { shapes: { work: work() }, hints: new Map() };
       break;
+    case "ModelRouter":
+      built = {
+        shapes: {
+          work: work(),
+          change: BUILTIN.change,
+          risk: BUILTIN.risk,
+          stage: fromValue({ id: "", attempt: 1, retry_count: 0, prior_gate_failures: 0 }),
+        },
+        hints: new Map(),
+      };
+      break;
     default:
       // TaskProfile `match`, and templates anywhere else: the work item only.
       built = { shapes: { work: work() }, hints: new Map() };

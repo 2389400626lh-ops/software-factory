@@ -12,6 +12,7 @@ import type {
   Name,
   PoolRef,
   RetentionPolicy,
+  RiskTier,
   WorkflowRef,
 } from "./common.ts";
 import type { PoolSpec } from "./pool.ts";
@@ -27,6 +28,21 @@ export type Factory = {
 export type Pack = {
   name: Name;
   version: string;
+};
+
+/**
+ * A repository-declared quick-launch preset for creating work items from the UI or Command
+ * Palette.
+ */
+export type QuickCommand = {
+  id: Name;
+  label: string;
+  description?: string;
+  workflow?: WorkflowRef;
+  title_template?: string;
+  prompt: string;
+  risk_tier?: RiskTier;
+  labels?: string[];
 };
 
 /** An inbound event source and the workflow that handles it. */
@@ -200,6 +216,11 @@ export type FactorySpec = {
   routing: RoutingEntry[];
   defaults?: Defaults;
   budgets?: Budgets;
+  /**
+   * Reusable repository-scoped prompt presets surfaced in New Work Item and the Cmd+K Command
+   * Palette.
+   */
+  quick_commands?: QuickCommand[];
   integrations?: Integrations;
   retention?: { [key: string]: Duration | "forever" } | RetentionPolicy;
 };

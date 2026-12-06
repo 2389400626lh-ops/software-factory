@@ -275,6 +275,40 @@ export function RunDetailScreen() {
               ? `${run.artifact?.label ?? run.workItem.ref}${run.artifact?.repo ? ` · ${run.artifact.repo}` : ""}`
               : `requested by ${people.get(run.requesterId)?.name ?? run.requesterId} · ${run.workItem.ref}`}
           </span>
+          {client.benchmarks && (
+            <button
+              type="button"
+              className="sf-linkish"
+              onClick={async () => {
+                const bench = client.benchmarks;
+                if (!bench) return;
+                const listed = await bench.list();
+                if (!listed.ok || listed.value.suites.length === 0) {
+                  toast.info("Create a benchmark suite in Config Studio first.");
+                  return;
+                }
+                const suiteName = listed.value.suites[0]!.name;
+                const expectedGates: Record<string, "pass" | "fail"> = {};
+                for (const g of run.evidence) {
+                  expectedGates[g.gate] = "pass";
+                }
+                if (Object.keys(expectedGates).length === 0) expectedGates.unit_tests = "pass";
+                const added = await bench.addCase(suiteName, {
+                  title: run.title,
+                  sourceRunId: run.id,
+                  riskTier: run.risk,
+                  expectedGates,
+                });
+                if (added.ok) {
+                  toast.success(`Added ${run.id} to benchmark suite ${suiteName}`);
+                } else {
+                  toast.error(added.error);
+                }
+              }}
+            >
+              · Add to benchmark
+            </button>
+          )}
         </div>
         {verifyOnly && <ForgeStatus run={run} />}
         {phase && !diagnosis && <RunPhaseNote phase={phase} now={now} />}

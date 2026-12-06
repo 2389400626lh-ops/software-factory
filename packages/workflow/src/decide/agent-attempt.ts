@@ -33,6 +33,7 @@ export function maxGateRetries(m: DecisionContext, stage: Stage | undefined): nu
  */
 export function stageDenied(m: DecisionContext, stage: AgentStage): string | undefined {
   const r = resolveAgent(m.s, m.config, m.deps, stage);
+  if (r.routerError !== undefined) return r.routerError;
   if (r.profileError !== undefined) return r.profileError;
   const allow = m.config.policy?.allow;
   if (allow === undefined) return undefined;

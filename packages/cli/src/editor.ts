@@ -36,6 +36,8 @@ export const SCHEMA_MAP: ReadonlyArray<{
   { kind: "TaskProfile", schema: "task-profile", location: "profiles" },
   { kind: "Runner", schema: "runner", location: "runners" },
   { kind: "Pool", schema: "pool", location: "pools" },
+  { kind: "ModelRouter", schema: "router", location: "routers" },
+  { kind: "BenchmarkSuite", schema: "benchmark-suite", location: "benchmarks" },
 ];
 
 export interface GeneratedFile {

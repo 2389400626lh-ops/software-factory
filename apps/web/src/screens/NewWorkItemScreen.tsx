@@ -2,8 +2,9 @@
  * New work item (§8): describe the work, see the cost estimate with its range and basis, then
  * start the run. Submitting an open work item's exact title again opens the run it already has.
  */
+import type { QuickCommandView } from "@agentrail/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { WorkItemForm } from "../components/agent/WorkItemForm.tsx";
 import { SetupChecklist } from "../components/SetupChecklist.tsx";
 import { Badge } from "../components/ui/badge.tsx";
@@ -28,6 +29,7 @@ import {
 import { isReplica, mayCreateWork, replicaText, roleNeeded } from "../model/access.ts";
 import { computeSetupProgress } from "../model/setup.ts";
 import {
+  applyQuickCommand,
   canSubmit,
   EMPTY_DRAFT,
   type EstimateState,
@@ -40,7 +42,11 @@ import {
  * Team mode: starting work needs the requester role, and a read replica starts nothing; both are
  * told why instead of a form the server would refuse. Solo: the form, as before.
  */
-export function NewWorkItemScreen() {
+export function NewWorkItemScreen({
+  initialQuickCommandId,
+}: {
+  initialQuickCommandId?: string;
+} = {}) {
   const viewer = useViewer();
   const node = useNode();
   const hosted = useHosted();
@@ -62,10 +68,14 @@ export function NewWorkItemScreen() {
         />
       </div>
     );
-  return hosted ? <HostedWorkItemForm /> : <NewWorkItemForm />;
+  return hosted ? (
+    <HostedWorkItemForm initialQuickCommandId={initialQuickCommandId} />
+  ) : (
+    <NewWorkItemForm initialQuickCommandId={initialQuickCommandId} />
+  );
 }
 
-function HostedWorkItemForm() {
+function HostedWorkItemForm({ initialQuickCommandId }: { initialQuickCommandId?: string }) {
   const { client, workspace, executorMode } = useHostedWorkspace();
   const navigate = useNavigate();
   const keys = useWorkspaceQuery(client, workspace.id, readModelKeys);
@@ -123,6 +133,7 @@ function HostedWorkItemForm() {
       repositories={repositories}
       modelKey={keys.data[0]}
       execution={onlineRunnerCount > 0 ? "local_runner" : executorMode}
+      initialQuickCommandId={initialQuickCommandId}
     />
   );
 }
@@ -140,10 +151,12 @@ function NewWorkItemForm({
   repositories,
   modelKey,
   execution,
+  initialQuickCommandId,
 }: {
   repositories?: readonly string[];
   modelKey?: ModelKeyView;
   execution?: ExecutionMode;
+  initialQuickCommandId?: string;
 }) {
   const { client } = useFactory();
   const navigate = useNavigate();
@@ -155,6 +168,27 @@ function NewWorkItemForm({
   const [estimate, setEstimate] = useState<EstimateState>({ status: "none" });
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [quickCommands, setQuickCommands] = useState<QuickCommandView[]>([]);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!client.listQuickCommands) return;
+    void client.listQuickCommands().then((res) => {
+      if (cancelled || !res.ok) return;
+      setQuickCommands(res.value.commands);
+      if (initialQuickCommandId) {
+        const match = res.value.commands.find((c) => c.id === initialQuickCommandId);
+        if (match) {
+          setActivePresetId(match.id);
+          setDraft((prev) => applyQuickCommand(prev, match));
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, initialQuickCommandId]);
 
   const ask = async () => {
     setTried(true);
@@ -219,6 +253,80 @@ function NewWorkItemForm({
           {execution === "local_runner" && (
             <p className="sf-muted">Uses a signed-in Claude / Codex CLI or a workspace key.</p>
           )}
+        </section>
+      )}
+      {quickCommands.length > 0 && (
+        <section className="sf-stack" aria-label="Quick commands" data-quick-commands>
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
+            <strong>Quick commands</strong>
+            <span className="sf-muted" style={{ fontSize: "0.8rem" }}>
+              Declared in <code>.factory/factory.yaml</code>
+            </span>
+          </div>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+              gap: "0.5rem",
+            }}
+          >
+            {quickCommands.map((cmd) => {
+              const selected = activePresetId === cmd.id;
+              return (
+                <button
+                  key={cmd.id}
+                  type="button"
+                  data-quick-command={cmd.id}
+                  onClick={() => {
+                    setActivePresetId(cmd.id);
+                    setDraft((prev) => applyQuickCommand(prev, cmd, names));
+                    toast.info(`Loaded preset: ${cmd.label}`);
+                  }}
+                  style={{
+                    textAlign: "left",
+                    padding: "0.65rem 0.75rem",
+                    borderRadius: "var(--radius)",
+                    border: selected ? "1px solid var(--primary)" : "1px solid var(--border)",
+                    background: "var(--card)",
+                    color: "var(--foreground)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "0.5rem",
+                    }}
+                  >
+                    <strong style={{ fontSize: "0.875rem" }}>{cmd.label}</strong>
+                    {cmd.riskTier && (
+                      <Badge
+                        tone={
+                          cmd.riskTier === "high"
+                            ? "danger"
+                            : cmd.riskTier === "medium"
+                              ? "warning"
+                              : "success"
+                        }
+                      >
+                        {cmd.riskTier}
+                      </Badge>
+                    )}
+                  </div>
+                  {cmd.description && (
+                    <p
+                      className="sf-muted"
+                      style={{ margin: "0.25rem 0 0", fontSize: "0.8rem", lineHeight: 1.35 }}
+                    >
+                      {cmd.description}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </section>
       )}
       <WorkItemForm
