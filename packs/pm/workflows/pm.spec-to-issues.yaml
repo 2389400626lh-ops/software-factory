@@ -1,0 +1,45 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: pm.spec-to-issues, domain: pm, version: 1 }
+spec:
+  profiles: [pm-spec, pm-readonly]
+  defaults: { permissions: read_only, limits: { max_minutes: 30 } }
+  artifacts:
+    spec:
+      type: pm/spec_v1
+      schema_digest: sha256:95c0a338ca1c62a27e80f20d74568bafd43c845a12e841fbf0203c07e2cb2fd3
+    issue_set:
+      type: pm/issue_set_v1
+      schema_digest: sha256:f3b913698dfa86bd0d81459b7a49cf2c0af70efc8d7736630e15e496998c31da
+  stages:
+    - id: specify
+      kind: agent
+      agent: plan
+      profile: pm-spec
+      outputs: [spec]
+      gates: [spec_requirements]
+    - id: decompose
+      kind: agent
+      agent: plan
+      profile: pm-readonly
+      inputs: [specify.spec]
+      outputs: [issue_set]
+      gates: [issue_traceability]
+    - { id: review, kind: approval, policy: issue_review }
+    - { id: publish, kind: effect, effector: pm.create_tracker_issues, input: issue_set }
+  gates:
+    spec_requirements: { kind: builtin.pm_spec, enforcement: hard_mandatory }
+    issue_traceability: { kind: builtin.pm_issue_set, enforcement: hard_mandatory }
+  approvals:
+    issue_review:
+      quorum:
+        - { name: product, approvers: { resolver: team, with: { team: product } }, count: 1 }
+        - {
+            name: engineering,
+            approvers: { resolver: team, with: { team: engineering } },
+            count: 1,
+          }
+      exclude: [requester, run_initiator, agent, last_pusher, contributor]
+      binds_to: issue_set
+      channels: [web]
+      require: { view_artifact: true }

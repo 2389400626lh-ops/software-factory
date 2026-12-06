@@ -1,0 +1,20 @@
+name: pm
+version: "1"
+description: Product specifications with traceable, independently approved tracker issues.
+files:
+  - path: profiles/pm-readonly.yaml
+    sha256: 17b18c191e394cf25624cea9655078e292d45eb883aaaf8a9eb1d8df1aa46d5b
+  - path: profiles/pm-spec.yaml
+    sha256: 3e49138e44d058c40cb5d4a4ff4cf6c143a0482b7284bf3ad9be779c17b7f4cd
+  - path: skills/pm/SKILL.md
+    sha256: b36e49714d5c8e71952daaf71568c1b8da02fdfaa83ffe10fbd79d235101e688
+  - path: skills/pm/schemas/dev-input.v1.json
+    sha256: a581ba67e874bb42e0f09ad069cf4871ca360d859b93cfc30035ea068a19bc3a
+  - path: skills/pm/schemas/issue-set.v1.json
+    sha256: abed068b7750d1205be2ba3649da2ade8c288e6bd508cedacbe5181b3da5270a
+  - path: skills/pm/schemas/spec.v1.json
+    sha256: b5b37fbb0cefca156293e3bda9235c838709ce442e0e03e39d5456736031d6ff
+  - path: workflows/pm.dev-issue-to-pr.yaml
+    sha256: c35ed3346f592b9e861589051d378d1479d94a48a1b152ac5aa4166a4dce4733
+  - path: workflows/pm.spec-to-issues.yaml
+    sha256: 3735901cc9b5270fadafec7b353456deb25afdc403f1f71e7d2f58d8cec56af9

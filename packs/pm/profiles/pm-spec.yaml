@@ -1,0 +1,6 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: pm-spec, description: Draft typed product specifications. }
+spec:
+  match: "work.domain == 'pm'"
+  context: { budget_tokens: 12000, include: [specs, decisions, conventions] }
