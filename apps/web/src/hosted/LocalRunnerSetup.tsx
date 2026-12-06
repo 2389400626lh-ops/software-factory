@@ -45,15 +45,18 @@ export function RunnerSetupInstructions({
   commands,
   tab,
   mac,
+  status,
   onTabChange,
 }: {
   commands: RunnerSetupCommands;
   tab: SetupTab;
   mac: boolean;
+  status?: LocalRunnerView["status"];
   onTabChange: (next: SetupTab) => void;
 }) {
   const panel = useId();
   const platform = setupTabs.find(({ value }) => value === tab)?.label;
+  const checkedIn = status === "online";
   return (
     <>
       {mac && (
@@ -81,6 +84,12 @@ export function RunnerSetupInstructions({
         />
       </div>
       <p className="sf-muted">The setup token can be used once and expires after 10 minutes.</p>
+      {status !== undefined && (
+        <p className="sf-hosted-runner-status" data-online={checkedIn} role="status">
+          <span aria-hidden="true" />
+          {checkedIn ? "Runner checked in" : "Waiting for runner check-in…"}
+        </p>
+      )}
     </>
   );
 }
@@ -150,17 +159,20 @@ export function LocalRunnerSetup() {
       <CardHeader
         title="Step 3 · Local runner"
         titleAs="h2"
-        action={
-          <Badge tone={onlineCount > 0 ? "success" : "info"} role="status">
-            {onlineCount > 0 ? `${onlineCount} online` : "Recommended for real repos"}
-          </Badge>
-        }
+        action={onlineCount > 0 ? <Badge tone="success">{onlineCount} online</Badge> : undefined}
       />
       <CardContent>
-        <p className="sf-muted">
-          Run Claude Code or Codex tasks and verification gates on your own machine. The runner
-          connects to this workspace over HTTPS.
-        </p>
+        {onlineCount > 0 ? (
+          <p className="sf-hosted-runner-ready" role="status">
+            <strong>Local runner online</strong> — tasks run directly on your machine with real
+            Docker gates.
+          </p>
+        ) : (
+          <p className="sf-muted">
+            Run Claude Code or Codex tasks and verification gates on your own machine. The runner
+            connects to this workspace over HTTPS.
+          </p>
+        )}
         {!runners && loading && <p role="status">Loading local runners…</p>}
         {runners?.length === 0 && <p className="sf-muted">No local runners registered yet.</p>}
         {hasRunners && (
@@ -249,6 +261,7 @@ export function LocalRunnerSetup() {
               commands={setup.commands}
               tab={tab}
               mac={platform.mac}
+              status={setupRunner?.status ?? "pending"}
               onTabChange={setTab}
             />
             <div className="sf-hosted-actions">
