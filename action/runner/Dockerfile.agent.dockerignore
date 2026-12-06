@@ -38,6 +38,7 @@
 !packages/relay/package.json
 !packages/residency/package.json
 !packages/resources/package.json
+!packages/runner-native/package.json
 !packages/sandbox-kubernetes/package.json
 !packages/sandbox/package.json
 !packages/sdk/package.json
@@ -45,6 +46,7 @@
 !packages/slack/package.json
 !packages/store/package.json
 !packages/sync/package.json
+!packages/teams/package.json
 !packages/telemetry/package.json
 !packages/transport-nats/package.json
 !packages/verifier/package.json

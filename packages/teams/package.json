@@ -1,0 +1,21 @@
+{
+  "name": "@agentrail/teams",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/net": "workspace:*",
+    "@agentrail/residency": "workspace:*",
+    "@agentrail/workflow": "workspace:*",
+    "jose": "6.2.18"
+  },
+  "devDependencies": {
+    "@agentrail/approvals": "workspace:*",
+    "@agentrail/notify": "workspace:*",
+    "@agentrail/store": "workspace:*"
+  }
+}
