@@ -17,6 +17,7 @@
     "@agentrail/directory": "workspace:*",
     "@agentrail/factory-mcp": "workspace:*",
     "@agentrail/harness": "workspace:*",
+    "@agentrail/hosted-runner": "workspace:*",
     "@agentrail/intake": "workspace:*",
     "@agentrail/model-proxy": "workspace:*",
     "@agentrail/notify": "workspace:*",
