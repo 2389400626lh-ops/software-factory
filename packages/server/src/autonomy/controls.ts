@@ -99,6 +99,11 @@ export function createAutonomyControls(
         { target, enabled, expectedGeneration } = request;
       const refused = authorize(who, target.kind === "global" ? undefined : target);
       if (refused) return refused;
+      if (
+        target.kind === "workflow" &&
+        !catalog.hasWorkflow(target.tenantId, target.teamId, target.workflow)
+      )
+        return denied(404, "unknown_scope");
       const r = await command({ kind: "switch", request }, who.userId);
       return r.ok
         ? {

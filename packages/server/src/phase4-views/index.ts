@@ -244,7 +244,18 @@ export function mountPhase4Views(app: Hono<ServerEnv>, deps: Phase4ViewsOptions)
       !v.restricted
     )
       return refuses(c, 403, "restricted");
-    const result = await authority.controls.setSwitch(v, input);
+    const current = await viewer(c);
+    if (!current || current.userId !== v.userId) return refuses(c, 401, "unauthenticated");
+    if (
+      target.kind === "workflow" &&
+      typeof target.workflow === "string" &&
+      target.workflow.startsWith("sre.") &&
+      !current.restricted
+    )
+      return refuses(c, 403, "restricted");
+    if (!administers(current) || (target.kind === "global" && !current.factoryOperator))
+      return refuses(c, 403, "role_required");
+    const result = await authority.controls.setSwitch(current, input);
     return result.ok ? c.json(result.value) : refuses(c, result.status, result.error);
   });
 
