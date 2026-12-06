@@ -9,7 +9,7 @@ import {
   runIdFor,
   type SpawnInput,
 } from "@agentrail/workflow";
-import schema from "../../../../packs/pm/skills/pm/schemas/dev-input.v1.json" with { type: "json" };
+import { devInputSchema as schema } from "./dev-input-schema.ts";
 
 export const pmDevWorkflow = "pm.dev-issue-to-pr@1";
 export const pmDevInput: Readonly<SpawnInput> = Object.freeze({

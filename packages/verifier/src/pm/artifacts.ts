@@ -1,8 +1,5 @@
 import { canonicalJson, digestOfSync, sha256HexSync } from "@agentrail/gates";
-import issueSetSchema from "../../../../packs/pm/skills/pm/schemas/issue-set.v1.json" with {
-  type: "json",
-};
-import specSchema from "../../../../packs/pm/skills/pm/schemas/spec.v1.json" with { type: "json" };
+import { issueSetSchema, specSchema } from "./schemas.ts";
 
 export interface PmSpec {
   version: 1;
