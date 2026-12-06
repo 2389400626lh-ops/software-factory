@@ -330,6 +330,15 @@ export class FactoryClient {
       request,
     );
   }
+  getResources() {
+    return this.json<Api.ResourcesResponse>(routes.resources);
+  }
+  pruneResources(request: Api.PruneResourcesRequest = {}) {
+    return this.json<Api.PruneResourcesResponse>(routes.resourcesPrune, request);
+  }
+  listQuickCommands() {
+    return this.json<Api.QuickCommandsResponse>(routes.quickCommands);
+  }
   async getBlob(hash: string): Promise<Result<Uint8Array>> {
     const result = await this.request(routes.blob.replace(":hash", encodeURIComponent(hash)));
     if (!result.ok) return result;

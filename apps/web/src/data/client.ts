@@ -40,9 +40,13 @@ import type {
   NodeTokenResponse,
   NodeView,
   PlanComment,
+  PruneResourcesRequest,
+  PruneResourcesResponse,
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
+  QuickCommandsResponse,
+  ResourcesResponse,
   RunPreviewsResponse,
   SessionEvent,
   Sha256,
@@ -327,6 +331,15 @@ export interface FactoryClient {
   configStudio?: ConfigStudioClient;
   /** ADR-0028: Multi-variant Benchmark Suites & Pareto Frontier API. */
   benchmarks?: BenchmarksClient;
+  /** Worktree & Disk Resource Manager API (CoW shared caches + stale worktree pruner). */
+  resources?: ResourcesClient;
+  /** Repo-scoped quick-launch presets (`FactorySpec.quick_commands`). */
+  listQuickCommands?(): Promise<Result<QuickCommandsResponse>>;
+}
+
+export interface ResourcesClient {
+  get(): Promise<Result<ResourcesResponse>>;
+  prune(request?: PruneResourcesRequest): Promise<Result<PruneResourcesResponse>>;
 }
 
 export interface ConfigStudioClient {

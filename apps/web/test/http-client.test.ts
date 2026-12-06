@@ -139,6 +139,9 @@ describe("routes", () => {
     await c.benchmarks?.get("core");
     await c.benchmarks?.run("core");
     await c.benchmarks?.addCase("core", { title: "t", expectedGates: { tests: "pass" } });
+    await c.resources?.get();
+    await c.resources?.prune({ dryRun: true });
+    await c.listQuickCommands?.();
     const stopSession = c.watchSession(VERIFY_ID, { onEvent: () => {} });
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});

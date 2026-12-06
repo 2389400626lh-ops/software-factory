@@ -18,10 +18,16 @@ import type {
   ConfigTreeResponse,
   ConfigValidateRequest,
   ConfigValidateResponse,
+  PruneResourcesRequest,
+  PruneResourcesResponse,
+  QuickCommandsResponse,
+  QuickCommandView,
+  ResourcesResponse,
   Sha256,
   Timestamp,
+  WorktreeResourceView,
 } from "@agentrail/contracts";
-import type { BenchmarksClient, ConfigStudioClient, Result } from "./client.ts";
+import type { BenchmarksClient, ConfigStudioClient, ResourcesClient, Result } from "./client.ts";
 
 const FAKE_DIGEST = `sha256:${"c".repeat(64)}` as Sha256;
 
@@ -505,6 +511,8 @@ function inferCategory(path: string): ConfigFileCategory {
 export function createFixtureStudio(): {
   configStudio: ConfigStudioClient;
   benchmarks: BenchmarksClient;
+  resources: ResourcesClient;
+  listQuickCommands: () => Promise<Result<QuickCommandsResponse>>;
 } {
   const files = new Map(Object.entries(INITIAL_FILES).map(([k, v]) => [k, { ...v }]));
   let report: BenchmarkReportView = seedBenchmarkReport();
@@ -801,5 +809,154 @@ export function createFixtureStudio(): {
     },
   };
 
-  return { configStudio, benchmarks };
+  const quickCommands: QuickCommandView[] = [
+    {
+      id: "fix-failing-ci",
+      label: "Fix Failing CI",
+      description: "Reproduce failing check logs locally and ship a minimal regression-tested fix.",
+      workflow: "issue-to-pr",
+      titleTemplate: "Fix CI failure: ",
+      prompt:
+        "Inspect the failing CI logs, reproduce the failure locally, implement the smallest safe fix, and add a targeted regression test.",
+      riskTier: "low",
+      labels: ["ci", "bug"],
+    },
+    {
+      id: "security-dep-bump",
+      label: "Security Dependency Audit",
+      description:
+        "Upgrade vulnerable packages, verify lockfile integrity, and run full test suite.",
+      workflow: "issue-to-pr",
+      titleTemplate: "chore(security): bump ",
+      prompt:
+        "Audit outdated or vulnerable dependencies, upgrade to patched versions without breaking public APIs, and verify all verification gates pass.",
+      riskTier: "medium",
+      labels: ["security", "dependencies"],
+    },
+    {
+      id: "add-regression-test",
+      label: "Add Regression Coverage",
+      description: "Write targeted unit & property tests for an uncovered edge case.",
+      workflow: "issue-to-pr",
+      titleTemplate: "test: cover ",
+      prompt:
+        "Add deterministic unit tests and fast-check property tests covering the reported edge case without changing production behavior.",
+      riskTier: "low",
+      labels: ["tests"],
+    },
+  ];
+
+  let worktrees: WorktreeResourceView[] = [
+    {
+      path: "/workspace/software-factory",
+      branch: "main",
+      head: "c5687a5d",
+      main: true,
+      prunable: false,
+      stale: false,
+      sizeBytes: 0,
+      lastModifiedAt: "2026-12-06T04:00:00Z" as Timestamp,
+    },
+    {
+      path: "/workspace/.factory-worktrees/r_01J_active",
+      branch: "factory/r_01J_active",
+      head: "a1b2c3d4",
+      main: false,
+      prunable: false,
+      stale: false,
+      activeRunId: "r_demo_running",
+      sizeBytes: 184 * 1024 * 1024,
+      lastModifiedAt: "2026-12-06T05:45:00Z" as Timestamp,
+    },
+    {
+      path: "/workspace/.factory-worktrees/r_01J_stale_1",
+      branch: "factory/r_01J_stale_1",
+      head: "9f8e7d6c",
+      main: false,
+      prunable: false,
+      stale: true,
+      sizeBytes: 412 * 1024 * 1024,
+      lastModifiedAt: "2026-12-03T18:20:00Z" as Timestamp,
+    },
+    {
+      path: "/workspace/.factory-worktrees/r_01J_stale_2",
+      branch: "factory/r_01J_stale_2",
+      head: "4d3c2b1a",
+      main: false,
+      prunable: true,
+      stale: true,
+      sizeBytes: 268 * 1024 * 1024,
+      lastModifiedAt: "2026-12-02T11:10:00Z" as Timestamp,
+    },
+  ];
+
+  const sharedCaches: ResourcesResponse["sharedCaches"] = [
+    { path: "node_modules", strategy: "cow", exists: true, sizeBytes: 620 * 1024 * 1024 },
+    { path: ".turbo/cache", strategy: "cow", exists: true, sizeBytes: 145 * 1024 * 1024 },
+  ];
+
+  const resources: ResourcesClient = {
+    async get(): Promise<Result<ResourcesResponse>> {
+      const totalBytes = worktrees.reduce((sum, w) => sum + w.sizeBytes, 0);
+      const reclaimableBytes = worktrees
+        .filter((w) => w.stale)
+        .reduce((sum, w) => sum + w.sizeBytes, 0);
+      return {
+        ok: true,
+        value: {
+          scannedAt: new Date().toISOString() as Timestamp,
+          repoRoot: "/workspace/software-factory",
+          totalWorktrees: worktrees.length,
+          staleWorktrees: worktrees.filter((w) => w.stale).length,
+          totalBytes,
+          reclaimableBytes,
+          sharedCaches,
+          worktrees: [...worktrees],
+        },
+      };
+    },
+    async prune(req: PruneResourcesRequest = {}): Promise<Result<PruneResourcesResponse>> {
+      const dryRun = req.dryRun === true;
+      const requested = req.paths ? new Set(req.paths) : null;
+      const pruned: string[] = [];
+      const skipped: { path: string; reason: string }[] = [];
+      let reclaimedBytes = 0;
+      const keep: WorktreeResourceView[] = [];
+      for (const wt of worktrees) {
+        if (requested && !requested.has(wt.path)) {
+          keep.push(wt);
+          continue;
+        }
+        if (wt.main) {
+          if (requested) skipped.push({ path: wt.path, reason: "main worktree cannot be pruned" });
+          keep.push(wt);
+          continue;
+        }
+        if (wt.activeRunId) {
+          skipped.push({ path: wt.path, reason: `bound to active run ${wt.activeRunId}` });
+          keep.push(wt);
+          continue;
+        }
+        if (!requested && !wt.stale) {
+          keep.push(wt);
+          continue;
+        }
+        pruned.push(wt.path);
+        reclaimedBytes += wt.sizeBytes;
+        if (dryRun) keep.push(wt);
+      }
+      if (!dryRun) worktrees = keep;
+      return {
+        ok: true,
+        value: { ok: true, dryRun, pruned, skipped, reclaimedBytes },
+      };
+    },
+  };
+
+  const listQuickCommands = async (): Promise<Result<QuickCommandsResponse>> => ({
+    ok: true,
+    value: { commands: quickCommands },
+  });
+
+  return { configStudio, benchmarks, resources, listQuickCommands };
 }

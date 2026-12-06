@@ -188,6 +188,36 @@
         "cpu_governor": {
           "type": "string",
           "enum": ["performance", "powersave", "ondemand", "conservative", "schedutil", "userspace"]
+        },
+        "shared_caches": {
+          "description": "Heavy dependency/build directories cloned via copy-on-write (APFS/reflink) or symlinked across parallel worktrees and fanout sandboxes.",
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/SharedCache"
+          }
+        }
+      }
+    },
+    "SharedCache": {
+      "description": "One relative workspace directory shared across parallel worktrees/sandboxes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^/\\s][^\\s]*$"
+        },
+        "strategy": {
+          "description": "'cow' (default) uses APFS/reflink copy-on-write with copy fallback; 'symlink' links read-only caches; 'copy' performs a regular copy.",
+          "type": "string",
+          "enum": ["cow", "symlink", "copy"]
+        },
+        "read_only": {
+          "type": "boolean"
         }
       }
     },

@@ -172,6 +172,23 @@ const configRoute = createRoute({
   },
 });
 
+const newWorkItemRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/work-items/new",
+  validateSearch: (s: Record<string, unknown>): { quick?: string } =>
+    typeof s.quick === "string" && s.quick.length > 0 && s.quick.length <= 64
+      ? { quick: s.quick }
+      : {},
+  component: gated(
+    function NewWorkItemRoute() {
+      const { quick } = newWorkItemRoute.useSearch();
+      return <NewWorkItemScreen {...(quick ? { initialQuickCommandId: quick } : {})} />;
+    },
+    "workItems",
+    "New work item",
+  ),
+});
+
 const routeTree = rootRoute.addChildren([
   inboxRoute,
   runsRoute,
@@ -182,7 +199,7 @@ const routeTree = rootRoute.addChildren([
   page("/benchmarks", BenchmarksScreen),
   page("/operator", OperatorScreen),
   page("/work-items", gated(WorkItemsScreen, "workItems", "Work items")),
-  page("/work-items/new", gated(NewWorkItemScreen, "workItems", "New work item")),
+  newWorkItemRoute,
   page("/workflows", gated(WorkflowsScreen, "workflows", "Workflows")),
   page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),

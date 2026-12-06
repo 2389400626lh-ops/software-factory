@@ -492,6 +492,10 @@ export const API_ROUTES = {
   benchmarkSuite: `${API_PREFIX}/benchmarks/:suite`,
   benchmarkRun: `${API_PREFIX}/benchmarks/:suite/run`,
   benchmarkCases: `${API_PREFIX}/benchmarks/:suite/cases`,
+  /** Worktree & sandbox disk resource manager + repo quick commands. */
+  resources: `${API_PREFIX}/resources`,
+  resourcesPrune: `${API_PREFIX}/resources/prune`,
+  quickCommands: `${API_PREFIX}/quick-commands`,
   /**
    * GET: one stored blob by `sha256:<hex>` (a plan, a triage result, a transcript, a log), with
    * its media type. Only blobs a run's events reference are served; anything else is a 404.
@@ -1355,4 +1359,62 @@ export type AddBenchmarkCaseRequest = {
   split?: "test" | "holdout";
   expectedGates: Record<string, "pass" | "fail">;
   successCriteria?: string;
+};
+
+// ─── Worktree Resource Manager & Quick Commands ────────────────────────────────────────────────
+
+export type WorktreeResourceView = {
+  path: string;
+  branch?: string;
+  head?: string;
+  main: boolean;
+  prunable: boolean;
+  stale: boolean;
+  activeRunId?: string;
+  sizeBytes: number;
+  lastModifiedAt?: Timestamp;
+};
+
+export type ResourcesResponse = {
+  scannedAt: Timestamp;
+  repoRoot: string;
+  totalWorktrees: number;
+  staleWorktrees: number;
+  totalBytes: number;
+  reclaimableBytes: number;
+  sharedCaches: {
+    path: string;
+    strategy: "cow" | "symlink" | "copy";
+    exists: boolean;
+    sizeBytes: number;
+  }[];
+  worktrees: WorktreeResourceView[];
+};
+
+export type PruneResourcesRequest = {
+  paths?: string[];
+  dryRun?: boolean;
+};
+
+export type PruneResourcesResponse = {
+  ok: true;
+  dryRun: boolean;
+  pruned: string[];
+  skipped: { path: string; reason: string }[];
+  reclaimedBytes: number;
+};
+
+export type QuickCommandView = {
+  id: string;
+  label: string;
+  description?: string;
+  workflow?: string;
+  titleTemplate?: string;
+  prompt: string;
+  riskTier?: "low" | "medium" | "high";
+  labels?: string[];
+};
+
+export type QuickCommandsResponse = {
+  commands: QuickCommandView[];
 };

@@ -14,9 +14,13 @@
     "./preview": "./src/preview.ts",
     "./vercel": "./src/vercel.ts",
     "./hosted-pool": "./src/hosted-pool.ts",
+    "./shared-caches": "./src/shared-caches.ts",
     "./bench": "./src/bench/index.ts"
   },
   "version": "0.0.0",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*"
+  },
   "devDependencies": {
     "@agentrail/harness": "workspace:*"
   }

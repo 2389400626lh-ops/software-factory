@@ -392,6 +392,7 @@ export async function startUp(
           ? {
               configStudio: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
               benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
+              resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }
           : {}),
         version: VERSION,

@@ -35,6 +35,52 @@
         }
       }
     },
+    "QuickCommand": {
+      "description": "A repository-declared quick-launch preset for creating work items from the UI or Command Palette.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "prompt"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workflow": {
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        },
+        "title_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "risk_tier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "uniqueItems": true
+        }
+      }
+    },
     "FactoryIntakeSource": {
       "description": "An inbound event source and the workflow that handles it.",
       "type": "object",
@@ -433,6 +479,14 @@
         },
         "budgets": {
           "$ref": "#/$defs/Budgets"
+        },
+        "quick_commands": {
+          "description": "Reusable repository-scoped prompt presets surfaced in New Work Item and the Cmd+K Command Palette.",
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "$ref": "#/$defs/QuickCommand"
+          }
         },
         "integrations": {
           "$ref": "#/$defs/Integrations"

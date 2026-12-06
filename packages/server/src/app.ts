@@ -60,6 +60,7 @@ import { blobPolicies } from "./policies.ts";
 import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
 import { type PushOptions, pushRoutes } from "./push-routes.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
+import { type ResourceRoutesOptions, resourceRoutes } from "./resource-routes.ts";
 import { restrictedBlobResponse } from "./restricted-access.ts";
 import { reviewPreviewRoutes } from "./review-preview-routes.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
@@ -155,6 +156,8 @@ export interface AppOptions {
   configStudio?: ConfigStudioOptions;
   /** ADR-0028: Multi-variant Benchmark Suites & Pareto Frontier API. */
   benchmarks?: BenchmarkRoutesOptions;
+  /** Worktree resource manager, CoW shared caches & repo quick commands. */
+  resources?: ResourceRoutesOptions;
 }
 
 /** Where the Slack link page is (P2-31): `<web app>/link`. */
@@ -1164,6 +1167,11 @@ export function createApp(options: AppOptions) {
     jsonBody,
     replica: Boolean(team?.replica),
   });
+  resourceRoutes(app, options.resources, {
+    error,
+    jsonBody,
+    replica: Boolean(team?.replica),
+  });
 
   if (options.link) {
     const link = options.link;
@@ -1206,6 +1214,9 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.benchmarkSuite, "GET, HEAD"],
     [API_ROUTES.benchmarkRun, "POST"],
     [API_ROUTES.benchmarkCases, "POST"],
+    [API_ROUTES.resources, "GET, HEAD"],
+    [API_ROUTES.resourcesPrune, "POST"],
+    [API_ROUTES.quickCommands, "GET, HEAD"],
     [API_ROUTES.blob, "GET, HEAD"],
   ];
   if (team)

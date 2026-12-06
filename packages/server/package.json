@@ -25,6 +25,7 @@
     "@agentrail/ledger": "workspace:*",
     "@agentrail/net": "workspace:*",
     "@agentrail/notify": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*",

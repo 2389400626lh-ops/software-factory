@@ -38,6 +38,10 @@ import type {
   NodeSummary,
   NodesResponse,
   NodeView,
+  PruneResourcesRequest,
+  PruneResourcesResponse,
+  QuickCommandsResponse,
+  ResourcesResponse,
   RunActionRequest,
   RunActionResponse,
   RunDetailResponse,
@@ -957,6 +961,43 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
           return failure(e);
         }
       },
+    },
+    resources: {
+      async get() {
+        try {
+          const res = await fetchFn(url(ROUTES.resources), {
+            headers: { accept: "application/json" },
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ResourcesResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async prune(req: PruneResourcesRequest = {}) {
+        try {
+          const res = await fetchFn(url(ROUTES.resourcesPrune), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as PruneResourcesResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+    },
+    async listQuickCommands() {
+      try {
+        const res = await fetchFn(url(ROUTES.quickCommands), {
+          headers: { accept: "application/json" },
+        });
+        if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+        return { ok: true, value: (await res.json()) as QuickCommandsResponse };
+      } catch (e) {
+        return failure(e);
+      }
     },
   };
 }

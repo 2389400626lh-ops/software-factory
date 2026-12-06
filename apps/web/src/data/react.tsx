@@ -73,6 +73,11 @@ export function useFactory(): Ctx {
   return ctx;
 }
 
+/** Optional factory context for components that may also render standalone in tests. */
+export function useOptionalFactory(): Ctx | null {
+  return useContext(ClientContext);
+}
+
 /** The signed-in person; changes when the fixture "act as" switch is used. */
 export function useMe(): Principal {
   const { client, controls } = useFactory();
