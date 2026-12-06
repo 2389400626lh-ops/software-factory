@@ -1,3 +1,4 @@
+import type { webcrypto } from "node:crypto";
 import { encodeFinalRecord, maxPushPlaintext } from "./aes128gcm.ts";
 import { concat, fromBase64url, hkdf, utf8 } from "./bytes.ts";
 
@@ -7,7 +8,7 @@ export interface PushKeys {
 }
 
 interface EncryptionMaterial {
-  privateKey: CryptoKey;
+  privateKey: webcrypto.CryptoKey;
   publicKey: Uint8Array<ArrayBuffer>;
   salt: Uint8Array<ArrayBuffer>;
 }

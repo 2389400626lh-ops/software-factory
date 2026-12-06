@@ -2,17 +2,20 @@
  * Workflows, read-only: the effective workflows the factory runs, as the server compiled them
  * (GET workflows). Edited in the repository's `.factory/` directory, never here.
  */
+import { Link } from "@tanstack/react-router";
 import { WorkflowView } from "@/components/agent/WorkflowView";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useWorkflows } from "@/data/react";
+import { useFactory, useWorkflows } from "@/data/react";
 
 export function WorkflowsScreen() {
   const flows = useWorkflows();
+  const { client } = useFactory();
   return (
     <div className="sf-page">
       <header className="sf-page__head">
         <h1>Workflows</h1>
+        {client.operatorRequest && <Link to="/operator">Workflow operations</Link>}
         <span className="sf-muted">
           What the factory runs. Read-only: change them in <code>.factory/workflows</code>
         </span>

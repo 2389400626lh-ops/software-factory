@@ -28,7 +28,10 @@ import type {
 } from "@agentrail/contracts";
 import {
   buildFeedback,
+  type Change,
+  type ChangeReader,
   createMemoryGateCache,
+  type DomainArtifactReader,
   type EvidenceSink,
   formatFeedback,
   type GateCache,
@@ -40,6 +43,7 @@ import {
 } from "@agentrail/gates";
 import type { GitHubClient } from "@agentrail/github";
 import type {
+  ArtifactPassRequest,
   BlobStore,
   GatePassRequest,
   GatePassResult,
@@ -200,10 +204,120 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
     };
   }
 
+  async function passArtifact(
+    request: ArtifactPassRequest,
+    signal: AbortSignal,
+  ): Promise<Result<GatePassResult>> {
+    const plan = await deps.plan(request.runId, request.stage);
+    if (!plan.ok) return plan;
+    const gates: ResolvedGate[] = [];
+    for (const name of request.gates) {
+      const spec = plan.value.gates[name];
+      if (!spec) return fail("gate_config", `gate ${name} is not in the run's configuration`);
+      const resolved = await resolveGate(name, spec);
+      if (!resolved.ok) return fail("gate_config", `gate ${name}: ${resolved.error.message}`);
+      gates.push(resolved.gate);
+    }
+    const zeroSha = "0".repeat(40);
+    const change: Change = {
+      artifactHash: request.artifact.hash,
+      repo: { slug: request.workItem?.repo ?? "artifact/local", url: "" },
+      base: { ref: "artifact", sha: zeroSha },
+      head: { ref: "artifact", sha: zeroSha },
+      files: [],
+      author: { login: "factory", kind: "bot" },
+      labels: [],
+      ...(request.workItem && {
+        workItem: {
+          id: request.workItem.id,
+          title: request.workItem.title,
+          ...(request.workItem.body !== undefined && { body: request.workItem.body }),
+        },
+      }),
+    };
+    const reader: ChangeReader = {
+      patch: async () => "",
+      readFile: async () => null,
+    };
+    const artifacts: DomainArtifactReader = {
+      async read(binding, readSignal) {
+        const direct = await request.artifacts?.read(binding, readSignal);
+        if (direct !== null && direct !== undefined) return direct;
+        if (binding.hash === request.artifact.hash) {
+          const blob = await deps.blobs.get(binding.hash);
+          return blob ? blob.content : null;
+        }
+        return null;
+      },
+    };
+    const events = await deps.runEvents(request.runId);
+    const { waivers, resolutions } = runStateOf(events as FactoryEvent[]);
+
+    let seq = 0;
+    const emit = async (draft: GateEventDraft) => {
+      seq++;
+      const recorded = await deps.record(request.runId, [
+        { key: `${request.passId}:${seq}`, type: draft.type, payload: draft.payload },
+      ]);
+      if (!recorded.ok) throw new Error(`${draft.type}: ${recorded.error.message}`);
+    };
+    const result = await runGatePass(
+      {
+        runId: request.runId,
+        stage: request.stage,
+        passId: request.passId,
+        trigger: request.stage.attempt > 1 ? "new_artifact_version" : "submit",
+        change,
+        gates,
+        ...(request.fresh && { fresh: true }),
+        artifacts,
+        ...(request.benchLease && { benchLease: request.benchLease }),
+        waivers,
+        resolutions,
+      },
+      {
+        evaluators: deps.evaluators,
+        verifier: buildVerifier({
+          settings: deps.verifier ?? {},
+          evidence,
+          runner: plan.value.runner,
+          runners: plan.value.runners,
+        }),
+        reader,
+        evidence,
+        cache: rerunCache(cache, gates, request.rerun),
+        clock: { now },
+        emit,
+        signal,
+      },
+    );
+    if (!result.ok)
+      return fail(
+        result.error.kind === "aborted" ? "aborted" : "record_failed",
+        result.error.message,
+      );
+    const summary = result.summary;
+    const feedback = buildFeedback(summary);
+    if (!feedback) return { ok: true, value: { outcome: summary.outcome } };
+    const hash = await deps.blobs.put(JSON.stringify(feedback), "application/json");
+    return {
+      ok: true,
+      value: { outcome: summary.outcome, feedback: { hash, text: formatFeedback(feedback) } },
+    };
+  }
+
   return {
     async run(request, signal) {
       try {
         return await pass(request, signal);
+      } catch (error) {
+        if (signal.aborted) return fail("aborted", "the gate pass was canceled");
+        return fail("gate_pass_failed", error instanceof Error ? error.message : String(error));
+      }
+    },
+    async runArtifact(request, signal) {
+      try {
+        return await passArtifact(request, signal);
       } catch (error) {
         if (signal.aborted) return fail("aborted", "the gate pass was canceled");
         return fail("gate_pass_failed", error instanceof Error ? error.message : String(error));

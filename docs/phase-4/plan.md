@@ -1,6 +1,6 @@
 # Phase 4: Beyond code & earned autonomy
 
-**Status:** Wave 0 accepted (P4-R0r GO on `06bd5d57`). Wave 1 execution underway; implementation, later reviews, hardware validation and partner exits are pending.
+**Status:** Waves 0–2 merged into `main` (PR #32, PR #33, PR #34). Wave 3 (`P4-12`–`P4-16`) integrated and reviewed (`P4-R3` CONDITIONAL GO, `P4-R3C` GO at fixture level; `M1`/`M2` fixed). Engineering exit stays open on `meta.improve` inputless `mine` stage and `factory up` production wiring; production pilot exit remains OPEN per §5 and `docs/phase-4/exit.md`.
 
 **Target:** Ten weeks. Ship five installable domain packs, evidence-based autonomy and a human-approved configuration improvement workflow.
 

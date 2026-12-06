@@ -55,7 +55,11 @@ async function authorizationCode(
   const url = endpoint(as.authorization_endpoint, config);
   const state = randomBytes(32).toString("base64url");
   const verifier = randomBytes(32).toString("base64url");
-  const callback = Promise.withResolvers<URLSearchParams | undefined>();
+  let resolveCallback!: (value: URLSearchParams | undefined) => void;
+  const callbackPromise = new Promise<URLSearchParams | undefined>((r) => {
+    resolveCallback = r;
+  });
+  const callback = { promise: callbackPromise, resolve: resolveCallback };
   let origin = "";
   const server = createServer((req, res) => {
     const received = URL.parse(req.url ?? "/", origin);

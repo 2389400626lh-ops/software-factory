@@ -45,6 +45,7 @@ export {
 } from "./demo.ts";
 export { serveHooks } from "./hooks.ts";
 export type { TailnetListenerOptions } from "./listeners.ts";
+export * from "./phase4-views/index.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
 export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
 export {

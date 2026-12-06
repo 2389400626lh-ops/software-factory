@@ -9,9 +9,11 @@
     "@agentrail/forges": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/github": "workspace:*",
+    "@agentrail/net": "workspace:*",
     "@agentrail/server": "workspace:*",
     "@agentrail/verify": "workspace:*",
-    "@agentrail/workflow": "workspace:*"
+    "@agentrail/workflow": "workspace:*",
+    "jose": "6.2.18"
   },
   "devDependencies": {
     "@agentrail/directory": "workspace:*",

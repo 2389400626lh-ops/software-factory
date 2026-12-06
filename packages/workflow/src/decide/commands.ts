@@ -86,6 +86,7 @@ export type EffectResultBody =
   | { ok: false; error: ErrorInfo; retryable: boolean };
 
 export type RunCommand =
+  | { type: "model_withdrawal_cancel" }
   | import("../wait.ts").WaitCommand
   | import("./review-previews.ts").ReviewBody
   | import("./control.ts").ControlBody
@@ -290,6 +291,7 @@ export type RunCommand =
     };
 
 export type DomainDeps = {
+  modelWithdrawal?: true;
   handoffs?: import("../spawn-inputs.ts").HandoffAuthority;
   calendars?: import("../wait.ts").ChangeCalendars;
   restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;

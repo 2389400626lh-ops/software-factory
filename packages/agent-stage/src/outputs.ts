@@ -120,10 +120,18 @@ export function planOutputs(
         ...(type === REVIEW_RESPONSE.type ? { maxBytes: REVIEW_RESPONSE_BYTES } : {}),
         mediaType: TEXT_MEDIA_TYPE,
       });
+    } else if (/^(?:sre|perf|devops|pm|design|meta)\/[a-z0-9_.-]+$/.test(type)) {
+      planned.push({
+        name,
+        type,
+        kind: "text",
+        file: `${OUTPUT_DIR}/${name}.json`,
+        mediaType: TRIAGE_MEDIA_TYPE,
+      });
     } else {
       return fail(
         "unsupported_output",
-        `output ${name} has type ${type}; an agent stage produces factory/triage, factory/tasks, text/* or git/change`,
+        `output ${name} has type ${type}; an agent stage produces factory/triage, factory/tasks, text/*, git/change or a domain JSON artifact`,
         false,
       );
     }

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/packs/design/token_report.v1.json",
+  "title": "design/token_report_v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["revision_hash", "registry", "styles"],
+  "properties": {
+    "revision_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "registry": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^--[A-Za-z0-9_-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/category"
+      }
+    },
+    "styles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["category", "value"],
+        "properties": {
+          "category": {
+            "$ref": "#/$defs/category"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "category": {
+      "type": "string",
+      "enum": ["color", "spacing", "typography"]
+    }
+  }
+}

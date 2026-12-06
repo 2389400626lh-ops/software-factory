@@ -69,9 +69,11 @@ export function attributes(raw: unknown, collection: Collection): Attributes {
       case "meta":
       case "id":
         break;
-      case "active":
-        out.active = v === "true" || (v !== "false" && boolean(v));
+      case "active": {
+        const lowered = typeof v === "string" ? v.toLowerCase() : v;
+        out.active = lowered === "true" || (lowered !== "false" && boolean(v));
         break;
+      }
       case "name":
         out.name = Object.fromEntries(fields(v, names).map(([n, s]) => [n, string(s)]));
         break;
@@ -107,6 +109,13 @@ function edit(
   path: string,
   value: unknown,
 ) {
+  if (
+    collection === "Users" &&
+    (path.toLowerCase() === enterprise.toLowerCase() ||
+      path.toLowerCase().startsWith(`${enterprise.toLowerCase()}:`))
+  ) {
+    return;
+  }
   const prefix = core + kind(collection) + ":";
   const local = path.toLowerCase().startsWith(prefix.toLowerCase())
     ? path.slice(prefix.length)

@@ -133,6 +133,11 @@ export function createAutonomyControlDomain(
     domain,
     scopeProjections,
     policy: (key: string) => scopes.get(key),
+    hasWorkflow: (tenantId: string, teamId: string, workflow: string) =>
+      [...scopes.values()].some(
+        (p) =>
+          p.scope.tenantId === tenantId && p.scope.teamId === teamId && p.workflow === workflow,
+      ),
     async readScope(
       tx: Pick<StoreTransaction, "get" | "latest">,
       key: string,

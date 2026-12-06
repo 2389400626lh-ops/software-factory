@@ -248,25 +248,7 @@ export function act(
           "not_applicable",
           `${writing.effect} has started and its outcome isn't known yet; cancel once it finishes.`,
         );
-      const cur = s.current;
-      if (cur.kind === "agent") {
-        if (cur.lease) releaseLease(m, cur.lease, "canceled");
-        if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
-      }
-      if (cur.kind === "fanout") cancelBranches(m);
-      if (s.loop)
-        emit(m, "loop.completed", {
-          runId: s.runId,
-          stage: s.loop.stage,
-          iterations: s.loop.completed,
-          stoppedBy: "canceled",
-          ...(s.loop.best && { best: s.loop.best }),
-        });
-      status(m, "canceled", {
-        reason: "canceled",
-        ...(action.reason?.trim() ? { detail: action.reason.trim().slice(0, 500) } : {}),
-      });
-      return;
+      return cancelRun(m, "canceled", action.reason);
     }
     case "waive_gate": {
       const cur = s.current;
@@ -350,4 +332,26 @@ export function act(
       return;
     }
   }
+}
+
+export function cancelRun(m: DecisionContext, reason: string, detail?: string) {
+  const s = m.s;
+  const cur = s.current;
+  if (cur.kind === "agent") {
+    if (cur.lease) releaseLease(m, cur.lease, "canceled");
+    if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
+  }
+  if (cur.kind === "fanout") cancelBranches(m);
+  if (s.loop)
+    emit(m, "loop.completed", {
+      runId: s.runId,
+      stage: s.loop.stage,
+      iterations: s.loop.completed,
+      stoppedBy: "canceled",
+      ...(s.loop.best && { best: s.loop.best }),
+    });
+  status(m, "canceled", {
+    reason,
+    ...(detail?.trim() ? { detail: detail.trim().slice(0, 500) } : {}),
+  });
 }

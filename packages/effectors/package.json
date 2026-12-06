@@ -10,5 +10,11 @@
     "@agentrail/contracts": "workspace:*",
     "@agentrail/github": "workspace:*",
     "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "@agentrail/config": "workspace:*",
+    "@agentrail/evals": "workspace:*",
+    "@agentrail/gates": "workspace:*",
+    "@agentrail/verifier": "workspace:*"
   }
 }

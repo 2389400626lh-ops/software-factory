@@ -9,11 +9,15 @@
     "./testing/oauth-fixture": "./test/oauth-fixture.ts",
     "./testing": "./src/testing/index.ts",
     "./connections": "./src/oauth-handler.ts",
+    "./id-jag": "./src/id-jag/index.ts",
     "./kms-vault": "./src/kms-vault.ts"
   },
   "dependencies": {
     "@agentrail/blobs": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/directory": "workspace:*",
     "@agentrail/net": "workspace:*",
+    "@agentrail/residency": "workspace:*",
     "jose": "6.2.18"
   },
   "devDependencies": {

@@ -100,6 +100,12 @@ import {
   TERMINAL,
 } from "./state.ts";
 import { clockFor } from "./wait.ts";
+import {
+  type ModelWithdrawalOptions,
+  WithdrawalRefused,
+  withdrawalGuard,
+  withdrawalRecorder,
+} from "./withdrawal/engine.ts";
 
 /** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
 function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
@@ -112,6 +118,7 @@ export * from "./budget-book.ts";
 export * from "./preflight.ts";
 
 export type WorkflowEngineOptions = {
+  modelWithdrawal?: ModelWithdrawalOptions;
   /** Register the ledger projection for each configured scope across both run and authority streams.
    * Its applied-effect audit queue is committed in the transaction recording the effect outcome. */
   autonomyProjections?: Record<
@@ -250,6 +257,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   /** `Coordinator.submitWorkItem`, once a coordinator is attached: how children are created. */
   let submitChild: SpawnerDeps["submit"];
   const deps: DomainDeps = {
+    ...(options.modelWithdrawal && { modelWithdrawal: true }),
     ...(options.handoffs && { handoffs: options.handoffs }),
     ...(options.calendars && { calendars: options.calendars }),
     configs,
@@ -313,10 +321,18 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     if (Object.hasOwn(domain.projections, name)) throw new Error(`Duplicate projection: ${name}`);
     Object.assign(domain.projections, { [name]: projection });
   }
+  const prepareFact = options.restrictedArtifacts
+    ? restrictedRecorder(options.blobs, configs)
+    : options.core?.prepareFact;
   const raw = engine(options.store, options.node, domain, clock, {
     ...options.core,
+    ...(options.modelWithdrawal
+      ? {
+          allowDecision: withdrawalGuard(options.modelWithdrawal, options.core?.allowDecision),
+          prepareFact: withdrawalRecorder(options.modelWithdrawal, configs, prepareFact),
+        }
+      : prepareFact && { prepareFact }),
     ...(options.restrictedArtifacts && {
-      prepareFact: restrictedRecorder(options.blobs, configs),
       async prepareRunView(tx, raw, now) {
         const run = raw as unknown as RunView;
         const config = configs.get(run.configDigest);
@@ -333,8 +349,20 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const core: typeof raw = {
     ...raw,
     dispatch: (deliver, visibilityMs) =>
-      raw.dispatch((effect: Delivered) => {
+      raw.dispatch(async (effect: Delivered) => {
         const job = effect.request;
+        if (
+          options.modelWithdrawal &&
+          job &&
+          typeof job === "object" &&
+          "runId" in job &&
+          typeof job.runId === "string"
+        ) {
+          const id = job.runId;
+          const authority = options.modelWithdrawal.authority;
+          if (!(await options.store.transaction((tx) => authority.allowsDispatch(tx, id))))
+            return { skipped: true } as Json;
+        }
         if (isPreflightJob(job)) return deliverPreflight(job);
         if (isSpawnJob(job)) return deliverSpawn(job);
         if (isMergedJob(job)) return notifyDependents(spawner, job);
@@ -623,6 +651,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     try {
       return await work();
     } catch (error) {
+      if (error instanceof WithdrawalRefused)
+        return { ok: false, error: "withdrawal-refused", reason: error.message } as const;
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
       if (error instanceof ConfigUnavailable)
         return { ok: false, error: "config-unavailable" } as const;

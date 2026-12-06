@@ -2,6 +2,17 @@ import type { Principal } from "@agentrail/contracts";
 import { hashBytes } from "./canonical.ts";
 import type { EffectRequest, EffectResult } from "./contract.ts";
 import type { EffectRecord, RunView } from "./state.ts";
+export type RestrictedReleaseRecord = {
+  purpose: "declassify";
+  childRunId: string;
+  sourceHash: string;
+  derivativeHash: string;
+  outputHash: string;
+  destination: string;
+  actor: Principal;
+  canReadSource: boolean;
+};
+
 /** Trusted publication adapter. Prepare the exact outward bytes and destination once.
  * submit must deliver only that captured payload, under the original idempotency key. */
 export type RestrictedPublication = {
@@ -19,20 +30,16 @@ export type RestrictedPublication = {
     derivativeHash: string;
     outputHash: string;
     destination: string;
-  }): Promise<
-    | {
-        purpose: "declassify";
-        childRunId: string;
-        sourceHash: string;
-        derivativeHash: string;
-        outputHash: string;
-        destination: string;
-        actor: Principal;
-        canReadSource: boolean;
-      }
-    | undefined
-  >;
+  }): Promise<RestrictedReleaseRecord | undefined>;
+  /** Optional audit hook called with each authorizing release decision before outward submit. */
+  onRelease?(
+    records: readonly RestrictedReleaseRecord[],
+    request: EffectRequest,
+  ): Promise<void> | void;
 };
+
+const INTERNAL_NON_PUBLICATION_EFFECT = /^(sre|runbook|internal|workflow|approval|noop)\./;
+
 export async function dispatchRestrictedPublication(
   authority: RestrictedPublication | undefined,
   after: RunView,
@@ -40,8 +47,12 @@ export async function dispatchRestrictedPublication(
   request: EffectRequest,
   automatic: boolean,
   signal: AbortSignal,
+  dispatch: (send: () => Promise<EffectResult>) => Promise<EffectResult> = (send) => send(),
 ): Promise<EffectResult | undefined> {
-  if (!/^(github|gitlab|azure_devops|forgejo)\./.test(fx.effect)) return undefined;
+  // Deny-by-default for non-internal effectors (P4-R2 M1): every external forge/tracker/notifier
+  // effector (github.*, gitlab.*, bitbucket.*, azure_devops.*, forgejo.*, linear.*, jira.*, etc.)
+  // requires an explicit human declassification release bound to the exact output bytes & destination.
+  if (INTERNAL_NON_PUBLICATION_EFFECT.test(fx.effect)) return undefined;
   const sources = (after.inputs ?? [])
     .filter((input) => input.classification === "restricted")
     .map((input) => ({ sourceHash: input.sourceHash, derivativeHash: input.hash }));
@@ -66,6 +77,7 @@ export async function dispatchRestrictedPublication(
   const publication = await authority.prepare(request, signal);
   if (!publication.destination) return denied;
   const outputHash = hashBytes(publication.bytes);
+  const authorized: RestrictedReleaseRecord[] = [];
   for (const source of sources) {
     const binding = {
       ...source,
@@ -87,6 +99,8 @@ export async function dispatchRestrictedPublication(
       d.destination !== publication.destination
     )
       return denied;
+    authorized.push(d);
   }
-  return publication.submit(signal);
+  await authority.onRelease?.(authorized, request);
+  return dispatch(() => publication.submit(signal));
 }

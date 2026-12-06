@@ -1020,6 +1020,26 @@ it("keeps ordinary dev runs with harness transcripts visible to approvers while 
   );
   expect(sreEventsRes.status).toBe(404);
 
+  // P4-R2Cr2 R1: global /api/v0/events SSE stream must ALSO filter restricted work_item.created titles.
+  const globalEventsRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.events));
+  expect(globalEventsRes.status).toBe(200);
+  const reader = globalEventsRes.body!.getReader();
+  const dec = new TextDecoder();
+  let globalEventsText = "";
+  for (let i = 0; i < 20; i++) {
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<{ done: true; value: undefined }>((resolve) =>
+        setTimeout(() => resolve({ done: true, value: undefined }), 150),
+      ),
+    ]);
+    if (chunk.value) globalEventsText += dec.decode(chunk.value, { stream: true });
+    if (chunk.done) break;
+  }
+  await reader.cancel();
+  expect(globalEventsText).not.toContain("SECRET production outage title");
+  expect(globalEventsText).toContain("Ordinary dev bugfix");
+
   // Admin (with read_restricted) sees both work items and both runs.
   snapshot = makeSnapshot(["admin"]);
   const adminWiRes = await app.fetchOn("tailnet")(tailnetRequest(API_ROUTES.workItems));

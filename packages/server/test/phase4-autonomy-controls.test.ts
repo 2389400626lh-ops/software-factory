@@ -119,6 +119,12 @@ describe("authority writer controls", () => {
       expect(
         await controls.setSwitch(operator, { ...request, target: { kind: "global" } }),
       ).toMatchObject({ status: 403 });
+      expect(
+        await controls.setSwitch(operator, {
+          ...request,
+          target: { ...target, workflow: "does.not.exist" },
+        }),
+      ).toMatchObject({ ok: false, status: 404, error: "unknown_scope" });
       expect(await e.history()).toHaveLength(0);
     } finally {
       await store.close();

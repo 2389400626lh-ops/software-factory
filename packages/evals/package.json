@@ -6,8 +6,10 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
+    "@agentrail/config": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
+    "@agentrail/gates": "workspace:*",
     "@agentrail/ledger": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/workflow": "workspace:*"

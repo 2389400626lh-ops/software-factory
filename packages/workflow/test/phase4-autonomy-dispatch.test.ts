@@ -5,10 +5,12 @@ import {
   type AutonomyState,
   createAutonomyProjection,
 } from "@agentrail/ledger";
+import { advanceGeneration } from "@agentrail/server";
 import { expect, it } from "vitest";
 import {
   type AuditAdmission,
   createCoordinator,
+  createModelWithdrawal,
   decideRun,
   digestOf,
   type EffectSubmissionFence,
@@ -16,6 +18,7 @@ import {
   foldLog,
   retainAuditDraw,
   type SchedulerOptions,
+  withdrawalCatalog,
 } from "../src/index.ts";
 import { type Harness, reviewer, type SetupOptions, setup } from "./fixture.ts";
 
@@ -352,4 +355,48 @@ it("reconciles an ambiguous submission under its original key", async () => {
   await t.drain();
   expect(keys).toEqual([keys[0], keys[0]]);
   expect((await t.view(id)).status).toBe("succeeded");
+});
+
+it("checks withdrawal at the auto-approved handoff even after recording effect.started", async () => {
+  const model = { providerId: "test", modelId: "dev" };
+  const target = { kind: "workflow" as const, tenantId: "t", teamId: "eng", workflow };
+  const authority = createModelWithdrawal({
+    advanceGeneration,
+    resolve: withdrawalCatalog([model]),
+  });
+  let submitted = 0;
+  const t = await harness(
+    {
+      engine: { modelWithdrawal: { authority, scopeFor: () => target, modelsFor: () => [model] } },
+      core: {
+        async prepareFact(tx, fact) {
+          if (
+            fact.type === "effect.started" &&
+            (fact.payload as { effect?: string }).effect === effect
+          ) {
+            const result = await authority.withdraw(
+              tx,
+              { ...target, userId: "operator", roles: ["admin"] },
+              { target, model, reason: "emergency withdrawal", expectedGeneration: 0 },
+            );
+            expect(result.ok).toBe(true);
+          }
+          return fact;
+        },
+      },
+    },
+    {
+      submissionFence: {
+        async submit() {
+          submitted++;
+          return { ok: true, value: { ok: true, result: {} } };
+        },
+      },
+    },
+  );
+  const id = await submit(t);
+  await t.drain();
+  expect(await t.types(id)).toContain("approval.auto_approved");
+  expect((await t.view(id)).status).toBe("canceled");
+  expect(submitted).toBe(0);
 });

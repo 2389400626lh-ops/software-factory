@@ -57,7 +57,7 @@ import type { BudgetBook, DirectoryView, TeamPolicyView } from "../contract.ts";
 import { issueStatus } from "../issue-status.ts";
 import { type RunView, TERMINAL } from "../state.ts";
 import { ownerOf } from "./access.ts";
-import { act } from "./actions.ts";
+import { act, cancelRun } from "./actions.ts";
 import { onPreflight, recheckConnections, retryAgent } from "./agent-attempt.ts";
 import { onOutcome } from "./agent-outcome.ts";
 import { bundleOf, resolveAgent } from "./agent-profile.ts";
@@ -99,7 +99,7 @@ import {
 } from "./session.ts";
 import { onSpawned, startRun, waitsOnDependency } from "./spawn.ts";
 import { advance } from "./stages.ts";
-import { status, wait } from "./status.ts";
+import { block, status, wait } from "./status.ts";
 import { timerFired } from "./timers.ts";
 import { handleWait } from "./wait.ts";
 
@@ -164,7 +164,9 @@ export function decideRun(
   // A run that ended only records effects (a revert and its retries): it needs no stage graph.
   const config =
     (digest === undefined ? undefined : deps.configs.get(digest)) ??
-    (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
+    (view !== null && (TERMINAL.has(view.status) || body.type === "model_withdrawal_cancel")
+      ? ENDED
+      : undefined);
   if (!config) {
     // A worker's report or note is refused for now, never answered as decided (R3f M2).
     const worker =
@@ -203,6 +205,27 @@ export function decideRun(
   };
   try {
     switch (body.type) {
+      case "model_withdrawal_cancel":
+        if (
+          deps.modelWithdrawal &&
+          actor.kind === "system" &&
+          actor.component === "coordinator" &&
+          view &&
+          !TERMINAL.has(view.status)
+        ) {
+          // A started submission can have reached its receiver before the withdrawal.
+          // Preserve its unresolved key for the operator when terminating the run.
+          if (view.status === "applying" && view.current.kind === "effect" && view.current.key) {
+            block(
+              m,
+              "outcome_unknown",
+              "Model withdrawal stopped delivery before the provider outcome was recorded.",
+              { stage: view.current.stage, blocked: { effect: view.current.key } },
+            );
+          }
+          cancelRun(m, "model_withdrawn");
+        }
+        break;
       case "review":
         if (!m.s) return { refusal: { code: "not_applicable", message: "Unknown run." } };
         decideReview(m, body, extra.reviews ?? []);

@@ -347,6 +347,8 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       actor: SYSTEM.intake,
       body: body as unknown as Json,
     });
+    if (!result.ok && result.error === "withdrawal-refused")
+      return fail(result.reason, result.reason);
     if (!result.ok && result.error === "stale-policy") return "stale-policy";
     // A delivery retried after the config was compiled again (a new team policy) is a new body
     // under the key that started the run: it is that run.

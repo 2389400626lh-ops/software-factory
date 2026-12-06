@@ -708,6 +708,10 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       const attempt = attempts.get(leaseId);
       if (attempt) lose(attempt);
     },
+    abortRun(runId: string) {
+      for (const attempt of attempts.values())
+        if (attempt.assignment.request.runId === runId) lose(attempt);
+    },
     /** The attempts running here. */
     running(): { leaseId: string; runId: string; stage: StageInstance; aborted: boolean }[] {
       return [...attempts.values()].map((a) => ({

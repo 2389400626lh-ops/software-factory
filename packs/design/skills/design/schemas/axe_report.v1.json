@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/packs/design/axe_report.v1.json",
+  "title": "design/axe_report_v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["revision_hash", "baseline", "candidate"],
+  "properties": {
+    "revision_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "baseline": {
+      "$ref": "#/$defs/scan"
+    },
+    "candidate": {
+      "$ref": "#/$defs/scan"
+    }
+  },
+  "$defs": {
+    "scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["renderer_pin_hash", "axe_version", "stories", "findings"],
+      "properties": {
+        "renderer_pin_hash": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "axe_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["story", "rule", "target"],
+            "properties": {
+              "story": {
+                "type": "string",
+                "minLength": 1
+              },
+              "rule": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

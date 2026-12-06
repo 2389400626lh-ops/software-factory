@@ -79,6 +79,8 @@ const component: Actor = { kind: "system", component: "coordinator" };
 const DUE_PAGE = 4096;
 
 export type EngineOptions = {
+  /** A false decision guard consumes the command without producing facts. Throw to roll back. */
+  allowDecision?(tx: StoreTransaction, command: Readonly<Command<Json>>): Promise<boolean>;
   /** Resolve opaque execution inputs inside the decision transaction. */
   prepareRunView?(tx: StoreTransaction, run: Json, now: number): Promise<Json>;
   /** Stage immutable content before the event is validated, projected, or journaled. */
@@ -162,6 +164,7 @@ export function engine<C extends Json, S extends Views>(
   domain: Domain<C, S>,
   clock = Date.now,
   {
+    allowDecision,
     prepareFact,
     prepareRunView,
     coordinatorNode = node,
@@ -555,6 +558,7 @@ export function engine<C extends Json, S extends Views>(
     cause?: EventId,
   ) {
     const ids: EventId[] = [];
+    if (allowDecision && !(await allowDecision(tx, cmd))) return ids;
     const rows = await state(tx, cmd.stream);
     const views =
       prepareRunView && rows.run ? { ...rows, run: await prepareRunView(tx, rows.run, now) } : rows;

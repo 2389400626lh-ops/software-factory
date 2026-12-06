@@ -1,0 +1,9 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: pm.dev-issue-to-pr, domain: software, version: 1 }
+extends: dev.issue-to-pr@1
+spec:
+  inputs:
+    pm_issue:
+      type: pm/dev_input_v1
+      schema_digest: sha256:0d42870345b3b38e281b4a98d638fdae045246ccbb140e67889b6d33eaac43dd
