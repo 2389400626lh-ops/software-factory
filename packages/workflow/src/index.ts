@@ -19,6 +19,8 @@ export { branchResources } from "./loop.ts";
 export { type ProxyReservation, proxyReservationBook } from "./loop-reservation.ts";
 export * from "./memory-store.ts";
 export * from "./observe.ts";
+export * from "./orchestrator.ts";
+export * from "./orchestrator-parity.ts";
 export * from "./overlay.ts";
 export * from "./partition-overlap.ts";
 export * from "./placement.ts";

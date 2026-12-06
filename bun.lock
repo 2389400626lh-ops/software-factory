@@ -18,6 +18,7 @@
       "dependencies": {
         "@agentrail/blobs": "workspace:*",
         "@agentrail/broker": "workspace:*",
+        "@agentrail/change-groups": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
         "@agentrail/directory": "workspace:*",
@@ -25,6 +26,7 @@
         "@agentrail/intake": "workspace:*",
         "@agentrail/model-proxy": "workspace:*",
         "@agentrail/notify": "workspace:*",
+        "@agentrail/orchestrator-temporal": "workspace:*",
         "@agentrail/residency": "workspace:*",
         "@agentrail/runner-native": "workspace:*",
         "@agentrail/sandbox": "workspace:*",
@@ -172,6 +174,22 @@
     "packages/cel": {
       "name": "@agentrail/cel",
       "version": "0.0.0",
+    },
+    "packages/change-groups": {
+      "name": "@agentrail/change-groups",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/directory": "workspace:*",
+        "@agentrail/forges": "workspace:*",
+        "@agentrail/residency": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
     },
     "packages/cli": {
       "name": "@agentrail/cli",
@@ -486,6 +504,19 @@
         "@agentrail/server": "workspace:*",
       },
     },
+    "packages/orchestrator-temporal": {
+      "name": "@agentrail/orchestrator-temporal",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/residency": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
+    },
     "packages/redteam": {
       "name": "@agentrail/redteam",
       "version": "0.0.0",
@@ -759,6 +790,38 @@
         "fast-check": "^4.11.0",
       },
     },
+    "spikes/enterprise": {
+      "name": "@agentrail/spike-enterprise",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/broker": "workspace:*",
+        "@agentrail/change-groups": "workspace:*",
+        "@agentrail/cli": "workspace:*",
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/directory": "workspace:*",
+        "@agentrail/forges": "workspace:*",
+        "@agentrail/hosted": "workspace:*",
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/model-proxy": "workspace:*",
+        "@agentrail/net": "workspace:*",
+        "@agentrail/notify": "workspace:*",
+        "@agentrail/orchestrator-temporal": "workspace:*",
+        "@agentrail/residency": "workspace:*",
+        "@agentrail/runner-native": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/sandbox-kubernetes": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/sync": "workspace:*",
+        "@agentrail/teams": "workspace:*",
+        "@agentrail/transport-nats": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
+    },
     "spikes/gateway": {
       "name": "@agentrail/spike-gateway",
       "version": "0.0.0",
@@ -811,6 +874,8 @@
 
     "@agentrail/cel": ["@agentrail/cel@workspace:packages/cel"],
 
+    "@agentrail/change-groups": ["@agentrail/change-groups@workspace:packages/change-groups"],
+
     "@agentrail/cli": ["@agentrail/cli@workspace:packages/cli"],
 
     "@agentrail/config": ["@agentrail/config@workspace:packages/config"],
@@ -861,6 +926,8 @@
 
     "@agentrail/notify": ["@agentrail/notify@workspace:packages/notify"],
 
+    "@agentrail/orchestrator-temporal": ["@agentrail/orchestrator-temporal@workspace:packages/orchestrator-temporal"],
+
     "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
 
     "@agentrail/relay": ["@agentrail/relay@workspace:packages/relay"],
@@ -880,6 +947,8 @@
     "@agentrail/server": ["@agentrail/server@workspace:packages/server"],
 
     "@agentrail/slack": ["@agentrail/slack@workspace:packages/slack"],
+
+    "@agentrail/spike-enterprise": ["@agentrail/spike-enterprise@workspace:spikes/enterprise"],
 
     "@agentrail/spike-gateway": ["@agentrail/spike-gateway@workspace:spikes/gateway"],
 

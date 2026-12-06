@@ -1,6 +1,6 @@
 # Phase 5 Plan — Scale & Enterprise
 
-**Status:** Wave 0 (`P5-R0r` GO, PR #32) and Wave 1 (`P5-R1r` GO, PR #33) merged into `main`. Wave 2 (`P5-06`–`P5-10`, `P5-I2`) reviewed (`P5-R2r` CONDITIONAL GO on `895a011b`; all nine `P5-R2` findings `B1`, `H1`–`H6`, `M1`, `M2` closed), unlocking Wave 3 (`P5-P2`, `P5-11`, `P5-12`). Governance stays opt-in/disabled by default pending the Wave 2 enablement residuals tracked in §6.
+**Status:** Waves 0–2 merged into `main` (PR #32, PR #33, PR #35). Wave 3 (`P5-P2`, `P5-11`, `P5-12`, `P5-I3`, `P5-13`) reviewed (`P5-R3` CONDITIONAL GO to merge into `main` on `1f50557c`; `H1`/`H2` fixed on branch; `H3` and `M1`–`M3` tracked in §6). All 14 enterprise capabilities remain opt-in and disabled by default (`NO-GO` for live enablement until provisioned-environment qualification passes per §5 and `spikes/enterprise/scripts/qualify.ts`).
 
 **Target release:** Opt-in enterprise capabilities, qualified by deployment cell, provider and runner OS.
 
@@ -157,11 +157,15 @@ Lead releases the six Wave 1 briefs (01, 02, 03a, 03b, 04, 05) on the merged P5-
 
 Confirm the supported jurisdictions, enterprise test tenants, native host images, Kubernetes CNI/CSI/runtime combinations and outage/withdrawal targets before enabling the corresponding capability. Record those choices and the qualification evidence in the release review. Lead owns shared contract edits, ADR index registration, wave integration and all live provider calls. Every commit is DCO signed (`git commit -s`).
 
-### Tracked Wave 2 enablement residuals (`P5-R2` / `P5-R2r`)
+### Tracked Wave 2 & Wave 3 enablement residuals (`P5-R2r` / `P5-R3`)
 
-Each capability stays disabled by default until its tracked residual closes:
+Each capability stays disabled by default until its tracked residual closes and live qualification passes:
 
-- **N1 (Model withdrawal auto-submission gap — Lead / `P5-I3`):** Wire `createModelWithdrawal().assertEffect(tx, effect)` into the composed `createAutonomySubmissionAuthority.resolve` path and propagate cancellation abort signals before enabling live model withdrawal with auto-approval.
-- **N2 (Hosted restart settlement after landed change — Lead / `P5-I3`):** Reconcile durable `applied/<runId>` receipts (recording `change.resolved` or preserving `outcome_unknown`) in `apps/hosted/src/coordinator.ts:settleWithdrawal` before enabling live hosted model withdrawal.
-- **M3 (Jira uncertain-return lock — Lead / `P5-I3`):** Add operator reconciliation/override and explicit lock semantics for ambiguous Jira return writes before enabling live Jira return transitions.
+- **N1 (Closed in `P5-I3`):** `createAutonomySubmissionAuthority` now accepts `assertEffect` and propagates `AbortSignal` from `createBrokerSubmissionFence.submit`.
+- **N2 / P5-R3 M2 (Hosted restart settlement after landed change — Lead / live enablement gate):** `settleWithdrawal` records `change.resolved` from durable `applied/<runId>` receipts; add a dedicated restart regression test and reconcile `outcome_unknown` via the executor before enabling live hosted model withdrawal.
+- **M3 (Jira uncertain-return lock — Lead / live enablement gate):** Add operator reconciliation/override and explicit lock semantics for ambiguous Jira return writes before enabling live Jira return transitions.
 - **M4 (Native host VM driver — Lead / Execution gate):** Provide a concrete macOS Virtualization.framework / Windows Hyper-V+WSL2 backend driver and pass `bun run packages/runner-native/scripts/qualify.ts` on real macOS and Windows hosts before enabling native worker pools.
+- **P5-R3 H1 & H2 (Closed on `phase-5/wave-3`):** Hosted coordination derives `coordinatorEpoch` strictly server-side, local `Orchestrator` rejects forged future epochs and `deliverSignal(..., { kind: "timer" })`, and human HTTP callers are refused (`403`) on coordinator-only signals (`timer`, `approval`, `effect_receipt`), timer firing, and run completion.
+- **P5-R3 H3 (Real Temporal SDK worker & live cluster parity — Lead / Coordination gate):** Connect a real `@temporalio/*` supervised Node worker behind the `TemporalTransport` port and prove parity & replay against a live Temporal server before enabling `backend: "temporal"`.
+- **P5-R3 M1 (Workflow engine & pre-Phase-5 journal wiring — Lead / Coordination gate):** Compose `Orchestrator` into `workflowEngine` / hosted run lifecycle and replay a genuine pre-Phase-5 workflow journal before enabling hosted coordination.
+- **P5-R3 M3 (Live qualification driver attestation — Lead / Release gate):** Record driver module digests and raw probe evidence in `spikes/enterprise/scripts/qualify.ts` alongside Lead-run cell-backup restore, serial live tests, and solo/peer smoke tests before enabling any live enterprise capability.

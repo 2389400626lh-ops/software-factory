@@ -12,6 +12,7 @@
 !packages/broker/package.json
 !packages/budgets/package.json
 !packages/cel/package.json
+!packages/change-groups/package.json
 !packages/cli/package.json
 !packages/config/package.json
 !packages/context/package.json
@@ -34,6 +35,7 @@
 !packages/model-proxy/package.json
 !packages/net/package.json
 !packages/notify/package.json
+!packages/orchestrator-temporal/package.json
 !packages/redteam/package.json
 !packages/relay/package.json
 !packages/residency/package.json
@@ -52,6 +54,7 @@
 !packages/verifier/package.json
 !packages/verify/package.json
 !packages/workflow/package.json
+!spikes/enterprise/package.json
 !spikes/gateway/package.json
 !spikes/harness-driver/package.json
 !spikes/harness-isolation/package.json
