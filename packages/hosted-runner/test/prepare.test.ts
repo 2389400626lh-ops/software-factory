@@ -115,7 +115,7 @@ describe("prepare helpers", () => {
         signal,
         { isolation: "docker" },
       ),
-    ).rejects.toThrow(/Docker required/);
+    ).rejects.toMatchObject({ code: "docker_required" });
   });
 
   it("supports native isolation with a supplied host driver and fails closed without one", async () => {
@@ -173,7 +173,7 @@ describe("prepare helpers", () => {
         execute,
         signal,
       ),
-    ).rejects.toThrow(/Repository mismatch/);
+    ).rejects.toMatchObject({ code: "repo_mismatch" });
 
     const protectedPatch = [
       "diff --git a/.env b/.env",
@@ -195,7 +195,7 @@ describe("prepare helpers", () => {
             : execute(program, args, cwd, sig, input),
         signal,
       ),
-    ).rejects.toThrow(/Protected path/);
+    ).rejects.toMatchObject({ code: "protected_path" });
 
     const secretPatch = [
       "diff --git a/README.md b/README.md",
@@ -217,6 +217,6 @@ describe("prepare helpers", () => {
             : execute(program, args, cwd, sig, input),
         signal,
       ),
-    ).rejects.toThrow(/Potential secret/);
+    ).rejects.toMatchObject({ code: "secret_detected" });
   });
 });
