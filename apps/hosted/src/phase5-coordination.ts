@@ -51,15 +51,8 @@ export interface HostedCoordinationOptions {
   ): HostedWorkspaceCoordination | undefined | Promise<HostedWorkspaceCoordination | undefined>;
 }
 
-const VALID_SIGNAL_KINDS = new Set<OrchestratorSignalKind>([
-  "approval",
-  "timer",
-  "action",
-  "effect_receipt",
-  "cancel",
-]);
+const HUMAN_SIGNAL_KINDS = new Set<OrchestratorSignalKind>(["action", "cancel"]);
 const VALID_TIMER_KINDS = new Set<OrchestratorTimerKind>(["approval", "lease", "budget", "sleep"]);
-const VALID_OUTCOMES = new Set(["succeeded", "failed", "canceled"] as const);
 
 function matchesScope(scope: HostedCoordinationScope, w: Workspace): boolean {
   return scope.tenantId === w.tenantId && scope.teamId === w.teamId;
@@ -136,13 +129,15 @@ export async function handleWorkspaceCoordination(
       ...(binding.temporal && { temporal: binding.temporal }),
       defaultBackend: binding.defaultBackend ?? "local",
     });
+    // Server derives the authoritative coordinator epoch; client-supplied epochs are never trusted (P5-R3 H1).
+    const authoritativeEpoch = async () =>
+      binding.currentEpoch ? await binding.currentEpoch() : 1;
 
     if (method === "POST" && a === "start" && !c) {
       if (!["owner", "admin", "maintainer"].includes(role)) fail(403, "Insufficient role");
       const runId = typeof b.runId === "string" ? b.runId : "";
       const workflowVersion = typeof b.workflowVersion === "string" ? b.workflowVersion : "";
       const commandId = typeof b.commandId === "string" ? b.commandId : "";
-      const coordinatorEpoch = typeof b.coordinatorEpoch === "number" ? b.coordinatorEpoch : 1;
       const backend =
         b.backend === undefined
           ? undefined
@@ -158,7 +153,7 @@ export async function handleWorkspaceCoordination(
         cellId: binding.scope.cellId,
         runId,
         workflowVersion,
-        coordinatorEpoch,
+        coordinatorEpoch: await authoritativeEpoch(),
         commandId,
         ...(backend && { backend }),
         ...(typeof b.input === "object" && b.input !== null
@@ -196,15 +191,17 @@ export async function handleWorkspaceCoordination(
         }
         const commandId = typeof b.commandId === "string" ? b.commandId : "";
         const kind = typeof b.kind === "string" ? (b.kind as OrchestratorSignalKind) : undefined;
-        const coordinatorEpoch = typeof b.coordinatorEpoch === "number" ? b.coordinatorEpoch : 1;
-        if (!commandId || !kind || !VALID_SIGNAL_KINDS.has(kind)) {
-          fail(400, "Invalid signal payload");
+        if (!commandId || !kind) fail(400, "Invalid signal payload");
+        // Only human-originated action/cancel signals are accepted over HTTP; timer, approval, and
+        // effect_receipt signals are coordinator-only (P5-R3 H2).
+        if (!HUMAN_SIGNAL_KINDS.has(kind) || commandId.startsWith("timer:")) {
+          fail(403, "Coordinator-only signal kind");
         }
         const result = await router.deliverSignal({
           executionId,
           commandId,
           kind,
-          coordinatorEpoch,
+          coordinatorEpoch: await authoritativeEpoch(),
           payload: {
             ...(typeof b.payload === "object" && b.payload !== null
               ? (b.payload as Record<string, unknown>)
@@ -222,7 +219,6 @@ export async function handleWorkspaceCoordination(
         const timerId = typeof b.timerId === "string" ? b.timerId : "";
         const kind = typeof b.kind === "string" ? (b.kind as OrchestratorTimerKind) : undefined;
         const dueAtMs = typeof b.dueAtMs === "number" ? b.dueAtMs : Number.NaN;
-        const coordinatorEpoch = typeof b.coordinatorEpoch === "number" ? b.coordinatorEpoch : 1;
         if (!timerId || !kind || !VALID_TIMER_KINDS.has(kind) || !Number.isFinite(dueAtMs)) {
           fail(400, "Invalid sleep timer request");
         }
@@ -231,45 +227,18 @@ export async function handleWorkspaceCoordination(
           timerId,
           kind,
           dueAtMs,
-          coordinatorEpoch,
+          coordinatorEpoch: await authoritativeEpoch(),
         });
         return Response.json(result, {
           status: result.ok ? 200 : orchestratorStatus(result.error.code),
         });
       }
 
-      if (method === "POST" && d === "timers" && segments[4] && segments[5] === "fire") {
-        if (!["owner", "admin", "maintainer"].includes(role)) fail(403, "Insufficient role");
-        const coordinatorEpoch = typeof b.coordinatorEpoch === "number" ? b.coordinatorEpoch : 1;
-        const result = await router.fireTimer({
-          executionId,
-          timerId: segments[4],
-          coordinatorEpoch,
-          ...(typeof b.firedAtMs === "number" ? { firedAtMs: b.firedAtMs } : {}),
-        });
-        return Response.json(result, {
-          status: result.ok ? 200 : orchestratorStatus(result.error.code),
-        });
-      }
-
-      if (method === "POST" && d === "complete") {
-        if (!["owner", "admin", "maintainer"].includes(role)) fail(403, "Insufficient role");
-        const commandId = typeof b.commandId === "string" ? b.commandId : "";
-        const outcome = b.outcome as "succeeded" | "failed" | "canceled";
-        const coordinatorEpoch = typeof b.coordinatorEpoch === "number" ? b.coordinatorEpoch : 1;
-        if (!commandId || !VALID_OUTCOMES.has(outcome)) fail(400, "Invalid completion request");
-        const result = await router.complete({
-          executionId,
-          commandId,
-          outcome,
-          coordinatorEpoch,
-          ...(typeof b.detail === "object" && b.detail !== null
-            ? { detail: b.detail as Record<string, unknown> }
-            : {}),
-        });
-        return Response.json(result, {
-          status: result.ok ? 200 : orchestratorStatus(result.error.code),
-        });
+      if (
+        (method === "POST" && d === "timers" && segments[4] && segments[5] === "fire") ||
+        (method === "POST" && d === "complete")
+      ) {
+        fail(403, "Coordinator-only operation");
       }
     }
 

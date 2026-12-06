@@ -165,46 +165,64 @@ describe("P5-I3 hosted coordination: per-run backend selection, version pins, pr
       });
       expect(driftBackend.status).toBe(409);
 
-      // Drive the exact same timer + signal + completion sequence on both backends.
+      // Drive the exact same sleep + human action signal sequence over HTTP while asserting
+      // P5-R3 H1 (client-supplied epoch 999 ignored) and P5-R3 H2 (coordinator-only ops denied).
       for (const runId of ["run-local-1", "run-temporal-1"]) {
         await owner.json("POST", `${base}/runs/${runId}/sleep`, {
           timerId: "approval-t1",
           kind: "approval",
           dueAtMs: 1_760_000_060_000,
-          coordinatorEpoch: 1,
+          coordinatorEpoch: 999,
         });
-        await owner.json("POST", `${base}/runs/${runId}/timers/approval-t1/fire`, {
-          coordinatorEpoch: 1,
-          firedAtMs: 1_760_000_060_000,
+        // P5-R3 H2: humans cannot fire coordinator timers, inject timer/approval/effect signals, or complete runs.
+        for (const forbiddenKind of ["timer", "approval", "effect_receipt"]) {
+          const deniedSig = await owner.request("POST", `${base}/runs/${runId}/signal`, {
+            commandId: `forged-${forbiddenKind}`,
+            kind: forbiddenKind,
+            coordinatorEpoch: 999,
+          });
+          expect(deniedSig.status).toBe(403);
+        }
+        expect(
+          (
+            await owner.request("POST", `${base}/runs/${runId}/timers/approval-t1/fire`, {
+              coordinatorEpoch: 1,
+            })
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await owner.request("POST", `${base}/runs/${runId}/complete`, {
+              commandId: "forged-complete",
+              outcome: "succeeded",
+            })
+          ).status,
+        ).toBe(403);
+
+        // Duplicate human action signal with identical commandId is deduplicated on both backends,
+        // and spoofed coordinatorEpoch 999 is ignored in favor of server-derived authoritative epoch 1.
+        const sig1 = await owner.json<{
+          ok: true;
+          value: { duplicate: boolean; signal: { coordinatorEpoch: number } };
+        }>("POST", `${base}/runs/${runId}/signal`, {
+          commandId: "sig-action-1",
+          kind: "action",
+          coordinatorEpoch: 999,
+          payload: { note: "nudge" },
         });
-        // Duplicate signal with identical commandId is deduplicated on both backends.
-        const sig1 = await owner.json<{ ok: true; value: { duplicate: boolean } }>(
-          "POST",
-          `${base}/runs/${runId}/signal`,
-          {
-            commandId: "sig-apr-1",
-            kind: "approval",
-            coordinatorEpoch: 1,
-            payload: { approvalId: "apr-1" },
-          },
-        );
         const sig2 = await owner.json<{ ok: true; value: { duplicate: boolean } }>(
           "POST",
           `${base}/runs/${runId}/signal`,
           {
-            commandId: "sig-apr-1",
-            kind: "approval",
-            coordinatorEpoch: 1,
-            payload: { approvalId: "apr-1" },
+            commandId: "sig-action-1",
+            kind: "action",
+            coordinatorEpoch: 999,
+            payload: { note: "nudge" },
           },
         );
         expect(sig1.value.duplicate).toBe(false);
+        expect(sig1.value.signal.coordinatorEpoch).toBe(1);
         expect(sig2.value.duplicate).toBe(true);
-        await owner.json("POST", `${base}/runs/${runId}/complete`, {
-          commandId: "cmd-done-1",
-          outcome: "succeeded",
-          coordinatorEpoch: 1,
-        });
       }
 
       const localView = await owner.json<{ ok: true; snapshot: OrchestratorRunSnapshot }>(
@@ -215,9 +233,33 @@ describe("P5-I3 hosted coordination: per-run backend selection, version pins, pr
         "GET",
         `${base}/runs/run-temporal-1`,
       );
+      expect(localView.snapshot.lastEpoch).toBe(1);
+      expect(temporalView.snapshot.lastEpoch).toBe(1);
       expect(normalizeOrchestratorHistory(temporalView.snapshot).history).toEqual(
         normalizeOrchestratorHistory(localView.snapshot).history,
       );
+
+      // Direct local orchestrator also rejects timer signals via deliverSignal (single timer owner)
+      // and rejects forged future coordinator epochs above authoritative epoch.
+      expect(boundStore).toBeDefined();
+      expect(boundScope).toBeDefined();
+      const guardedLocal = createLocalOrchestrator({ store: boundStore!, currentEpoch: () => 1 });
+      const localExecId = `sf:${boundScope!.tenantId}:${boundScope!.teamId}:run-local-1`;
+      const badTimer = await guardedLocal.deliverSignal({
+        executionId: localExecId,
+        commandId: "forged-timer",
+        kind: "timer",
+        coordinatorEpoch: 1,
+      });
+      expect(badTimer.ok).toBe(false);
+      const futureEpoch = await guardedLocal.deliverSignal({
+        executionId: localExecId,
+        commandId: "forged-future",
+        kind: "action",
+        coordinatorEpoch: 999,
+      });
+      expect(futureEpoch.ok).toBe(false);
+      if (!futureEpoch.ok) expect(futureEpoch.error.code).toBe("stale_epoch");
 
       // Pre-Phase-5 local history replay: write directly onto the local interpreter (no router pin),
       // disable Temporal, and verify the hosted route replays the pre-Phase-5 history cleanly.

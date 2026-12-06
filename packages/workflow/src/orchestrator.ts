@@ -223,8 +223,11 @@ export function createLocalOrchestrator(options: LocalOrchestratorOptions): Orch
     }
     const authoritative = options.currentEpoch ? await options.currentEpoch() : runEpoch;
     const floor = Math.max(runEpoch, authoritative);
-    if (epoch < floor) {
-      return err("stale_epoch", `Stale coordinator epoch ${epoch} (current floor ${floor})`);
+    if (epoch < floor || (options.currentEpoch && epoch > authoritative)) {
+      return err(
+        "stale_epoch",
+        `Coordinator epoch ${epoch} does not match authoritative epoch ${authoritative}`,
+      );
     }
     return ok(epoch);
   }
@@ -290,10 +293,14 @@ export function createLocalOrchestrator(options: LocalOrchestratorOptions): Orch
     async start(request: OrchestratorStartRequest) {
       const executionId = orchestratorExecutionId(request.tenantId, request.teamId, request.runId);
       const authoritative = options.currentEpoch ? await options.currentEpoch() : 1;
-      if (!Number.isInteger(request.coordinatorEpoch) || request.coordinatorEpoch < authoritative) {
+      if (
+        !Number.isInteger(request.coordinatorEpoch) ||
+        request.coordinatorEpoch < authoritative ||
+        (options.currentEpoch && request.coordinatorEpoch > authoritative)
+      ) {
         return err(
           "stale_epoch",
-          `Stale coordinator epoch ${request.coordinatorEpoch} (current ${authoritative})`,
+          `Coordinator epoch ${request.coordinatorEpoch} does not match authoritative epoch ${authoritative}`,
         );
       }
       return options.store.transaction(async (tx) => {
@@ -368,6 +375,9 @@ export function createLocalOrchestrator(options: LocalOrchestratorOptions): Orch
     },
 
     async deliverSignal(input: OrchestratorSignalInput) {
+      if (input.kind === "timer" || input.commandId.startsWith("timer:")) {
+        return err("timer_not_found", "Timer signals belong to the coordinator timer owner");
+      }
       const result = await options.store.transaction(async (tx) => {
         const run = await loadRun(tx, input.executionId);
         if (!run) return err("not_found", `Unknown execution ${input.executionId}`);
