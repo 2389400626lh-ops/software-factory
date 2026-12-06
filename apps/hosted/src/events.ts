@@ -147,6 +147,37 @@ export async function gatePass(
 }
 export type ReviewChange = Change & { riskTier?: RiskTier };
 
+export function usageFields(telemetry: Change["telemetry"]) {
+  if (!telemetry) return {};
+  const { harness: _h, model: _m, ...usage } = telemetry;
+  return { usage };
+}
+
+export async function recordTranscript(
+  b: Batch,
+  blobs: BlobStore,
+  runId: string,
+  revision: number,
+  transcript?: string,
+) {
+  if (!transcript) return;
+  const mediaType = "application/x-ndjson";
+  b.add("artifact.recorded", {
+    manifest: {
+      name: "transcript",
+      type: "harness/transcript",
+      hash: await blobs.put(transcript, mediaType),
+      mediaType,
+      createdAt: now(),
+      schemaVersion: 1,
+      sensitivity: "normal",
+      derivedFrom: [],
+      producedBy: { runId, stage: stage("implement", revision) },
+      sizeBytes: Buffer.byteLength(transcript),
+    },
+  });
+}
+
 export async function review(
   b: Batch,
   task: Task,
@@ -154,12 +185,25 @@ export async function review(
   change: ReviewChange,
   reviewers: Principal[],
   requester: Principal | undefined,
+  started = false,
+  leaseId?: string,
 ) {
   const { runId, revision } = task,
     impl = stage("implement", revision),
     verify = stage("verify", revision),
     deadline = new Date(Date.now() + 7 * 86400000).toISOString();
-  b.add("stage.started", { runId, stage: impl, kind: "agent" });
+  if (!started)
+    b.add("stage.started", {
+      runId,
+      stage: impl,
+      kind: "agent",
+      runner: task.executorMode,
+      isolation:
+        task.executorMode === "e2b" || task.executorMode === "vercel" ? "microvm" : "direct",
+      ...(change.telemetry && { harness: change.telemetry.harness }),
+      ...(change.telemetry?.model && { model: change.telemetry.model }),
+    });
+  await recordTranscript(b, blobs, runId, revision, change.transcript);
   const bindsTo = [];
   for (const [name, type, text, mediaType] of [
     ["change", "text/diff", change.diff, "text/plain"],
@@ -183,7 +227,13 @@ export async function review(
     bindsTo.push({ name, hash });
   }
   b.add("stage.submitted", { runId, stage: impl, artifacts: bindsTo });
-  b.add("stage.completed", { runId, stage: impl, outcome: "succeeded" });
+  b.add("stage.completed", {
+    runId,
+    stage: impl,
+    outcome: "succeeded",
+    ...usageFields(change.telemetry),
+  });
+  if (leaseId) b.add("lease.released", { runId, leaseId, epoch: 1, reason: "completed" });
   b.add("run.status_changed", { runId, from: "running", to: "verifying", stage: verify });
   b.add("stage.started", { runId, stage: verify, kind: "gate" });
   await gatePass(b, task, blobs, bindsTo[0]!.hash, change.evidence, `${runId}-pass-${revision}`);

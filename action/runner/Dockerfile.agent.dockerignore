@@ -27,6 +27,7 @@
 !packages/github-app/package.json
 !packages/github/package.json
 !packages/harness/package.json
+!packages/hosted-runner/package.json
 !packages/intake/package.json
 !packages/judge/package.json
 !packages/ledger/package.json
