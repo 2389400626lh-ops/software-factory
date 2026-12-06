@@ -118,7 +118,9 @@ describe("factory runner", () => {
           expect(cwd).toBe(repoDir);
           return "https://forge.example.test/owner/cached.git";
         }
-        if (program === "claude") return "test patch";
+        if (program === "claude") {
+          return "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
+        }
         if (args.includes("--binary")) return "test diff";
         return "";
       };

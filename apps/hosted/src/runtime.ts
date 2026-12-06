@@ -88,6 +88,7 @@ export async function runtime(
     return {
       governance,
       claim: worker.claim,
+      progress: worker.progress,
       report: worker.report,
       async receipt(forge: string, deliveryId: string) {
         await source.append([

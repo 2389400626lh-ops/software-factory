@@ -4,6 +4,7 @@ import { hostedPool, type Placement } from "@agentrail/sandbox/hosted-pool";
 import { VercelSandboxProvider } from "@agentrail/sandbox/vercel";
 import type { EventStore, TeamScope } from "@agentrail/store";
 import { choice, id } from "./model.ts";
+import { syntheticTranscript } from "./runner-transcript.ts";
 export const gates = ["protected_paths", "secret_scan", "tests", "typecheck", "lint"] as const;
 export type Gate = (typeof gates)[number];
 export type Task = TeamScope & {
@@ -17,7 +18,17 @@ export type Task = TeamScope & {
   revision: number;
   feedback?: string;
 };
+export type Telemetry = {
+  harness: "claude-code" | "codex" | "simulated";
+  model?: string;
+  activeMs: number;
+  costUsd: number;
+  inputTokens?: number;
+  outputTokens?: number;
+};
 export interface Change {
+  transcript?: string;
+  telemetry?: Telemetry;
   diff: string;
   summary: string;
   evidence: Record<Gate, string>;
@@ -59,7 +70,22 @@ export function simulatedExecutor(): HostedExecutor {
         ...lines.map((s) => `+${s}`),
         "",
       ].join("\n");
+      const telemetry: Telemetry = {
+        harness: "simulated",
+        model: "simulated/preview",
+        activeMs: 120,
+        inputTokens: 250,
+        outputTokens: 120,
+        costUsd: 0,
+      };
       return {
+        telemetry,
+        transcript: syntheticTranscript(
+          `${task.runId}-${task.revision}`,
+          "Prepared factory-task.md.",
+          telemetry,
+          "factory-task.md",
+        ),
         diff,
         summary: [
           `Record the requested change for ${task.repo}.`,

@@ -5,7 +5,18 @@ import type { Notifier } from "@agentrail/notify";
 import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { type BlobStore, TERMINAL, type WorkItemRequest } from "@agentrail/workflow";
-import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
+import {
+  batch,
+  config,
+  estimate,
+  gatePass,
+  intake,
+  recordTranscript,
+  review,
+  stage,
+  usageFields,
+  workflows,
+} from "./events.ts";
 import {
   type Applied,
   ApplyRefused,
@@ -19,7 +30,15 @@ import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
 import type { HostedGovernanceOptions } from "./phase5-governance.ts";
 import { dispatchRunPush } from "./push.ts";
-import { feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
+import { runnerFailureMessages } from "./runner-failures.ts";
+import {
+  failureDetail,
+  feedbackFor,
+  localKeyId,
+  modelFor,
+  reportedChange,
+  reportTrace,
+} from "./runner-jobs.ts";
 import { runnerEligible } from "./runners.ts";
 import { digest } from "./storage.ts";
 
@@ -127,11 +146,26 @@ export function coordinator(
     change: Change,
     w: Workspace,
     r: RunDetailResponse,
+    leaseId?: string,
   ) {
     const reviewers = w.members
       .filter((m) => m.role !== "viewer")
       .map((m) => ({ kind: "user" as const, id: m.userId }));
-    return review(b, task, blobs, change, reviewers, r.workItem?.requester);
+    return review(
+      b,
+      task,
+      blobs,
+      change,
+      reviewers,
+      r.workItem?.requester,
+      r.events.some(
+        (e) =>
+          e.type === "stage.started" &&
+          e.payload.stage.id === "implement" &&
+          e.payload.stage.attempt === task.revision,
+      ),
+      leaseId,
+    );
   }
   function cancelOwner(b: ReturnType<typeof batch>, r: RunDetailResponse) {
     const from = r.run.status;
@@ -195,6 +229,30 @@ export function coordinator(
   function checkRunner(w: Workspace, runnerId: string) {
     const runner = w.runners?.find((row) => row.id === runnerId);
     if (!runner || !runnerEligible(runner, directory)) fail(401, "Invalid runner token");
+    return runner;
+  }
+  async function activeClaim(
+    writer: CoreSource,
+    tx: StoreTransaction,
+    w: Workspace,
+    runnerId: string,
+    input: Record<string, unknown>,
+    runId: string,
+  ) {
+    checkRunner(w, runnerId);
+    const lease = JSON.parse((await tx.get("checkpoint", queueKey(runId))) || "{}");
+    const r = await writer.getRun(runId);
+    if (
+      !(await allowed(tx, runId)) ||
+      r?.run.status !== "running" ||
+      !runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)) ||
+      lease.owner !== runnerId ||
+      (input.leaseId !== undefined && lease.leaseId !== input.leaseId) ||
+      lease.until <= Date.now() ||
+      lease.revision !== input.revision
+    )
+      fail(409, "No active claim for this revision");
+    return { lease, r };
   }
   async function prepareRun(
     executor: HostedExecutor,
@@ -1044,7 +1102,7 @@ export function coordinator(
         );
       });
     },
-    async claim(w: Workspace, runnerId: string) {
+    async claim(w: Workspace, runnerId: string, agent?: unknown) {
       return command(async (writer, tx) => {
         const runs = (await writer.listRuns()).filter((r) => r.status === "running").reverse();
         for (const run of runs) {
@@ -1080,16 +1138,48 @@ export function coordinator(
             continue;
           }
           const { title, body, revision, repo, runId } = task;
+          const runner = checkRunner(w, runnerId);
+          const leaseId = id(),
+            until = Date.now() + 5 * 60_000;
+          const impl = stage("implement", revision);
+          const startedKey = `local-runner-started/${runId}/${revision}`;
+          const b = batch(runId);
+          if (lease.leaseId) b.add("lease.expired", { leaseId: lease.leaseId, runId, epoch: 1 });
+          if (!(await tx.get("checkpoint", startedKey))) {
+            const claude = agent === "claude" || (agent !== "codex" && runner.capabilities.claude);
+            b.add("stage.started", {
+              runId,
+              stage: impl,
+              kind: "agent",
+              harness: claude ? "claude-code" : "codex",
+              runner: "local",
+              pool: "local-runner",
+              isolation: "direct",
+              leaseId,
+            });
+            await tx.put("checkpoint", startedKey, "1");
+          }
+          b.add("lease.granted", {
+            leaseId,
+            runId,
+            stage: impl,
+            worker: runner.id,
+            pool: "local-runner",
+            epoch: 1,
+            expiresAt: new Date(until).toISOString(),
+            heartbeatSeconds: 15,
+          });
+          await append(writer, b, tx);
           await tx.put(
             "checkpoint",
             key,
-            JSON.stringify({ owner: runnerId, revision, until: Date.now() + 5 * 60_000 }),
+            JSON.stringify({ owner: runnerId, leaseId, revision, until, started: true }),
           );
-          checkRunner(w, runnerId);
           const feedback = feedbackFor(detail);
           return {
             runId,
             title,
+            leaseId,
             revision,
             repo,
             ...(body && { body }),
@@ -1099,33 +1189,63 @@ export function coordinator(
         return null;
       });
     },
+    async progress(w: Workspace, runnerId: string, input: Record<string, unknown>) {
+      const runId = field(input, "runId");
+      await command(async (writer, tx) => {
+        const { lease } = await activeClaim(writer, tx, w, runnerId, input, runId);
+        if (!lease.leaseId) fail(409, "Claim does not support renewal");
+        lease.until = Date.now() + 5 * 60_000;
+        const b = batch(runId);
+        b.add("lease.renewed", {
+          runId,
+          leaseId: lease.leaseId,
+          epoch: 1,
+          expiresAt: new Date(lease.until).toISOString(),
+        });
+        await append(writer, b, tx);
+        await tx.put("checkpoint", queueKey(runId), JSON.stringify(lease));
+      });
+    },
     async report(w: Workspace, runnerId: string, input: Record<string, unknown>) {
       const runId = field(input, "runId");
       const committed = await command(async (writer, tx) => {
-        const lease = JSON.parse((await tx.get("checkpoint", queueKey(runId))) || "{}");
-        const r = await writer.getRun(runId);
-        if (
-          !(await allowed(tx, runId)) ||
-          r?.run.status !== "running" ||
-          !runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)) ||
-          lease.owner !== runnerId ||
-          lease.until <= Date.now() ||
-          lease.revision !== input.revision
-        )
-          fail(409, "No active claim for this revision");
+        const { lease, r } = await activeClaim(writer, tx, w, runnerId, input, runId);
         const b = batch(runId);
         if (input.outcome === "failed") {
+          const trace = reportTrace(input);
+          const code =
+            typeof input.reasonCode === "string" &&
+            Object.hasOwn(runnerFailureMessages, input.reasonCode)
+              ? input.reasonCode
+              : "executor_failed";
+          if (code !== "secret_detected")
+            await recordTranscript(b, blobs, runId, lease.revision, trace.transcript);
+          if (lease.started)
+            b.add("stage.completed", {
+              runId,
+              stage: stage("implement", lease.revision),
+              outcome: "failed",
+              error: { code, message: failureDetail(code) },
+              ...usageFields(trace.telemetry),
+            });
+          if (lease.leaseId)
+            b.add("lease.released", {
+              leaseId: lease.leaseId,
+              runId,
+              epoch: 1,
+              reason: "completed",
+            });
           b.add("run.status_changed", {
             runId,
             from: "running",
             to: "failed",
             reason: "executor_failed",
-            detail: "The local runner could not prepare this revision.",
+            detail: failureDetail(input.reasonCode),
           });
         } else if (input.outcome === "prepared") {
           const task = taskOf(w, r);
           if (task.revision !== lease.revision) fail(409, "Revision changed");
-          await recordReview(b, task, reportedChange(input), w, r);
+          await recordReview(b, task, reportedChange(input), w, r, lease.leaseId);
           const contributor = w.runners?.find((row) => row.id === runnerId)?.ownerId;
           if (contributor)
             await tx.put("checkpoint", `review-contributor/${runId}/${task.revision}`, contributor);
