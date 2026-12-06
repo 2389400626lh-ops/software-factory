@@ -72,6 +72,10 @@ const WorkflowsScreen = lazy(() =>
   import("./screens/WorkflowsScreen.tsx").then((m) => ({ default: m.WorkflowsScreen })),
 );
 
+const OperatorScreen = lazy(() =>
+  import("./phase4/OperatorScreen.tsx").then((m) => ({ default: m.OperatorScreen })),
+);
+
 const rootRoute = createRootRoute({ component: Shell });
 
 const inboxRoute = createRoute({
@@ -155,6 +159,7 @@ const routeTree = rootRoute.addChildren([
   runRoute,
   planRoute,
   orgAuditRoute,
+  page("/operator", OperatorScreen),
   page("/work-items", gated(WorkItemsScreen, "workItems", "Work items")),
   page("/work-items/new", gated(NewWorkItemScreen, "workItems", "New work item")),
   page("/workflows", gated(WorkflowsScreen, "workflows", "Workflows")),

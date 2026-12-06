@@ -39,6 +39,7 @@ import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
 import { asSessionEvent } from "../model/session.ts";
 import type { Principal, RunDetail } from "../model/types.ts";
+import { operatorRequest } from "../phase4/client.ts";
 import {
   API_ACTIONS,
   isRefusal,
@@ -611,6 +612,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
 
   return {
     ...teamHttp,
+    operatorRequest: operatorRequest((path, init) => fetchFn(url(path), init)),
     source: "api",
     capabilities,
     // In solo mode GET me is the factory's owner

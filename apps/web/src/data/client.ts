@@ -192,6 +192,7 @@ export type BlobText = { hash: string; mediaType: string; text: string };
 
 export interface FactoryClient {
   readonly source: DataSource;
+  operatorRequest?: import("../phase4/client.ts").OperatorRequest;
   readonly capabilities: Capabilities;
   /**
    * The factory's owner. The engine lets the owner answer an agent's question on anyone's run

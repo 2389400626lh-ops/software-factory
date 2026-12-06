@@ -1,0 +1,58 @@
+.sf-operator__form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-block: 0.75rem;
+}
+
+.sf-operator label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.sf-operator input,
+.sf-operator select {
+  color: inherit;
+  font: inherit;
+  border: 1px solid currentColor;
+  border-radius: 0.375rem;
+  padding: 0.375rem 0.5rem;
+  max-inline-size: 100%;
+}
+
+.sf-operator__details {
+  display: grid;
+  gap: 0.375rem;
+  margin-block: 0.5rem;
+}
+
+.sf-operator__details > div {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(0, 3fr);
+  gap: 1rem;
+}
+
+.sf-operator__details dt {
+  font-weight: 600;
+}
+
+.sf-operator__details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sf-operator__audits {
+  display: grid;
+  gap: 1rem;
+  padding-inline-start: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .sf-operator__details > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.125rem;
+  }
+}
