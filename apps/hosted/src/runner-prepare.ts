@@ -1,10 +1,18 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Change } from "./executor.ts";
 import type { RunnerCapabilities } from "./model.ts";
+import { lstatIfPresent, verifyScripts } from "./runner-checks.ts";
+import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./runner-failures.ts";
+
+export { RunnerPrepareError };
+
+export type RunnerOptions = {
+  agent?: "auto" | "claude" | "codex";
+  checks?: "auto" | "docker" | "host" | "skip";
+};
 
 export type Job = {
   runId: string;
@@ -27,8 +35,13 @@ export const execute: Exec = (program, args, cwd, signal, input) =>
       program,
       args,
       { cwd, signal, encoding: "utf8", maxBuffer: 2 * 1024 * 1024 },
-      (error, stdout) => {
-        if (error) reject(Error(`${program} failed`));
+      (error, stdout, stderr) => {
+        if (error)
+          reject(
+            Error(
+              `${program} failed (${error.code ?? error.signal ?? "unknown"}): ${diagnostic(stderr ?? "")}`,
+            ),
+          );
         else accept(stdout);
       },
     );
@@ -51,55 +64,42 @@ export function previewChange(job: Job): Change {
   };
 }
 
-async function checkScript(
-  exec: Exec,
-  repo: string,
-  cwd: string,
-  script: string,
-  signal: AbortSignal,
-) {
-  const container = `sf-p3-h05a-${randomUUID()}`;
-  const args = [
-    "run",
-    "--rm",
-    "--name",
-    container,
-    "--network",
-    "none",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--pids-limit",
-    "256",
-    "--memory",
-    "2g",
-    "-v",
-    `${cwd}:/repo:ro`,
-    "-w",
-    "/repo",
-  ];
-  if ((await lstat(join(repo, "node_modules")).catch(() => null))?.isDirectory())
-    args.push("-v", `${join(repo, "node_modules")}:/repo/node_modules:ro`);
-  // Copy into the disposable container so tests can create build output.
-  try {
-    await exec(
-      "docker",
-      [
-        ...args,
-        "oven/bun:1.4.5",
-        "sh",
-        "-ec",
-        'cp -R /repo /tmp/check && cd /tmp/check && exec bun run "$1"',
-        "check",
-        script,
-      ],
-      cwd,
-      signal,
-    );
-  } finally {
-    if (signal.aborted)
-      await exec("docker", ["rm", "-f", container], cwd, AbortSignal.timeout(5000)).catch(() => {});
+export async function repositoryOrigin(exec: Exec, repo: string, signal: AbortSignal) {
+  const url = (await exec("git", ["remote", "get-url", "origin"], repo, signal)).trim();
+  return url
+    .replace(/\/$/, "")
+    .replace(/\.git$/, "")
+    .split(/[:/]/)
+    .slice(-2)
+    .join("/");
+}
+
+async function checkLinks(cwd: string, paths: string[]) {
+  for (const path of paths) {
+    if (!(await lstatIfPresent(join(cwd, path)))?.isSymbolicLink()) continue;
+    // Walk components in filesystem order. Normalizing ".." before following a
+    // link can hide an escape. Relative dangling links inside the clone are safe.
+    const parent = dirname(path);
+    const parts = parent === "." ? [] : parent.split(sep);
+    const pending = [basename(path)];
+    let links = 0;
+    while (pending.length) {
+      const part = pending.pop();
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (!parts.pop()) throw new RunnerPrepareError("symlink_escape");
+        continue;
+      }
+      if (part.toLowerCase() === ".git") throw new RunnerPrepareError("symlink_escape");
+      const file = join(cwd, ...parts, part);
+      if ((await lstatIfPresent(file))?.isSymbolicLink()) {
+        const target = await readlink(file);
+        if (isAbsolute(target) || ++links > 40) throw new RunnerPrepareError("symlink_escape");
+        pending.push(...target.split(sep).reverse());
+      } else {
+        parts.push(part);
+      }
+    }
   }
 }
 
@@ -109,41 +109,46 @@ export async function prepareChange(
   caps: RunnerCapabilities,
   exec: Exec,
   signal: AbortSignal,
+  options: RunnerOptions = {},
 ): Promise<Change> {
-  if (!caps.claude) throw Error("Claude CLI required");
+  const agent =
+    options.agent && options.agent !== "auto" ? options.agent : caps.claude ? "claude" : "codex";
+  if (!caps[agent]) throw new RunnerPrepareError("agent_missing");
   const repo = resolve(repoDir);
-  const remote = (await exec("git", ["remote", "get-url", "origin"], repo, signal)).trim();
-  const remotePath = remote
-    .replace(/\.git\/?$/, "")
-    .split(/[:/]/)
-    .slice(-2)
-    .join("/");
-  if (remotePath.toLowerCase() !== job.repo.toLowerCase()) throw Error("Repository mismatch");
-  const tmp = await mkdtemp(join(tmpdir(), "sf-local-runner-"));
+  let stage: RunnerFailureCode = "repo_mismatch";
+  let tmp: string | undefined;
   try {
+    if ((await repositoryOrigin(exec, repo, signal)).toLowerCase() !== job.repo.toLowerCase())
+      throw new RunnerPrepareError("repo_mismatch");
+    stage = "clone_failed";
+    tmp = await mkdtemp(join(tmpdir(), "sf-local-runner-"));
     const cwd = join(tmp, "repo");
     await exec("git", ["clone", "--local", "--no-hardlinks", "--", repo, cwd], tmp, signal);
     const run = (name: string, args: string[], input?: string) =>
       exec(name, args, cwd, signal, input);
-    const patch = await run(
-      "claude",
+    stage = "agent_failed";
+    const output = await run(
+      agent,
+      agent === "claude"
+        ? [
+            "-p",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--settings",
+            '{"disableAllHooks":true}',
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            "Read,Glob,Grep,Edit,Write",
+            "--allowedTools",
+            "Read,Glob,Grep,Edit,Write",
+          ]
+        : ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "-"],
       [
-        "-p",
-        "--setting-sources",
-        "user",
-        "--strict-mcp-config",
-        "--settings",
-        '{"disableAllHooks":true}',
-        "--disable-slash-commands",
-        "--permission-mode",
-        "dontAsk",
-        "--tools",
-        "Read,Glob,Grep",
-        "--allowedTools",
-        "Read,Glob,Grep",
-      ],
-      [
-        "Inspect this repository and return only a unified git diff implementing the task. Include new files in the diff.",
+        "Edit or create files directly in this repository to implement the task. Do not commit. Avoid protected paths (.git, .github, .env, .claude, auth, billing, migrations, infra, .factory). Finish with a brief 1-2 sentence summary.",
         job.title,
         job.body,
         job.feedback,
@@ -151,11 +156,28 @@ export async function prepareChange(
         .filter(Boolean)
         .join("\n\n"),
     );
-    await run(
-      "git",
-      ["apply", "--index", "--whitespace=error", "-"],
-      patch.replace(/^```(?:diff|patch)?\r?\n|^```\s*$/gm, "").replace(/\n?$/, "\n"),
-    );
+
+    stage = "patch_invalid";
+    if (await run("git", ["status", "--porcelain", "-z"])) {
+      const paths = await run("git", [
+        "ls-files",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+        "-z",
+      ]);
+      await checkLinks(cwd, paths.split("\0").filter(Boolean));
+      await run("git", ["add", "-A"]);
+    } else {
+      const start = output.search(/^diff --git /m);
+      if (start < 0) throw new RunnerPrepareError("no_changes");
+      const patch = output.slice(start).split(/^```[ \t]*\r?$/m)[0]!;
+      await run(
+        "git",
+        ["apply", "--index", "--whitespace=nowarn", "-"],
+        patch.replace(/\n?$/, "\n"),
+      );
+    }
     const diff = await run("git", [
       "diff",
       "--cached",
@@ -163,7 +185,7 @@ export async function prepareChange(
       "--no-ext-diff",
       "--no-textconv",
     ]);
-    if (!diff.trim()) throw Error("No changes");
+    if (!diff.trim()) throw new RunnerPrepareError("no_changes");
     const paths = await run("git", ["diff", "--cached", "--name-only", "--no-renames", "-z"]);
     if (
       paths
@@ -174,43 +196,24 @@ export async function prepareChange(
           ),
         )
     )
-      throw Error("Protected path");
+      throw new RunnerPrepareError("protected_path");
     if (
       /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sfr_[a-z\d_-]{43}|sk-ant-[a-z\d_-]{15,}|gh[pousr]_[a-z\d]{24,})/i.test(
         diff,
       )
     )
-      throw Error("Potential secret in diff");
-    const evidence = {
-      protected_paths: "Checked changed paths for protected configuration.",
-      secret_scan: "Scanned the patch for credential patterns.",
-      tests: "No test script declared.",
-      typecheck: "No typecheck script declared.",
-      lint: "No lint script declared.",
-    };
-    const manifest = join(cwd, "package.json");
-    const info = await lstat(manifest).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    });
-    if (info) {
-      if (!info.isFile()) throw Error("Invalid package manifest");
-      const scripts = JSON.parse(await readFile(manifest, "utf8")).scripts ?? {};
-      const commands = scripts.check
-        ? ["check"]
-        : ["test", "typecheck", "lint"].filter((k) => scripts[k]);
-      for (const script of commands) {
-        if (!caps.docker) throw Error("Docker required for isolated repository checks");
-        await checkScript(exec, repo, cwd, script, signal);
-        const note = `bun run ${script} exited successfully.`;
-        if (script === "check")
-          Object.assign(evidence, { tests: note, typecheck: note, lint: note });
-        else if (script === "test") evidence.tests = note;
-        else if (script === "lint" || script === "typecheck") evidence[script] = note;
-      }
-    }
+      throw new RunnerPrepareError("secret_detected");
+    const changed = paths.split("\0").filter(Boolean);
+    await checkLinks(cwd, changed);
+    stage = "checks_failed";
+    const evidence = await verifyScripts(exec, repo, cwd, signal, caps, changed, options.checks);
+    signal.throwIfAborted();
     return { diff, summary: job.title, evidence };
+  } catch (error) {
+    if (signal.aborted) throw new RunnerPrepareError("timeout");
+    if (error instanceof RunnerPrepareError) throw error;
+    throw new RunnerPrepareError(stage, error instanceof Error ? error.message : "");
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    if (tmp) await rm(tmp, { recursive: true, force: true });
   }
 }

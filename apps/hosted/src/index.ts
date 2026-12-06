@@ -63,7 +63,7 @@ import {
 } from "./phase5-governance.ts";
 import { type HostedPlacement, hostedSinks } from "./placement.ts";
 import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
-import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
+import { identifyRunner, manageRunners, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
 import { catalogScimStore, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 import {
@@ -326,9 +326,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
       if (protocol === "heartbeat")
         return Response.json({
           ok: true,
-          workspaceId: w.id,
           workspaceName: w.name,
-          runner: runnerView(runner),
+          repos: w.repos.map((r) => r.fullName),
         });
       const rt = await activeRuntime(w);
       if (protocol === "claim") return Response.json({ job: await rt.claim(w, runner.id) });
