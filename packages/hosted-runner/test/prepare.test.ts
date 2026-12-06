@@ -219,4 +219,123 @@ describe("prepare helpers", () => {
       ),
     ).rejects.toMatchObject({ code: "secret_detected" });
   });
+
+  it("tolerates pre-existing base check failures while still rejecting regressions", async () => {
+    const repoDir = await makeTempRepo({ check: "echo check" });
+    const signal = new AbortController().signal;
+    const makeExitErr = (code: number) =>
+      Object.assign(new Error(`bun failed (${code}): type error`), { exitCode: code });
+
+    // Base commit already fails check -> keep diff and record baseline warning evidence.
+    const preexisting = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: false, os: "linux" },
+      (program, args, cwd, sig, input) => {
+        if (program === "claude") return Promise.resolve(validPatch);
+        if (program === "bun") return Promise.reject(makeExitErr(1));
+        return execute(program, args, cwd, sig, input);
+      },
+      signal,
+      { isolation: "preisolated" },
+    );
+    expect(preexisting.diff).toContain("+new");
+    expect(preexisting.evidence.tests).toContain("pre-existing baseline failure");
+
+    // Base commit passes check, proposed change fails -> reject with checks_failed when repair is disabled.
+    let bunCalls = 0;
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: false, os: "linux" },
+        (program, args, cwd, sig, input) => {
+          if (program === "claude") return Promise.resolve(validPatch);
+          if (program === "bun") {
+            bunCalls += 1;
+            return bunCalls === 1 ? Promise.reject(makeExitErr(1)) : Promise.resolve("");
+          }
+          return execute(program, args, cwd, sig, input);
+        },
+        signal,
+        { isolation: "preisolated", checkRepairAttempts: 0 },
+      ),
+    ).rejects.toMatchObject({ code: "checks_failed" });
+    expect(bunCalls).toBe(2);
+
+    // Bounded repair loop: agent fixes a genuine regression on a follow-up turn.
+    let agentTurns = 0;
+    const prompts: string[] = [];
+    const repaired = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: false, os: "linux" },
+      async (program, args, cwd, sig, input) => {
+        if (program === "claude") {
+          agentTurns += 1;
+          prompts.push(input ?? "");
+          await writeFile(join(cwd, "README.md"), agentTurns === 1 ? "broken\n" : "fixed\n");
+          return agentTurns === 1 ? "Initial edit" : "Fixed check error";
+        }
+        if (program === "bun") {
+          const content = await readFile(join(cwd, "README.md"), "utf8");
+          if (content === "broken\n") throw makeExitErr(1);
+          return "";
+        }
+        return execute(program, args, cwd, sig, input);
+      },
+      signal,
+      { isolation: "preisolated", checkRepairAttempts: 1 },
+    );
+    expect(agentTurns).toBe(2);
+    expect(prompts[1]).toContain("Verification checks failed after your edits");
+    expect(prompts[1]).toContain("type error");
+    expect(repaired.diff).toContain("+fixed");
+    expect(repaired.evidence.tests).toContain("exited successfully");
+  });
+
+  it("starts temporary run clones from origin/main when local HEAD is behind it", async () => {
+    const repoDir = await makeTempRepo({});
+    const signal = new AbortController().signal;
+    const git = (...args: string[]) => execute("git", args, repoDir, signal);
+    const oldSha = (await git("rev-parse", "HEAD")).trim();
+    await writeFile(join(repoDir, "README.md"), "upstream\n");
+    await git("add", "README.md");
+    await git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.test",
+      "commit",
+      "-m",
+      "Upstream commit",
+    );
+    const upstreamSha = (await git("rev-parse", "HEAD")).trim();
+    await git("update-ref", "refs/remotes/origin/main", upstreamSha);
+    await git("reset", "--hard", oldSha);
+
+    let seenReadme = "";
+    const change = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: false },
+      async (program, args, cwd, sig, input) => {
+        if (program === "claude") {
+          seenReadme = await readFile(join(cwd, "README.md"), "utf8");
+          await writeFile(join(cwd, "README.md"), "upstream + edit\n");
+          return "Updated";
+        }
+        return execute(program, args, cwd, sig, input);
+      },
+      signal,
+      { checks: "skip" },
+    );
+
+    expect(seenReadme).toBe("upstream\n");
+    expect(change.diff).toContain("-upstream");
+    expect(change.diff).toContain("+upstream + edit");
+    // Operator's checkout stays untouched at oldSha.
+    expect((await git("rev-parse", "HEAD")).trim()).toBe(oldSha);
+    expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("old\n");
+  });
 });

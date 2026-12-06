@@ -169,10 +169,31 @@ async function runHosted(
     }
     return response;
   };
+  const rawAgent = args.agent ?? io.env.FACTORY_AGENT;
+  if (
+    rawAgent !== undefined &&
+    rawAgent !== "auto" &&
+    rawAgent !== "claude" &&
+    rawAgent !== "codex"
+  ) {
+    throw new Error("Invalid FACTORY_AGENT; expected auto, claude, or codex");
+  }
+  const rawChecks = args.checks ?? io.env.FACTORY_CHECKS;
+  if (
+    rawChecks !== undefined &&
+    rawChecks !== "auto" &&
+    rawChecks !== "docker" &&
+    rawChecks !== "host" &&
+    rawChecks !== "skip"
+  ) {
+    throw new Error("Invalid FACTORY_CHECKS; expected auto, docker, host, or skip");
+  }
   const metadata = { ...capabilities(io), version: io.version, arch: process.arch, isolation };
   await runRunner(
     {
       ...args,
+      ...(rawAgent && { agent: rawAgent }),
+      ...(rawChecks && { checks: rawChecks }),
       url,
       token,
       isolation,

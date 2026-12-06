@@ -118,5 +118,17 @@ describe("platform helpers", () => {
       })) as unknown as typeof import("node:child_process").spawnSync,
     });
     expect(caps).toEqual({ docker: false, claude: true, codex: false, os: "linux" });
+
+    const dockerArgs: string[][] = [];
+    expect(
+      probeTool("docker", {
+        platform: "darwin",
+        spawn: vi.fn((_cmd: string, args?: readonly string[]) => {
+          dockerArgs.push([...(args ?? [])]);
+          return { status: 0 } as SpawnSyncReturns<Buffer>;
+        }) as unknown as typeof import("node:child_process").spawnSync,
+      }),
+    ).toBe(true);
+    expect(dockerArgs).toEqual([["info"]]);
   });
 });

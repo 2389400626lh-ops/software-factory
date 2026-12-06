@@ -46,6 +46,10 @@ describe("factory runner", () => {
 
   it("rejects flags that belong to other subcommands", () => {
     expect(parseArgs(["runner", "status", "--token", "test-token-unused"]).command).toBe("error");
+    expect(parseArgs(["runner", "run", "--checks", "host", "--agent", "codex"]).command).toBe(
+      "runner",
+    );
+    expect(parseArgs(["runner", "run", "--checks", "bogus"]).command).toBe("error");
   });
 
   it("reports the active mode, required tools and health check as JSON", async () => {

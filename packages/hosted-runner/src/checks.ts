@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { lstat, readFile, symlink } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunnerPrepareError } from "./failures.ts";
 import { toDockerHostPath } from "./platform.ts";
+import { resolveHostNodeEnv } from "./runtime-env.ts";
 import type {
   CheckScriptRunner,
   Exec,
@@ -120,7 +122,93 @@ async function dockerCheck(
 export interface VerifyScriptsOptions {
   isolation?: IsolationMode;
   platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
   runNativeCheck?: CheckScriptRunner;
+  baselineTolerance?: boolean;
+}
+
+export function isScriptExitFailure(error: unknown): boolean {
+  if (!error || error instanceof RunnerPrepareError || !(error instanceof Error)) return false;
+  const code = (error as { exitCode?: unknown }).exitCode;
+  if (typeof code === "number" && Number.isInteger(code) && code >= 1 && code <= 125) return true;
+  return /failed \(([1-9]\d?|1[01]\d|12[0-5])\):/.test(error.message);
+}
+
+async function baseAlsoFails(
+  exec: Exec,
+  cwd: string,
+  modules: string,
+  hasModules: boolean,
+  manager: string,
+  script: string,
+  signal: AbortSignal,
+  checkEnv: NodeJS.ProcessEnv | undefined,
+): Promise<boolean> {
+  let baseTmp: string | undefined;
+  try {
+    const headSha = (await exec("git", ["rev-parse", "--verify", "HEAD"], cwd, signal)).trim();
+    if (!/^[0-9a-f]{40,64}$/i.test(headSha)) return false;
+    baseTmp = await mkdtemp(join(tmpdir(), "sf-local-runner-base-"));
+    const baseDir = join(baseTmp, "repo");
+    await exec(
+      "git",
+      [
+        "clone",
+        "--local",
+        "--no-hardlinks",
+        "--no-checkout",
+        "-c",
+        "core.autocrlf=false",
+        "--",
+        cwd,
+        baseDir,
+      ],
+      baseTmp,
+      signal,
+    );
+    await exec("git", ["fetch", "--no-tags", "--", cwd, headSha], baseDir, signal);
+    await exec("git", ["checkout", "--detach", "FETCH_HEAD"], baseDir, signal);
+    if (hasModules && !(await lstatIfPresent(join(baseDir, "node_modules")))) {
+      await symlink(modules, join(baseDir, "node_modules"), "dir");
+    }
+    try {
+      await exec(manager, ["run", script], baseDir, signal, undefined, undefined, checkEnv);
+      return false;
+    } catch (baseError) {
+      return !signal.aborted && isScriptExitFailure(baseError);
+    }
+  } catch {
+    return false;
+  } finally {
+    if (baseTmp) await rm(baseTmp, { recursive: true, force: true });
+  }
+}
+
+async function runHostScript(
+  exec: Exec,
+  cwd: string,
+  modules: string,
+  hasModules: boolean,
+  manager: string,
+  script: string,
+  signal: AbortSignal,
+  checkEnv: NodeJS.ProcessEnv | undefined,
+  allowBaseline: boolean,
+): Promise<{ baselineFailure: boolean }> {
+  try {
+    await exec(manager, ["run", script], cwd, signal, undefined, undefined, checkEnv);
+    return { baselineFailure: false };
+  } catch (error) {
+    if (
+      !signal.aborted &&
+      allowBaseline &&
+      isScriptExitFailure(error) &&
+      (await baseAlsoFails(exec, cwd, modules, hasModules, manager, script, signal, checkEnv))
+    ) {
+      return { baselineFailure: true };
+    }
+    throw error;
+  }
 }
 
 export async function verifyScripts(
@@ -154,7 +242,7 @@ export async function verifyScripts(
   const scripts = pkg.scripts ?? {};
   const manager = await packageManager(cwd, pkg.packageManager);
   const modules = join(repo, "node_modules");
-  const hasModules = (await lstatIfPresent(modules))?.isDirectory();
+  const hasModules = Boolean((await lstatIfPresent(modules))?.isDirectory());
   const platform = options.platform ?? process.platform;
   const os = caps.os ?? platform;
   const isolation = options.isolation ?? "docker";
@@ -167,13 +255,31 @@ export async function verifyScripts(
     : ["test", "typecheck", "lint"].filter((k) => scripts[k]);
   if (commands.length === 0) return evidence;
 
+  const allowBaseline = options.baselineTolerance !== false && !manifestChanged;
+
   if (isolation === "preisolated") {
+    const nodeRuntime = await resolveHostNodeEnv(cwd, pkg, {
+      platform,
+      ...(options.env ? { env: options.env } : {}),
+    });
     for (const script of commands) {
       if (hasModules && !(await lstatIfPresent(join(cwd, "node_modules")))) {
         await symlink(modules, join(cwd, "node_modules"), "dir");
       }
-      await exec(manager, ["run", script], cwd, signal);
-      const note = `${manager} run ${script} exited successfully (pre-isolated sandbox).`;
+      const { baselineFailure } = await runHostScript(
+        exec,
+        cwd,
+        modules,
+        hasModules,
+        manager,
+        script,
+        signal,
+        nodeRuntime?.env,
+        allowBaseline,
+      );
+      const note = baselineFailure
+        ? `${manager} run ${script} failed on proposed changes and also fails on the unmodified base commit (pre-existing baseline failure; pre-isolated sandbox).`
+        : `${manager} run ${script} exited successfully (pre-isolated sandbox).`;
       if (script === "check") Object.assign(evidence, { tests: note, typecheck: note, lint: note });
       else if (script === "test") evidence.tests = note;
       else if (script === "lint" || script === "typecheck") evidence[script] = note;
@@ -209,15 +315,33 @@ export async function verifyScripts(
     checks === "host" ||
     ((checks ?? "auto") === "auto" && os === "darwin" && hasModules && !manifestChanged);
   let image = "";
-  if (!host) {
+  let checkEnv: NodeJS.ProcessEnv | undefined;
+  if (host) {
+    const nodeRuntime = await resolveHostNodeEnv(cwd, pkg, {
+      platform,
+      ...(options.env ? { env: options.env } : {}),
+    });
+    checkEnv = nodeRuntime?.env;
+  } else {
     if (!caps.docker) throw new RunnerPrepareError("docker_required");
     image = await checkImage(exec, cwd, signal, manager, pkg.packageManager);
   }
   for (const script of commands) {
+    let baselineFailure = false;
     if (host) {
       if (hasModules && !(await lstatIfPresent(join(cwd, "node_modules"))))
         await symlink(modules, join(cwd, "node_modules"), "dir");
-      await exec(manager, ["run", script], cwd, signal);
+      ({ baselineFailure } = await runHostScript(
+        exec,
+        cwd,
+        modules,
+        hasModules,
+        manager,
+        script,
+        signal,
+        checkEnv,
+        allowBaseline,
+      ));
     } else {
       await dockerCheck(
         exec,
@@ -227,11 +351,13 @@ export async function verifyScripts(
         signal,
         manager,
         image,
-        os === "linux" && Boolean(hasModules),
+        os === "linux" && hasModules,
         platform,
       );
     }
-    const note = `${manager} run ${script} exited successfully${host ? " (host check)" : ""}.`;
+    const note = baselineFailure
+      ? `${manager} run ${script} failed on proposed changes and also fails on the unmodified base commit (pre-existing baseline failure; host check).`
+      : `${manager} run ${script} exited successfully${host ? " (host check)" : ""}.`;
     if (script === "check") Object.assign(evidence, { tests: note, typecheck: note, lint: note });
     else if (script === "test") evidence.tests = note;
     else if (script === "lint" || script === "typecheck") evidence[script] = note;

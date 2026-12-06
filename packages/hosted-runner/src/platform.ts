@@ -165,8 +165,12 @@ export interface ProbeOptions extends PlatformLookupOptions {
   spawn?: typeof spawnSync;
 }
 
-export function probeTool(name: string, options: ProbeOptions = {}): boolean {
-  const spec = buildSpawnSpec(name, ["--version"], options);
+export function probeTool(
+  name: string,
+  options: ProbeOptions = {},
+  args: readonly string[] = name === "docker" ? ["info"] : ["--version"],
+): boolean {
+  const spec = buildSpawnSpec(name, args, options);
   const spawn = options.spawn ?? spawnSync;
   const result = spawn(spec.command, spec.args, {
     stdio: "ignore",
