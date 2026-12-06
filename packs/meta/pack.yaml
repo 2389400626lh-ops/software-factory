@@ -1,0 +1,12 @@
+name: meta
+version: "1"
+description: Reviewed factory improvements with independent replay confirmation.
+files:
+  - path: profiles/meta-propose.yaml
+    sha256: ee5bffc6125b259317e958640729c910ae63afc4eeafdf7b410164ab8aa577b2
+  - path: skills/meta/README.md
+    sha256: 72b5e490bdf570ec9e36f59f1bdf36e7ae98643ca79057e67871cb6fec183439
+  - path: skills/meta/schemas/eval-report.schema.json
+    sha256: f209b1fb36c41c255a6be8c4cb01473b10ef22020822096919671edfc0073887
+  - path: workflows/meta.improve.yaml
+    sha256: a9531642059b013e4d8f8d91d586577e8a98169d633b41a3a0da2ba60bd23b79

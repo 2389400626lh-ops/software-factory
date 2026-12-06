@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "diff",
+    "baseline",
+    "candidate",
+    "holdout",
+    "confirmation",
+    "minCases",
+    "noise",
+    "target"
+  ],
+  "properties": {
+    "diff": {
+      "$ref": "#/$defs/hash"
+    },
+    "baseline": {
+      "$ref": "#/$defs/hash"
+    },
+    "candidate": {
+      "$ref": "#/$defs/hash"
+    },
+    "holdout": {
+      "$ref": "#/$defs/hash"
+    },
+    "confirmation": {
+      "$ref": "#/$defs/hash"
+    },
+    "minCases": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "noise": {
+      "type": "number",
+      "minimum": 0
+    },
+    "target": {
+      "enum": ["acceptance", "revert_rate", "review_minutes", "cost"]
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

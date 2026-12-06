@@ -1,0 +1,6 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  { name: meta-propose, description: "Reads ledger findings and proposes one small config change." }
+spec:
+  context: { budget_tokens: 12000, include: [conventions] }
