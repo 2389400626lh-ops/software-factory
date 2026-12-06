@@ -4,7 +4,7 @@ import { leaseStreamOf } from "../fanout.ts";
 import { agentAttempts, TERMINAL } from "../state.ts";
 import { close, finish } from "./close.ts";
 import { awhile, type DispatchContext, kick } from "./context.ts";
-import { current, live } from "./lease.ts";
+import { current, live, withdrawalCheck } from "./lease.ts";
 import { slotOf } from "./matching.ts";
 import { retryRevocations } from "./revocations.ts";
 
@@ -36,7 +36,12 @@ export async function sweep(
       if (cur.phase !== "leased" || !cur.lease || opts.skip?.(cur.lease.leaseId)) continue;
       const stream = runStream(runId);
       const leaseStream = leaseStreamOf(runId, cur.stage);
-      const claimed = await core.leases.claim(leaseStream, SWEEPER, ttl);
+      const claimed = await core.leases.claim(
+        leaseStream,
+        SWEEPER,
+        ttl,
+        withdrawalCheck(context, leaseStream),
+      );
       if (!claimed.ok) continue;
       const { lease } = claimed;
       const stalled = await engine.handle({

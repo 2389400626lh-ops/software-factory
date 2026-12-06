@@ -74,7 +74,7 @@ function revocation(
     }
     case "dataPlane": {
       const id = record.dataPlane?.grantId;
-      return plane && id !== undefined ? () => plane.revokeGrant(id) : undefined;
+      return plane && id !== undefined ? () => plane.revokeGrant(id, record.cap) : undefined;
     }
     case "broker":
       return broker ? () => broker.revokeLease(record.runId, record.leaseId) : undefined;

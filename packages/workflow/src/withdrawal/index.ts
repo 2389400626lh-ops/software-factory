@@ -154,6 +154,12 @@ export function createModelWithdrawal(ports: {
       return { ok: true as const };
     },
     allows,
+    /** Normally finished runs may still publish issue status and deliver revert effects.
+     * A withdrawn run, including one already cancelled, has no such authority. */
+    async allowsDispatch(tx: Tx, id: string) {
+      const state = (await read<Run>(tx, runKey(id)))?.state;
+      return state === "active" || state === "finished";
+    },
     /** Call inside P4-10b createAutonomySubmissionAuthority.resolve(tx, request). */
     async assertEffect(
       tx: Tx,
@@ -191,11 +197,11 @@ export function createModelWithdrawal(ports: {
     },
     pending: async (tx: Tx) => (await read<string[]>(tx, pending)) ?? [],
     /** Call after idempotent grant/process cancellation was acknowledged. The supplied
-     * callback commits terminal workflow state and budget in this transaction, or throws. */
-    async acknowledge(tx: Tx, id: string, settle: (tx: Tx, id: string) => Promise<void>) {
+     * callback commits terminal workflow state and budget, unless the enclosing command already does so. */
+    async acknowledge(tx: Tx, id: string, settle?: (tx: Tx, id: string) => Promise<void>) {
       const run = await read<Run>(tx, runKey(id));
       if (run?.state !== "pending") return false;
-      await settle(tx, id);
+      await settle?.(tx, id);
       await write(tx, runKey(id), { ...run, state: "cancelled" });
       await updateIndex(tx, pending, [id], false);
       return true;
@@ -203,4 +209,5 @@ export function createModelWithdrawal(ports: {
     status: (tx: Tx, id: string) => read<Run>(tx, runKey(id)),
   };
 }
+export type { ModelWithdrawalOptions } from "./engine.ts";
 export { reconcileWithdrawals } from "./reconcile.ts";

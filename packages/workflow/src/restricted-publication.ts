@@ -47,6 +47,7 @@ export async function dispatchRestrictedPublication(
   request: EffectRequest,
   automatic: boolean,
   signal: AbortSignal,
+  dispatch: (send: () => Promise<EffectResult>) => Promise<EffectResult> = (send) => send(),
 ): Promise<EffectResult | undefined> {
   // Deny-by-default for non-internal effectors (P4-R2 M1): every external forge/tracker/notifier
   // effector (github.*, gitlab.*, bitbucket.*, azure_devops.*, forgejo.*, linear.*, jira.*, etc.)
@@ -101,5 +102,5 @@ export async function dispatchRestrictedPublication(
     authorized.push(d);
   }
   await authority.onRelease?.(authorized, request);
-  return publication.submit(signal);
+  return dispatch(() => publication.submit(signal));
 }

@@ -9,8 +9,8 @@ import {
   sameFence,
   updateIn,
 } from "../dispatch-records.ts";
-import { runStream } from "../engine.ts";
-import { isBranchLease } from "../fanout.ts";
+import { runIdOfStream, runStream } from "../engine.ts";
+import { isBranchLease, runStreamOfLease } from "../fanout.ts";
 import { iterationPath } from "../loop.ts";
 import { agentAttempt, type RunView, sameStageInstance } from "../state.ts";
 import type { DispatchContext } from "./context.ts";
@@ -46,6 +46,18 @@ const within = (cap: number, paths?: number) => {
   return { ...until, limit };
 };
 
+export function withdrawalCheck(
+  context: DispatchContext,
+  stream: string,
+  check?: LeaseCheck,
+): LeaseCheck | undefined {
+  const withdrawal = context.engine.options.modelWithdrawal;
+  if (!withdrawal) return check;
+  const id = runIdOfStream(runStreamOfLease(stream));
+  return async (tx) =>
+    id && (await withdrawal.authority.allows(tx, id)) ? check?.(tx) : "model_withdrawn";
+}
+
 /**
  * Renews a lease by the TTL, never past its hard cap (ADR-0018, P2-F38) or the deadline its
  * paths are confirmed for (`paths`, P2-F81): core cuts the expiry to each in the renewal's own
@@ -58,7 +70,13 @@ export const renewCapped = (
   cap: number,
   check?: LeaseCheck,
   paths?: number,
-) => context.core.leases.renew(fence, context.ttl, check, within(cap, paths));
+) =>
+  context.core.leases.renew(
+    fence,
+    context.ttl,
+    withdrawalCheck(context, fence.stream, check),
+    within(cap, paths),
+  );
 
 /** Reads a lease without renewing it, its bounds applied as `renewCapped` applies them. */
 export const confirmCapped = (
@@ -67,7 +85,12 @@ export const confirmCapped = (
   cap: number,
   check?: LeaseCheck,
   paths?: number,
-) => context.core.leases.confirm(fence, check, within(cap, paths));
+) =>
+  context.core.leases.confirm(
+    fence,
+    withdrawalCheck(context, fence.stream, check),
+    within(cap, paths),
+  );
 
 /**
  * Keeps the deadline a lease's paths are confirmed for in its record (`reservationUntil`),
@@ -146,12 +169,13 @@ export function current(v: RunView | null, record: AccessRecord) {
  * for less), which the renewal's answer names so the worker's own deadline stays within it.
  */
 export async function takeUp(context: DispatchContext, rec: AccessRecord, pathsUntil?: number) {
-  const { core, clock, ttl } = context;
+  const { clock, ttl } = context;
   if (pathsUntil !== undefined && pathsUntil <= clock())
     return { ok: false, error: "lapsed" } as const;
-  const renewed = await core.leases.renew(
+  const renewed = await renewCapped(
+    context,
     rec.fence,
-    ttl,
+    rec.cap,
     async (tx) => {
       const r = await accessIn(tx, rec.leaseId);
       if (!r) return undefined;
@@ -166,7 +190,7 @@ export async function takeUp(context: DispatchContext, rec: AccessRecord, pathsU
         }));
       return undefined;
     },
-    within(rec.cap, pathsUntil),
+    pathsUntil,
   );
   if (!renewed.ok) return renewed;
   const expires = renewed.lease.expires;

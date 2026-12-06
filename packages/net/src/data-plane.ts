@@ -52,6 +52,14 @@ export function createDataPlaneClient(options: { socketPath: string; timeoutMs?:
     const result = await api.call(method, path, body);
     return result.ok ? { ok: true, value: undefined } : result;
   }
+  /** Carry the hard cap so a pending install cannot outlive the revocation tombstone. */
+  function revokeGrant(id: string, maxExpiresAt?: number): Promise<Result<void>> {
+    return mutate(
+      "DELETE",
+      grantPath(id),
+      maxExpiresAt === undefined ? undefined : JSON.stringify({ maxExpiresAt }),
+    );
+  }
   async function remaining(id: string, device: NonNullable<DataPlaneGrant["device"]>) {
     const r = await api.json(
       "GET",
@@ -146,13 +154,14 @@ export function createDataPlaneClient(options: { socketPath: string; timeoutMs?:
     renewGrant(id: string, expiresAt: number): Promise<Result<void>> {
       return mutate("PUT", grantPath(id), JSON.stringify({ expiresAt }));
     },
-    /** Carry the hard cap so a pending install cannot outlive the revocation tombstone. */
-    revokeGrant(id: string, maxExpiresAt?: number): Promise<Result<void>> {
-      return mutate(
-        "DELETE",
-        grantPath(id),
-        maxExpiresAt === undefined ? undefined : JSON.stringify({ maxExpiresAt }),
-      );
+    revokeGrant,
+    /** DELETE cancels the grant context of every live relay stream before acknowledging.
+     * Attempt every lease, even when one delete fails. The whole batch is safe to retry. */
+    async revokeRunGrants(
+      grants: readonly { id: string; maxExpiresAt: number }[],
+    ): Promise<Result<void>> {
+      const results = await Promise.all(grants.map((g) => revokeGrant(g.id, g.maxExpiresAt)));
+      return results.find((result) => !result.ok) ?? { ok: true, value: undefined };
     },
   };
 }

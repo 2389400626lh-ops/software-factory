@@ -99,10 +99,13 @@ import {
   TERMINAL,
   windowTimerOf,
 } from "./state.ts";
+import { WithdrawalRefused } from "./withdrawal/engine.ts";
 import { createWorkerRunner } from "./worker.ts";
 import type { PreviewPublisher } from "./worker-preview.ts";
 
 export type SchedulerOptions = {
+  /** Additional hosted relay/process revocations. Reject until they are acknowledged. */
+  revokeWithdrawal?(runId: string): Promise<void>;
   engine: WorkflowEngine;
   executor: AgentStageExecutor;
   gates: GatePassRunner;
@@ -299,6 +302,71 @@ export function createScheduler(options: SchedulerOptions) {
 
   // ── Effects ────────────────────────────────────────────────────────────────────────────────
 
+  const withdrawal = engine.options.modelWithdrawal;
+  const submitting = new Map<AbortController, string>();
+
+  async function reconcileWithdrawals(ids?: readonly string[]) {
+    if (!withdrawal) return [];
+    const pending = await core.leases.under((tx) => withdrawal.authority.pending(tx));
+    if (!pending.ok) throw Error("Only the coordinator may reconcile model withdrawals.");
+    const selected = ids && new Set(ids);
+    return Promise.all(
+      pending.value
+        .filter((id) => !selected || selected.has(id))
+        .map(async (runId) => {
+          try {
+            local?.abortRun(runId);
+            for (const [controller, id] of submitting) if (id === runId) controller.abort();
+            for (const pass of passes.values()) if (pass.runId === runId) pass.controller.abort();
+            const revoked = await Promise.allSettled([
+              workers.revokeRunAccess(runId),
+              options.revokeWithdrawal?.(runId),
+            ]);
+            for (const result of revoked) if (result.status === "rejected") throw result.reason;
+            if ([...submitting.values()].includes(runId))
+              throw Error("Effect submission is still closing.");
+            const result = await engine.handle({
+              stream: runStream(runId),
+              actor: SYSTEM.coordinator,
+              key: "model-withdrawal:" + runId,
+              body: { type: "model_withdrawal_cancel" },
+            });
+            if (!result.ok || !result.ids.length)
+              throw Error("Model withdrawal cancellation was refused.");
+            return { ok: true as const, runId };
+          } catch (error) {
+            report(error);
+            return { ok: false as const, runId, error: "cancellation_pending" as const };
+          }
+        }),
+    );
+  }
+
+  /** Begin the adapter handoff under the same writer lock as withdrawal. Await the
+   * reply outside the lock: an adapter may use the store during submission. */
+  async function dispatchAllowed<T>(
+    runId: string,
+    controller: AbortController,
+    send: () => Promise<T>,
+  ): Promise<T> {
+    if (!withdrawal) return send();
+    try {
+      const started = await core.leases.under(async (tx) => {
+        if (!(await withdrawal.authority.allowsDispatch(tx, runId)))
+          throw new WithdrawalRefused("model_withdrawn");
+        submitting.set(controller, runId);
+        const reply = send();
+        // Observe a rejection while the writer finishes its transaction.
+        void reply.catch(() => {});
+        return { reply };
+      });
+      if (!started.ok) throw new WithdrawalRefused("not-authority");
+      return await started.value.reply;
+    } finally {
+      submitting.delete(controller);
+    }
+  }
+
   async function deliver(effect: Delivered): Promise<Json> {
     if (isObserveJob(effect.request)) return searchForRevert(effect.request);
     if (isIntegrateJob(effect.request)) return integrate(effect.request);
@@ -373,7 +441,8 @@ export function createScheduler(options: SchedulerOptions) {
         const body = new TextDecoder("utf-8", { fatal: true }).decode(blob.content);
         request.params = { number: fx.params?.number, body };
       }
-      const signal = new AbortController().signal;
+      const controller = new AbortController();
+      const signal = controller.signal;
       const publication = await dispatchRestrictedPublication(
         options.restrictedPublication,
         after,
@@ -381,20 +450,23 @@ export function createScheduler(options: SchedulerOptions) {
         request,
         !!approval?.auto,
         signal,
+        (send) => dispatchAllowed(job.runId, controller, send),
       );
       if (publication) return JSON.parse(JSON.stringify(publication)) as Json;
       if (approval?.auto) {
-        if (!options.submissionFence || !approval.authority || !fx.artifactHash)
+        const fence = options.submissionFence;
+        const authority = approval.authority;
+        const artifactHash = fx.artifactHash;
+        if (!fence || !authority || !artifactHash)
           throw Error("Automatic submission requires a recorded grant and a submission fence.");
-        const submitted = await options.submissionFence.submit(
-          { ...request, authority: approval.authority, artifactHash: fx.artifactHash },
-          signal,
+        const submitted = await dispatchAllowed(job.runId, controller, () =>
+          fence.submit({ ...request, authority, artifactHash }, signal),
         );
         if (!submitted.ok) {
           if (["missing_authority_or_binding", "human_required"].includes(submitted.error.code))
             return {
               status: "awaiting_human",
-              artifactHash: fx.artifactHash,
+              artifactHash,
               revokedApprovalId: approval.approvalId,
               humanApprovalId: "human-" + digestOf([fx.key, approval.approvalId]).slice(7, 39),
             };
@@ -406,8 +478,9 @@ export function createScheduler(options: SchedulerOptions) {
         }
         return JSON.parse(JSON.stringify(submitted.value)) as Json;
       }
-      result = await effector.apply(request, signal);
+      result = await dispatchAllowed(job.runId, controller, () => effector.apply(request, signal));
     } catch (error) {
+      if (error instanceof WithdrawalRefused) return { skipped: true };
       result = {
         ok: false,
         error: {
@@ -852,7 +925,7 @@ export function createScheduler(options: SchedulerOptions) {
   }
 
   async function runRound(): Promise<boolean> {
-    let did = false;
+    let did = withdrawal ? (await reconcileWithdrawals()).some((result) => result.ok) : false;
     const active = await engine.active();
     for (const runId of active) await engine.prepare(runId);
     while (await core.fireTimer()) did = true;
@@ -873,7 +946,12 @@ export function createScheduler(options: SchedulerOptions) {
     for (const runId of await engine.active()) {
       if (stopping) break;
       const v = await engine.view(runId);
-      if (!v) continue;
+      if (
+        !v ||
+        (withdrawal &&
+          !(await engine.options.store.transaction((tx) => withdrawal.authority.allows(tx, runId))))
+      )
+        continue;
       const cur = v.current;
       // Work for an attempt that is no longer current stops (a cancel, a timeout).
       for (const attempt of running()) {
@@ -969,6 +1047,7 @@ export function createScheduler(options: SchedulerOptions) {
   }
 
   return {
+    reconcileWithdrawals,
     tick,
     kick,
     /** Gates to re-run even if cached, for the next pass of a run (a person's `rerun_gate`). */

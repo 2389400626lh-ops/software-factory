@@ -139,3 +139,47 @@ describe("worker data plane", () => {
     }
   });
 });
+
+it("revokes every grant of a withdrawn run and reports relay refusals and disconnects", async () => {
+  const dir = await mkdtemp("/tmp/fn-");
+  const deletes: unknown[] = [];
+  let offline = true;
+  const listener = await listenPrivateUnix(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    deletes.push([req.method, req.url, JSON.parse(body)]);
+    if (offline && req.url?.endsWith("one")) {
+      res.writeHead(503);
+      res.end(
+        JSON.stringify({ error: { code: "unavailable", message: "Could not persist revocation" } }),
+      );
+    } else res.writeHead(204).end();
+  }, dir);
+  const client = createDataPlaneClient({ socketPath: listener.target.slice("unix:".length) });
+  const grants = [
+    { id: "dp:one", maxExpiresAt: 1000 },
+    { id: "dp:two", maxExpiresAt: 2000 },
+  ];
+  try {
+    expect(await client.revokeRunGrants(grants)).toMatchObject({
+      ok: false,
+      error: { code: "unavailable", status: 503 },
+    });
+    expect(deletes.sort()).toEqual(
+      grants.map((g) => [
+        "DELETE",
+        "/data-plane/grants/" + encodeURIComponent(g.id),
+        { maxExpiresAt: g.maxExpiresAt },
+      ]),
+    );
+    offline = false;
+    expect((await client.revokeRunGrants(grants)).ok).toBe(true);
+  } finally {
+    await listener.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+  expect(await client.revokeRunGrants(grants)).toMatchObject({
+    ok: false,
+    error: { code: "unreachable" },
+  });
+});

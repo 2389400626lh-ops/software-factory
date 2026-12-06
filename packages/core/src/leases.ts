@@ -174,9 +174,10 @@ export function leases(
 ) {
   const grants = async (tx: StoreTransaction) => (await standing(tx)).writes;
   return {
-    claim(stream: string, holder: string, ttl: number) {
+    claim(stream: string, holder: string, ttl: number, check?: LeaseCheck) {
       return store.transaction(async (tx) => {
         if (!(await grants(tx))) return { ok: false, error: "not-authority" } as const;
+        if (check && (await check(tx)) !== undefined) return { ok: false, error: "busy" } as const;
         const now = clock();
         if (await missingForStream(tx, stream)) return { ok: false, error: "busy" } as const;
         const previous = await current(tx, stream, now);
