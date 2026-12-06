@@ -1013,16 +1013,34 @@ export function coordinator(
         )
           throw Error("Inconsistent terminal run");
         const b = batch(runId);
+        const rawApplied = await tx.get("checkpoint", "applied/" + runId);
+        const applied: Applied | undefined =
+          receipts.get(runId) ?? (rawApplied ? (JSON.parse(rawApplied) as Applied) : undefined);
+        if (applied && !run.events.some((e) => e.type === "change.resolved")) {
+          const hash =
+            run.approvals?.at(-1)?.bindsTo.find((binding) => binding.name === "change")?.hash ?? "";
+          b.add("change.resolved", {
+            runId,
+            resolution: "merged",
+            artifactHash: hash,
+            ...applied,
+            observedVia: "poll",
+          });
+        }
+        const reason =
+          !applied && (from === "applying" || from === "stalled")
+            ? "model_withdrawn_outcome_unknown"
+            : "model_withdrawn";
         const reservation = run.events.findLast((e) => e.type === "budget.reserved");
         const budget = { runId, usd: reservation?.payload.usd ?? 0, spentUsd: run.run.cost.usd };
         b.add("budget.released", budget);
-        b.add("run.status_changed", { runId, from, to: "canceled", reason: "model_withdrawn" });
+        b.add("run.status_changed", { runId, from, to: "canceled", reason });
         await append(writer, b, tx);
         await tx.put("checkpoint", queueKey(runId), "");
         await tx.put(
           "checkpoint",
           "budget.settled/" + runId,
-          JSON.stringify({ ...budget, reason: "model_withdrawn", at: new Date().toISOString() }),
+          JSON.stringify({ ...budget, reason, at: new Date().toISOString() }),
         );
       });
     },

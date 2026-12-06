@@ -54,10 +54,13 @@ export function createAutonomySubmissionAuthority<T>(
     accept: (bindings: Binding[], signal: AbortSignal) => Promise<T>;
   }>,
   acceptTimeoutMs = 5_000,
+  /** Optional model-withdrawal check evaluated inside the same writer transaction (P5-R2r N1). */
+  assertEffect?: (tx: StoreTransaction, request: EffectRequestedPayload) => Promise<boolean | void>,
 ) {
   return async function withAuthority<R>(
     job: Job,
     work: (live: Live, accept: (bindings: Binding[]) => Promise<T>) => Promise<R>,
+    externalSignal?: AbortSignal,
   ): Promise<R> {
     const key = job.approval.authority?.scopeKey;
     const policy = key && catalog.policy(key);
@@ -102,7 +105,18 @@ export function createAutonomySubmissionAuthority<T>(
       )
         throw Error("outbox binding mismatch");
       const current = await resolve(tx, e);
+      let modelAllowed = true;
+      if (assertEffect) {
+        try {
+          const check = await assertEffect(tx, e);
+          if (check === false) modelAllowed = false;
+        } catch {
+          modelAllowed = false;
+        }
+      }
       const eligible =
+        modelAllowed &&
+        !externalSignal?.aborted &&
         view.eligible &&
         matchesAutoFence(a.authority, view.fence, {
           teamActive: view.teamSwitchActive,
@@ -140,6 +154,12 @@ export function createAutonomySubmissionAuthority<T>(
           throw Error("fenced submission");
         const pinned = structuredClone(bindings);
         const controller = new AbortController();
+        const onExternalAbort = () =>
+          controller.abort(externalSignal?.reason ?? new Error("submission_aborted"));
+        if (externalSignal) {
+          if (externalSignal.aborted) onExternalAbort();
+          else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
         let timer: ReturnType<typeof setTimeout>;
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -151,7 +171,10 @@ export function createAutonomySubmissionAuthority<T>(
         submitted = Promise.race([
           deadline,
           Promise.resolve().then(() => current.accept(pinned, controller.signal)),
-        ]).finally(() => clearTimeout(timer));
+        ]).finally(() => {
+          clearTimeout(timer);
+          externalSignal?.removeEventListener("abort", onExternalAbort);
+        });
         return submitted;
       };
       try {
@@ -173,12 +196,12 @@ export function createBrokerSubmissionFence(ports: {
   ) => Promise<AutoEffectOutcome<EffectResult>>;
   withAuthority: ReturnType<typeof createAutonomySubmissionAuthority<EffectResult>>;
 }): EffectSubmissionFence {
-  const fence = createAutonomyFence<EffectResult>({
-    settleOnce: ports.settleOnce,
-    withAuthority: ports.withAuthority,
-  });
   return {
-    async submit(request) {
+    async submit(request, signal) {
+      const fence = createAutonomyFence<EffectResult>({
+        settleOnce: ports.settleOnce,
+        withAuthority: (job, work) => ports.withAuthority(job, work, signal),
+      });
       const approval = request.approval;
       if (!approval) {
         return {

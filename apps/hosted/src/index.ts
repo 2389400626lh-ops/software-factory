@@ -52,6 +52,10 @@ import {
   type Workspace,
 } from "./model.ts";
 import {
+  type HostedCoordinationOptions,
+  handleWorkspaceCoordination,
+} from "./phase5-coordination.ts";
+import {
   type HostedGovernanceOptions,
   handleGovernanceExternal,
   handleWorkspaceGovernance,
@@ -75,6 +79,12 @@ import { type MobileLinks, wellKnown } from "./well-known.ts";
 
 export { ApplyRefused, type PoolDriver } from "./executor.ts";
 export * from "./owner-authority.ts";
+export type {
+  HostedChangeGroups,
+  HostedCoordinationOptions,
+  HostedCoordinationScope,
+  HostedWorkspaceCoordination,
+} from "./phase5-coordination.ts";
 export {
   createHostedJiraAdapter,
   createHostedTeamsCallbacks,
@@ -93,6 +103,7 @@ export interface HostedOptions {
   scim?: HostedScimOptions;
   mobilePush?: MobilePushOptions;
   governance?: HostedGovernanceOptions;
+  coordination?: HostedCoordinationOptions;
   delayMs?: number;
   executorMode?: Mode;
   executor?: HostedExecutor;
@@ -530,6 +541,30 @@ export async function createHostedApp(options: HostedOptions = {}) {
             const rows = await catalog(false, async (s) => s.workspaces);
             return Promise.all(rows.map(async (row) => (await activeRuntime(row)).governance));
           },
+        ),
+      );
+    }
+    if (p[0] === "workspaces" && p[2] === "coordination") {
+      const { w, u, role } = await catalog(false, async (s, tx) => {
+        const { user: u } = await who(s, tx);
+        if (!u) fail(401, "Sign in first");
+        const w = s.workspaces.find((row) => row.id === p[1]);
+        const member = w?.members.find((row) => row.userId === u.id);
+        if (!w || !member) fail(404, "Workspace unavailable");
+        return { w, u, role: directory?.role(w, u.id, member.role) ?? member.role };
+      });
+      if (!options.coordination) fail(404, "Coordination disabled");
+      return sinks.call(w, { sink: "database" }, async () =>
+        handleWorkspaceCoordination(
+          options.coordination,
+          w,
+          u.id,
+          role,
+          p.slice(3),
+          method,
+          b,
+          directory,
+          (await activeRuntime(w)).governance.worker.store,
         ),
       );
     }
