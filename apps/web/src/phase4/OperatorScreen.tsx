@@ -114,6 +114,7 @@ function useWrite(request: OperatorRequest, reload: () => void) {
         reload();
       } catch (error) {
         setError(errorText(error));
+        reload();
       } finally {
         setBusy(false);
       }

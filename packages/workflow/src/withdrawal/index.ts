@@ -178,8 +178,8 @@ export function createModelWithdrawal(ports: {
         return {
           runId: id,
           ...model,
-          globalSwitchGen: global.generation,
-          teamSwitchGen: scoped.generation,
+          modelGlobalSwitchGen: global.generation,
+          modelScopeSwitchGen: scoped.generation,
         };
     },
     async finish(tx: Tx, id: string) {

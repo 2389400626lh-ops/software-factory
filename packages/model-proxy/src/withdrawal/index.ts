@@ -1,9 +1,13 @@
 export { guardedBody } from "./body.ts";
 
-import type { AuthorityFence } from "@agentrail/contracts";
-
 type Selection = Readonly<{ runId: string; providerId: string; modelId: string }>;
-export type ModelBinding = Selection & Pick<AuthorityFence, "teamSwitchGen" | "globalSwitchGen">;
+/**
+ * Per-model withdrawal generation binding (ADR-0027 M1). Reuses P4-01's monotonic
+ * `GenerationSwitch` / `advanceGeneration` semantics with distinct field names so
+ * per-model withdrawal counters cannot be confused with P4 autonomy switch generations.
+ */
+export type ModelBinding = Selection &
+  Readonly<{ modelScopeSwitchGen: number; modelGlobalSwitchGen: number }>;
 type Ports = {
   /** Invoke accept only with the coordinator's current run/model binding, under its writer
    * lock. The callback starts a bounded local handoff; never hold the lock for the stream. */
@@ -24,8 +28,8 @@ function matches(a: ModelBinding, b: ModelBinding) {
     a.runId === b.runId &&
     a.providerId === b.providerId &&
     a.modelId === b.modelId &&
-    a.teamSwitchGen === b.teamSwitchGen &&
-    a.globalSwitchGen === b.globalSwitchGen
+    a.modelScopeSwitchGen === b.modelScopeSwitchGen &&
+    a.modelGlobalSwitchGen === b.modelGlobalSwitchGen
   );
 }
 
@@ -88,10 +92,10 @@ export function createWithdrawalProxy(ports: Ports) {
               current.runId !== runId ||
               current.providerId !== selection.providerId ||
               !current.modelId ||
-              !Number.isSafeInteger(current.teamSwitchGen) ||
-              current.teamSwitchGen < 0 ||
-              !Number.isSafeInteger(current.globalSwitchGen) ||
-              current.globalSwitchGen < 0 ||
+              !Number.isSafeInteger(current.modelScopeSwitchGen) ||
+              current.modelScopeSwitchGen < 0 ||
+              !Number.isSafeInteger(current.modelGlobalSwitchGen) ||
+              current.modelGlobalSwitchGen < 0 ||
               (expected && !matches(current, expected))
             )
               throw Error("model binding revoked");

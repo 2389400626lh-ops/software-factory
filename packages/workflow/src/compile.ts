@@ -1185,14 +1185,18 @@ async function compileOne(
         `Effect stage ${id} needs a trusted classification and a preceding unconditional wait on its required calendar.`,
       );
   }
-  if (
-    effectiveDefinition.metadata.name === "meta.improve" &&
-    effectiveDefinition.spec.autonomy !== undefined
-  ) {
+  const extendsRef =
+    typeof (entry.data as Rec).extends === "string" ? ((entry.data as Rec).extends as string) : "";
+  const isMetaWorkflow =
+    effectiveDefinition.metadata.name === "meta.improve" ||
+    extendsRef === "meta.improve" ||
+    extendsRef.startsWith("meta.improve@") ||
+    Object.values(effectiveGates).some((g) => g.kind === "builtin.no_loosening");
+  if (isMetaWorkflow && effectiveDefinition.spec.autonomy !== undefined) {
     ctx.err(
       ["spec", "autonomy"],
       "meta_autonomy_forbidden",
-      "Workflow meta.improve cannot declare autonomy; factory configuration changes always require human CODEOWNERS approval.",
+      "Workflow meta.improve (and any extending or no_loosening workflow) cannot declare autonomy; factory configuration changes always require human CODEOWNERS approval.",
     );
   }
   const config: RunConfig = {

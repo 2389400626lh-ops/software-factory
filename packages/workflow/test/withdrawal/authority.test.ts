@@ -60,7 +60,7 @@ it("serializes the winning claim/start and the withdrawal in one writer cut", as
   expect((await db.transaction((tx) => a.admit(tx, "different", scope, [other]))).ok).toBe(true);
   expect(await db.transaction((tx) => a.binding(tx, "different", other))).toMatchObject({
     ...other,
-    teamSwitchGen: 0,
+    modelScopeSwitchGen: 0,
   });
   expect(
     (await db.transaction((tx) => a.admit(tx, "foreign", { ...scope, tenantId: "b" }, [alias]))).ok,
@@ -132,7 +132,7 @@ it("reopens SQLite mid-cancellation, acknowledges each run and rolls settlement 
     expect((await db.transaction((tx) => a.admit(tx, "fresh", scope, [alias]))).ok).toBe(true);
     expect(await db.transaction((tx) => a.binding(tx, "fresh", alias))).toMatchObject({
       ...model,
-      teamSwitchGen: 2,
+      modelScopeSwitchGen: 2,
     });
   } finally {
     await db.close();

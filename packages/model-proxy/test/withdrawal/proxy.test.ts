@@ -6,8 +6,8 @@ const grant: ModelBinding = {
   runId: "run",
   providerId: "openai",
   modelId: "v1",
-  globalSwitchGen: 0,
-  teamSwitchGen: 0,
+  modelGlobalSwitchGen: 0,
+  modelScopeSwitchGen: 0,
 };
 function setup() {
   let live: ModelBinding | undefined = grant,
@@ -87,7 +87,7 @@ it("rechecks every chunk and denies stale tokens after a generation advance", as
     stream = f.gate.open(grant, grant),
     send = vi.fn();
   await stream.use(send);
-  f.change({ ...grant, teamSwitchGen: 2 });
+  f.change({ ...grant, modelScopeSwitchGen: 2 });
   await expect(stream.use(send)).rejects.toThrow();
   await expect(f.gate.open(grant, grant).use(send)).rejects.toThrow();
   expect(send).toHaveBeenCalledTimes(1);
