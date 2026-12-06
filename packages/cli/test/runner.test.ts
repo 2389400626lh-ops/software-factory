@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
 import { run } from "../src/main.ts";
 import { runner } from "../src/runner.ts";
+import { fileRunnerCredentialStore } from "../src/runner-auth.ts";
 
 const [docker, native, preisolated] = isolationModes;
 const origin = "https://runner.example.test";
@@ -20,6 +21,10 @@ function output() {
     env: {},
     out: (line: string) => lines.push(line),
     err: (line: string) => errors.push(line),
+    // Never the machine's own saved runner credentials.
+    credentials: fileRunnerCredentialStore({
+      path: join(tmpdir(), `sf-runner-none-${process.pid}-${Math.random()}`, "c.json"),
+    }),
   };
 }
 
@@ -100,6 +105,7 @@ describe("factory runner", () => {
         isolation: native,
         workspaceDir: join(cwd, "cache"),
         cachedRepoCount: 1,
+        credentials: [],
       });
     } finally {
       await rm(cwd, { recursive: true, force: true });

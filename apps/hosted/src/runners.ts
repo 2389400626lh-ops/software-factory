@@ -16,7 +16,14 @@ import type { HostedDirectory } from "./scim.ts";
 import { digest } from "./storage.ts";
 
 export function runnerView(r: RunnerRecord): LocalRunnerView {
-  const { tokenHash: _, ownerId: _owner, generation: _generation, ...view } = r;
+  const {
+    tokenHash: _,
+    ownerId: _owner,
+    generation: _generation,
+    enrollTokenHash: _enroll,
+    enrollExpiresAt: _expires,
+    ...view
+  } = r;
   return { ...view, status: runnerStatus(r) };
 }
 
@@ -36,8 +43,9 @@ export function manageRunners(
   if (!["owner", "admin", "maintainer"].includes(role)) fail(403, "Role required");
   if (method === "POST" && !path.length) {
     const name = field({ name: typeof b.name === "string" && b.name.trim() }, "name", 64);
-    const token = `sfr_${randomBytes(32).toString("base64url")}`;
-    const runner = {
+    const token = runnerToken();
+    const enroll = enrollmentToken();
+    const runner: RunnerRecord = {
       id: id(),
       name,
       tokenHash: digest(token),
@@ -45,6 +53,8 @@ export function manageRunners(
       generation: directory?.capture(ownerId),
       createdAt: now(),
       capabilities: { docker: false, claude: false, codex: false },
+      enrollTokenHash: enroll.hash,
+      enrollExpiresAt: enroll.expiresAt,
     };
     runners.push(runner);
     return Response.json(
@@ -52,6 +62,8 @@ export function manageRunners(
         runner: runnerView(runner),
         token,
         setupCommand: `bun apps/hosted/src/runner-cli.ts --url ${origin} --token ${token} --repo-dir /path/to/your/repo`,
+        enrollToken: enroll.token,
+        enrollExpiresAt: enroll.expiresAt,
       },
       { status: 201 },
     );
@@ -65,6 +77,25 @@ export function manageRunners(
   return fail(404, "Unknown runner route");
 }
 
+/** A durable runner bearer token. */
+export const runnerToken = () => `sfr_${randomBytes(32).toString("base64url")}`;
+export const ENROLL_TOKEN_TTL_MS = 10 * 60_000;
+/** A single-use enrollment token, valid for ten minutes. Only its hash is stored. */
+export function enrollmentToken(at = Date.now()) {
+  const token = `sfe_${randomBytes(32).toString("base64url")}`;
+  return {
+    token,
+    hash: digest(token),
+    expiresAt: new Date(at + ENROLL_TOKEN_TTL_MS).toISOString(),
+  };
+}
+/** Constant-time comparison of two stored hash strings. */
+export function sameHash(a: string, b: string) {
+  const x = Buffer.from(a),
+    y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
 export function runnerEligible(runner: RunnerRecord, directory?: HostedDirectory) {
   return !directory || (!!runner.ownerId && directory.eligible(runner.ownerId, runner.generation));
 }
@@ -73,7 +104,10 @@ export function identifyRunner(s: Catalog, auth: string | null, directory?: Host
   if (!token) fail(401, "Invalid runner token");
   const hash = Buffer.from(digest(token));
   for (const w of s.workspaces) {
-    const runner = w.runners?.find((r) => timingSafeEqual(hash, Buffer.from(r.tokenHash)));
+    const runner = w.runners?.find((r) => {
+      const stored = Buffer.from(r.tokenHash);
+      return stored.length === hash.length && timingSafeEqual(hash, stored);
+    });
     if (runner && runnerEligible(runner, directory)) return { w, runner };
   }
   return fail(401, "Invalid runner token");

@@ -10,12 +10,13 @@ import { type Fixture, fixture, model, repo } from "./fixture.ts";
 
 type Client = ReturnType<Fixture["client"]>;
 function enroll(c: Client, id: string) {
-  return c.json<{ runner: LocalRunnerView; token: string; setupCommand: string }>(
-    "POST",
-    `/api/hosted/workspaces/${id}/runners`,
-    { name: "  laptop  " },
-    201,
-  );
+  return c.json<{
+    runner: LocalRunnerView;
+    token: string;
+    setupCommand: string;
+    enrollToken: string;
+    enrollExpiresAt: string;
+  }>("POST", `/api/hosted/workspaces/${id}/runners`, { name: "  laptop  " }, 201);
 }
 async function claim(f: Fixture, token: string) {
   const res = await send(f, token, "claim");
@@ -37,7 +38,9 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
     const { id } = await c.workspace();
     const root = `/api/hosted/workspaces/${id}`,
       path = `${root}/runners`;
-    const { runner, token, setupCommand } = await enroll(c, id);
+    const { runner, token, setupCommand, enrollToken, enrollExpiresAt } = await enroll(c, id);
+    expect(/^sfe_[\w-]{43}$/.test(enrollToken)).toBe(true);
+    expect(Date.parse(enrollExpiresAt)).toBeGreaterThan(Date.now());
     expect(runner).toMatchObject({
       name: "laptop",
       status: "pending",
@@ -54,6 +57,7 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
     const list = await c.json("GET", path);
     expect(list).toEqual({ runners: [runner] });
     expect(JSON.stringify(list).includes(token)).toBe(false);
+    expect(JSON.stringify(list).includes(enrollToken)).toBe(false);
     for (const role of ["viewer", "reviewer", "maintainer"]) {
       const other = f.client(),
         email = `${role}@example.test`;

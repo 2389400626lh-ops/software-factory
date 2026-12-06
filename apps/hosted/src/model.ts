@@ -62,6 +62,21 @@ export type RunnerRecord = Omit<LocalRunnerView, "status"> & {
   tokenHash: string;
   ownerId?: string;
   generation?: string | undefined;
+  /** SHA-256 of the single-use `sfe_` enrollment token, cleared once it is spent. */
+  enrollTokenHash?: string;
+  enrollExpiresAt?: string;
+};
+/** A pending `factory runner login` browser approval. Only the device code's hash is stored. */
+export type RunnerDeviceAuth = {
+  deviceCodeHash: string;
+  userCode: string;
+  name?: string;
+  os?: string;
+  arch?: string;
+  createdAt: string;
+  expiresAt: string;
+  /** Set when a maintainer approves; the runner's token is minted on the first poll after. */
+  approved?: { workspaceId: string; runnerId: string };
 };
 export function runnerStatus(r: RunnerRecord): LocalRunnerView["status"] {
   if (r.lastSeenAt === undefined) return "pending";
@@ -84,6 +99,7 @@ export interface Catalog {
   deviceFamilies?: DeviceFamily[];
   pendingPushRemovals?: string[];
   mobileLoginAttempts?: Record<string, { count: number; until: number }>;
+  runnerDevices?: RunnerDeviceAuth[];
   users: User[];
   workspaces: Workspace[];
 }

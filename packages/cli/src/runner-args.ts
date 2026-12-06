@@ -3,6 +3,9 @@ import { type IsolationMode, isIsolationMode, isolationModes } from "@agentrail/
 
 export type RunnerArgs =
   | { op: "doctor"; url?: string; json?: boolean }
+  | { op: "login"; url: string; name?: string; noOpen?: boolean; json?: boolean }
+  | { op: "enroll"; url: string; token?: string; name?: string; json?: boolean }
+  | { op: "logout"; url?: string; json?: boolean }
   | { op: "status"; workspaceDir?: string; json?: boolean }
   | {
       op: "run";
@@ -19,15 +22,47 @@ export type RunnerArgs =
 const stringOption = { type: "string" } as const;
 const booleanOption = { type: "boolean" } as const;
 
+const runnerOps = ["run", "doctor", "status", "login", "enroll", "logout"] as const;
+const isRunnerOp = (op: string): op is RunnerArgs["op"] =>
+  (runnerOps as readonly string[]).includes(op);
+
 type RunnerParsed = { ok: true; args: RunnerArgs } | { ok: false; message: string } | "help";
 
 export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerParsed {
   if (op === undefined || op === "help" || op === "--help" || op === "-h") return "help";
-  if (op !== "run" && op !== "doctor" && op !== "status") {
-    return { ok: false, message: "expected runner run, doctor, or status" };
+  if (!isRunnerOp(op)) {
+    return { ok: false, message: "expected runner run, login, enroll, logout, doctor, or status" };
   }
   try {
     const helpOption = { ...booleanOption, short: "h" };
+    if (op === "login" || op === "enroll" || op === "logout") {
+      const { values } = parseArgs({
+        args,
+        options: {
+          help: helpOption,
+          url: stringOption,
+          json: booleanOption,
+          ...(op !== "logout" && { name: stringOption }),
+          ...(op === "login" && { "no-open": booleanOption }),
+          ...(op === "enroll" && { token: stringOption }),
+        },
+      });
+      if (values.help) return "help";
+      const { url, json } = values;
+      const name = values.name as string | undefined;
+      const token = values.token as string | undefined;
+      if ([url, name, token].some((value) => value !== undefined && !value.trim()))
+        return { ok: false, message: "runner options require nonempty values" };
+      if (op === "logout")
+        return { ok: true, args: { op, ...(url && { url }), ...(json && { json }) } };
+      if (!url) return { ok: false, message: `runner ${op} requires --url <origin>` };
+      if (name !== undefined && name.trim().length > 64)
+        return { ok: false, message: "--name must be at most 64 characters" };
+      const common = { url, ...(name && { name: name.trim() }), ...(json && { json }) };
+      return op === "login"
+        ? { ok: true, args: { op, ...common, ...(values["no-open"] && { noOpen: true }) } }
+        : { ok: true, args: { op, ...common, ...(token && { token }) } };
+    }
     if (op === "doctor") {
       const {
         values: { help, url, json },
@@ -108,14 +143,25 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
   }
 }
 
-export const RUNNER_USAGE_LINE = "factory runner <run|doctor|status> [options]";
+export const RUNNER_USAGE_LINE = "factory runner <run|login|enroll|logout|doctor|status> [options]";
 export const RUNNER_USAGE = `Run and inspect a local runner connected to a hosted workspace.
 
+  factory runner login --url <origin> [--name <name>] [--no-open] [--json]
+  factory runner enroll --url <origin> --token <sfe_token> [--name <name>] [--json]
+  factory runner logout [--url <origin>] [--json]
   factory runner run [--url <origin>] [--token <token>] [--repo-dir <dir>]
                      [--workspace-dir <dir>] [--isolation docker|native|preisolated]
                      [--dry-run] [--once] [--poll-ms <ms>]
   factory runner doctor [--url <origin>] [--json]
   factory runner status [--workspace-dir <dir>] [--json]
+
+login opens the workspace in your browser to approve this runner by a short
+code. enroll spends a one-time sfe_ token from the workspace's runner page
+(or FACTORY_ENROLL_TOKEN). Both save the runner credential in the OS keychain
+(macOS) or a private file (~/.config/agentrail/runner-credentials.json, or
+%LOCALAPPDATA%\\Agentrail\\runner-credentials.json on Windows; FACTORY_CONFIG_DIR
+overrides the directory). run uses the saved credential when no token is given.
+logout revokes the runner and forgets the credential.
 
 Run in the foreground. With no --repo-dir, use the workspace cache and preview
 jobs whose repository is unavailable. The cache defaults to ~/.agentrail/workspaces
