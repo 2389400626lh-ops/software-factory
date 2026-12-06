@@ -10,14 +10,30 @@ import {
   realpathSync,
   rmSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gatewayInputs } from "./build.ts";
-import { DEFAULT_OUT, hostTarget, layout, ROOT, version } from "./layout.ts";
+import {
+  DEFAULT_OUT,
+  hostTarget,
+  layout,
+  ROOT,
+  type Target,
+  type TargetLayout,
+  version,
+} from "./layout.ts";
+import { extractZip, readZip } from "./zip.ts";
 
 const CHECKS = join(import.meta.dirname, "check-install.sh");
+const CHECKS_WINDOWS = join(import.meta.dirname, "check-install.ps1");
 // Bookworm slim's linux/arm64 image manifest.
 const DEBIAN =
   "debian:bookworm-slim@sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f";
+// Alpine 3.22's multi-arch image index; `--platform` picks the musl architecture.
+const ALPINE =
+  "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
+// Docker Desktop shares /tmp, not every per-user temporary directory.
+const TEMP = process.platform === "win32" ? tmpdir() : "/tmp";
 const TAG = "sf-p1-f12-gateway:smoke";
 
 function docker(...args: string[]) {
@@ -36,9 +52,10 @@ function checkGateway(context: string) {
   }
 }
 
-function checkLinuxArm64(archive: string) {
-  const linux = layout("linux-arm64");
-  const root = realpathSync(mkdtempSync("/tmp/sf-p1-f12-linux-"));
+/** Run check-install.sh on an extracted Linux archive inside a clean container. */
+function checkLinuxContainer(archive: string, target: Target, image: string, install: string) {
+  const linux = layout(target);
+  const root = realpathSync(mkdtempSync(join(TEMP, "sf-p1-f12-linux-")));
   try {
     cpSync(join(ROOT, "examples"), join(root, "examples"), { recursive: true });
     cpSync(CHECKS, join(root, "check-install.sh"));
@@ -46,21 +63,19 @@ function checkLinuxArm64(archive: string) {
       "run",
       "--rm",
       "--name",
-      `sf-p1-f12-linux-arm64-${process.pid}`,
+      `sf-p1-f12-${target}-${process.pid}`,
       "--platform",
-      "linux/arm64",
+      `linux/${linux.goarch}`,
       "--mount",
       `type=bind,source=${root},target=/smoke`,
       "--mount",
       `type=bind,source=${archive},target=/release.tar.gz,readonly`,
       "--workdir",
       "/smoke",
-      DEBIAN,
+      image,
       "sh",
       "-ec",
-      `apt-get -qq update
-       apt-get -qq install -y --no-install-recommends git curl jq > /tmp/smoke-apt.log ||
-         { cat /tmp/smoke-apt.log >&2; exit 1; }
+      `${install} > /tmp/smoke-install.log 2>&1 || { cat /tmp/smoke-install.log >&2; exit 1; }
        tar -xzf /release.tar.gz
        exec env -i PATH=/usr/bin:/bin bash ./check-install.sh "$@"`,
       "sh",
@@ -72,11 +87,49 @@ function checkLinuxArm64(archive: string) {
   }
 }
 
+function checkLinuxArm64(archive: string) {
+  checkLinuxContainer(
+    archive,
+    "linux-arm64",
+    DEBIAN,
+    "apt-get -qq update && apt-get -qq install -y --no-install-recommends git curl jq",
+  );
+}
+
+/** Bun's musl builds link libstdc++ and libgcc, which Alpine leaves out of its base image. */
+export function checkLinuxMusl(archive: string, target: "linux-x64-musl" | "linux-arm64-musl") {
+  checkLinuxContainer(
+    archive,
+    target,
+    ALPINE,
+    "apk add --no-cache bash coreutils curl git jq libgcc libstdc++",
+  );
+}
+
+/** The musl archive Docker can run natively on this host's architecture. */
+export function muslTarget(arch: string = process.arch): "linux-x64-musl" | "linux-arm64-musl" {
+  return arch === "arm64" ? "linux-arm64-musl" : "linux-x64-musl";
+}
+
+/** Archive member paths without trailing slashes, for `.tar.gz` and `.zip` alike. */
+export function archiveListing(archive: string): string[] {
+  if (archive.endsWith(".zip")) return readZip(archive).map((entry) => entry.name);
+  return execFileSync("tar", ["-tzf", archive], { encoding: "utf8" })
+    .trimEnd()
+    .split("\n")
+    .map((entry) => entry.replace(/\/$/, ""));
+}
+
+export function extractArchive(archive: string, destination: string) {
+  if (archive.endsWith(".zip")) extractZip(archive, destination);
+  else execFileSync("tar", ["-xzf", archive, "-C", destination], { stdio: "inherit" });
+}
+
 /** Check the release layout against the web assets from the same build. */
 export function checkInventory(
   archive: string,
   root: string,
-  host: ReturnType<typeof layout>,
+  host: TargetLayout,
   builtAssets = join(ROOT, "apps/web/dist/assets"),
 ) {
   const assets = readdirSync(builtAssets, { withFileTypes: true }).map((entry) => {
@@ -120,11 +173,16 @@ export function checkInventory(
       path = dirname(path);
     }
   }
-  const actual = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" })
-    .trimEnd()
-    .split("\n")
-    .map((entry) => entry.replace(/\/$/, ""));
+  const format = archive.endsWith(".zip") ? "zip" : "tar.gz";
+  assert.equal(format, host.archiveFormat, `expected a ${host.archiveFormat} archive: ${archive}`);
+  const actual = archiveListing(archive);
   assert.deepEqual(actual.sort(), [...expected].sort());
+  if (format === "zip") {
+    for (const entry of readZip(archive)) {
+      const executable = entry.directory || entry.name.startsWith(`${host.directory}/bin/`);
+      assert.equal(entry.mode, executable ? 0o755 : 0o644, `unexpected mode for ${entry.name}`);
+    }
+  }
   for (const asset of assets) {
     assert(
       lstatSync(join(root, host.directory, asset)).isFile(),
@@ -135,20 +193,40 @@ export function checkInventory(
 
 function main(archive: string) {
   const host = layout(hostTarget());
-  const root = realpathSync(mkdtempSync("/tmp/sf-p1-f12-smoke-"));
+  const root = realpathSync.native(mkdtempSync(join(TEMP, "sf-p1-f12-smoke-")));
   try {
-    execFileSync("tar", ["-xzf", archive, "-C", root], { stdio: "inherit" });
+    extractArchive(archive, root);
     checkInventory(archive, root, host);
     cpSync(join(ROOT, "examples"), join(root, "examples"), { recursive: true });
     if (!existsSync(join(root, host.directory, host.factory)))
       throw new Error(`expected ${host.factory} under ${host.directory} in ${archive}`);
     console.log(`smoke: checking ${host.directory} from ${root}`);
-    execFileSync("bash", [CHECKS, host.directory, version], {
-      cwd: root,
-      env: { PATH: process.env.PATH, LANG: "C" },
-      stdio: "inherit",
-    });
+    if (host.os === "windows") {
+      execFileSync(
+        "pwsh",
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-File",
+          CHECKS_WINDOWS,
+          "-Directory",
+          host.directory,
+          "-Version",
+          version,
+        ],
+        { cwd: root, stdio: "inherit" },
+      );
+    } else {
+      execFileSync("bash", [CHECKS, host.directory, version], {
+        cwd: root,
+        env: { PATH: process.env.PATH, LANG: "C" },
+        stdio: "inherit",
+      });
+    }
+    // Windows runners run Windows containers; the gateway and Linux checks need Linux ones.
     const dockerAvailable =
+      host.os !== "windows" &&
       process.env.FACTORY_SMOKE_SKIP_DOCKER !== "1" &&
       spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
         stdio: "ignore",
@@ -162,6 +240,10 @@ function main(archive: string) {
     const linux = join(dirname(archive), layout("linux-arm64").archive);
     if (existsSync(linux)) checkLinuxArm64(linux);
     else console.log("smoke: skipping Docker linux-arm64 run (archive was not built)");
+    const musl = muslTarget();
+    const alpine = join(dirname(archive), layout(musl).archive);
+    if (existsSync(alpine)) checkLinuxMusl(alpine, musl);
+    else console.log(`smoke: skipping Docker ${musl} run on Alpine (archive was not built)`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -169,6 +251,7 @@ function main(archive: string) {
 
 if (import.meta.main) {
   const [archive, ...extra] = process.argv.slice(2);
-  if (extra.length > 0) throw new Error("usage: bun scripts/release/smoke.ts [archive.tar.gz]");
+  if (extra.length > 0)
+    throw new Error("usage: bun scripts/release/smoke.ts [archive.tar.gz|archive.zip]");
   main(archive === undefined ? join(DEFAULT_OUT, layout(hostTarget()).archive) : resolve(archive));
 }
