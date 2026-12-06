@@ -1,0 +1,82 @@
+# Example only: replace the placeholder values, or create the Secret out of band
+# (kubectl create secret generic factory-runner --from-literal=...).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: factory-runner
+  labels:
+    app.kubernetes.io/name: factory-runner
+type: Opaque
+stringData:
+  FACTORY_URL: https://factory.example.com
+  FACTORY_RUNNER_TOKEN: replace-with-your-runner-token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-runner
+  labels:
+    app.kubernetes.io/name: factory-runner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: factory-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: factory-runner
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runner
+          image: ghcr.io/agentrail-co/factory-runner:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: factory-runner
+          env:
+            - name: FACTORY_PREISOLATED
+              value: "1"
+            - name: FACTORY_WORKSPACE_DIR
+              value: /var/lib/agentrail/workspaces
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 2Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/agentrail/workspaces
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/runner
+      volumes:
+        - name: workspaces
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: home
+          emptyDir:
+            sizeLimit: 128Mi

@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1.20
+#
+# ghcr.io/agentrail-co/factory-runner: the Software Factory hosted runner (ADR-0028).
+#
+# Targets:
+#   runtime     (default: the unnamed final stage) slim Debian with the standalone `factory` binary, git and curl.
+#   with-agents runtime plus Node 24 LTS, for installing @anthropic-ai/claude-code / @openai/codex.
+#
+# Build (multi-arch):
+#   docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile.runner \
+#     -t ghcr.io/agentrail-co/factory-runner:latest .
+#
+# Debian bookworm (glibc) is used rather than Alpine so agent CLIs and Node tooling that ship
+# glibc-only native modules run unmodified.
+#
+# Configuration is environment-only; nothing below bakes in a credential. Set at run time:
+#   FACTORY_URL            base URL of the factory server (required)
+#   FACTORY_RUNNER_TOKEN   runner token for ephemeral/stateless sandboxes (required unless enrolled)
+#   FACTORY_ENROLL_TOKEN   single-use enrollment token (alternative to FACTORY_RUNNER_TOKEN)
+
+ARG BUN_VERSION=1.4.5
+ARG GO_VERSION=1.27.4
+ARG NODE_VERSION=24
+
+FROM --platform=$BUILDPLATFORM oven/bun:${BUN_VERSION}-debian AS manifests
+WORKDIR /app
+COPY package.json bun.lock ./
+COPY --parents ./apps/*/package.json ./packages/*/package.json ./spikes/*/package.json ./
+
+# Cross-compiles the `factory` binary for the image's target architecture on the build host.
+FROM manifests AS factory-build
+ARG TARGETARCH
+RUN bun install --frozen-lockfile
+COPY --parents ./packages/*/src ./packages/workflow/templates ./schemas ./tsconfig.base.json ./
+RUN case "${TARGETARCH}" in \
+      amd64) bun_target=bun-linux-x64 ;; \
+      arm64) bun_target=bun-linux-arm64 ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+      --target="${bun_target}" packages/cli/src/bin.ts --outfile /out/factory
+
+# factory-net (git proxy and egress gateway), statically linked.
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS net-build
+ARG TARGETARCH
+WORKDIR /src
+COPY go/factory-net/go.mod go/factory-net/go.sum ./
+RUN go mod download
+COPY go/factory-net/ ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
+    go build -trimpath -ldflags="-s -w" -o /out/factory-net ./cmd/factory-net
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 runner && \
+    useradd --uid 10001 --gid runner --create-home --home-dir /home/runner --shell /usr/sbin/nologin runner && \
+    mkdir -p /var/lib/agentrail/workspaces && \
+    chown -R runner:runner /var/lib/agentrail /home/runner
+
+COPY --from=factory-build /out/factory /usr/local/bin/factory
+COPY --from=net-build /out/factory-net /usr/local/bin/factory-net
+
+ENV HOME=/home/runner \
+    FACTORY_WORKSPACE_DIR=/var/lib/agentrail/workspaces \
+    FACTORY_PREISOLATED=1
+WORKDIR /var/lib/agentrail/workspaces
+VOLUME ["/var/lib/agentrail/workspaces"]
+USER runner
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["factory", "--version"]
+ENTRYPOINT ["factory", "runner", "run"]
+
+# Adds Node 24 LTS so agent CLIs can be installed or layered on top:
+#   npm install -g @anthropic-ai/claude-code @openai/codex
+FROM runtime AS with-agents
+ARG NODE_VERSION
+USER root
+RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_VERSION}.x" | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/*
+USER runner
+
+# Final stage: a plain `docker build` (no --target) produces the slim runtime image.
+FROM runtime
