@@ -322,6 +322,19 @@ export type ForgeObserverOptions = {
   graceMs?: number;
   /** Pages read per list (check runs, events, commits). Default 10 of 100. */
   maxPages?: number;
+  /**
+   * Optional non-git live verifiers keyed by gate name or spec kind (e.g. `slo_recovered`,
+   * P4-R2C H2). Invoked before GitHub check-run lookup when the gate spec is not a forge check.
+   */
+  liveVerifiers?: Readonly<
+    Record<
+      string,
+      (
+        request: Parameters<ForgeObserver["liveCheck"]>[0],
+        signal: AbortSignal,
+      ) => Promise<Result<LiveCheckResult>>
+    >
+  >;
   now?: () => number;
 };
 
@@ -488,9 +501,11 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
       }
     },
 
-    async liveCheck(request) {
+    async liveCheck(request, signal) {
       const short = request.sha.slice(0, 7);
       const spec = request.spec as { kind: string; checks?: string[]; name?: string };
+      const custom = options.liveVerifiers?.[request.gate] ?? options.liveVerifiers?.[spec.kind];
+      if (custom) return custom(request, signal);
       const named =
         spec.kind === "external_check"
           ? [spec.name ?? request.gate]

@@ -191,6 +191,8 @@ function outputLine(output: PlannedOutput): string {
         ].join("\n");
       if (output.type === "text/review_response")
         return `- Write \`${output.file}\` (up to ${output.maxBytes} bytes). Answer every review remark, including its location, with the change you made or the reason you kept the code as written. The factory posts this on the pull request.`;
+      if (output.mediaType === "application/json")
+        return `- \`${output.name}\` (${output.type}): write one valid JSON object to \`${output.file}\`.`;
       return `- \`${output.name}\` (${output.type}): write it as Markdown to \`${output.file}\`.`;
     case "change":
       return `- \`${output.name}\` (${output.type}): your changes to the repository, on the current branch.`;
