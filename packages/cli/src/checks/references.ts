@@ -12,6 +12,7 @@ type Target =
   | "approval"
   | "profile"
   | "runner"
+  | "router"
   | "stage"
   | "artifact"
   | "workflow"
@@ -39,8 +40,15 @@ const SITES: Site[] = [
   { kind: "WorkflowTemplate", pattern: p("spec.stages.*.policy"), target: "approval" },
   { kind: "WorkflowTemplate", pattern: p("spec.stages.*.profile"), target: "profile" },
   { kind: "WorkflowTemplate", pattern: p("spec.stages.*.runner"), target: "runner" },
+  { kind: "WorkflowTemplate", pattern: p("spec.stages.*.router"), target: "router" },
+  { kind: "WorkflowTemplate", pattern: p("spec.stages.*.stage.router"), target: "router" },
   { kind: "WorkflowTemplate", pattern: p("spec.defaults.profile"), target: "profile" },
   { kind: "WorkflowTemplate", pattern: p("spec.defaults.runner"), target: "runner" },
+  { kind: "WorkflowTemplate", pattern: p("spec.defaults.router"), target: "router" },
+  { kind: "BenchmarkSuite", pattern: p("spec.workflow"), target: "workflow" },
+  { kind: "BenchmarkSuite", pattern: p("spec.variants.*.router"), target: "router" },
+  { kind: "BenchmarkSuite", pattern: p("spec.variants.*.profile"), target: "profile" },
+  { kind: "BenchmarkSuite", pattern: p("spec.variants.*.runner"), target: "runner" },
   {
     kind: "WorkflowTemplate",
     pattern: p("spec.stages.*.on_gate_fail.feedback_to"),
@@ -61,6 +69,7 @@ const SITES: Site[] = [
   { kind: "Factory", pattern: p("**.workflow"), target: "workflow" },
   { kind: "Factory", pattern: p("**.profile"), target: "profile" },
   { kind: "Factory", pattern: p("**.runner"), target: "runner" },
+  { kind: "Factory", pattern: p("**.router"), target: "router" },
 ];
 
 /** True when the value at `path` names another object (a gate, a profile, a runner and so on). */
@@ -72,6 +81,7 @@ export function isReferenceSite(kind: Kind, path: ReadonlyArray<string | number>
 const CROSS_FILE: ReadonlySet<Target> = new Set([
   "profile",
   "runner",
+  "router",
   "workflow",
   "rubric",
   "pool",
@@ -88,6 +98,7 @@ export function checkReferences(
   const repoNames = (k: Kind) => new Set(entriesOf(ws, k).flatMap((e) => (e.name ? [e.name] : [])));
   names.set("profile", repoNames("TaskProfile"));
   names.set("runner", repoNames("Runner"));
+  names.set("router", repoNames("ModelRouter"));
   names.set("workflow", repoNames("WorkflowTemplate"));
   const factory = entriesOf(ws, "Factory")[0]?.data;
   const inlinePools =
@@ -170,6 +181,7 @@ const TARGET_WORDS: Record<Target, string> = {
   approval: "approval policy",
   profile: "task profile",
   runner: "runner",
+  router: "model router",
   stage: "stage",
   artifact: "artifact",
   workflow: "workflow",
@@ -196,6 +208,8 @@ function unknownMessage(target: Target, value: string): string {
       return `unknown task profile ${q}: no file in .factory/profiles/ has that metadata.name`;
     case "runner":
       return `unknown runner ${q}: no file in .factory/runners/ has that metadata.name`;
+    case "router":
+      return `unknown model router ${q}: no file in .factory/routers/ has that metadata.name`;
     case "pool":
       return `unknown pool ${q}: not in factory.yaml's \`pools\` or in .factory/pools/`;
     case "stage":

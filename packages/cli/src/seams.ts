@@ -18,7 +18,9 @@ export type DocumentKind =
   | "ApprovalPolicy"
   | "TaskProfile"
   | "Runner"
-  | "Pool";
+  | "Pool"
+  | "ModelRouter"
+  | "BenchmarkSuite";
 
 export const KINDS: readonly DocumentKind[] = [
   "Factory",
@@ -28,6 +30,8 @@ export const KINDS: readonly DocumentKind[] = [
   "TaskProfile",
   "Runner",
   "Pool",
+  "ModelRouter",
+  "BenchmarkSuite",
 ];
 
 /**

@@ -42,6 +42,8 @@ import {
   type Factory,
   type FanoutStage,
   type GateSpec,
+  type ModelRouter,
+  type ModelRouterSpec,
   type Pool,
   type PoolSpec,
   type RoutingEntry,
@@ -66,6 +68,7 @@ import { BRANCH, branchGates } from "./fanout.ts";
 import { applyFloors, type FloorRaise } from "./floors.ts";
 import { loopBody, loopLimits, loopScope, splitOutputRef } from "./loop.ts";
 import { type Retention, validRetention, withinRetentionCeiling } from "./retention.ts";
+import { checkRouterExpressions, checkRouterPolicy } from "./router.ts";
 
 // The floors are part of compiling (P2-40a): exported with it, as engine.ts exports preflight.
 export * from "./floors.ts";
@@ -103,6 +106,8 @@ export type RunConfig = {
   profiles: Record<string, TaskProfileSpec>;
   runners: Record<string, RunnerSpec>;
   pools: Record<string, PoolSpec>;
+  /** Pinned declarative model routers referenced by this workflow (ADR-0028). Absent when unused. */
+  routers?: Record<string, ModelRouterSpec>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
   /**
@@ -263,6 +268,7 @@ export async function compileFactory(
   const profileFiles = new Map<string, string>();
   const runners = new Map<string, RunnerSpec>();
   const pools = new Map<string, PoolSpec>();
+  const routers = new Map<string, { file: string; spec: ModelRouterSpec }>();
   let factory: { file: string; doc: Factory } | undefined;
   const schemaKinds = {
     WorkflowTemplate: "WorkflowTemplate",
@@ -271,6 +277,8 @@ export async function compileFactory(
     TaskProfile: "TaskProfile",
     Runner: "Runner",
     Pool: "Pool",
+    ModelRouter: "ModelRouter",
+    BenchmarkSuite: "BenchmarkSuite",
     Factory: "Factory",
   } as const;
   for (const { file, data } of documents) {
@@ -296,7 +304,15 @@ export async function compileFactory(
       profileFiles.set(name, file);
     } else if (kind === "Runner") runners.set(name, (data as Runner).spec);
     else if (kind === "Pool") pools.set(name, (data as Pool).spec);
-    else if (factory)
+    else if (kind === "ModelRouter") {
+      const routerSpec = (data as ModelRouter).spec;
+      for (const issue of checkRouterExpressions(routerSpec, SAMPLE_WORK)) {
+        err(file, issue.path, "router-cel", issue.message);
+      }
+      routers.set(name, { file, spec: routerSpec });
+    } else if (kind === "BenchmarkSuite") {
+      // Validated against BenchmarkSuite schema above; executed by @agentrail/evals.
+    } else if (factory)
       err(file, [], "duplicate-factory", `a second factory.yaml (first: ${factory.file})`);
     else factory = { file, doc: data as Factory };
   }
@@ -406,6 +422,7 @@ export async function compileFactory(
       profileFiles,
       runners,
       pools,
+      routers,
       routing,
       factoryDefaults,
       ...(budgets === undefined ? {} : { budgets }),
@@ -566,6 +583,7 @@ type Context = {
   profileFiles: Map<string, string>;
   runners: Map<string, RunnerSpec>;
   pools: Map<string, PoolSpec>;
+  routers: Map<string, { file: string; spec: ModelRouterSpec }>;
   routing: RoutingEntry[];
   factoryDefaults: Defaults;
   budgets?: Budgets;
@@ -1199,6 +1217,84 @@ async function compileOne(
       "Workflow meta.improve (and any extending or no_loosening workflow) cannot declare autonomy; factory configuration changes always require human CODEOWNERS approval.",
     );
   }
+  const workflowRouters: Record<string, ModelRouterSpec> = {};
+  const useRouter = (
+    name: string | undefined,
+    file: string,
+    path: ReadonlyArray<string | number>,
+  ) => {
+    if (name === undefined) return;
+    const found = ctx.routers.get(name);
+    if (!found) {
+      ctx.errAt(
+        file,
+        path,
+        "unknown-router",
+        `unknown model router ${JSON.stringify(name)}: no file in .factory/routers/ defines it`,
+      );
+      return;
+    }
+    workflowRouters[name] = found.spec;
+  };
+  if (ctx.factoryDefaults.model !== undefined && ctx.factoryDefaults.router !== undefined) {
+    ctx.errAt(
+      ctx.factoryFile ?? entry.file,
+      ["spec", "defaults", "router"],
+      "model-and-router",
+      "factory defaults cannot set both 'model' and 'router'",
+    );
+  }
+  useRouter(ctx.factoryDefaults.router, ctx.factoryFile ?? entry.file, [
+    "spec",
+    "defaults",
+    "router",
+  ]);
+  if (spec.defaults?.model !== undefined && spec.defaults?.router !== undefined) {
+    ctx.err(
+      ["spec", "defaults", "router"],
+      "model-and-router",
+      "workflow spec.defaults cannot set both 'model' and 'router'",
+    );
+  }
+  useRouter(spec.defaults?.router, entry.file, ["spec", "defaults", "router"]);
+  for (const [name, agent] of Object.entries(agents)) {
+    if (agent.meta.model !== undefined && agent.meta.router !== undefined) {
+      ctx.errAt(
+        `.factory/agents/${name}.md`,
+        ["router"],
+        "model-and-router",
+        `agent ${name} cannot set both 'model' and 'router'`,
+      );
+    }
+    useRouter(agent.meta.router, `.factory/agents/${name}.md`, ["router"]);
+  }
+  for (const [i, s] of stages.entries()) {
+    const body =
+      s.kind === "agent"
+        ? { item: s, prefix: [] as string[] }
+        : s.kind === "fanout"
+          ? { item: s.stage, prefix: ["stage"] as string[] }
+          : undefined;
+    if (!body) continue;
+    if (body.item.model !== undefined && body.item.router !== undefined) {
+      ctx.err(
+        at(i, ...body.prefix, "router"),
+        "model-and-router",
+        `stage ${s.id} cannot set both 'model' and 'router'`,
+      );
+    }
+    useRouter(body.item.router, entry.file, at(i, ...body.prefix, "router"));
+  }
+  const policyAllow = floored.policy?.allow;
+  if (policyAllow !== undefined) {
+    const pLabel = ctx.options.policyLabel ?? `team policy v${floored.teamPolicy?.version ?? 0}`;
+    for (const [routerName, routerSpec] of Object.entries(workflowRouters)) {
+      const routerFile = ctx.routers.get(routerName)?.file ?? entry.file;
+      for (const issue of checkRouterPolicy(routerName, routerSpec, policyAllow, pLabel)) {
+        ctx.errAt(routerFile, issue.path, issue.code, issue.message);
+      }
+    }
+  }
   const config: RunConfig = {
     ...(Object.keys(classes).length > 0 && { effectClasses: classes }),
     pin,
@@ -1215,6 +1311,7 @@ async function compileOne(
     profiles: effectiveProfiles,
     runners,
     pools,
+    ...(Object.keys(workflowRouters).length === 0 ? {} : { routers: workflowRouters }),
     routing: ctx.routing,
     factoryDefaults: ctx.factoryDefaults,
     ...(ctx.budgets === undefined ? {} : { budgets: ctx.budgets }),
