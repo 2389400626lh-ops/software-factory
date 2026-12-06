@@ -63,6 +63,15 @@ import {
 } from "./phase5-governance.ts";
 import { type HostedPlacement, hostedSinks } from "./placement.ts";
 import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
+import {
+  approveRunnerDevice,
+  enrollRunner,
+  failureThrottle,
+  logoutRunner,
+  pollRunnerDevice,
+  runnerPublicRoute,
+  startRunnerDevice,
+} from "./runner-enrollment.ts";
 import { identifyRunner, manageRunners, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
 import { catalogScimStore, type HostedScimOptions, hostedDirectory } from "./scim.ts";
@@ -131,6 +140,9 @@ export async function createHostedApp(options: HostedOptions = {}) {
 
   const loginThrottle = createMobileLoginThrottle();
   const ssoThrottle = createMobileLoginThrottle();
+  const runnerLoginThrottle = createMobileLoginThrottle();
+  const enrollFailures = failureThrottle();
+  const pollFailures = failureThrottle(100);
   const sinks = hostedSinks(options.placement);
   if (!options.placement) mkdirSync(dir, { recursive: true, mode: 0o700 });
   let provider = options.kms ?? (options.placement ? undefined : kmsProvider(dir));
@@ -291,6 +303,8 @@ export async function createHostedApp(options: HostedOptions = {}) {
         ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
         : null;
     const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|progress|report)$/.exec(path)?.[1];
+    // Called by the CLI, which sends no Origin header: the host check still applies.
+    const enrollment = runnerPublicRoute(req.method, path);
     const exchange = credentialExchange(req.method, path);
     const hasAuth = req.headers.has("authorization");
     const scimRoute = directory && path.startsWith("/api/hosted/scim/v2/");
@@ -298,6 +312,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const origin = guard.origin(
       req,
       Boolean(protocol) ||
+        Boolean(enrollment) ||
         Boolean(scimRoute) ||
         govExternal ||
         hasAuth ||
@@ -335,6 +350,27 @@ export async function createHostedApp(options: HostedOptions = {}) {
       if (protocol === "progress") await rt.progress(w, runner.id, b);
       else await rt.report(w, runner.id, b);
       return Response.json({ ok: true });
+    }
+    if (enrollment) {
+      if (enrollment === "logout") {
+        const auth = req.headers.get("authorization");
+        return catalog(true, async (s) => logoutRunner(s, auth, directory));
+      }
+      const ip = clientIp(req, peer);
+      const tooMany = () => Response.json({ error: "Too many attempts" }, { status: 429 });
+      if (enrollment === "device/start") {
+        if (runnerLoginThrottle.checkAndCountIp(ip)) return tooMany();
+        const b = await body(req, 4096);
+        return catalog(true, async (s) => startRunnerDevice(s, b, origin));
+      }
+      const failures = enrollment === "enroll" ? enrollFailures : pollFailures;
+      if (failures.blocked(ip)) return tooMany();
+      const b = await body(req, 4096);
+      const res = await catalog(true, async (s) =>
+        enrollment === "enroll" ? enrollRunner(s, b, directory) : pollRunnerDevice(s, b, directory),
+      );
+      if (res.status === 401 || res.status === 404) failures.fail(ip);
+      return res;
     }
     const bearer = bearerCredential(req, peer);
     if (
@@ -598,6 +634,10 @@ export async function createHostedApp(options: HostedOptions = {}) {
         }
         if (p.length === 3 && p[2] === "members")
           return members(s, w, b, method, ["owner", "admin"].includes(role), role === "owner");
+        if (p[2] === "runners" && p[3] === "device" && p[4] === "approve" && p.length === 5) {
+          if (method !== "POST") fail(405, "Unsupported method");
+          return approveRunnerDevice(s, w, role, b, u.id, directory);
+        }
         if (p[2] === "runners")
           return manageRunners(w, role, p.slice(3), method, b, origin, u.id, directory);
         return credentials(

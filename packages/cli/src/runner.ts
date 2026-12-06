@@ -12,6 +12,16 @@ import {
 } from "@agentrail/hosted-runner";
 import type { RunnerArgs } from "./runner-args.ts";
 import {
+  enrollRunner,
+  loginRunner,
+  logoutRunner,
+  platformRunnerCredentialStore,
+  RunnerAuthError,
+  type RunnerCredentialStore,
+  type RunnerCredentialSummary,
+  savedCredential,
+} from "./runner-auth.ts";
+import {
   countWorkspaceRepos,
   ensureWorkspaceRepo,
   resolveWorkspaceDir,
@@ -29,6 +39,11 @@ interface RunnerIo {
   fetch?: FetchRequest;
   exec?: Exec;
   probe?: (tool: string) => boolean;
+  /** Saved runner credentials. Default: the OS keychain or private file for this machine. */
+  credentials?: RunnerCredentialStore;
+  sleep?: (ms: number) => Promise<void>;
+  openBrowser?: (url: string) => Promise<void> | void;
+  now?: () => number;
 }
 
 function parseOrigin(raw: string): string {
@@ -180,6 +195,9 @@ async function runHosted(
 }
 
 export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
+  const credentials = () => io.credentials ?? platformRunnerCredentialStore({ env: io.env });
+  if (args.op === "login" || args.op === "enroll" || args.op === "logout")
+    return account(args, io, credentials());
   let isolation: IsolationMode;
   let url: string | undefined;
   let token: string | undefined;
@@ -188,11 +206,19 @@ export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
     if (args.op === "run") {
       const raw = args.url ?? io.env.FACTORY_URL;
       token = args.token ?? io.env.FACTORY_RUNNER_TOKEN;
-      if (!raw || !token?.trim())
+      if (raw) url = parseOrigin(raw);
+      if (!token?.trim()) {
+        // No token given: use the credential `factory runner login` or `enroll` saved.
+        const saved = await savedCredential(credentials(), url);
+        if (saved) {
+          url = saved.url;
+          token = saved.token;
+        }
+      }
+      if (!url || !token?.trim())
         throw new Error(
-          "runner run requires --url and --token or FACTORY_URL and FACTORY_RUNNER_TOKEN",
+          "runner run requires --url and --token, FACTORY_URL and FACTORY_RUNNER_TOKEN, or a credential saved by factory runner login",
         );
-      url = parseOrigin(raw);
     } else if (args.op === "doctor" && args.url) {
       url = parseOrigin(args.url);
     }
@@ -210,11 +236,40 @@ export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
     if (args.op === "status") {
       const cachedRepoCount = await countWorkspaceRepos(workspaceDir);
       const { platform: os, arch } = process;
-      const status = { version: io.version, os, arch, isolation, workspaceDir, cachedRepoCount };
+      let saved: RunnerCredentialSummary[] | undefined;
+      let credentialError: string | undefined;
+      try {
+        saved = await credentials().list();
+      } catch (error) {
+        credentialError = error instanceof Error ? error.message : "unreadable";
+      }
+      // Never the token: only where the runner is enrolled.
+      const savedRunners = saved?.map(({ url, workspaceName, runnerId }) => ({
+        url,
+        workspaceName,
+        runnerId,
+      }));
+      const status = {
+        version: io.version,
+        os,
+        arch,
+        isolation,
+        workspaceDir,
+        cachedRepoCount,
+        credentials: savedRunners ?? [],
+        ...(credentialError && { credentialError }),
+      };
+      const lines = savedRunners?.length
+        ? savedRunners.map((c) => `Saved runner: ${c.runnerId} in ${c.workspaceName} (${c.url})`)
+        : [
+            credentialError
+              ? `Saved runner: unavailable (${credentialError})`
+              : "Saved runner: none (run factory runner login)",
+          ];
       io.out(
         args.json
           ? `${JSON.stringify(status, null, 2)}\n`
-          : `Factory ${io.version} (${os}/${arch})\nIsolation: ${isolation}\nWorkspace cache: ${workspaceDir}\nCached repositories: ${cachedRepoCount}\n`,
+          : `Factory ${io.version} (${os}/${arch})\nIsolation: ${isolation}\nWorkspace cache: ${workspaceDir}\nCached repositories: ${cachedRepoCount}\n${lines.join("\n")}\n`,
       );
       return 0;
     }
@@ -225,5 +280,44 @@ export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
     const message = error instanceof Error ? error.message : "Command failed";
     io.err(`factory runner: ${token ? message.replaceAll(token, "[redacted]") : message}\n`);
     return 1;
+  }
+}
+
+async function account(
+  args: Extract<RunnerArgs, { op: "login" | "enroll" | "logout" }>,
+  io: RunnerIo,
+  credentials: RunnerCredentialStore,
+): Promise<number> {
+  const secret = args.op === "enroll" ? (args.token ?? io.env.FACTORY_ENROLL_TOKEN) : undefined;
+  let url: string | undefined;
+  try {
+    url = args.url === undefined ? undefined : parseOrigin(args.url);
+  } catch (error) {
+    io.err(`factory runner: ${error instanceof Error ? error.message : "Invalid --url"}\n`);
+    return 2;
+  }
+  try {
+    const authIo = {
+      out: io.out,
+      err: io.err,
+      credentials,
+      ...(io.fetch && { fetch: io.fetch }),
+      ...(io.signal && { signal: io.signal }),
+      ...(io.sleep && { sleep: io.sleep }),
+      ...(io.openBrowser && { openBrowser: io.openBrowser }),
+      ...(io.now && { now: io.now }),
+    };
+    if (args.op === "logout") return await logoutRunner({ ...args, ...(url && { url }) }, authIo);
+    if (!url) throw new RunnerAuthError(`runner ${args.op} requires --url <origin>`, 2);
+    if (args.op === "login") return await loginRunner({ ...args, url }, authIo);
+    if (!secret?.trim())
+      throw new RunnerAuthError("runner enroll requires --token or FACTORY_ENROLL_TOKEN", 2);
+    return await enrollRunner({ ...args, url, token: secret.trim() }, authIo);
+  } catch (error) {
+    if (error instanceof RunnerAuthError && error.code === 130) return 130;
+    let message = error instanceof Error ? error.message : "Command failed";
+    if (secret) message = message.replaceAll(secret, "[redacted]");
+    io.err(`factory runner: ${message}\n`);
+    return error instanceof RunnerAuthError ? error.code : 1;
   }
 }
