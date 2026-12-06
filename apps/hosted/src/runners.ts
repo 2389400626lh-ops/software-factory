@@ -91,3 +91,34 @@ export function updateCapabilities(r: RunnerRecord, input: unknown) {
   }
   if (values.os !== undefined) r.capabilities.os = field(values, "os", 40).trim();
 }
+
+/** A native worker consumes its reservation for the lifetime of the prepared job. */
+export function nativeExecutor(
+  w: Workspace,
+  provider: import("@agentrail/runner-native").NativeProvider,
+  driver: import("./executor.ts").PoolDriver,
+): import("./executor.ts").HostedExecutor {
+  return {
+    apply: driver.apply,
+    ...(driver.reconcile && { reconcile: driver.reconcile }),
+    async prepare(task, signal) {
+      signal?.throwIfAborted();
+      const reservation = await provider.reserve({
+        ...provider.placement,
+        tenantId: w.tenantId,
+        tenancy: "hosted-multi-tenant",
+      });
+      const sandbox = await reservation.create({
+        ttlMs: 300000,
+        network: { mode: "deny-all" },
+        labels: { runId: task.runId },
+      });
+      try {
+        signal?.throwIfAborted();
+        return await driver.prepare(task, sandbox, signal);
+      } finally {
+        await sandbox.destroy();
+      }
+    },
+  };
+}

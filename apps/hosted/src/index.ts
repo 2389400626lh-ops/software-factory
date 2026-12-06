@@ -75,7 +75,11 @@ import { type MobileLinks, wellKnown } from "./well-known.ts";
 
 export { ApplyRefused, type PoolDriver } from "./executor.ts";
 export * from "./owner-authority.ts";
-export type { HostedGovernanceOptions } from "./phase5-governance.ts";
+export {
+  createHostedJiraAdapter,
+  createHostedTeamsCallbacks,
+  type HostedGovernanceOptions,
+} from "./phase5-governance.ts";
 export { type HostedDirectory, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 export interface HostedExecutor extends BaseExecutor {
   prepare(task: Task, signal?: AbortSignal): Promise<ReviewChange>;
@@ -499,6 +503,36 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const b = ["POST", "PUT", "PATCH"].includes(method) ? await body(req) : {};
     const cookies: string[] = [],
       cookie = (name: string, v: string) => cookies.push(guard.cookie(name, v, origin));
+    if (p[0] === "workspaces" && p[2] === "governance") {
+      const { w, u, role } = await catalog(false, async (s, tx) => {
+        const { user: u } = await who(s, tx);
+        if (!u) fail(401, "Sign in first");
+        const w = s.workspaces.find((row) => row.id === p[1]);
+        const member = w?.members.find((row) => row.userId === u.id);
+        if (!w || !member) fail(404, "Workspace unavailable");
+        return { w, u, role: directory?.role(w, u.id, member.role) ?? member.role };
+      });
+      if (!options.governance) fail(404, "Governance disabled");
+      return sinks.call(w, { sink: "database" }, async () =>
+        handleWorkspaceGovernance(
+          options.governance,
+          w,
+          u.id,
+          role,
+          p.slice(3),
+          method,
+          b,
+          directory,
+          req.signal,
+          (await activeRuntime(w)).governance,
+          storage.catalog,
+          async () => {
+            const rows = await catalog(false, async (s) => s.workspaces);
+            return Promise.all(rows.map(async (row) => (await activeRuntime(row)).governance));
+          },
+        ),
+      );
+    }
     const response = await catalog(method !== "GET", async (s, tx) => {
       const whoAmI = await who(s, tx);
       if (bearer && !whoAmI.user) fail(401, "Invalid device session");
@@ -530,18 +564,6 @@ export async function createHostedApp(options: HostedOptions = {}) {
           return members(s, w, b, method, ["owner", "admin"].includes(role), role === "owner");
         if (p[2] === "runners")
           return manageRunners(w, role, p.slice(3), method, b, origin, u.id, directory);
-        if (p[2] === "governance")
-          return handleWorkspaceGovernance(
-            options.governance,
-            w,
-            u.id,
-            role,
-            p.slice(3),
-            method,
-            b,
-            directory,
-            req.signal,
-          );
         return credentials(
           w,
           role,
@@ -573,6 +595,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
   }
   return {
     directory,
+    async governanceWorkspace(scope: Pick<Workspace, "tenantId" | "teamId">) {
+      const w = await catalog(false, async (s) =>
+        s.workspaces.find((row) => row.tenantId === scope.tenantId && row.teamId === scope.teamId),
+      );
+      if (!w) fail(404, "Unknown governance workspace");
+      return (await activeRuntime(w)).governance;
+    },
     seedAppReviewDemo: seedDemo,
     completeMobileSsoTransaction(transactionId: string, authenticatedUserId: string) {
       return catalog(true, (s, tx) =>
