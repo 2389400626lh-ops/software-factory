@@ -1,4 +1,4 @@
-# ADR-0028: Declarative model routers, Web Config Studio, and Benchmark Pareto UI
+# ADR-0029: Declarative model routers, Web Config Studio, and Benchmark Pareto UI
 
 - **Status:** accepted
 - **Date:** 2026-12-06
