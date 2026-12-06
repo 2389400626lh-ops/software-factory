@@ -1,0 +1,58 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: design.update, domain: design, version: 1 }
+spec:
+  profiles: [design-update]
+  defaults: { permissions: read_only, limits: { max_cost_usd: 10, max_minutes: 60 } }
+  artifacts:
+    storybook_change: { type: git/change }
+    revision:
+      type: design/revision_v1
+      sensitivity: restricted
+      schema_digest: sha256:0b276b4ef30d4d8c6b571ec3a659d4dee6d7d902130d4ff1ce4df7eb5c828dbf
+    visual_evidence:
+      type: design/visual_evidence_v1
+      sensitivity: restricted
+      schema_digest: sha256:f788aaec59a4571154ec4de6a57180a16554b9823a5b1077cd5e9b5f0dd91b8e
+    axe_report:
+      type: design/axe_report_v1
+      sensitivity: restricted
+      schema_digest: sha256:f0c078dff9c0cfa5c5ef44516a838429743882400726e36c0038aae683ee2459
+    token_report:
+      type: design/token_report_v1
+      sensitivity: restricted
+      schema_digest: sha256:712edd1b98c27ffbbe353733723f95fa4749342586f2061c8c32e5e912138bb0
+  stages:
+    - id: prepare
+      kind: agent
+      agent: implement
+      profile: design-update
+      permissions: workspace_write
+      outputs: [storybook_change, revision]
+    - id: verify
+      kind: gate
+      input: prepare.storybook_change
+      gates: [visual_diff, axe, token_lint]
+    - id: review
+      kind: approval
+      policy: designer
+    - id: publish
+      kind: effect
+      effector: design.publish
+      input: revision
+  gates:
+    visual_diff:
+      kind: builtin.design_visual_diff
+      enforcement: hard_mandatory
+      with: { max_changed_basis_points: 0 }
+    axe: { kind: builtin.design_axe, enforcement: hard_mandatory }
+    token_lint: { kind: builtin.design_token_lint, enforcement: hard_mandatory }
+  approvals:
+    designer:
+      approvers: { resolver: team, with: { team: design } }
+      count: 1
+      exclude: [requester, run_initiator, contributor, agent, last_pusher]
+      binds_to: revision
+      channels: [web]
+      require: { view_artifact: true, reason: true }
+      timeout: { remind_every: 8h, expire_after: 3d, on_expire: reject }

@@ -1,0 +1,8 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  name: design-update
+  description: Prepare a matching Figma branch and Storybook change for designer review.
+spec:
+  match: "work.domain == 'design'"
+  context: { budget_tokens: 12000, include: [decisions, conventions] }
