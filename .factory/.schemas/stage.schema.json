@@ -210,6 +210,9 @@
         "model": {
           "$ref": "common.schema.json#/$defs/ModelSelector"
         },
+        "router": {
+          "$ref": "common.schema.json#/$defs/RouterRef"
+        },
         "limits": {
           "$ref": "common.schema.json#/$defs/Limits"
         },
@@ -802,6 +805,9 @@
         },
         "model": {
           "$ref": "common.schema.json#/$defs/ModelSelector"
+        },
+        "router": {
+          "$ref": "common.schema.json#/$defs/RouterRef"
         },
         "limits": {
           "$ref": "common.schema.json#/$defs/Limits"

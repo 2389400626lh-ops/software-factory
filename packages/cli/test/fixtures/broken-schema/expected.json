@@ -100,7 +100,7 @@
     {
       "severity": "warning",
       "code": "unrecognized-file",
-      "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), so it was skipped",
+      "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools, routers, benchmarks), so it was skipped",
       "hint": "Move the file into a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), or delete it.",
       "file": ".factory/notes/ignored.yaml",
       "line": null,
@@ -111,7 +111,7 @@
     {
       "severity": "error",
       "code": "unknown-kind",
-      "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner, Pool",
+      "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner, Pool, ModelRouter, BenchmarkSuite",
       "hint": "Set `kind:` to the kind this location holds (factory.yaml: Factory, workflows/: WorkflowTemplate, gates/: Gate, approvals/: ApprovalPolicy, profiles/: TaskProfile, runners/: Runner, pools/: Pool).",
       "file": ".factory/profiles/unknown-kind.yaml",
       "line": 2,
