@@ -1,3 +1,4 @@
+import type { Telemetry } from "./executor.ts";
 export const runnerFailureMessages = {
   agent_missing: "Local runner requires Claude CLI or Codex CLI installed and signed in.",
   repo_mismatch:
@@ -21,16 +22,26 @@ export function failureDetail(code: unknown) {
     : "The local runner could not prepare this revision.";
 }
 
-export function diagnostic(detail: string) {
+export function redact(detail: string) {
   return detail
-    .replace(/(?:sfr_|sk-ant-|gh[pousr]_)[\w-]+|Bearer\s+[^\s]+/gi, "[redacted]")
-    .replace(/(https?:\/\/)[^/\s]+@/gi, "$1[redacted]@")
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      "[redacted]",
+    )
+    .replace(/(?:sfr_|\bsk-|github_pat_|gh[pousr]_)[\w-]+|Bearer\s+[^\s]+/gi, "[redacted]")
+    .replace(/(https?:\/\/)[^/\s]+@/gi, "$1[redacted]@");
+}
+
+export function diagnostic(detail: string) {
+  return redact(detail)
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .slice(-600);
 }
 
 export class RunnerPrepareError extends Error {
+  transcript?: string;
+  telemetry?: Telemetry;
   readonly code: RunnerFailureCode;
   constructor(code: RunnerFailureCode, detail = "") {
     super([runnerFailureMessages[code], diagnostic(detail)].filter(Boolean).join(" "));

@@ -56,7 +56,7 @@ export async function runRunner(
     throw Error("Expected an HTTPS origin or loopback HTTP origin");
   if (!Number.isSafeInteger(pollMs) || pollMs < 1 || pollMs > 2147483647)
     throw Error("Invalid poll interval");
-  const timeoutMs = options.timeoutMs ?? 270000;
+  const timeoutMs = options.timeoutMs ?? 600000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)
     throw Error("Invalid preparation timeout");
   const signal = deps.signal ?? new AbortController().signal;
@@ -99,14 +99,25 @@ export async function runRunner(
   }, 15000);
   try {
     do {
-      const { job } = await post<{ job: Job | null }>("claim", {});
+      const { job } = await post<{ job: Job | null }>("claim", { agent: options.agent });
       if (job) {
         log(
           `Claimed ${job.runId} rev ${job.revision} (${diagnostic(job.repo)}): ${diagnostic(job.title)}`,
         );
+        const claim = {
+          runId: job.runId,
+          revision: job.revision,
+          ...(job.leaseId && { leaseId: job.leaseId }),
+        };
+        const renewal = setInterval(() => {
+          void post("progress", claim).catch(() => log("Runner lease renewal failed."));
+        }, 60_000);
         let report:
           | ({ outcome: "prepared" } & Change)
-          | { outcome: "failed"; reasonCode: RunnerFailureCode };
+          | ({ outcome: "failed"; reasonCode: RunnerFailureCode } & Pick<
+              Change,
+              "transcript" | "telemetry"
+            >);
         try {
           const change =
             options.dryRun || !options.repoDir
@@ -117,7 +128,20 @@ export async function runRunner(
                   capabilities,
                   deps.exec ?? execute,
                   AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-                  options,
+                  {
+                    ...options,
+                    onEvent(event) {
+                      options.onEvent?.(event);
+                      if (event.type === "tool.started") {
+                        const path = (event.input as { file_path?: unknown } | null)?.file_path;
+                        log(
+                          `[rev ${job.revision}] tool: ${diagnostic(event.name)}${typeof path === "string" ? " " + diagnostic(path) : ""}`,
+                        );
+                      }
+                      if (event.type === "file.changed")
+                        log(`[rev ${job.revision}] file: ${diagnostic(event.path)}`);
+                    },
+                  },
                 );
           report = { outcome: "prepared", ...change };
         } catch (error) {
@@ -125,9 +149,19 @@ export async function runRunner(
           log(
             `Revision ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
           );
-          report = { outcome: "failed", reasonCode };
+          report = {
+            outcome: "failed",
+            reasonCode,
+            ...(error instanceof RunnerPrepareError &&
+              error.telemetry && { telemetry: error.telemetry }),
+            ...(error instanceof RunnerPrepareError &&
+              error.transcript &&
+              reasonCode !== "secret_detected" && { transcript: error.transcript }),
+          };
+        } finally {
+          clearInterval(renewal);
         }
-        await post("report", { runId: job.runId, revision: job.revision, ...report });
+        await post("report", { ...claim, ...report });
         log(`Revision ${job.revision} ${report.outcome}.`);
       }
       if (options.once) break;
@@ -173,7 +207,7 @@ async function main() {
         dryRun: !!v["dry-run"],
         agent,
         checks,
-        timeoutMs: Number(v["timeout-ms"] ?? 270000),
+        timeoutMs: Number(v["timeout-ms"] ?? 600000),
         pollMs: Number(v["poll-ms"] ?? 2000),
       },
       { signal: control.signal },
