@@ -12,15 +12,17 @@
  * - Demo data (`factory up --demo`): the menu's "Use demo data" (saved in settings.json), or
  *   AGENTRAIL_DEMO=1 in the environment. The dev launcher forwards its mode flags via the environment.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import type { InboxItem, NodeView } from "@agentrail/contracts";
 import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Tray, Utils } from "electrobun/main";
 import { ownerLoginUrl, ownerTransport } from "../../../src/auth.ts";
 import { connectionConfig } from "../../../src/config.ts";
 import {
+  dispatchDeepLink,
   type EngineStatus,
   engineLine,
   type InboxWatch,
@@ -30,8 +32,8 @@ import {
   noticeFor,
   notificationFor,
   notificationRouter,
-  parseDeepLink,
   reconcileLoginItem,
+  runnerEnrollment,
   superviseEngine,
   URL_SCHEME,
   type WatchState,
@@ -536,10 +538,57 @@ function openPath(path: string) {
 
 // ---- deep links, app menu, quit ---------------------------------------------------------
 
+const exec = promisify(execFile);
+const enrollRunner = runnerEnrollment(engine.command, async (file, args) => {
+  await exec(file, args, { shell: false });
+});
+let connectingRunner = false;
+
+async function confirmRunner(origin: string) {
+  if (connectingRunner) return false;
+  connectingRunner = true;
+  try {
+    await exec(
+      "/usr/bin/osascript",
+      [
+        "-e",
+        "on run argv",
+        "-e",
+        'display dialog ("Connect a runner to " & item 1 of argv & " and start it as a background service?") with title "Agentrail Factory" buttons {"Cancel", "Connect"} default button "Connect" cancel button "Cancel"',
+        "-e",
+        "end run",
+        "--",
+        origin,
+      ],
+      { shell: false },
+    );
+    return true;
+  } catch {
+    connectingRunner = false;
+    return false;
+  }
+}
+
 Electrobun.events.on("open-url", (event: { data: { url: string } }) => {
-  const link = parseDeepLink(event.data.url, SCHEME);
-  log.write(`[app] deep link → ${link?.path ?? "ignored"}`);
-  if (link) openPath(link.path);
+  void dispatchDeepLink(event.data.url, SCHEME, {
+    openPath,
+    confirmRunner,
+    async enrollRunner(origin, token) {
+      try {
+        await enrollRunner(origin, token);
+        Utils.showNotification({ title: "Agentrail runner connected", body: origin });
+      } catch {
+        // Child process errors can include the enrollment token and command arguments.
+        log.write("[app] runner setup failed");
+        Utils.showNotification({
+          title: "Agentrail runner setup failed",
+          body: "Check runner status in your workspace to continue setup.",
+        });
+      } finally {
+        connectingRunner = false;
+      }
+    },
+  }).catch(() => log.write("[app] deep link could not be opened"));
 });
 
 Electrobun.events.on("reopen", () => openPath(pendingPath));

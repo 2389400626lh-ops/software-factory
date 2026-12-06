@@ -42,7 +42,7 @@ export interface SavedTarget {
 export function safePath(path: unknown): string | undefined {
   if (typeof path !== "string" || !path.startsWith("/")) return undefined;
   const link = parseDeepLink(`${URL_SCHEME}://${path.slice(1)}`);
-  return link && link.path === path ? link.path : undefined;
+  return link && link.kind !== "connect-runner" && link.path === path ? link.path : undefined;
 }
 
 function loadSaved(saved: unknown): SavedTarget | undefined {

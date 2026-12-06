@@ -236,6 +236,7 @@
 
 .sf-hosted-runner-setup {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin-top: 16px;
   padding: 16px;
@@ -246,6 +247,10 @@
 .sf-hosted-runner-setup h3,
 .sf-hosted-runner-setup p {
   margin: 0;
+}
+
+.sf-hosted-runner-setup input[readonly] {
+  font-family: var(--aui-mono, monospace);
 }
 .sf-hosted-runner-warning,
 .sf-hosted-runner-ready {
@@ -264,26 +269,6 @@
   background: var(--sf-pass-bg);
   color: var(--sf-pass-fg);
 }
-.sf-hosted-runner-commands {
-  display: grid;
-  gap: 12px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.sf-hosted-runner-commands li {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-.sf-hosted-runner-commands .sf-cmdbox {
-  margin: 0;
-  background: var(--sf-surface);
-}
-.sf-hosted-runner-commands .sf-cmdbox__code {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
 .sf-hosted-runner-status {
   display: flex;
   align-items: center;
@@ -299,6 +284,10 @@
   height: 7px;
   border-radius: 50%;
   background: currentColor;
+}
+
+.sf-hosted-runner-setup a.ui-button {
+  text-decoration: none;
 }
 
 .sf-hosted-simulated {

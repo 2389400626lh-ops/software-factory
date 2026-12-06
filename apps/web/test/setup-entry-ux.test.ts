@@ -15,7 +15,7 @@ import CreateWorkspaceScreen from "../src/hosted/CreateWorkspaceScreen.tsx";
 import { createHostedClient, type WorkspaceSummary } from "../src/hosted/client.ts";
 import { HostedContext } from "../src/hosted/context.tsx";
 import HostedAuthScreen from "../src/hosted/HostedAuthScreen.tsx";
-import { LocalRunnerSetup, RunnerSetupCommands } from "../src/hosted/LocalRunnerSetup.tsx";
+import { LocalRunnerSetup, RunnerSetupInstructions } from "../src/hosted/LocalRunnerSetup.tsx";
 import { EMPTY_DRAFT } from "../src/model/work-item.ts";
 import { NewWorkItemScreen } from "../src/screens/NewWorkItemScreen.tsx";
 import { manualScheduler, NOW } from "./helpers.ts";
@@ -120,24 +120,35 @@ describe("local runner setup", () => {
     expect(online).toContain("tasks run directly on your machine with real Docker gates");
   });
 
-  it("shows copyable commands in terminal order and announces check-in", () => {
-    const command = "factory runner --token test-token-runner";
+  it("shows one-click platform commands and announces check-in", () => {
+    const commands = {
+      unix: "curl -fsSL https://get.agentrail.co | sh -s -- --enroll https://factory.example sfe_test --service",
+      windows: "irm https://get.agentrail.co/install.ps1 | iex",
+      npx: "npx -y agentrail-cli runner enroll --url https://factory.example --token sfe_test",
+      docker: "ghcr.io/agentrail-co/factory-runner",
+      macAppUrl: "agentrail://connect-runner?url=https%3A%2F%2Ffactory.example&token=sfe_test",
+    };
     const waiting = renderToStaticMarkup(
-      createElement(RunnerSetupCommands, { command, status: "pending" }),
+      createElement(RunnerSetupInstructions, {
+        commands,
+        tab: "unix",
+        mac: true,
+        status: "pending",
+        onTabChange: noop,
+      }),
     );
     const online = renderToStaticMarkup(
-      createElement(RunnerSetupCommands, { command, status: "online" }),
+      createElement(RunnerSetupInstructions, {
+        commands,
+        tab: "unix",
+        mac: false,
+        status: "online",
+        onTabChange: noop,
+      }),
     );
-    const prerequisites = waiting.indexOf("1. Prerequisites");
-    const test = waiting.indexOf("2. Quick connectivity test");
-    const start = waiting.indexOf("3. Start runner");
-    expect(prerequisites).toBeGreaterThanOrEqual(0);
-    expect(test).toBeGreaterThan(prerequisites);
-    expect(start).toBeGreaterThan(test);
-    expect(waiting.match(/aria-label="Copy [^"]+ command"/g)).toHaveLength(3);
-    expect(waiting).toContain(`<code>${command} --dry-run</code>`);
-    expect(waiting).toContain(`<code>${command}</code>`);
-    expect(waiting).toContain("The token is shown only once.");
+    expect(waiting).not.toContain("git clone");
+    expect(waiting).toContain("Open in Agentrail Mac App");
+    expect(waiting).toContain("The setup token can be used once and expires after 10 minutes.");
     expect(waiting).toContain("Waiting for runner check-in…");
     expect(online).toContain("Runner checked in");
   });

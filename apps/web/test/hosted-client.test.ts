@@ -182,7 +182,17 @@ describe("hosted control plane", () => {
         createdAt: "2026-12-04T00:00:00.000Z",
       },
       token: "test-token-runner",
-      setupCommand: "bun apps/hosted/src/runner-cli.ts --token test-token-runner",
+      enrollToken: "sfe_test-enrollment-token",
+      enrollExpiresAt: "2026-12-04T00:10:00.000Z",
+      setupCommand: "test-unix-command",
+      setupCommands: {
+        unix: "test-unix-command",
+        windows: "test-windows-command",
+        npx: "test-npx-command",
+        docker: "test-container-command",
+        macAppUrl:
+          "agentrail://connect-runner?url=https%3A%2F%2Fhost.example.test&token=sfe_test-enrollment-token",
+      },
     };
     const client = createHostedClient(async (path, init) => {
       expect(path).toBe("/api/hosted/workspaces/scope%2Fone/runners");
@@ -193,6 +203,19 @@ describe("hosted control plane", () => {
     await expect(client.createRunner("scope/one", { name: "my-macbook" })).resolves.toEqual(
       created,
     );
+  });
+
+  it("approves a device in the selected workspace and explains code errors", async () => {
+    const { calls, client } = fakeServer();
+    const approval = { userCode: "ABCD-EFGH", name: "Test laptop" };
+    await client.approveRunnerDevice("scope/one", approval);
+    expect(requests(calls)).toEqual([
+      ["POST", "/api/hosted/workspaces/scope%2Fone/runners/device/approve", approval],
+    ]);
+    const expired = createHostedClient(async () =>
+      Response.json({ error: "Unknown or expired code" }, { status: 404 }),
+    );
+    await expect(expired.approveRunnerDevice("w1", approval)).rejects.toThrow("expired");
   });
 
   it("revokes a local runner by its encoded ID", async () => {

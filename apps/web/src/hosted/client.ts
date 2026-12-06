@@ -47,6 +47,9 @@ export type RunnerCapabilities = {
   claude: boolean;
   codex: boolean;
   os?: string;
+  version?: string;
+  arch?: string;
+  isolation?: string;
 };
 export type LocalRunnerView = {
   id: string;
@@ -60,6 +63,16 @@ export type CreatedRunnerResponse = {
   runner: LocalRunnerView;
   token: string;
   setupCommand: string;
+  enrollToken: string;
+  enrollExpiresAt: string;
+  setupCommands: RunnerSetupCommands;
+};
+export type RunnerSetupCommands = {
+  unix: string;
+  windows: string;
+  npx: string;
+  docker: string;
+  macAppUrl: string;
 };
 
 export type RepoInput = {
@@ -135,6 +148,18 @@ function failureMessage(status: number, body: unknown, path: string) {
   // Server errors can refer to submitted fields. Show controlled messages without reflecting input.
   if (status === 403 && isOriginRefusal(body)) {
     return "The server refused this request. Reload the page and try again.";
+  }
+  if (path.endsWith("/runners/device/approve")) {
+    if (status === 400) return "Enter the device code shown in your terminal.";
+    if (
+      status === 404 &&
+      typeof body === "object" &&
+      body !== null &&
+      "error" in body &&
+      body.error === "Unknown or expired code"
+    ) {
+      return "This device code is invalid or expired. Start a new runner login in your terminal.";
+    }
   }
   switch (status) {
     case 400:
@@ -231,6 +256,12 @@ export function createHostedClient(fetch: FetchLike) {
       request<{ runners: LocalRunnerView[] }>("GET", `${workspacePath(id)}/runners`),
     createRunner: (id: string, body: { name: string }) =>
       request<CreatedRunnerResponse>("POST", `${workspacePath(id)}/runners`, body),
+    approveRunnerDevice: (id: string, body: { userCode: string; name?: string }) =>
+      request<{ runner: LocalRunnerView; workspaceName: string }>(
+        "POST",
+        `${workspacePath(id)}/runners/device/approve`,
+        body,
+      ),
     revokeRunner: (id: string, runnerId: string) =>
       request<Ok>("DELETE", `${workspacePath(id)}/runners/${encodeURIComponent(runnerId)}`),
   };
