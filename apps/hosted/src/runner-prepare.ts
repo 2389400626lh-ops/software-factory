@@ -1,22 +1,26 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { HarnessEvent } from "@agentrail/harness";
 import type { Change } from "./executor.ts";
 import type { RunnerCapabilities } from "./model.ts";
 import { lstatIfPresent, verifyScripts } from "./runner-checks.ts";
 import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./runner-failures.ts";
+import { captureTurn } from "./runner-transcript.ts";
 
 export { RunnerPrepareError };
 
 export type RunnerOptions = {
   agent?: "auto" | "claude" | "codex";
+  onEvent?: (event: HarnessEvent) => void;
   checks?: "auto" | "docker" | "host" | "skip";
 };
 
 export type Job = {
   runId: string;
   revision: number;
+  leaseId?: string;
   title: string;
   body?: string;
   repo: string;
@@ -28,9 +32,39 @@ export type Exec = (
   cwd: string,
   signal: AbortSignal,
   input?: string,
+  onChunk?: (data: Uint8Array) => void,
 ) => Promise<string>;
-export const execute: Exec = (program, args, cwd, signal, input) =>
-  new Promise((accept, reject) => {
+export const execute: Exec = (program, args, cwd, signal, input, onChunk) => {
+  if (onChunk)
+    return new Promise((accept, reject) => {
+      const child = spawn(program, args, { cwd, signal, killSignal: "SIGKILL" });
+      let stderr = "";
+      let streamError: unknown;
+      child.stdout.on("data", (data: Buffer) => {
+        try {
+          onChunk(data);
+        } catch (error) {
+          streamError = error;
+          child.kill("SIGKILL");
+        }
+      });
+      child.stderr.setEncoding("utf8").on("data", (data: string) => {
+        // Keep a prefix so a credential split across chunks still has its marker.
+        stderr += data.slice(0, Math.max(0, 65536 - stderr.length));
+      });
+      child.on("error", (error) => {
+        streamError ??= error;
+      });
+      // close follows process exit and draining stdout, also on abort or spawn failure.
+      child.on("close", (code) => {
+        if (streamError) reject(streamError);
+        else if (code === 0) accept("");
+        else reject(Error(`${program} failed: ${diagnostic(stderr)}`));
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    });
+  return new Promise((accept, reject) => {
     const child = execFile(
       program,
       args,
@@ -48,6 +82,7 @@ export const execute: Exec = (program, args, cwd, signal, input) =>
     child.stdin?.on("error", () => {});
     child.stdin?.end(input);
   });
+};
 
 export function previewChange(job: Job): Change {
   const note = "Dry run. No repository check was executed.";
@@ -116,6 +151,8 @@ export async function prepareChange(
   if (!caps[agent]) throw new RunnerPrepareError("agent_missing");
   const repo = resolve(repoDir);
   let stage: RunnerFailureCode = "repo_mismatch";
+  let capture: ReturnType<typeof captureTurn> | undefined;
+  let trace: Pick<Change, "transcript" | "telemetry"> = {};
   let tmp: string | undefined;
   try {
     if ((await repositoryOrigin(exec, repo, signal)).toLowerCase() !== job.repo.toLowerCase())
@@ -127,11 +164,15 @@ export async function prepareChange(
     const run = (name: string, args: string[], input?: string) =>
       exec(name, args, cwd, signal, input);
     stage = "agent_failed";
-    const output = await run(
+    capture = captureTurn(agent, `${job.runId}-${job.revision}`, options.onEvent);
+    const raw = await exec(
       agent,
       agent === "claude"
         ? [
             "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
             "--setting-sources",
             "user",
             "--strict-mcp-config",
@@ -146,7 +187,9 @@ export async function prepareChange(
             "--allowedTools",
             "Read,Glob,Grep,Edit,Write",
           ]
-        : ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "-"],
+        : ["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check", "-"],
+      cwd,
+      signal,
       [
         "Edit or create files directly in this repository to implement the task. Do not commit. Avoid protected paths (.git, .github, .env, .claude, auth, billing, migrations, infra, .factory). Finish with a brief 1-2 sentence summary.",
         job.title,
@@ -155,7 +198,11 @@ export async function prepareChange(
       ]
         .filter(Boolean)
         .join("\n\n"),
+      capture.chunk,
     );
+    const { output, failed, transcript, telemetry } = capture.finish(raw, false);
+    trace = { transcript, telemetry };
+    if (failed) throw new RunnerPrepareError("agent_failed");
 
     stage = "patch_invalid";
     if (await run("git", ["status", "--porcelain", "-z"])) {
@@ -198,7 +245,7 @@ export async function prepareChange(
     )
       throw new RunnerPrepareError("protected_path");
     if (
-      /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sfr_[a-z\d_-]{43}|sk-ant-[a-z\d_-]{15,}|gh[pousr]_[a-z\d]{24,})/i.test(
+      /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sfr_[a-z\d_-]{43}|\bsk-(?:ant-)?[a-z\d_-]{15,}|gh[pousr]_[a-z\d]{24,}|github_pat_[a-z\d_]{20,}|Bearer\s+[\w./+=-]{10,}|https?:\/\/[^/\s:@]+:[^/\s@]+@)/i.test(
         diff,
       )
     )
@@ -208,11 +255,26 @@ export async function prepareChange(
     stage = "checks_failed";
     const evidence = await verifyScripts(exec, repo, cwd, signal, caps, changed, options.checks);
     signal.throwIfAborted();
-    return { diff, summary: job.title, evidence };
+    return {
+      diff,
+      summary: job.title,
+      evidence,
+      ...trace,
+    };
   } catch (error) {
-    if (signal.aborted) throw new RunnerPrepareError("timeout");
-    if (error instanceof RunnerPrepareError) throw error;
-    throw new RunnerPrepareError(stage, error instanceof Error ? error.message : "");
+    const failure =
+      error instanceof RunnerPrepareError && error.code === "secret_detected"
+        ? error
+        : signal.aborted
+          ? new RunnerPrepareError("timeout")
+          : error instanceof RunnerPrepareError
+            ? error
+            : new RunnerPrepareError(stage, error instanceof Error ? error.message : "");
+    if (capture && !trace.telemetry) trace = capture.finish("", true);
+    if (trace.telemetry) failure.telemetry = trace.telemetry;
+    if (failure.code !== "secret_detected" && trace.transcript)
+      failure.transcript = trace.transcript;
+    throw failure;
   } finally {
     if (tmp) await rm(tmp, { recursive: true, force: true });
   }

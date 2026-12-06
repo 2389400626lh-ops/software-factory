@@ -48,6 +48,9 @@ for (const shared of [false, true]) {
       }
       const detail = await wait("awaiting_approval"),
         approval = detail.approvals!.at(-1)!;
+      expect(detail.transcripts?.[0]?.stage).toEqual({ id: "implement", attempt: 1 });
+      expect(detail.run.cost).toMatchObject({ usd: 0, inputTokens: 250, outputTokens: 120 });
+      expect(detail.run.time.activeMs).toBe(120);
       expect(approval.viewer.canDecide).toBe(!shared);
       expect(
         (await reviewer.json<RunDetailResponse>("GET", path)).approvals?.at(-1)?.viewer.canDecide,

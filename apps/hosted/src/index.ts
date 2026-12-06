@@ -290,7 +290,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       req.method === "POST"
         ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
         : null;
-    const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|report)$/.exec(path)?.[1];
+    const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|progress|report)$/.exec(path)?.[1];
     const exchange = credentialExchange(req.method, path);
     const hasAuth = req.headers.has("authorization");
     const scimRoute = directory && path.startsWith("/api/hosted/scim/v2/");
@@ -330,8 +330,10 @@ export async function createHostedApp(options: HostedOptions = {}) {
           repos: w.repos.map((r) => r.fullName),
         });
       const rt = await activeRuntime(w);
-      if (protocol === "claim") return Response.json({ job: await rt.claim(w, runner.id) });
-      await rt.report(w, runner.id, b);
+      if (protocol === "claim")
+        return Response.json({ job: await rt.claim(w, runner.id, b.agent) });
+      if (protocol === "progress") await rt.progress(w, runner.id, b);
+      else await rt.report(w, runner.id, b);
       return Response.json({ ok: true });
     }
     const bearer = bearerCredential(req, peer);
