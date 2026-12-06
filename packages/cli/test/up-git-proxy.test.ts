@@ -67,6 +67,24 @@ it("resolves the git proxy from the installation or an explicit override when co
   }
 });
 
+it("looks for factory-net.exe on Windows and factory-net elsewhere", async () => {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), "sf-dist-net-")));
+  try {
+    const bin = join(root, "bin");
+    await mkdir(bin, { recursive: true });
+    const executablePath = join(bin, "factory");
+    await writeFile(executablePath, "");
+    const options = { executablePath, checkoutRoot: join(root, "checkout") };
+    await writeFile(join(bin, "factory-net.exe"), "", { mode: 0o755 });
+    expect(findFactoryNet({}, options, "win32")).toBe(join(bin, "factory-net.exe"));
+    expect(findFactoryNet({}, options, "linux")).toBeUndefined();
+    await writeFile(join(bin, "factory-net"), "", { mode: 0o755 });
+    expect(findFactoryNet({}, options, "darwin")).toBe(join(bin, "factory-net"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 /** Smart HTTP over `git http-backend` for the repositories under `root`, as the forge. */
 async function httpBackend(root: string) {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {

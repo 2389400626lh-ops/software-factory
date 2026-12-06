@@ -1,16 +1,64 @@
 # Factory release packaging
 
-Each platform gets one `factory-<version>-<os>-<arch>.tar.gz` archive with a matching top-level directory. The targets are `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`.
+Each release ships one archive per target, named `factory-<version>-<target>` with a matching top-level directory. There are eight targets:
+
+| Target | Archive | Notes |
+| --- | --- | --- |
+| `darwin-arm64`, `darwin-x64` | `.tar.gz` | macOS, signed ad hoc until notarization lands |
+| `linux-x64`, `linux-arm64` | `.tar.gz` | glibc distributions |
+| `linux-x64-musl`, `linux-arm64-musl` | `.tar.gz` | musl distributions such as Alpine |
+| `windows-x64`, `windows-arm64` | `.zip` | executables carry `.exe` |
 
 | Archive path | Contents |
 | --- | --- |
-| `bin/factory` | Standalone CLI |
-| `bin/factory-net` | Go git proxy |
+| `bin/factory` (`bin/factory.exe`) | Standalone CLI |
+| `bin/factory-net` (`bin/factory-net.exe`) | Go git proxy |
 | `share/factory/web/` | Built web app served by `factory up` |
 | `share/factory/gateway/` | Docker context for the egress gateway image |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `README.md`, `CHANGELOG.md` | License, attribution and release documentation |
 
-Extract the archive and add its `bin/` directory to `PATH`. A symlink to `bin/factory` also works. For Docker agent runs, build the gateway once per machine from the extracted directory.
+`factory` finds `factory-net` and `share/factory/` relative to its own resolved path, so keep the archive layout intact. A symlink to `bin/factory` works; a copy of the binary on its own does not.
+
+## Install
+
+Every channel installs the same archives, checked against the same `SHA256SUMS`.
+
+| Channel | Command |
+| --- | --- |
+| macOS and Linux installer | `curl -fsSL https://get.agentrail.co \| sh` |
+| Windows installer | `irm https://get.agentrail.co/install.ps1 \| iex` |
+| npm (Node 22 or later) | `npm install -g agentrail-cli` |
+| Homebrew (macOS, glibc Linux) | `brew install agentrail-co/tap/factory` |
+| Winget | `winget install Agentrail.Factory` |
+| Runner image | `docker pull ghcr.io/agentrail-co/factory-runner:<version>` |
+| Manual | Download an archive and `SHA256SUMS` from GitHub Releases, verify, extract and put `bin/` on `PATH` |
+
+`get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, straight from this repository at the release tag.
+
+`install.sh` is POSIX `sh`. It detects the OS, architecture (an x64 shell under Rosetta gets the arm64 build) and, on Linux, musl versus glibc. It downloads the archive and `SHA256SUMS` with `curl` or `wget`, verifies the archive with `sha256sum`, `shasum -a 256` or `openssl`, and stops before touching the install directories if the checksum does not match. It unpacks to `$FACTORY_PREFIX_DIR/versions/<archive directory>`, points `$FACTORY_PREFIX_DIR/current` at it and links `factory` and `factory-net` into `$FACTORY_INSTALL_DIR`, then prints the `PATH` line to add if that directory is not on `PATH`.
+
+| Setting | Default |
+| --- | --- |
+| `--version <v>` or `FACTORY_VERSION` | `latest`, resolved from the GitHub Releases redirect |
+| `FACTORY_RELEASE_BASE_URL` | `https://github.com/agentrail-co/software-factory/releases/download` (HTTPS only, except a server on `127.0.0.1` or `localhost`) |
+| `FACTORY_INSTALL_DIR` | `$HOME/.local/bin` |
+| `FACTORY_PREFIX_DIR` | `$HOME/.local/share/agentrail` |
+| `--enroll <url> <token>`, or `FACTORY_ENROLL_URL` and `FACTORY_ENROLL_TOKEN` | After installing, run `factory runner enroll --url <url> --token <token>` |
+| `--service` | After installing (and enrolling), run `factory runner service install` |
+
+```sh
+curl -fsSL https://get.agentrail.co | sh -s -- --enroll https://factory.example.com sfe_... --service
+```
+
+`install.ps1` runs on Windows PowerShell 5.1 and PowerShell 7. It detects x64 or arm64, verifies `factory-<version>-windows-<arch>.zip` with `Get-FileHash -Algorithm SHA256`, extracts it to `%LOCALAPPDATA%\Agentrail\current` and adds `current\bin` to the user `PATH` if it is missing. It takes `-Version`, `-ReleaseBaseUrl`, `-EnrollUrl`, `-Token` and `-InstallService` (or the `FACTORY_*` variables above, plus `FACTORY_PREFIX_DIR`). To pass parameters through `irm`, build a script block:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.agentrail.co/install.ps1))) -EnrollUrl https://factory.example.com -Token sfe_... -InstallService
+```
+
+Enrollment tokens are single use and short lived. Prefer the environment variables on shared machines so the token stays out of shell history.
+
+The Docker gateway image is built once per machine from the installed release:
 
 ```sh
 docker build -t agentrail-egress-gateway:local ./share/factory/gateway
@@ -25,12 +73,12 @@ Use Bun 1.4.5 or later, Node 24, Go (with toolchain auto-download enabled), git,
 ```sh
 source ~/.nvm/nvm.sh && nvm use
 bun install --frozen-lockfile
-bun test scripts/release/packaging.test.ts
+bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts
 bun scripts/release/build.ts
 bun scripts/release/smoke.ts
 ```
 
-The default build and smoke test use the host target. On macOS, use `bun scripts/release/build.ts --all` for all four targets. Use `--targets linux-x64,linux-arm64` to select targets and `--out <dir>` to change the output directory. Pass an explicit host archive path to smoke-test from a custom output directory. Each build writes `SHA256SUMS` for the targets it built. Archive mtimes come from the Git commit time or an explicit `SOURCE_DATE_EPOCH`.
+The default build and smoke test use the host target. On macOS, use `bun scripts/release/build.ts --all` for all eight targets. Use `--targets linux-x64,linux-arm64` to select targets and `--out <dir>` to change the output directory. Pass an explicit host archive path to smoke-test from a custom output directory. Each build writes `SHA256SUMS` for the targets it built. Archive mtimes come from the Git commit time or an explicit `SOURCE_DATE_EPOCH`.
 
 The smoke test extracts the archive into a fresh directory outside the checkout. Docker adds a gateway build and, if the Linux arm64 archive is next to the host archive, a run in a digest-pinned Debian container. The container installs git, curl and jq from the Debian package mirror. Set `FACTORY_SMOKE_SKIP_DOCKER=1` for the host-only checks used in CI.
 
@@ -42,16 +90,32 @@ Download `SHA256SUMS` alongside the archives. From that directory, run `sha256su
 grep '  factory-0.1.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
+On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA256 factory-0.1.0-windows-x64.zip).Hash`. The installers do this check for you.
+
+Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.1.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
+
 Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.1.0-darwin-arm64.tar.gz`.
 
 ## Cut a release
 
+The release workflow is [.github/workflows/release.yml](../.github/workflows/release.yml). A `v<version>` tag builds and drafts; publishing the draft runs the opt-in distribution jobs.
+
 1. **Owner.** Confirm the version in `packages/cli/package.json`. Bump it if needed and regenerate `bun.lock` with Bun when the workspace version changes.
 2. **Owner.** Date the changelog entry and confirm it describes what actually ships.
 3. **Owner.** Approve redistribution of the bundled affectUI Pro components, npm dependencies, Bun runtime and Go dependencies. Check that the archive includes the attribution and materials their licenses require. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
-4. **Owner.** Before activating the workflow, protect `v*` tags with rulesets. Restrict tag creation to release owners. Block updates and deletions in a separate ruleset with no bypass actors. Move `scripts/release/github-release.yml` into `.github/workflows/` and land the release changes. The template stays inactive until this move.
-5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds and smoke-tests the host archives on macOS and Ubuntu, attests provenance for the archives, and creates a draft release. A manual run must target the same existing tag.
-6. **Owner.** Review the draft, verify all four archives, their checksum file and attestations, then publish the draft.
+4. **Owner, once.** Protect `v*` tags with rulesets before the first tag. Restrict tag creation to release owners. Block updates and deletions in a separate ruleset with no bypass actors. The workflow is active as soon as it is on `main`.
+5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds all eight archives on `macos-15` (Darwin), `ubuntu-latest` (glibc and musl Linux) and `windows-latest` (Windows), runs the packaging and installer tests and the host smoke test on each, attests provenance for every `.tar.gz` and `.zip`, and creates a draft release. The draft carries the archives, one combined `SHA256SUMS`, the Homebrew formula `factory.rb` and the three Winget manifests (also kept as the `factory-package-manifests` workflow artifact). A manual run must target the same existing tag.
+6. **Owner.** Review the draft, verify all eight archives, their checksum file and attestations, then publish the draft.
+7. **Automatic, opt-in.** Publishing the draft triggers the jobs below. Each runs only when its repository variable is `true`, so forks and unconfigured repositories skip it.
+
+| Variable | Job | Setup it needs |
+| --- | --- | --- |
+| `ENABLE_GHCR_PUBLISH` | Builds `Dockerfile.runner` natively on amd64 and arm64 runners, pushes `ghcr.io/agentrail-co/factory-runner:<version>-<arch>`, then combines them into `:<version>` and, for a full release, `:latest` | Allow the workflow's `GITHUB_TOKEN` to write the `factory-runner` package |
+| `ENABLE_NPM_PUBLISH` | Downloads and re-verifies the published archives, stages them with `scripts/release/npm-stage.ts` and publishes `agentrail-cli` and its eight platform packages with `scripts/release/npm-publish.ts --provenance` (dist-tag `next` for a prerelease) | Configure npm Trusted Publishing for each package with this repository and `release.yml` |
+| `ENABLE_HOMEBREW_PUBLISH` | Opens a pull request on `agentrail-co/homebrew-tap` that writes `Formula/factory.rb` (full releases only) | Secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with contents and pull request write access to the tap only |
+
+8. **Owner.** Winget submissions are manual for now. Copy the three manifests from the release into a fork of `microsoft/winget-pkgs` under `manifests/a/Agentrail/Factory/<version>/`, validate them with `winget validate`, and open the pull request.
+9. **Owner.** Make sure `get.agentrail.co` serves `install/install.sh` and `install/install.ps1` from the release tag.
 
 ## macOS notarization
 
