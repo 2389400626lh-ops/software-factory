@@ -72,7 +72,7 @@ import {
   runnerPublicRoute,
   startRunnerDevice,
 } from "./runner-enrollment.ts";
-import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
+import { identifyRunner, manageRunners, updateCapabilities } from "./runners.ts";
 import { runtime } from "./runtime.ts";
 import { catalogScimStore, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 import {
@@ -302,7 +302,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       req.method === "POST"
         ? /^\/api\/hosted\/hooks\/([a-f0-9-]{36})\/([a-f0-9-]{36})$/.exec(path)
         : null;
-    const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|report)$/.exec(path)?.[1];
+    const protocol = /^\/api\/hosted\/runner\/(heartbeat|claim|progress|report)$/.exec(path)?.[1];
     // Called by the CLI, which sends no Origin header: the host check still applies.
     const enrollment = runnerPublicRoute(req.method, path);
     const exchange = credentialExchange(req.method, path);
@@ -341,13 +341,14 @@ export async function createHostedApp(options: HostedOptions = {}) {
       if (protocol === "heartbeat")
         return Response.json({
           ok: true,
-          workspaceId: w.id,
           workspaceName: w.name,
-          runner: runnerView(runner),
+          repos: w.repos.map((r) => r.fullName),
         });
       const rt = await activeRuntime(w);
-      if (protocol === "claim") return Response.json({ job: await rt.claim(w, runner.id) });
-      await rt.report(w, runner.id, b);
+      if (protocol === "claim")
+        return Response.json({ job: await rt.claim(w, runner.id, b.agent) });
+      if (protocol === "progress") await rt.progress(w, runner.id, b);
+      else await rt.report(w, runner.id, b);
       return Response.json({ ok: true });
     }
     if (enrollment) {

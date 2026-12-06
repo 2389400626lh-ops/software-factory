@@ -23,6 +23,7 @@
         "@agentrail/core": "workspace:*",
         "@agentrail/directory": "workspace:*",
         "@agentrail/factory-mcp": "workspace:*",
+        "@agentrail/harness": "workspace:*",
         "@agentrail/hosted-runner": "workspace:*",
         "@agentrail/intake": "workspace:*",
         "@agentrail/model-proxy": "workspace:*",
@@ -410,6 +411,9 @@
     "packages/hosted-runner": {
       "name": "@agentrail/hosted-runner",
       "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/harness": "workspace:*",
+      },
     },
     "packages/intake": {
       "name": "@agentrail/intake",

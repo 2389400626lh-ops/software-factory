@@ -1,3 +1,5 @@
+import type { HarnessEvent } from "@agentrail/harness";
+
 export const runnerGates = [
   "protected_paths",
   "secret_scan",
@@ -10,7 +12,21 @@ export type RunnerGate = (typeof runnerGates)[number];
 export const isolationModes = ["docker", "native", "preisolated"] as const;
 export type IsolationMode = (typeof isolationModes)[number];
 
+export type RunnerAgent = "auto" | "claude" | "codex";
+export type RunnerCheckMode = "auto" | "docker" | "host" | "skip";
+
+export type Telemetry = {
+  harness: "claude-code" | "codex" | "simulated";
+  model?: string;
+  activeMs: number;
+  costUsd: number;
+  inputTokens?: number;
+  outputTokens?: number;
+};
+
 export interface Change {
+  transcript?: string;
+  telemetry?: Telemetry;
   diff: string;
   summary: string;
   evidence: Record<RunnerGate, string>;
@@ -26,6 +42,7 @@ export interface RunnerCapabilities {
 export interface Job {
   runId: string;
   revision: number;
+  leaseId?: string;
   title: string;
   body?: string;
   repo: string;
@@ -38,6 +55,7 @@ export type Exec = (
   cwd: string,
   signal: AbortSignal,
   input?: string,
+  onChunk?: (data: Uint8Array) => void,
 ) => Promise<string>;
 
 export type CheckScriptRunner = (
@@ -48,10 +66,14 @@ export type CheckScriptRunner = (
     exec: Exec;
     signal: AbortSignal;
     platform: NodeJS.Platform;
+    manager: string;
   },
 ) => Promise<string | void>;
 
 export interface PrepareOptions {
+  agent?: RunnerAgent;
+  onEvent?: (event: HarnessEvent) => void;
+  checks?: RunnerCheckMode;
   isolation?: IsolationMode;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -59,20 +81,20 @@ export interface PrepareOptions {
   runNativeCheck?: CheckScriptRunner;
 }
 
-export interface RunnerOptions {
+export interface RunnerOptions extends PrepareOptions {
   url: string;
   token: string;
   repoDir?: string;
   once?: boolean;
   dryRun?: boolean;
   pollMs?: number;
-  isolation?: IsolationMode;
+  timeoutMs?: number;
   shutdownGraceMs?: number;
   agentTimeoutMs?: number;
 }
 
 export interface RunnerDeps {
-  fetch?: typeof fetch;
+  fetch?: (...args: Parameters<typeof fetch>) => Promise<Response>;
   exec?: Exec;
   capabilities?: RunnerCapabilities;
   signal?: AbortSignal;

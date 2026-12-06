@@ -1,10 +1,19 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunDetailResponse } from "@agentrail/contracts";
+import { type RunDetailResponse, validate } from "@agentrail/contracts";
 import { expect, it, vi } from "vitest";
-import { type LocalRunnerView, runnerStatus } from "../src/model.ts";
+import { type LocalRunnerView, type RunnerCapabilities, runnerStatus } from "../src/model.ts";
 import { runRunner } from "../src/runner-cli.ts";
-import { execute, type Job } from "../src/runner-prepare.ts";
+import { failureDetail } from "../src/runner-jobs.ts";
+import {
+  type Exec,
+  execute,
+  type Job,
+  prepareChange,
+  type RunnerOptions,
+} from "../src/runner-prepare.ts";
+import { captureTurn } from "../src/runner-transcript.ts";
 import { digest } from "../src/storage.ts";
 import { type Fixture, fixture, model, repo } from "./fixture.ts";
 
@@ -106,7 +115,7 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
       }),
     ).toBe("offline");
     await c.json("DELETE", `${path}/${runner.id}`);
-    for (const action of ["claim", "heartbeat", "report"])
+    for (const action of ["claim", "heartbeat", "progress", "report"])
       expect((await send(f, token, action)).status).toBe(401);
   } finally {
     await f.close();
@@ -144,6 +153,37 @@ it("binds the claimed revision and artifact to its workspace and completes a key
       title: form.title,
       repo: form.repo,
     });
+    const live = await c.json<RunDetailResponse>("GET", path);
+    const grant = live.events.find((e) => e.type === "lease.granted")!;
+    expect(grant.payload).toMatchObject({
+      runId,
+      pool: "local-runner",
+      stage: { id: "implement", attempt: 1 },
+    });
+    expect(
+      live.events.find((e) => e.type === "stage.started" && e.payload.stage.id === "implement")
+        ?.payload,
+    ).toMatchObject({ leaseId: grant.payload.leaseId, runner: "local", isolation: "direct" });
+    const renewal = { runId, revision: 1, leaseId: grant.payload.leaseId };
+    expect((await send(f, other, "progress", renewal)).status).toBe(409);
+    expect((await send(f, claimant, "progress", { ...renewal, leaseId: "stale" })).status).toBe(
+      409,
+    );
+    const originalExpiry = Date.parse(grant.payload.expiresAt);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => originalExpiry - 60_000);
+    try {
+      expect((await send(f, claimant, "progress", renewal)).status).toBe(200);
+      clock.mockImplementation(() => originalExpiry + 1);
+      expect(await claim(f, other)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+    const renewed = (await c.json<RunDetailResponse>("GET", path)).events.find(
+      (e) => e.type === "lease.renewed",
+    )!;
+    expect(Date.parse(renewed.payload.expiresAt)).toBeGreaterThan(
+      Date.parse(grant.payload.expiresAt),
+    );
     const diff =
       "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
     const report = {
@@ -161,10 +201,23 @@ it("binds the claimed revision and artifact to its workspace and completes a key
     expect(
       (await send(f, claimant, "report", { ...report, diff: "é".repeat(1024 * 1024 + 1) })).status,
     ).toBe(400);
+    for (const invalid of [
+      { transcript: "not json" },
+      { transcript: "{}" },
+      { telemetry: { harness: "codex", costUsd: -1, activeMs: 0 } },
+    ])
+      expect((await send(f, claimant, "report", { ...report, ...invalid })).status).toBe(400);
     expect((await send(f, claimant, "report", report)).status).toBe(200);
     expect((await send(f, claimant, "report", report)).status).toBe(409);
     const detail = await c.json<RunDetailResponse>("GET", path),
       approval = detail.approvals![0]!;
+    for (const e of detail.events) expect(validate("Event", e).ok).toBe(true);
+    expect(
+      detail.events.filter((e) => e.type === "stage.started" && e.payload.stage.id === "implement"),
+    ).toHaveLength(1);
+    expect(detail.events.find((e) => e.type === "lease.released")?.payload).toMatchObject({
+      leaseId: grant.payload.leaseId,
+    });
     expect(detail.run.status).toBe("awaiting_approval");
     expect(JSON.stringify(await c.json("GET", "/api/v0/inbox"))).toContain(runId);
     expect(approval.bindsTo).toContainEqual({ name: "change", hash: digest(diff) });
@@ -241,11 +294,13 @@ it("verifies setup tokens and queues BYO work before a runner connects", async (
           revision: 2,
           outcome: "failed",
           error: "test-token-sensitive-detail",
+          reasonCode: "agent_failed",
         })
       ).status,
     ).toBe(200);
     const result = await c.json<RunDetailResponse>("GET", path);
     expect(result.run.status).toBe("failed");
+    expect(JSON.stringify(result)).toContain("Local coding CLI failed while preparing changes.");
     expect(JSON.stringify(result)).not.toContain("test-token-sensitive-detail");
   } finally {
     await f.close();
@@ -300,7 +355,7 @@ it("prepares a real git diff in a temporary clone and leaves the operator checko
           }
           return program === "claude"
             ? Promise.resolve(
-                "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n",
+                "Here is the change.\n```diff\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n```\nDone.",
               )
             : execute(program, ...args);
         },
@@ -355,6 +410,16 @@ it("reassigns an expired lease and requires a different eligible reviewer in a s
       clock.mockRestore();
     }
     const path = `/api/v0/runs/${runId}`;
+    const detail = await c.json<RunDetailResponse>("GET", path);
+    expect(detail.events.filter((e) => e.type.startsWith("lease.")).map((e) => e.type)).toEqual([
+      "lease.granted",
+      "lease.expired",
+      "lease.granted",
+      "lease.released",
+    ]);
+    expect(
+      detail.events.filter((e) => e.type === "stage.started" && e.payload.stage.id === "implement"),
+    ).toHaveLength(1);
     expect((await c.json<RunDetailResponse>("GET", path)).approvals?.[0]?.viewer.canDecide).toBe(
       false,
     );
@@ -400,5 +465,424 @@ it("stores optional heartbeat metadata through legacy updates and rejects invali
     });
   } finally {
     await f.close();
+  }
+});
+
+const localJob: Job = { runId: "r_local", revision: 1, title: "Update docs", repo: repo.fullName };
+const localCaps = { claude: true, codex: false, docker: false };
+async function checkout() {
+  const dir = await mkdtemp(join(tmpdir(), "sf-runner-test-"));
+  const signal = new AbortController().signal;
+  const git = (...args: string[]) => execute("git", args, dir, signal);
+  await git("init");
+  await git("remote", "add", "origin", "git@example.test:acme/service.git");
+  await writeFile(join(dir, "README.md"), "original\n");
+  await writeFile(
+    join(dir, "package.json"),
+    JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { check: "astro check" } }),
+  );
+  await git("add", ".");
+  await git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.test",
+    "commit",
+    "-m",
+    "Initial",
+  );
+  const prepare = (
+    handler: Exec,
+    options: RunnerOptions = {},
+    caps: RunnerCapabilities = localCaps,
+  ) =>
+    prepareChange(
+      localJob,
+      dir,
+      caps,
+      (program, ...args) =>
+        program === "git" ? execute(program, ...args) : handler(program, ...args),
+      signal,
+      options,
+    );
+  return { dir, prepare, git, close: () => rm(dir, { recursive: true, force: true }) };
+}
+
+it("collects direct edits and new files from Claude and Codex without touching the source checkout", async () => {
+  const r = await checkout();
+  try {
+    for (const agent of ["claude", "codex"] as const) {
+      const change = await r.prepare(
+        async (program, args, cwd) => {
+          expect(program).toBe(agent);
+          expect(args).toContain(
+            agent === "claude" ? "Read,Glob,Grep,Edit,Write" : "workspace-write",
+          );
+          await writeFile(join(cwd, "README.md"), "updated\n");
+          await writeFile(join(cwd, "new.md"), "created\n");
+          await symlink("future.md", join(cwd, "latest"));
+          return "Updated docs.";
+        },
+        { checks: "skip" },
+        { ...localCaps, claude: agent === "claude", codex: true },
+      );
+      expect(change.transcript?.split("\n").map((line) => JSON.parse(line).type)).toEqual([
+        "turn.started",
+        "session.started",
+        "message.completed",
+        "turn.completed",
+      ]);
+      expect(change.diff).toContain("+created");
+      expect(change.diff).toContain("-original");
+      expect(change.evidence).toEqual({
+        tests: "Skipped by operator (--skip-checks).",
+        typecheck: "Skipped by operator (--skip-checks).",
+        lint: "Skipped by operator (--skip-checks).",
+        protected_paths: "Checked changed paths for protected configuration.",
+        secret_scan: "Scanned the patch for credential patterns.",
+      });
+    }
+    expect(await r.git("status", "--porcelain")).toBe("");
+  } finally {
+    await r.close();
+  }
+});
+
+it("rejects unsafe, invalid and empty proposals even when scripts are skipped", async () => {
+  const r = await checkout();
+  try {
+    const cases: [string, (dir: string) => Promise<unknown>][] = [
+      ["symlink_escape", (dir) => symlink(r.dir, join(dir, "outside"))],
+      ["symlink_escape", (dir) => symlink(".git/config", join(dir, "internal"))],
+      ["protected_path", (dir) => writeFile(join(dir, ".env.local"), "sample")],
+      ["secret_detected", (dir) => writeFile(join(dir, "key"), "sfr_" + "a".repeat(43))],
+      ["no_changes", async () => "Done"],
+      ["patch_invalid", async () => "diff --git invalid"],
+    ];
+    for (const [code, edit] of cases) {
+      await expect(
+        r.prepare(async (_p, _a, cwd) => String(await edit(cwd)), { checks: "skip" }),
+      ).rejects.toMatchObject({ code });
+    }
+  } finally {
+    await r.close();
+  }
+});
+
+it("uses the pnpm host installation on macOS and isolates manifest and lockfile edits", async () => {
+  const r = await checkout();
+  try {
+    await mkdir(join(r.dir, "node_modules"));
+    let changedFile = "";
+    const calls: string[] = [];
+    const exec: Exec = async (program, args, cwd, _signal, input) => {
+      calls.push(program);
+      if (program === "claude") {
+        await writeFile(join(cwd, "README.md"), "updated\n");
+        if (changedFile === "package.json")
+          await writeFile(
+            join(cwd, changedFile),
+            JSON.stringify({ scripts: { check: "echo modified" } }),
+          );
+        else if (changedFile) await writeFile(join(cwd, changedFile), "updated");
+      } else if (program === "pnpm") {
+        expect(args).toEqual(["run", "check"]);
+        expect(await realpath(join(cwd, "node_modules"))).toBe(
+          await realpath(join(r.dir, "node_modules")),
+        );
+      } else if (program === "docker") {
+        if (args[0] === "build") {
+          expect(args).toEqual(["build", "--quiet", "-"]);
+          expect(input).toContain("FROM node:24-alpine");
+          expect(input).toContain("corepack install -g pnpm@10.0.0");
+          return "sha256:test-image";
+        }
+        expect(args).toContain("sha256:test-image");
+        expect(args).toContain("none");
+        expect(args.join(" ")).not.toContain(":/repo/node_modules");
+      } else throw Error("Unexpected program");
+      return "";
+    };
+    const caps = { ...localCaps, os: "darwin" };
+    expect((await r.prepare(exec, {}, caps)).evidence.tests).toBe(
+      "pnpm run check exited successfully (host check).",
+    );
+    for (changedFile of ["package.json", "pnpm-lock.yaml"])
+      await expect(r.prepare(exec, {}, caps)).rejects.toMatchObject({ code: "docker_required" });
+    await r.prepare(exec, {}, { ...caps, docker: true });
+    expect(calls).toEqual(["claude", "pnpm", "claude", "claude", "claude", "docker", "docker"]);
+  } finally {
+    await r.close();
+  }
+});
+
+it("preflights origin, logs claims and reports only a fixed reason on mismatch", async () => {
+  const f = await fixture();
+  try {
+    const c = f.client();
+    await c.register();
+    const w = await c.workspace();
+    await c.json("POST", `/api/hosted/workspaces/${w.id}/repos`, repo, 201);
+    const { token } = await enroll(c, w.id);
+    expect(await (await send(f, token, "heartbeat", { capabilities: localCaps })).json()).toEqual({
+      ok: true,
+      workspaceName: "Acme",
+      repos: [repo.fullName],
+    });
+    const { runId } = await c.json<{ runId: string }>(
+      "POST",
+      "/api/v0/work-items",
+      { title: "Update docs" },
+      202,
+    );
+    const logs: string[] = [];
+    await runRunner(
+      { url: f.origin, token, repoDir: f.dir, once: true },
+      {
+        capabilities: localCaps,
+        log: (line) => logs.push(line),
+        exec: async () => "git@example.test:other/checkout.git",
+      },
+    );
+    expect(logs.join("\n")).toContain("Warning: --repo-dir origin other/checkout");
+    expect(logs.join("\n")).toContain(`Claimed ${runId} rev 1`);
+    expect(logs.join("\n")).toContain("failed (repo_mismatch)");
+    expect(JSON.stringify(await c.json("GET", `/api/v0/runs/${runId}`))).toContain(
+      "Local runner repository origin does not match the connected workspace repository.",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+it("retains bounded, redacted stderr locally", async () => {
+  const error = await execute(
+    "sh",
+    [
+      "-c",
+      "echo 'failure sk-ant-test-token-example Bearer test-token sfr_example ghp_example' >&2; exit 1",
+    ],
+    ".",
+    new AbortController().signal,
+  ).catch((e) => String(e));
+  expect(error).toContain("failure [redacted]");
+  expect(error).not.toMatch(/test-token|sfr_|ghp_|sk-ant-/);
+});
+
+it("uses a generic reason for missing, inherited and arbitrary reason codes", () => {
+  for (const code of [
+    undefined,
+    "__proto__",
+    "constructor",
+    "test-token-sensitive-detail",
+    ["timeout"],
+  ])
+    expect(failureDetail(code)).toBe("The local runner could not prepare this revision.");
+});
+
+it("reports the preparation deadline without uploading local diagnostic text", async () => {
+  const r = await checkout();
+  try {
+    let report: unknown;
+    await runRunner(
+      {
+        url: "http://localhost",
+        token: "test-token-runner",
+        repoDir: r.dir,
+        once: true,
+        timeoutMs: 1,
+      },
+      {
+        capabilities: localCaps,
+        log: () => {},
+        fetch: async (url, init) => {
+          if (String(url).endsWith("/heartbeat"))
+            return Response.json({ workspaceName: "Test", repos: [repo.fullName] });
+          if (String(url).endsWith("/claim")) return Response.json({ job: localJob });
+          report = JSON.parse(String(init?.body));
+          return Response.json({ ok: true });
+        },
+        exec: async (program, args, cwd, signal) => {
+          if (program === "claude") {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            signal.throwIfAborted();
+          }
+          return execute(program, args, cwd, signal);
+        },
+      },
+    );
+    expect(report).toEqual({
+      runId: localJob.runId,
+      revision: 1,
+      outcome: "failed",
+      reasonCode: "timeout",
+    });
+  } finally {
+    await r.close();
+  }
+});
+
+it("streams recorded CLI turns and reports their redacted evidence and usage across preparation outcomes", async () => {
+  const r = await checkout();
+  const f = await fixture();
+  try {
+    const c = f.client();
+    await c.register();
+    const w = await c.workspace();
+    await c.json("POST", `/api/hosted/workspaces/${w.id}/repos`, repo, 201);
+    const { token } = await enroll(c, w.id);
+    const caps = { ...localCaps, codex: true, docker: true };
+    await send(f, token, "heartbeat", { capabilities: caps });
+    for (const mode of ["claude", "codex", "checks_failed", "secret_detected"] as const) {
+      const agent = mode === "codex" ? "codex" : "claude";
+      const fixturePath = agent === "codex" ? "codex/simple.jsonl" : "claude/edit_files.jsonl";
+      const secret = "ghp_testtokenfixture";
+      const stream = (
+        await readFile(
+          new URL(`../../../packages/harness/fixtures/${fixturePath}`, import.meta.url),
+          "utf8",
+        )
+      ).replace("File created successfully", `Bearer ${secret} created successfully`);
+      const { runId } = await c.json<{ runId: string }>(
+        "POST",
+        "/api/v0/work-items",
+        { title: `Update readme for ${mode}` },
+        202,
+      );
+      let live = false;
+      await runRunner(
+        {
+          url: f.origin,
+          token,
+          repoDir: r.dir,
+          once: true,
+          agent,
+          checks: mode === "checks_failed" ? "docker" : "skip",
+          onEvent: (e) => {
+            if (e.type === "session.started") live = true;
+          },
+        },
+        {
+          capabilities: caps,
+          log: () => {},
+          exec: async (program, args, cwd, signal, input, chunk) => {
+            if (program === "git") return execute(program, args, cwd, signal, input);
+            if (program === "docker") throw Error("test-token-sensitive-detail");
+            expect(args).toContain(agent === "codex" ? "--json" : "stream-json");
+            for (let i = 0; i < stream.length; i += 97)
+              chunk!(Buffer.from(stream.slice(i, i + 97)));
+            expect(live).toBe(true);
+            await writeFile(
+              join(cwd, "README.md"),
+              mode === "secret_detected" ? "sfr_" + "a".repeat(43) : "updated",
+            );
+            return "";
+          },
+        },
+      );
+      const detail = await c.json<RunDetailResponse>("GET", `/api/v0/runs/${runId}`);
+      const failure = mode.endsWith("failed") || mode === "secret_detected";
+      expect(detail.run.status).toBe(failure ? "failed" : "awaiting_approval");
+      const completion = detail.events.find(
+        (e) => e.type === "stage.completed" && e.payload.stage.id === "implement",
+      );
+      expect(completion?.payload).toMatchObject({
+        outcome: failure ? "failed" : "succeeded",
+        ...(failure && { error: { code: mode } }),
+      });
+      expect(detail.events.some((e) => e.type === "lease.released")).toBe(true);
+      expect(JSON.stringify(detail)).not.toContain("test-token-sensitive-detail");
+      for (const e of detail.events) expect(validate("Event", e).ok).toBe(true);
+      expect(detail.run.cost).toMatchObject(
+        agent === "codex"
+          ? { usd: 0, inputTokens: 11234, outputTokens: 12 }
+          : { usd: 0.0421, inputTokens: 42334, outputTokens: 209 },
+      );
+      expect(detail.run.time.activeMs).toBeGreaterThanOrEqual(0);
+      if (mode === "secret_detected") {
+        expect(detail.transcripts ?? []).toHaveLength(0);
+        continue;
+      }
+      const link = detail.transcripts![0]!;
+      expect(link.stage).toEqual({ id: "implement", attempt: 1 });
+      const res = await c.request("GET", `/api/v0/blobs/${link.hash}`);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain(secret);
+      const types = text
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).type);
+      for (const type of [
+        "session.started",
+        "message.completed",
+        "turn.completed",
+        ...(agent === "claude" ? ["tool.started", "tool.completed", "file.changed"] : []),
+      ])
+        expect(types).toContain(type);
+    }
+  } finally {
+    await r.close();
+    await f.close();
+  }
+}, 20000);
+
+it("redacts structured and plain-text credentials and keeps a terminal record at the transcript limit", () => {
+  const sensitive = [
+    "sfr_test-token-example",
+    "sk-ant-test-token-example",
+    "sk-test-token-example",
+    "github_pat_test_token_example",
+    "ghp_testtokenexample",
+    "Bearer test-token-sensitive",
+    "https://operator:test-token-password@example.test",
+    "-----BEGIN PRIVATE KEY-----\ntest-token-private-material\n-----END PRIVATE KEY-----",
+  ].join("\n");
+  const plain = captureTurn("claude", "local").finish(sensitive, false);
+  expect(plain.transcript).not.toMatch(/test.token|PRIVATE KEY|operator:/);
+  const turn = captureTurn("codex", "local");
+  const lines = [
+    { type: "thread.started", thread_id: "local" },
+    { type: "turn.started" },
+    { type: "item.completed", item: { id: "small", type: "agent_message", text: sensitive } },
+    {
+      type: "item.completed",
+      item: { id: "large", type: "agent_message", text: "é".repeat(1024 * 1024) },
+    },
+    { type: "turn.completed", usage: { input_tokens: 2, output_tokens: 3 } },
+  ]
+    .map((v) => JSON.stringify(v))
+    .join("\n");
+  const trace = turn.finish(lines, false);
+  expect(trace.transcript).not.toMatch(/test.token|PRIVATE KEY|operator:/);
+  expect(Buffer.byteLength(trace.transcript)).toBeLessThanOrEqual(1536 * 1024);
+  expect(JSON.parse(trace.transcript.split("\n").at(-1)!)).toMatchObject({
+    type: "turn.completed",
+    status: "completed",
+  });
+});
+
+it("retains the recorded Claude reasoning and Read calls when the agent makes no changes", async () => {
+  const r = await checkout();
+  try {
+    const stream = await readFile(
+      new URL(
+        "../../../packages/harness/fixtures/claude/tool_call_read_only.jsonl",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const error = await r.prepare(async () => stream, { checks: "skip" }).catch((e) => e);
+    expect(error).toMatchObject({
+      code: "no_changes",
+      telemetry: { harness: "claude-code", model: "claude-sonnet-4-6" },
+    });
+    const records = (error.transcript as string).split("\n").map((line) => JSON.parse(line));
+    expect(records).toContainEqual(expect.objectContaining({ type: "tool.started", name: "Read" }));
+    expect(records).toContainEqual(
+      expect.objectContaining({ type: "message.completed", channel: "reasoning" }),
+    );
+  } finally {
+    await r.close();
   }
 });
