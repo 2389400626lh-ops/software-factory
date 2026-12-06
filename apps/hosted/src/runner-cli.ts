@@ -4,9 +4,19 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { Change } from "./executor.ts";
 import type { RunnerCapabilities } from "./model.ts";
-import { type Exec, execute, type Job, prepareChange, previewChange } from "./runner-prepare.ts";
+import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./runner-failures.ts";
+import {
+  type Exec,
+  execute,
+  type Job,
+  prepareChange,
+  previewChange,
+  type RunnerOptions,
+  repositoryOrigin,
+} from "./runner-prepare.ts";
 
-type Options = {
+type Options = RunnerOptions & {
+  timeoutMs?: number;
   url: string;
   token: string;
   repoDir?: string;
@@ -27,7 +37,7 @@ function detect(): RunnerCapabilities {
 export async function runRunner(
   options: Options,
   deps: {
-    fetch?: typeof fetch;
+    fetch?: (...args: Parameters<typeof fetch>) => Promise<Response>;
     exec?: Exec;
     capabilities?: RunnerCapabilities;
     signal?: AbortSignal;
@@ -46,6 +56,9 @@ export async function runRunner(
     throw Error("Expected an HTTPS origin or loopback HTTP origin");
   if (!Number.isSafeInteger(pollMs) || pollMs < 1 || pollMs > 2147483647)
     throw Error("Invalid poll interval");
+  const timeoutMs = options.timeoutMs ?? 270000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)
+    throw Error("Invalid preparation timeout");
   const signal = deps.signal ?? new AbortController().signal;
   const post = async <T = unknown>(path: string, body: unknown) => {
     const res = await (deps.fetch ?? fetch)(`${url.origin}/api/hosted/runner/${path}`, {
@@ -59,13 +72,28 @@ export async function runRunner(
     return res.json() as Promise<T>;
   };
   const capabilities = deps.capabilities ?? detect();
-  const heartbeat = () => post<{ workspaceName: string }>("heartbeat", { capabilities });
-  const { workspaceName } = await heartbeat();
+  const heartbeat = () =>
+    post<{ workspaceName: string; repos?: string[] }>("heartbeat", { capabilities });
+  const { workspaceName, repos = [] } = await heartbeat();
   const log = deps.log ?? console.info;
   const yn = (v: boolean) => (v ? "yes" : "no");
+  const preflight = options.dryRun ? undefined : options.repoDir;
+  const origin = preflight
+    ? await repositoryOrigin(deps.exec ?? execute, preflight, signal).catch(() => "")
+    : "";
   log(
-    `Local runner connected to ${workspaceName} (claude: ${yn(capabilities.claude)}, codex: ${yn(capabilities.codex)}, docker: ${yn(capabilities.docker)})`,
+    `Local runner connected to ${workspaceName} (claude: ${yn(capabilities.claude)}, codex: ${yn(capabilities.codex)}, docker: ${yn(capabilities.docker)})${preflight ? `, repository: ${diagnostic(origin) || "unknown"}` : ""}`,
   );
+  if (preflight && !origin)
+    log("Warning: could not identify the repository origin for --repo-dir.");
+  else if (
+    preflight &&
+    repos.length &&
+    !repos.some((repo) => repo.toLowerCase() === origin.toLowerCase())
+  )
+    log(
+      `Warning: --repo-dir origin ${diagnostic(origin)} does not match any connected workspace repository (${repos.map(diagnostic).join(", ")}).`,
+    );
   const timer = setInterval(() => {
     void heartbeat().catch(() => log("Runner heartbeat failed."));
   }, 15000);
@@ -73,7 +101,12 @@ export async function runRunner(
     do {
       const { job } = await post<{ job: Job | null }>("claim", {});
       if (job) {
-        let report: ({ outcome: "prepared" } & Change) | { outcome: "failed"; error: string };
+        log(
+          `Claimed ${job.runId} rev ${job.revision} (${diagnostic(job.repo)}): ${diagnostic(job.title)}`,
+        );
+        let report:
+          | ({ outcome: "prepared" } & Change)
+          | { outcome: "failed"; reasonCode: RunnerFailureCode };
         try {
           const change =
             options.dryRun || !options.repoDir
@@ -83,11 +116,16 @@ export async function runRunner(
                   options.repoDir,
                   capabilities,
                   deps.exec ?? execute,
-                  AbortSignal.any([signal, AbortSignal.timeout(240000)]),
+                  AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+                  options,
                 );
           report = { outcome: "prepared", ...change };
-        } catch {
-          report = { outcome: "failed", error: "Local preparation failed." };
+        } catch (error) {
+          const reasonCode = error instanceof RunnerPrepareError ? error.code : "agent_failed";
+          log(
+            `Revision ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
+          );
+          report = { outcome: "failed", reasonCode };
         }
         await post("report", { runId: job.runId, revision: job.revision, ...report });
         log(`Revision ${job.revision} ${report.outcome}.`);
@@ -106,12 +144,21 @@ async function main() {
       url: { type: "string" },
       token: { type: "string" },
       "repo-dir": { type: "string" },
+      checks: { type: "string" },
+      "skip-checks": { type: "boolean" },
+      agent: { type: "string" },
+      "timeout-ms": { type: "string" },
       once: { type: "boolean" },
       "poll-ms": { type: "string" },
       "dry-run": { type: "boolean" },
     },
   });
   if (!v.url || !v.token) throw Error("Expected --url and --token");
+  const agent = v.agent ?? "auto";
+  const checks = v["skip-checks"] ? "skip" : (v.checks ?? "auto");
+  if (agent !== "auto" && agent !== "claude" && agent !== "codex") throw Error("Invalid --agent");
+  if (checks !== "auto" && checks !== "docker" && checks !== "host" && checks !== "skip")
+    throw Error("Invalid --checks");
   const control = new AbortController(),
     stop = () => control.abort();
   process.once("SIGINT", stop);
@@ -124,6 +171,9 @@ async function main() {
         ...(v["repo-dir"] && { repoDir: v["repo-dir"] }),
         once: !!v.once,
         dryRun: !!v["dry-run"],
+        agent,
+        checks,
+        timeoutMs: Number(v["timeout-ms"] ?? 270000),
         pollMs: Number(v["poll-ms"] ?? 2000),
       },
       { signal: control.signal },

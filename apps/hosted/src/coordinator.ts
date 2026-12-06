@@ -19,7 +19,7 @@ import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
 import type { HostedGovernanceOptions } from "./phase5-governance.ts";
 import { dispatchRunPush } from "./push.ts";
-import { feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
+import { failureDetail, feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
 import { runnerEligible } from "./runners.ts";
 import { digest } from "./storage.ts";
 
@@ -1120,7 +1120,7 @@ export function coordinator(
             from: "running",
             to: "failed",
             reason: "executor_failed",
-            detail: "The local runner could not prepare this revision.",
+            detail: failureDetail(input.reasonCode),
           });
         } else if (input.outcome === "prepared") {
           const task = taskOf(w, r);

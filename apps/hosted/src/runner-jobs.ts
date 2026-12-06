@@ -4,6 +4,8 @@ import { fail, field, type ModelKey, runnerStatus, type Workspace } from "./mode
 import { runnerEligible } from "./runners.ts";
 import type { HostedDirectory } from "./scim.ts";
 
+export { failureDetail, type RunnerFailureCode } from "./runner-failures.ts";
+
 export const localKeyId = "local-runner-subscription";
 export function modelFor(
   w: Workspace,
