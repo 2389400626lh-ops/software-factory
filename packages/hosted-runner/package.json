@@ -6,7 +6,13 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./checks": "./src/checks.ts",
+    "./failures": "./src/failures.ts",
     "./platform": "./src/platform.ts",
-    "./prepare": "./src/prepare.ts"
+    "./prepare": "./src/prepare.ts",
+    "./transcript": "./src/transcript.ts"
+  },
+  "dependencies": {
+    "@agentrail/harness": "workspace:*"
   }
 }

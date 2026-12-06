@@ -1,12 +1,20 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./failures.ts";
 import { detectCapabilities, detectIsolation } from "./platform.ts";
-import { execute, prepareChange, previewChange } from "./prepare.ts";
-import type { Change, Job, RunnerDeps, RunnerOptions } from "./types.ts";
+import { execute, prepareChange, previewChange, repositoryOrigin } from "./prepare.ts";
+import type {
+  Change,
+  Job,
+  RunnerAgent,
+  RunnerCheckMode,
+  RunnerDeps,
+  RunnerOptions,
+} from "./types.ts";
 
 const DEFAULT_POLL_MS = 2000;
+const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5000;
-const DEFAULT_AGENT_TIMEOUT_MS = 240_000;
 
 function validateOrigin(rawUrl: string): URL {
   const url = new URL(rawUrl);
@@ -28,16 +36,20 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   if (!Number.isSafeInteger(pollMs) || pollMs < 1 || pollMs > 2_147_483_647) {
     throw new Error("Invalid poll interval");
   }
+  const timeoutMs = options.timeoutMs ?? options.agentTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error("Invalid preparation timeout");
+  }
   const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   if (!Number.isSafeInteger(shutdownGraceMs) || shutdownGraceMs < 1) {
     throw new Error("Invalid shutdown grace period");
   }
-  const agentTimeoutMs = options.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
   const isolation = detectIsolation(options.isolation, env);
   const signal = deps.signal ?? new AbortController().signal;
   const fetchImpl = deps.fetch ?? fetch;
+  const execImpl = deps.exec ?? execute;
 
   const post = async <T = unknown>(
     path: string,
@@ -56,13 +68,29 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   };
 
   const capabilities = deps.capabilities ?? detectCapabilities({ platform, env });
-  const heartbeat = () => post<{ workspaceName: string }>("heartbeat", { capabilities });
-  const { workspaceName } = await heartbeat();
+  const heartbeat = () =>
+    post<{ workspaceName: string; repos?: string[] }>("heartbeat", { capabilities });
+  const { workspaceName, repos = [] } = await heartbeat();
   const log = deps.log ?? console.info;
   const yn = (v: boolean) => (v ? "yes" : "no");
+  const preflight = options.dryRun ? undefined : options.repoDir;
+  const origin = preflight
+    ? await repositoryOrigin(execImpl, preflight, signal).catch(() => "")
+    : "";
   log(
-    `Local runner connected to ${workspaceName} (claude: ${yn(capabilities.claude)}, codex: ${yn(capabilities.codex)}, docker: ${yn(capabilities.docker)}, isolation: ${isolation})`,
+    `Local runner connected to ${workspaceName} (claude: ${yn(capabilities.claude)}, codex: ${yn(capabilities.codex)}, docker: ${yn(capabilities.docker)}, isolation: ${isolation})${preflight ? `, repository: ${diagnostic(origin) || "unknown"}` : ""}`,
   );
+  if (preflight && !origin) {
+    log("Warning: could not identify the repository origin for --repo-dir.");
+  } else if (
+    preflight &&
+    repos.length &&
+    !repos.some((repo) => repo.toLowerCase() === origin.toLowerCase())
+  ) {
+    log(
+      `Warning: --repo-dir origin ${diagnostic(origin)} does not match any connected workspace repository (${repos.map(diagnostic).join(", ")}).`,
+    );
+  }
 
   const timer = setInterval(() => {
     if (signal.aborted) return;
@@ -75,13 +103,32 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
       if (signal.aborted) break;
       let job: Job | null;
       try {
-        ({ job } = await post<{ job: Job | null }>("claim", {}));
+        ({ job } = await post<{ job: Job | null }>("claim", { agent: options.agent }));
       } catch (error) {
         if (signal.aborted) break;
         throw error;
       }
       if (job) {
-        let report: ({ outcome: "prepared" } & Change) | { outcome: "failed"; error: string };
+        log(
+          `Claimed ${job.runId} rev ${job.revision} (${diagnostic(job.repo)}): ${diagnostic(job.title)}`,
+        );
+        const claim = {
+          runId: job.runId,
+          revision: job.revision,
+          ...(job.leaseId ? { leaseId: job.leaseId } : {}),
+        };
+        const renewal = setInterval(() => {
+          if (signal.aborted) return;
+          void post("progress", claim).catch(() => log("Runner lease renewal failed."));
+        }, 60_000);
+        renewal.unref?.();
+
+        let report:
+          | ({ outcome: "prepared" } & Change)
+          | ({ outcome: "failed"; reasonCode: RunnerFailureCode } & Pick<
+              Change,
+              "transcript" | "telemetry"
+            >);
         try {
           const change =
             options.dryRun || !options.repoDir
@@ -90,21 +137,50 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
                   job,
                   options.repoDir,
                   capabilities,
-                  deps.exec ?? execute,
-                  AbortSignal.any([signal, AbortSignal.timeout(agentTimeoutMs)]),
+                  execImpl,
+                  AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
                   {
+                    ...options,
                     isolation,
                     platform,
                     env,
                     ...(deps.runNativeCheck ? { runNativeCheck: deps.runNativeCheck } : {}),
+                    onEvent(event) {
+                      options.onEvent?.(event);
+                      if (event.type === "tool.started") {
+                        const path = (event.input as { file_path?: unknown } | null)?.file_path;
+                        log(
+                          `[rev ${job.revision}] tool: ${diagnostic(event.name)}${typeof path === "string" ? ` ${diagnostic(path)}` : ""}`,
+                        );
+                      }
+                      if (event.type === "file.changed") {
+                        log(`[rev ${job.revision}] file: ${diagnostic(event.path)}`);
+                      }
+                    },
                   },
                 );
           report = { outcome: "prepared", ...change };
-        } catch {
+        } catch (error) {
+          const reasonCode =
+            error instanceof RunnerPrepareError
+              ? error.code
+              : signal.aborted
+                ? "timeout"
+                : "agent_failed";
+          log(
+            `Revision ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
+          );
           report = {
             outcome: "failed",
-            error: signal.aborted ? "Runner shutting down." : "Local preparation failed.",
+            reasonCode,
+            ...(error instanceof RunnerPrepareError &&
+              error.telemetry && { telemetry: error.telemetry }),
+            ...(error instanceof RunnerPrepareError &&
+              error.transcript &&
+              reasonCode !== "secret_detected" && { transcript: error.transcript }),
           };
+        } finally {
+          clearInterval(renewal);
         }
         // On graceful shutdown, flush the in-flight job report using a bounded drain timeout
         // so the coordinator doesn't wait for lease expiration.
@@ -112,11 +188,7 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
           ? AbortSignal.timeout(shutdownGraceMs)
           : AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
         try {
-          await post(
-            "report",
-            { runId: job.runId, revision: job.revision, ...report },
-            reportSignal,
-          );
+          await post("report", { ...claim, ...report }, reportSignal);
           log(`Revision ${job.revision} ${report.outcome}.`);
         } catch (error) {
           if (!signal.aborted) throw error;
@@ -146,7 +218,11 @@ export function parseRunnerArgs(
       url: { type: "string" },
       token: { type: "string" },
       "repo-dir": { type: "string" },
+      checks: { type: "string" },
+      "skip-checks": { type: "boolean" },
+      agent: { type: "string" },
       isolation: { type: "string" },
+      "timeout-ms": { type: "string" },
       once: { type: "boolean" },
       "poll-ms": { type: "string" },
       "dry-run": { type: "boolean" },
@@ -155,15 +231,26 @@ export function parseRunnerArgs(
   const url = v.url ?? env.FACTORY_URL;
   const token = v.token ?? env.FACTORY_RUNNER_TOKEN;
   if (!url || !token) throw new Error("Expected --url and --token");
+  const agent = (v.agent ?? "auto") as RunnerAgent;
+  const checks = (v["skip-checks"] ? "skip" : (v.checks ?? "auto")) as RunnerCheckMode;
+  if (agent !== "auto" && agent !== "claude" && agent !== "codex") {
+    throw new Error("Invalid --agent");
+  }
+  if (checks !== "auto" && checks !== "docker" && checks !== "host" && checks !== "skip") {
+    throw new Error("Invalid --checks");
+  }
   const repoDir = v["repo-dir"] ?? env.FACTORY_REPO_DIR;
   const isolation = detectIsolation(v.isolation, env);
   return {
     url,
     token,
     ...(repoDir ? { repoDir } : {}),
+    agent,
+    checks,
     isolation,
     once: Boolean(v.once),
     dryRun: Boolean(v["dry-run"]),
+    timeoutMs: Number(v["timeout-ms"] ?? DEFAULT_TIMEOUT_MS),
     pollMs: Number(v["poll-ms"] ?? DEFAULT_POLL_MS),
   };
 }
