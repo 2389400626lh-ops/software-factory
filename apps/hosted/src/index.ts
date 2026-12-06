@@ -513,7 +513,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
           return Response.json({ workspace: summary(w, role) });
         }
         if (p.length === 3 && p[2] === "members")
-          return members(s, w, b, method, ["owner", "admin"].includes(role));
+          return members(s, w, b, method, ["owner", "admin"].includes(role), role === "owner");
         if (p[2] === "runners")
           return manageRunners(w, role, p.slice(3), method, b, origin, u.id, directory);
         return credentials(

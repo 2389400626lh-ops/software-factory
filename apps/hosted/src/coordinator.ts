@@ -318,6 +318,20 @@ export function coordinator(
   ) {
     await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
+      if (r?.run.status === "canceled") {
+        if (!r.events.some((e) => e.type === "change.resolved")) {
+          const b = batch(runId);
+          b.add("change.resolved", {
+            runId,
+            resolution: "merged",
+            artifactHash: hash,
+            ...applied,
+            observedVia,
+          });
+          await append(writer, b);
+        }
+        return;
+      }
       if (r?.run.status !== "applying" && r?.run.status !== "stalled") return;
       const stamp = await tx.get("checkpoint", "owner/" + runId);
       const b = batch(runId);

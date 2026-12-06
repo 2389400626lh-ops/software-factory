@@ -138,6 +138,7 @@ export function members(
   b: Record<string, unknown>,
   method: string,
   admin: boolean,
+  isOwner = admin,
 ) {
   function view(m: Workspace["members"][number]) {
     const u = state.users.find((i) => i.id === m.userId)!;
@@ -148,6 +149,7 @@ export function members(
   if (!admin) fail(403, "Admin role required");
   const email = emailOf(b),
     role = choice(b.role, roles);
+  if (role === "owner" && !isOwner) fail(403, "Owner role required");
   // A public registration cannot claim another person's invitation by guessing the email.
   // The inviter links the registered account by adding it again after sign-up.
   let user =

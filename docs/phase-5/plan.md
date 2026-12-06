@@ -1,6 +1,6 @@
 # Phase 5 Plan — Scale & Enterprise
 
-**Status:** Wave 0 accepted (P5-R0r GO on `ca6a039e`). Wave 1 execution underway.
+**Status:** Wave 0 accepted (`P5-R0r` GO on `ca6a039e`). Wave 1 accepted (`P5-R1r` GO on `fb2f46b5`, merged in PR #33). Phase 4 Wave 2 merged in PR #34; Wave 2 execution underway (H3 broker grants, peer device keys, owner MCP holds, and durable merge journal tracked for `P5-I2`).
 
 **Target release:** Opt-in enterprise capabilities, qualified by deployment cell, provider and runner OS.
 

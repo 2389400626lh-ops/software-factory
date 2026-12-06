@@ -337,6 +337,7 @@ interface ProjectionSnapshot {
   workItems: [string, WorkItem][];
   artifacts: [string, ArtifactManifest][];
   restrictedRuns: string[];
+  restrictedWorkItems?: string[];
   restricted: string[];
   blobReferences: string[];
   tombstones: string[];
@@ -358,6 +359,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   let content = blobLedger();
   let folded = 0;
   const restrictedRuns = new Set(saved?.restrictedRuns);
+  const restrictedWorkItems = new Set(saved?.restrictedWorkItems);
   const restricted = new Set<string>(saved?.restricted);
   const blobReferences = new Set<string>(saved?.blobReferences);
   const tombstones = new Set<string>(saved?.tombstones);
@@ -872,9 +874,30 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       foldBlobEvent(content, history.log[folded]!, undefined, true);
     return content;
   }
+  function markRestrictedRun(id: string, workItemId?: string) {
+    restrictedRuns.add(id);
+    const wi = workItemId ?? runs.get(id)?.workItemId;
+    if (wi) restrictedWorkItems.add(wi);
+  }
   function restrictedEvent(event: FactoryEvent) {
     const runId = runIdOf(event);
     if (runId && restrictedRuns.has(runId)) return true;
+    if (event.type === "work_item.created" && restrictedWorkItems.has(event.payload.workItem.id))
+      return true;
+    if (
+      event.stream.startsWith("work_item:") &&
+      restrictedWorkItems.has(event.stream.slice("work_item:".length))
+    )
+      return true;
+    if (
+      event.type === "intake.event_received" &&
+      (event.payload.workflow?.startsWith("sre.") ||
+        event.payload.sourceType.startsWith("pagerduty.") ||
+        event.payload.sourceType.startsWith("opsgenie.") ||
+        (event.payload.workItemId !== undefined &&
+          restrictedWorkItems.has(event.payload.workItemId)))
+    )
+      return true;
     const refs = classifiedContent();
     if (event.type === "artifact.tombstoned")
       return (
@@ -902,14 +925,16 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       input.classification === "restricted" || input.type.startsWith("sre/");
     if (
       event.type === "run.created" &&
-      (event.payload.template.name.startsWith("sre.") || event.payload.inputs?.some(privateInput))
+      (event.payload.template.name.startsWith("sre.") ||
+        event.payload.inputs?.some(privateInput) ||
+        restrictedRuns.has(event.payload.runId))
     )
-      restrictedRuns.add(event.payload.runId);
+      markRestrictedRun(event.payload.runId, event.payload.workItemId);
     if (event.type === "spawn.planned")
       for (const child of event.payload.children)
         if (child.inputs?.some(privateInput)) {
-          restrictedRuns.add(child.runId);
-          restrictedRuns.add(event.payload.runId);
+          markRestrictedRun(child.runId);
+          markRestrictedRun(event.payload.runId);
         }
     // Operational transcripts/resume bundles are gated per-artifact/per-blob, not run-wide,
     // so ordinary dev runs remain visible to approvers who lack read_restricted (P4-R2Cr N1).
@@ -930,7 +955,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         event.payload.manifest.type.startsWith("sre/"))
     ) {
       const id = runIdOf(event);
-      if (id) restrictedRuns.add(id);
+      if (id) markRestrictedRun(id);
     }
     if (
       event.type === "artifact.recorded" &&
@@ -951,6 +976,12 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     }
     if (event.type === "work_item.created") {
       const item = event.payload.workItem;
+      if (
+        item.domain === "sre" ||
+        item.source.type.startsWith("pagerduty.") ||
+        item.source.type.startsWith("opsgenie.")
+      )
+        restrictedWorkItems.add(item.id);
       workItems.set(item.id, clone(item));
       for (const run of runs.values()) {
         if (run.workItemId !== item.id) continue;
@@ -1406,6 +1437,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       workItems: [...workItems],
       artifacts: [...artifacts],
       restrictedRuns: [...restrictedRuns],
+      restrictedWorkItems: [...restrictedWorkItems],
       restricted: [...restricted],
       blobReferences: [...blobReferences],
       tombstones: [...tombstones],
