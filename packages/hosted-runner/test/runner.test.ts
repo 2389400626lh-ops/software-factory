@@ -13,9 +13,12 @@ describe("hosted runner loop", () => {
       url: "https://factory.example.test",
       token: "sfr_test_token_value",
       repoDir: "/tmp/repo",
+      agent: "auto",
+      checks: "auto",
       isolation: "preisolated",
       once: true,
       dryRun: false,
+      timeoutMs: 600_000,
       pollMs: 2000,
     });
 
@@ -105,12 +108,16 @@ describe("hosted runner loop", () => {
         capabilities: { claude: true, codex: false, docker: false, os: "linux" },
         signal: controller.signal,
         log: () => {},
-        exec: (_program, _args, _cwd, signal) =>
-          new Promise((_resolve, reject) => {
+        exec: (program, args, _cwd, signal) => {
+          if (program === "git" && args[0] === "remote") {
+            return Promise.resolve("https://github.com/acme/service.git\n");
+          }
+          return new Promise((_resolve, reject) => {
             controller.abort();
             if (signal.aborted) reject(new Error("aborted"));
             else signal.addEventListener("abort", () => reject(new Error("aborted")));
-          }),
+          });
+        },
       },
     );
 
@@ -120,7 +127,7 @@ describe("hosted runner loop", () => {
       runId: "r_drain",
       revision: 1,
       outcome: "failed",
-      error: "Runner shutting down.",
+      reasonCode: "timeout",
     });
   });
 });
