@@ -8,7 +8,8 @@
  * - SCIM deprovision-at-use enforcement for peer device keys & owner MCP holds (P5-R1r H3)
  */
 
-import { type DelegatedUse, verifyRunToken } from "@agentrail/broker";
+import { verifyRunToken } from "@agentrail/broker";
+import type { DelegatedUse } from "@agentrail/broker/id-jag";
 import type { Principal } from "@agentrail/contracts";
 import { directoryView } from "@agentrail/directory";
 import { createJiraBridge, type JiraBridgeOptions } from "@agentrail/intake";

@@ -39,7 +39,6 @@ export { exchangeToken } from "./exchange.ts";
 export { createFileReplayCache, createFileRunStore } from "./files.ts";
 export type { FetchHandler, RunningServer, ServeOptions } from "./http.ts";
 export { serve } from "./http.ts";
-export * from "./id-jag/index.ts";
 export type { JwksSource, KeyResolver, SigningKey } from "./keys.ts";
 export {
   assertPublicOnly,

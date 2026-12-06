@@ -3,19 +3,21 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  consumeIdJag,
-  createIdJagBroker,
   createReplayCache,
   createRunRegistry,
-  type DelegatedUse,
   generateSigningKey,
-  ID_JAG_REVISION,
-  type IdJagServer,
   keyResolver,
   mintRunToken,
   publicJwks,
   secret,
 } from "@agentrail/broker";
+import {
+  consumeIdJag,
+  createIdJagBroker,
+  type DelegatedUse,
+  ID_JAG_REVISION,
+  type IdJagServer,
+} from "@agentrail/broker/id-jag";
 import type { RunDetailResponse } from "@agentrail/contracts";
 import { createScimEngine, directoryView, memoryScimStore } from "@agentrail/directory";
 import { factoryMcpHandler, factorySessions } from "@agentrail/factory-mcp";

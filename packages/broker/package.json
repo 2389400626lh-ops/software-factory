@@ -9,6 +9,7 @@
     "./testing/oauth-fixture": "./test/oauth-fixture.ts",
     "./testing": "./src/testing/index.ts",
     "./connections": "./src/oauth-handler.ts",
+    "./id-jag": "./src/id-jag/index.ts",
     "./kms-vault": "./src/kms-vault.ts"
   },
   "dependencies": {
