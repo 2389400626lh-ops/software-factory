@@ -1,8 +1,12 @@
 import type { RunDetailResponse } from "@agentrail/contracts";
-import { type Change, gates } from "./executor.ts";
-import { fail, field, type ModelKey, runnerStatus, type Workspace } from "./model.ts";
+import { type Change, gates, type Telemetry } from "./executor.ts";
+import { choice, fail, field, type ModelKey, runnerStatus, type Workspace } from "./model.ts";
+import { redact } from "./runner-failures.ts";
+import { safeJson } from "./runner-transcript.ts";
 import { runnerEligible } from "./runners.ts";
 import type { HostedDirectory } from "./scim.ts";
+
+export { failureDetail, type RunnerFailureCode } from "./runner-failures.ts";
 
 export const localKeyId = "local-runner-subscription";
 export function modelFor(
@@ -34,6 +38,71 @@ export function feedbackFor(r: RunDetailResponse) {
     .filter(Boolean)
     .join("\n");
 }
+export function reportTrace(
+  input: Record<string, unknown>,
+): Pick<Change, "telemetry" | "transcript"> {
+  const trace: Pick<Change, "telemetry" | "transcript"> = {};
+  if (input.transcript !== undefined) {
+    const max = 2 * 1024 * 1024;
+    const text = field(input, "transcript", max);
+    if (Buffer.byteLength(text) > max) fail(400, "Invalid transcript");
+    try {
+      let redacted = false;
+      trace.transcript = text
+        .trim()
+        .split("\n")
+        .map((line) => {
+          const record = JSON.parse(line);
+          if (
+            !record ||
+            typeof record.type !== "string" ||
+            !record.type.trim() ||
+            !Number.isSafeInteger(record.turn) ||
+            record.turn < 1 ||
+            !Number.isSafeInteger(record.seq) ||
+            record.seq < 0
+          )
+            throw Error();
+          const safe = safeJson(record);
+          if (safe !== JSON.stringify(record)) redacted = true;
+          return safe;
+        })
+        .join("\n");
+      if (!redacted) trace.transcript = text;
+      if (Buffer.byteLength(trace.transcript) > max) throw Error();
+    } catch {
+      fail(400, "Invalid transcript");
+    }
+  }
+  if (input.telemetry !== undefined) {
+    if (!input.telemetry || typeof input.telemetry !== "object" || Array.isArray(input.telemetry))
+      fail(400, "Invalid telemetry");
+    const t = input.telemetry as Record<string, unknown>;
+    const number = (k: string) => {
+      const value = t[k];
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < 0 ||
+        value > Number.MAX_SAFE_INTEGER ||
+        (k !== "costUsd" && !Number.isSafeInteger(value))
+      )
+        fail(400, "Invalid telemetry");
+      return value;
+    };
+    const telemetry: Telemetry = {
+      harness: choice(t.harness, ["claude-code", "codex", "simulated"]),
+      activeMs: number("activeMs"),
+      costUsd: number("costUsd"),
+    };
+    if (t.model !== undefined) telemetry.model = redact(field(t, "model", 256));
+    for (const key of ["inputTokens", "outputTokens"] as const)
+      if (t[key] !== undefined) telemetry[key] = number(key);
+    trace.telemetry = telemetry;
+  }
+  return trace;
+}
+
 export function reportedChange(input: Record<string, unknown>): Change {
   const bounded = (key: string, max: number) => {
     const text = field(input, key, max);
@@ -50,5 +119,5 @@ export function reportedChange(input: Record<string, unknown>): Change {
     evidence[gate] =
       record[gate] === undefined ? "No additional runner note." : field(record, gate, 65536);
   }
-  return { diff, summary, evidence };
+  return { diff, summary, evidence, ...reportTrace(input) };
 }
