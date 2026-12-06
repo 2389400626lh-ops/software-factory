@@ -33,8 +33,10 @@ it("verifies all six installed pins and refuses autonomy on the installed meta t
     meta.spec.autonomy = { mode: "auto", scope: { tiers: ["low"] } };
     const refused = await compile(workspace.dir, docs);
     expect(refused.ok).toBe(false);
-    if (!refused.ok)
-      expect(JSON.stringify(refused.error)).toMatch(/meta.improve cannot declare autonomy/);
+    if (!refused.ok) {
+      expect(JSON.stringify(refused.error)).toContain("meta_autonomy_forbidden");
+      expect(JSON.stringify(refused.error)).toMatch(/cannot declare autonomy/);
+    }
   } finally {
     await workspace.close();
   }
