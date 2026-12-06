@@ -18,6 +18,9 @@ import approvalPolicySchema from "../../../schemas/v1beta1/approval-policy.schem
 import artifactManifestSchema from "../../../schemas/v1beta1/artifact-manifest.schema.json" with {
   type: "json",
 };
+import benchmarkSuiteSchema from "../../../schemas/v1beta1/benchmark-suite.schema.json" with {
+  type: "json",
+};
 import commonSchema from "../../../schemas/v1beta1/common.schema.json" with { type: "json" };
 import domainSchema from "../../../schemas/v1beta1/domain.schema.json" with { type: "json" };
 import eventEnvelopeSchema from "../../../schemas/v1beta1/event-envelope.schema.json" with {
@@ -34,6 +37,7 @@ import ledgerEntrySchema from "../../../schemas/v1beta1/ledger-entry.schema.json
   type: "json",
 };
 import poolSchema from "../../../schemas/v1beta1/pool.schema.json" with { type: "json" };
+import routerSchema from "../../../schemas/v1beta1/router.schema.json" with { type: "json" };
 import runSummarySchema from "../../../schemas/v1beta1/run-summary.schema.json" with {
   type: "json",
 };
@@ -55,12 +59,14 @@ import type {
   Agent,
   ApprovalPolicy,
   ArtifactManifest,
+  BenchmarkSuite,
   EvidenceCard,
   Factory,
   FactoryEvent,
   Gate,
   InboxItem,
   LedgerEntry,
+  ModelRouter,
   Pool,
   Runner,
   RunSummary,
@@ -109,6 +115,8 @@ export interface SchemaTypes {
   Runner: Runner;
   Pool: Pool;
   TaskProfile: TaskProfile;
+  ModelRouter: ModelRouter;
+  BenchmarkSuite: BenchmarkSuite;
   WorkItem: WorkItem;
   ArtifactManifest: ArtifactManifest;
   EventEnvelope: EventEnvelope;
@@ -132,7 +140,9 @@ export type DocumentKind =
   | "ApprovalPolicy"
   | "Runner"
   | "Pool"
-  | "TaskProfile";
+  | "TaskProfile"
+  | "ModelRouter"
+  | "BenchmarkSuite";
 
 export interface SchemaEntry {
   /** File name without `.schema.json`, e.g. `workflow-template`. */
@@ -162,6 +172,8 @@ const SCHEMAS: readonly SchemaEntry[] = [
   entry("runner", runnerSchema, "Runner"),
   entry("pool", poolSchema, "Pool"),
   entry("task-profile", taskProfileSchema, "TaskProfile"),
+  entry("router", routerSchema, "ModelRouter"),
+  entry("benchmark-suite", benchmarkSuiteSchema, "BenchmarkSuite"),
   entry("work-item", workItemSchema, "WorkItem"),
   entry("artifact-manifest", artifactManifestSchema, "ArtifactManifest"),
   entry("event-envelope", eventEnvelopeSchema, "EventEnvelope"),
@@ -183,6 +195,8 @@ const DOCUMENT_KINDS: ReadonlySet<string> = new Set<DocumentKind>([
   "Runner",
   "Pool",
   "TaskProfile",
+  "ModelRouter",
+  "BenchmarkSuite",
 ]);
 
 /** Every v1beta1 schema, in a stable order. Needs no file system. */

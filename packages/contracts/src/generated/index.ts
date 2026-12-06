@@ -3,6 +3,7 @@
 export type * from "./agent.ts";
 export type * from "./approval-policy.ts";
 export type * from "./artifact-manifest.ts";
+export type * from "./benchmark-suite.ts";
 export type * from "./common.ts";
 export type * from "./domain.ts";
 export type * from "./events.ts";
@@ -12,6 +13,7 @@ export type * from "./gate.ts";
 export type * from "./inbox-item.ts";
 export type * from "./ledger-entry.ts";
 export type * from "./pool.ts";
+export type * from "./router.ts";
 export type * from "./run-summary.ts";
 export type * from "./runner.ts";
 export type * from "./stage.ts";

@@ -42,6 +42,8 @@ const CONFIG = [
   "pool",
   "task-profile",
   "team-policy",
+  "router",
+  "benchmark-suite",
 ];
 const RUNTIME = [
   "domain",
@@ -92,7 +94,7 @@ describe("schema files", () => {
 
   it("compile under Ajv strict mode for every kind", () => {
     const kinds = schemas.flatMap((entry) => (entry.kind ? [entry.kind] : []));
-    expect(kinds).toHaveLength(19);
+    expect(kinds).toHaveLength(21);
     for (const kind of kinds) {
       expect(schemaIdFor(kind)).toContain(SCHEMA_BASE_URL);
       expect(validate(kind, null).ok).toBe(false);
@@ -129,6 +131,7 @@ describe("schema files", () => {
       "output",
       "pool",
       "profile",
+      "router",
       "rubric",
       "runner",
       "stage",

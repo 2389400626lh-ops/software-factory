@@ -21,6 +21,8 @@ export const dirs = {
   Pool: "pools",
   WorkflowTemplate: "workflows",
   TaskProfile: "profiles",
+  ModelRouter: "routers",
+  BenchmarkSuite: "benchmarks",
 } as const;
 export function targetDocument(data: unknown): string {
   if (!data || typeof data !== "object" || !("kind" in data) || typeof data.kind !== "string")

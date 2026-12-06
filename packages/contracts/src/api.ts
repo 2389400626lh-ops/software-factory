@@ -481,6 +481,17 @@ export const API_ROUTES = {
   estimate: `${API_PREFIX}/estimate`,
   /** GET: the effective workflows, read-only. */
   workflows: `${API_PREFIX}/workflows`,
+  /** Web Config Studio (ADR-0028): list, read, validate, test intake/router filters, and apply/propose `.factory/` config. */
+  configTree: `${API_PREFIX}/config/tree`,
+  configFile: `${API_PREFIX}/config/file`,
+  configValidate: `${API_PREFIX}/config/validate`,
+  configTestFilter: `${API_PREFIX}/config/test-filter`,
+  configApply: `${API_PREFIX}/config/apply`,
+  /** Benchmark Suites & Pareto Frontier (ADR-0028). */
+  benchmarks: `${API_PREFIX}/benchmarks`,
+  benchmarkSuite: `${API_PREFIX}/benchmarks/:suite`,
+  benchmarkRun: `${API_PREFIX}/benchmarks/:suite/run`,
+  benchmarkCases: `${API_PREFIX}/benchmarks/:suite/cases`,
   /**
    * GET: one stored blob by `sha256:<hex>` (a plan, a triage result, a transcript, a log), with
    * its media type. Only blobs a run's events reference are served; anything else is a 404.
@@ -1072,3 +1083,276 @@ export type {
   SwitchReceipt,
 } from "./generated/domain.ts";
 export type { JudgeCalibrationRecordedPayload as CalibrationView } from "./generated/events.ts";
+
+// ─── ADR-0028: Model Routers, Web Config Studio & Benchmark Pareto UI ──────────────────────────
+
+/** Deterministic routing trace recorded whenever a ModelRouter resolves a stage target. */
+export type RouterDecisionView = {
+  routerName: string;
+  routerDigest: Sha256;
+  strategy: "rules" | "classifier";
+  matchedRoute: string;
+  resolvedModel: string;
+  resolvedHarness?: string;
+  fallbackUsed: boolean;
+  reason: string;
+  classifierLabel?: string;
+};
+
+export type ConfigFileCategory =
+  | "factory"
+  | "workflows"
+  | "agents"
+  | "routers"
+  | "gates"
+  | "approvals"
+  | "runners"
+  | "profiles"
+  | "pools"
+  | "benchmarks"
+  | "other";
+
+export type ConfigSaveMode = "atomic" | "pr";
+
+export type ConfigTreeEntry = {
+  /** Path relative to `.factory/`, e.g. `routers/coding.yaml` or `agents/implement.md`. */
+  path: string;
+  category: ConfigFileCategory;
+  kind?: string;
+  name?: string;
+  format: "yaml" | "markdown" | "json";
+  digest: Sha256;
+  sizeBytes: number;
+};
+
+export type ConfigTreeResponse = {
+  root: string;
+  writable: boolean;
+  supportedModes: ConfigSaveMode[];
+  defaultMode: ConfigSaveMode;
+  entries: ConfigTreeEntry[];
+};
+
+export type ConfigFileResponse = {
+  path: string;
+  category: ConfigFileCategory;
+  kind?: string;
+  format: "yaml" | "markdown" | "json";
+  digest: Sha256;
+  content: string;
+};
+
+export type ConfigDiagnostic = {
+  severity: "error" | "warning";
+  path: string;
+  pointer: string;
+  code: string;
+  message: string;
+};
+
+export type ConfigPlanChange = {
+  path: string;
+  action: "create" | "update" | "unchanged";
+  diff: string;
+};
+
+export type ConfigValidateRequest = {
+  files: { path: string; content: string }[];
+  checkTeamPolicy?: boolean;
+};
+
+export type ConfigValidateResponse = {
+  ok: boolean;
+  diagnostics: ConfigDiagnostic[];
+  changes: ConfigPlanChange[];
+  policyImpacts?: TeamPolicyImpact[];
+};
+
+export type ConfigTestFilterRequest = {
+  source: string;
+  event?: string;
+  payload: Record<string, unknown>;
+  workItem?: {
+    riskTier?: "low" | "medium" | "high";
+    domain?: string;
+    class?: string;
+    labels?: string[];
+    title?: string;
+  };
+  stage?: {
+    id: string;
+    attempt?: number;
+    retryCount?: number;
+    priorGateFailures?: number;
+  };
+  diff?: {
+    filesChanged?: number;
+    linesChanged?: number;
+    paths?: string[];
+  };
+  /** Optional unsaved file overrides to simulate before saving. */
+  overrides?: { path: string; content: string }[];
+};
+
+export type ConfigFilterMatch = {
+  id: string;
+  sourceType: string;
+  workflow: string;
+  matched: boolean;
+  reasons: string[];
+};
+
+export type ConfigRouterSimulation = {
+  router: string;
+  ok: boolean;
+  decision?: RouterDecisionView;
+  error?: string;
+};
+
+export type ConfigTestFilterResponse = {
+  matches: ConfigFilterMatch[];
+  routers: ConfigRouterSimulation[];
+};
+
+export type ConfigApplyRequest = {
+  files: { path: string; content: string }[];
+  mode?: ConfigSaveMode;
+  message?: string;
+  branch?: string;
+  prTitle?: string;
+  prBody?: string;
+};
+
+export type ConfigApplyResponse = {
+  ok: true;
+  mode: ConfigSaveMode;
+  changed: boolean;
+  changes: ConfigPlanChange[];
+  pr?: {
+    branch: string;
+    url?: string;
+    number?: number;
+    title: string;
+    status: "opened" | "prepared";
+  };
+};
+
+export type ParetoObjective = "cost_vs_quality" | "latency_vs_quality";
+
+export type BenchmarkCaseOutcomeView = {
+  caseId: string;
+  title: string;
+  split: "test" | "holdout";
+  passed: boolean;
+  score: number;
+  possible: number;
+  costUsd: number;
+  latencyMs: number;
+  gateResults: Record<string, "pass" | "fail">;
+  externalScores?: Record<string, number>;
+};
+
+export type BenchmarkVariantMetricsView = {
+  id: string;
+  label: string;
+  baseline: boolean;
+  harness?: string;
+  model?: string;
+  router?: string;
+  agent?: string;
+  profile?: string;
+  repetitions: number;
+  casesEvaluated: number;
+  casesPassed: number;
+  /** Pass rate in [0, 1]. */
+  qualityScore: number;
+  /** 95% CI half-width across repetitions/cases. */
+  qualityCiHalfWidth: number;
+  medianCostUsd: number;
+  p95CostUsd: number;
+  medianLatencyMs: number;
+  p95LatencyMs: number;
+  medianHumanReviewMs: number | null;
+  costPerAcceptedUsd: number | null;
+  paretoCostQuality: boolean;
+  paretoLatencyQuality: boolean;
+  gateFailures: Record<string, number>;
+  cases: BenchmarkCaseOutcomeView[];
+};
+
+export type BenchmarkRecommendationsView = {
+  bestQuality: string | null;
+  bestValue: string | null;
+  fastestPassing: string | null;
+};
+
+export type BenchmarkReportView = {
+  suite: string;
+  workflow: string;
+  generatedAt: Timestamp;
+  reportDigest: Sha256;
+  repetitions: number;
+  totalCases: number;
+  variants: BenchmarkVariantMetricsView[];
+  frontiers: {
+    costVsQuality: string[];
+    latencyVsQuality: string[];
+  };
+  recommendations: BenchmarkRecommendationsView;
+  evaluatorsUsed: string[];
+};
+
+export type BenchmarkSuiteSummaryView = {
+  name: string;
+  description?: string;
+  workflow: string;
+  variantCount: number;
+  caseCount: number;
+  repetitions: number;
+  latestReport?: Pick<
+    BenchmarkReportView,
+    "generatedAt" | "reportDigest" | "recommendations" | "frontiers"
+  >;
+};
+
+export type BenchmarkListResponse = {
+  suites: BenchmarkSuiteSummaryView[];
+};
+
+export type BenchmarkDetailResponse = {
+  name: string;
+  description?: string;
+  workflow: string;
+  repetitions: number;
+  cases: {
+    id: string;
+    title: string;
+    sourceRunId?: string;
+    split: "test" | "holdout";
+    riskTier?: "low" | "medium" | "high";
+    expectedGates: Record<string, "pass" | "fail">;
+  }[];
+  variants: {
+    id: string;
+    label: string;
+    baseline: boolean;
+    harness?: string;
+    model?: string;
+    router?: string;
+    agent?: string;
+    profile?: string;
+  }[];
+  report: BenchmarkReportView | null;
+};
+
+export type AddBenchmarkCaseRequest = {
+  id?: string;
+  title: string;
+  sourceRunId?: string;
+  repo?: string;
+  baseSha?: string;
+  riskTier?: "low" | "medium" | "high";
+  split?: "test" | "holdout";
+  expectedGates: Record<string, "pass" | "fail">;
+  successCriteria?: string;
+};

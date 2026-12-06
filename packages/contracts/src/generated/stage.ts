@@ -18,6 +18,7 @@ import type {
   OutputRef,
   Permissions,
   ProfileRef,
+  RouterRef,
   RunnerRef,
   StageRef,
   WorkflowRef,
@@ -75,6 +76,7 @@ export type AgentStageBody = {
   permissions?: Permissions;
   harness?: Harness;
   model?: ModelSelector;
+  router?: RouterRef;
   limits?: Limits;
   runner?: RunnerRef;
 };
@@ -269,6 +271,7 @@ export type StagePatch = {
   permissions?: Permissions;
   harness?: Harness;
   model?: ModelSelector;
+  router?: RouterRef;
   limits?: Limits;
   runner?: RunnerRef;
   gates?: GateRef[] | ListPatch;
