@@ -168,3 +168,79 @@ Passing tests do not answer B1 or H1–H6. Each of those is a missing wiring or 
 3. H3 and H6: the plan's I2 wiring is in place (coordinator, scheduler, worker, data plane and relay for withdrawal; hosted Teams and Jira adapters on the hosted store and engine), with startup reconciliation and the partition, stale-report and restart scenarios.
 4. H4: deprovision-at-use is enforced at the real peer-key, scheduler and factory-mcp entry points, with each observation from the I1 table asserted.
 5. M1 and M2 resolved or covered by a recorded ADR decision. M3 and M4 tracked, with their capabilities kept disabled.
+
+## P5-R2r Recheck (candidate 895a011b)
+
+- **Date:** 2026-12-05
+- **Reviewer:** `claude-opus-5-5` (independent cross-vendor recheck; the fixes were built by Sol and Astra)
+- **Candidate:** `895a011bd352ca8a61db3a142795d9ae1bda9dfe` (`phases-4-5/wave-next`). Fix range `3946551f..895a011b`, which merges Fix A (`ab14ed4d`, engine/net) and Fix B (`895a011b`, hosted).
+- **Verdict:** **GO (conditional).** Phase 5 Wave 2 (`P5-06`–`P5-10`, `P5-I2`) may merge into `main`, and Wave 3 (`P5-P2`, `P5-11`, `P5-12`) is unlocked.
+  - **Condition:** hosted `governance` and workflow `modelWithdrawal` stay disabled by default. No production composition root sets either one today: `apps/hosted/src/bin.ts` sets no `governance`, and nothing outside tests passes `modelWithdrawal` to `workflowEngine`.
+  - **Before enabling** model withdrawal in any deployment, fix N1 and N2 below, and record owners for M3 and M4 (see Carry-overs).
+
+Every original blocking finding (B1, H1–H6) and both scoped mediums (M1, M2) are closed in code, each with a hosted or package test that exercises the real path rather than client-supplied values. The new findings are residual gaps at the edges of H3. None of them gives a caller authority they should not have, and the paths are not reachable while governance is off.
+
+### Disposition
+
+| Finding | Status | Evidence |
+| --- | --- | --- |
+| **B1** owner = factory operator | **Closed** | `factoryOperator` comes only from the operator-configured predicate and defaults to `false` (`apps/hosted/src/phase5-governance.ts:336-345`). Global changes commit to an ordered catalog log (`phase5-governance.ts:354-362`). `globalPolicyStore` replays that log in order inside every workspace writer transaction, under the same lock as admissions and claims (`phase5-governance.ts:102-124`, wired at `apps/hosted/src/runtime.ts:29`). Global changes are reconciled across every workspace runtime (`phase5-governance.ts:368-371`). Tests: an owner who is not an operator gets 403 on global withdraw and on global lift (`apps/hosted/test/phase5-governance.test.ts:1088-1089`). An explicit operator's global withdrawal cancels a run in a second workspace and blocks new submissions there (`phase5-governance.test.ts:1133-1140`). |
+| **M1** counter names | **Closed** | `ModelBinding` now has `modelScopeSwitchGen` and `modelGlobalSwitchGen` and no longer derives from `AuthorityFence` (`packages/model-proxy/src/withdrawal/index.ts:4-10, 31-32, 95-98`). The producer was renamed to match (`packages/workflow/src/withdrawal/index.ts:187-188`). ADR-0027 records why per-model counters are a separate dimension from P4 autonomy generations (`docs/decisions/0027-phase-5-scale-and-enterprise.md:89`). The audit record is still a KV row; the ADR decision covers that. |
+| **M2** `w.id` vs `w.teamId` | **Closed** | Every hosted scope uses the slug `w.teamId`: the operator (`phase5-governance.ts:343`), admission (`apps/hosted/src/coordinator.ts:689-697`), indexing of existing runs (`coordinator.ts:965-968`), Jira/ID-JAG/Teams matching (`phase5-governance.ts:89, 280, 307, 447`). The test now expects `teamId: workspace.id` to be refused with 403 (`phase5-governance.test.ts:1090`). |
+| **H1** Jira binding and return | **Closed** | Connections carry `(tenantId, teamId)` (`phase5-governance.ts:67-90`). The return route refuses a connection from another workspace (`:243-244`), accepts exactly `{ runId }` (`:245`), and reads issue ID, status and event ID from the bound workspace's `jira/<runId>` link and its last `run.status_changed` (`:247-258`). `createHostedJiraAdapter` → `submitJira` checks the configured principal's role and live SCIM status (`coordinator.ts:975-989`). It creates a real hosted run, persisting the Jira link in the same admission transaction (`coordinator.ts:702`) and using a per-issue dedupe key. Tests: a forged body gets 400, an unknown run 404, a cross-workspace call 404, and duplicate and echo webhooks admit nothing (`phase5-governance.test.ts:286-338`). |
+| **H2** client-supplied `DelegatedUse` | **Closed** | The route needs a maintainer role or higher and a signed run token, checked by `verifyRunToken` (`phase5-governance.ts:264-274`). It then checks the connection allow-list, `obo === userId`, `team === w.teamId`, `lease_id`, `resource`, `subject` and `tool` (`:275-287`). Inside the writer transaction it checks that the run is running and owned by the caller, that the live SCIM owner stamp is eligible, and `modelWithdrawal.allows` (`:288-302`). `DelegatedUse` is assembled entirely on the server (`:304-320`). Tests: a viewer gets 403, an expired token is refused, and a forged `context` body is ignored (`phase5-governance.test.ts:838-881`). |
+| **H3** withdrawal wiring | **Closed (residuals N1–N4)** | **Engine:** `allowDecision`/`prepareFact` hooks (`packages/core/src/engine.ts:82-83, 561`). Atomic admission in the `run.created` transaction, acknowledgement and finish (`packages/workflow/src/withdrawal/engine.ts:49-83`). Fenced lease/report/outcome commands (`withdrawal/engine.ts:19-46`). Dispatch skip (`packages/workflow/src/engine.ts:352-366`). Claim, renew, confirm and sweep checks (`packages/core/src/leases.ts:177-180`; `packages/workflow/src/dispatch/lease.ts:49-59, 73-93`; `claim-access.ts:421-426`; `sweep.ts:39-44`). Grant revocation with the hard cap, through close records, retried until no revocations remain (`dispatch/dispatcher.ts:257-269`; `revocations.ts:77`; `packages/net/src/data-plane.ts:55-62`). Effect handoff under the writer lock (`scheduler.ts:345-369`, also used for restricted publication `restricted-publication.ts:105`). Durable cancel with a single budget release and the `outcome_unknown` block kept for an effect that had started (`decide/run.ts:208-228`). Reconcile on every round (`scheduler.ts:928`). Test: `packages/workflow/test/withdrawal/engine.test.ts:49,182` (leases, reports, queued effects, SQLite reopen, lift). **Hosted:** admission (`coordinator.ts:689-700`). Fences on advance, prepare-handoff, decide/act, apply, recover, claim and report via `allowed` (`coordinator.ts:96, 226, 249-257, 333, 411, 462, 503, 552, 775, 1035, 1090`). `terminateWithdrawal` aborts preparation and stays pending until the worker and any in-flight apply have stopped (`:994-999`). `settleWithdrawal` releases budget once (`:1000-1027`). Indexing of pre-governance runs plus reconciliation at startup and restart (`runtime.ts:84-85`). A failed revocation returns 202 with `pending` (`phase5-governance.ts:330-334, 369-381`). Test (`phase5-governance.test.ts:1023-1149`): partition → 202, late report → 409, claim → null, new submission refused, restart settles exactly once, lift admits fresh runs while the cancelled run stays cancelled, a repeated reconcile does not settle again. |
+| **H4** synthetic SCIM routes | **Closed** | The `peer-auth` and `mcp-holds` routes are gone (no match in `apps/hosted/src`). The test drives the real enforcement points after a SCIM DELETE:<br>• ID-JAG broker with a cached grant → `delegated_access_denied`<br>• signed device proof through `httpsAuthenticator`/`ownerDeviceMembership` → refused<br>• `ownerMcpSessions` → hold released, token refused<br>• `factoryMcpHandler` `tools/call work.claim` → 401<br>(`phase5-governance.test.ts:890-982`) |
+| **H5** native tenancy | **Closed** | The admit probe is limited to admins or operators. It overrides the client claim with `tenantId: w.tenantId` and `tenancy: "hosted-multi-tenant"` (`phase5-governance.ts:384-400`). Providers are registered as the real hosted executor: `nativeProviderFor` → `nativeExecutor` reserves with the server-derived tenancy, creates a deny-all sandbox and destroys it on exit (`apps/hosted/src/runners.ts:96-123`; `runtime.ts:33-38`). The run pins `nativeProviderId` (`coordinator.ts:104-109`). Tests: macOS VM and WSL2 pass, dedicated-account macOS is refused (`phase5-governance.test.ts:763-800`), and preparation runs end to end through the darwin and win32 reservations (`:988-1021`). |
+| **H6** Teams/Jira adapters in fixtures | **Closed** | `createHostedTeamsCallbacks` binds the installation to the workspace scope. It builds the directory from live members and SCIM status, and approval facts from the hosted run: hash, risk, channel rules, contributors and the runner owner (`phase5-governance.ts:430-498`). It commits the nonce and decision in one transaction through the canonical `act` (`decideTeams` → `coordinator.ts:991`, `phase5-governance.ts:499-520`), then advances the run (`:524-533`). Tests: other conversation 403, bad `serviceUrl` 401, recorded decision, duplicate delivery returns the same receipt, high risk → `web_handoff`, deprovisioned approver refused (`phase5-governance.test.ts:388-487`). The Jira adapter is covered under H1. |
+
+### New findings
+
+- **N1 (Medium): the P4-10b auto-submission final writer check does not recheck model withdrawal.**
+  - `createModelWithdrawal().assertEffect` is documented as "call inside P4-10b `createAutonomySubmissionAuthority.resolve`", but nothing calls it (`packages/workflow/src/withdrawal/index.ts:163-169`).
+  - The scheduler starts `fence.submit` under the workflow writer lock (`packages/workflow/src/scheduler.ts:345-369`). The broker accepts the effect later, in its own `controls.withScope` transaction (`packages/server/src/autonomy/submission.ts:65-160`). A withdrawal that commits between those two transactions is not refused where the effect is actually accepted.
+  - `createBrokerSubmissionFence.submit(request)` also ignores the abort signal that reconcile fires (`submission.ts:181`).
+  - Mitigations: reconcile waits for `submitting` to drain before cancelling. The cancel keeps the effect key as `outcome_unknown` (`decide/run.ts:211-221`). No production root composes `createAutonomySubmissionAuthority` today.
+  - **Fix:** call `assertEffect(tx, effect)` from the composed `resolve`, and add a test where the withdrawal commits after the handoff but before `withScope`.
+- **N2 (Medium): hosted withdrawal settlement after a restart can cancel a run whose change already landed, without recording `change.resolved`.**
+  - `recover` returns early when `allowed` is false, even if a durable `applied/<runId>` receipt exists (`apps/hosted/src/coordinator.ts:545-561`). Startup runs `reconcileHosted` before `worker.resume()` (`runtime.ts:85-87`).
+  - `settleWithdrawal` cancels `applying`/`stalled` runs without reading that receipt or reconciling with the forge (`coordinator.ts:1000-1027`).
+  - The web `act` cancel path refuses this case ("The change landed…", `coordinator.ts:841-844`). The no-restart path is correct (`settleApplied` handles `pending`, `:390-407`).
+  - **Fix:** in `settleWithdrawal`, record `change.resolved` from `applied/` when present. Otherwise block with `outcome_unknown` as the workflow engine does.
+- **N3 (Low): the hosted withdrawal proxy is only a revocation fan-out.**
+  - `runtime.ts:59-72` builds `createWithdrawalProxy`, but no hosted model traffic calls `mint`/`open`/`heartbeat`, and its `revokeGrants` is a no-op.
+  - For hosted pooled or native executors, prompt denial therefore depends on two things: the operator-injected `reconcile.revokeGrants`, and a `PoolDriver` that honours the `AbortSignal`. The proxy's per-chunk recheck and its fail-closed behaviour on a missed heartbeat do not apply to that traffic.
+  - Record this in the enablement evidence, or route hosted model calls through `proxy.open().use`.
+- **N4 (Low): no migration path when withdrawal is enabled over existing state.**
+  - Workflow side: `withdrawalGuard` consumes every non-submit command for a run that has no withdrawal record, including a human cancel (`packages/workflow/src/withdrawal/engine.ts:39-44`). The workflow package has no equivalent of hosted's `indexExisting`.
+  - Hosted side: `indexExisting` throws on a missing model binding or a refused admission (`coordinator.ts:949-972`).
+  - Global replay throws on any failed entry (`phase5-governance.ts:115-118`). A global policy whose model later leaves the catalog therefore stops that workspace's runtime from starting.
+  - All of these fail closed. Add the migration path and an operator recovery path before enablement.
+- **N5 (Nit):** `createDataPlaneClient().revokeRunGrants` has no production caller (`packages/net/src/data-plane.ts:157-165`). The dispatcher revokes per record through `close` and `revocations.ts`. Either wire it in or drop it.
+
+### Carry-overs (not in this recheck's scope, still open)
+
+- **M3** (Jira uncertain-return lock) and **M4** (no native backend driver): no tracking entry exists in `docs/phase-5/plan.md` or an ADR. Both capabilities must stay disabled. Record owners before the Execution gate. L1–L7 are unchanged.
+
+### Verification
+
+Environment: macOS 27.2 arm64, Node v24.22.3 (`nvm use`), Bun 1.4.5, `bun install --frozen-lockfile` (734 packages, lockfile unchanged).
+
+| Command | Result |
+| --- | --- |
+| `TMPDIR=/tmp npx vitest run apps/hosted/test/phase5-governance.test.ts apps/hosted/test/phase5-foundations.test.ts packages/workflow/test/withdrawal packages/model-proxy/test/withdrawal packages/net/test packages/workflow/test/phase4-autonomy-dispatch.test.ts scripts/ci/phase5-import-graph.test.ts scripts/release/packaging.test.ts` | exit 0. 14 files passed, 1 skipped. **101 passed**, 6 skipped |
+| `TMPDIR=/tmp bun test` (same paths) | exit 0. **108 pass / 6 skip / 0 fail**, 1013 `expect()` calls, 16 files |
+| `bun run lint` | exit 0 (0 errors; 278 warnings and 469 infos across the repository) |
+| `bun run workspace-imports:check` | exit 0: "all imports respect package boundaries" |
+| `bun run typecheck` | exit 0 (all six `tsc` projects) |
+
+The 6 skips are `packages/net/test/binary.test.ts`, which skips because `go/factory-net/bin/factory-net` is not built.
+
+### Not verified
+
+- The Go relay actually cancelling live relay streams on grant DELETE. The binary suite was skipped; `go/` is unchanged in the fix range, and `data_grants.go` already has a per-grant cancel context.
+- Full `bun run check` and the Docker-backed suites (the Lead runs these serially).
+- Live Jira, Teams/Bot Connector, IdP/AS (ID-JAG), and native macOS/Windows hosts (still no driver, M4).
+- Withdrawal latency, and whether upstream providers actually cancel.
+- `PoolDriver` honouring `AbortSignal` in real E2B/Vercel sandboxes (N3).
+- A production composition that enables `governance` or `modelWithdrawal` (none exists).
