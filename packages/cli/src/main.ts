@@ -15,11 +15,13 @@ import { packCommand } from "./pack.ts";
 import { RELAY_USAGE } from "./relay-args.ts";
 import { replayCommand } from "./replay.ts";
 import { RUNNER_USAGE } from "./runner-args.ts";
+import { RUNNER_SERVICE_USAGE } from "./runner-service-args.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import { simulateCommand } from "./simulate.ts";
 import { teamCommand } from "./team.ts";
 import { teamPolicyCommand } from "./team-policy.ts";
+import { UPGRADE_USAGE } from "./upgrade-args.ts";
 import { validateAndCompile, validateFactory } from "./validate.ts";
 
 export const VERSION = cliPackage.version;
@@ -46,7 +48,11 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "relay-help":
       return { code: 0, stdout: RELAY_USAGE, stderr: "" };
     case "runner-help":
-      return { code: 0, stdout: RUNNER_USAGE, stderr: "" };
+      return { code: 0, stdout: `${RUNNER_USAGE}\n${RUNNER_SERVICE_USAGE}`, stderr: "" };
+    case "runner-service-help":
+      return { code: 0, stdout: RUNNER_SERVICE_USAGE, stderr: "" };
+    case "upgrade-help":
+      return { code: 0, stdout: UPGRADE_USAGE, stderr: "" };
     case "version":
       return { code: 0, stdout: `${VERSION}\n`, stderr: "" };
     case "error":
@@ -61,6 +67,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "relay":
     case "worker":
     case "runner":
+    case "runner-service":
+    case "upgrade":
     case "replica":
       // bin.ts owns the runtime adapters and signal handlers for long-running commands.
       return {

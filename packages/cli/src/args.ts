@@ -68,6 +68,11 @@ import {
   RUNNER_USAGE_LINE,
   type RunnerArgs,
 } from "./runner-args.ts";
+import {
+  parseRunnerServiceCommand,
+  RUNNER_SERVICE_USAGE_LINE,
+  type RunnerServiceArgs,
+} from "./runner-service-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import {
   parseReplayArgs,
@@ -93,6 +98,7 @@ export const TEAM_POLICY_USAGE_LINES = [
 ] as const;
 
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
+import { parseUpgradeArgs, UPGRADE_USAGE_LINE, type UpgradeArgs } from "./upgrade-args.ts";
 import {
   parseWorkerArgs,
   WORKER_USAGE,
@@ -130,6 +136,10 @@ export type Parsed =
   | { command: "relay-help" }
   | { command: "runner"; args: RunnerArgs }
   | { command: "runner-help" }
+  | { command: "runner-service"; args: RunnerServiceArgs }
+  | { command: "runner-service-help" }
+  | { command: "upgrade"; args: UpgradeArgs }
+  | { command: "upgrade-help" }
   | { command: "worker"; args: WorkerArgs }
   | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
@@ -211,6 +221,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return relay.ok
       ? { command: "relay", args: relay.args }
       : { command: "error", message: relay.message };
+  }
+  if (command === "runner" && args[0] === "service") {
+    const service = parseRunnerServiceCommand(args.slice(1));
+    if (service === "help") return { command: "runner-service-help" };
+    return service.ok
+      ? { command: "runner-service", args: service.args }
+      : { command: "error", message: service.message };
+  }
+  if (command === "upgrade") {
+    const upgrade = parseUpgradeArgs(args);
+    if (upgrade === "help") return { command: "upgrade-help" };
+    return upgrade.ok
+      ? { command: "upgrade", args: upgrade.args }
+      : { command: "error", message: upgrade.message };
   }
   if (command === "runner") {
     const runner = parseRunnerCommand(args);
@@ -385,6 +409,8 @@ Usage:
   ${RELAY_USAGE_LINE}
   ${WORKER_USAGE_LINE}
   ${RUNNER_USAGE_LINE}
+  ${RUNNER_SERVICE_USAGE_LINE}
+  ${UPGRADE_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
   ${CONNECT_USAGE}
   ${MCP_SESSION_USAGE}

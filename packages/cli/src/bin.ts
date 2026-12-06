@@ -10,6 +10,7 @@ import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
 import { gateResolve } from "./gate-resolve.ts";
 import { githubApp } from "./github-app.ts";
+import { isCompiled } from "./install-paths.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync, VERSION } from "./main.ts";
 import { isPhase4Command, runPhase4OwnerCommand } from "./phase4/index.ts";
@@ -17,8 +18,10 @@ import { plan } from "./plan.ts";
 import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
 import { runner } from "./runner.ts";
+import { runnerService } from "./runner-service.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
+import { upgrade } from "./upgrade.ts";
 import { worker } from "./worker.ts";
 
 const argv = process.argv.slice(2);
@@ -125,6 +128,21 @@ if (isPhase4Command(argv)) {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   }
+} else if (parsed.command === "runner-service") {
+  process.exitCode = await runnerService(parsed.args, {
+    execPath: isCompiled ? process.execPath : null,
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
+} else if (parsed.command === "upgrade") {
+  process.exitCode = await upgrade(parsed.args, {
+    currentVersion: VERSION,
+    executablePath: process.execPath,
+    compiled: isCompiled,
+    env: process.env,
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
 } else if (parsed.command === "worker") {
   process.exitCode = await worker(parsed.args, {
     cwd: process.cwd(),
