@@ -2936,7 +2936,7 @@ export type AutonomyDemotedEvent = EventEnvelope & {
   typeVersion: 1;
   payload: AutonomyDemotedPayload;
   actor: {
-    kind: "system";
+    kind: "system" | "user";
   };
 };
 
@@ -3029,6 +3029,9 @@ export type JudgeCalibrationRecordedPayload = {
   falseNegative: number;
   missing: number;
   abstained: number;
+  caseCount?: number;
+  classPrevalence?: number | null;
+  undefinedDenominators?: Array<"coverage" | "classPrevalence" | "precision" | "recall" | "kappa">;
 };
 
 export type JudgeCalibrationRecordedEvent = EventEnvelope & {

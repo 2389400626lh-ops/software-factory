@@ -11,6 +11,7 @@ export {
   signAdminCommand,
   verifyAdminCommand,
 } from "./admin.ts";
+export * from "./autonomy/index.ts";
 export type {
   Broker,
   BrokerConfig,
@@ -26,6 +27,7 @@ export type {
   ReplayCache,
 } from "./client-auth.ts";
 export { authenticateClient, createReplayCache, signClientAssertion } from "./client-auth.ts";
+export * from "./devops/index.ts";
 export { macosVaultKeychain, openEncryptedVault, type VaultKeychain } from "./encrypted-vault.ts";
 export type {
   AuditEvent,

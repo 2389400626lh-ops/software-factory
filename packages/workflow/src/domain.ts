@@ -55,6 +55,7 @@
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
+import { type AuditLineages, retainAuditDraw } from "./audit-sampling.ts";
 import { BUDGET_BOOK, bookIn, budgetBookProjection } from "./budget-book.ts";
 import { Refused } from "./decide/context.ts";
 import {
@@ -98,6 +99,7 @@ import {
 import { clockFor, waitClocks } from "./wait.ts";
 
 export type RunViews = {
+  auditLineages: AuditLineages;
   waitClocks: Record<string, import("./wait.ts").RunClock>;
   controlLosses: Json;
   reviewQueue: Json;
@@ -168,6 +170,15 @@ function landed(e: { type: string; payload: unknown }): boolean {
 export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
   return {
     projections: {
+      auditLineages: {
+        version: 1,
+        initial: {},
+        appliesTo: (e) => e.type === "autonomy.audit_sampled",
+        reduce: (prior, e) => {
+          const p = e.payload as import("@agentrail/contracts").AutonomyAuditSampledPayload;
+          return { ...prior, [p.lineageId]: p };
+        },
+      },
       waitClocks,
       run: {
         perStream: true,
@@ -256,8 +267,17 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
       const projected = views.run as unknown as RunView | null;
       const pinned = projected && deps.configs.get(projected.configDigest);
+      const input = command.body as unknown as RunCommand;
       const decision = decideRun(
-        command.body as unknown as RunCommand,
+        input.type === "submit" && input.auditSample
+          ? {
+              ...input,
+              auditSample: retainAuditDraw(
+                input.auditSample,
+                views.auditLineages[input.auditSample.lineageId],
+              ),
+            }
+          : input,
         projected && pinned ? resolveRestrictedOutputs(projected, pinned) : projected,
         command.stream,
         command.actor,
@@ -438,7 +458,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       return {
         key: `effect-result:${effect.key}`,
         stream: effect.stream,
-        actor: job.actor,
+        actor:
+          result &&
+          typeof result === "object" &&
+          "status" in result &&
+          result.status === "awaiting_human"
+            ? SYSTEM.coordinator
+            : job.actor,
         body: { type: "effect_result", key: job.idempotencyKey, result: result ?? null } as Json,
       };
     },

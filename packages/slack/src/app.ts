@@ -129,6 +129,8 @@ export type SlackAppOptions = {
   linkPageUrl?: string;
   /** The app's slash command. Default `/factory`. */
   command?: string;
+  /** Whether a run carries restricted content (sre.* or restricted child inputs). */
+  isRestricted?: (runId: string) => boolean | Promise<boolean>;
   clock?: Clock;
   onError?: (message: string) => void;
 };
@@ -141,6 +143,7 @@ export interface SlackApp {
     channel: string,
     item: ApprovalInboxItem,
     deliveryKey?: string,
+    privacy?: { restricted?: boolean; requestRef?: string },
   ): Promise<SlackApiResult<MessageRef>>;
   /** Render from the current approval and refresh the card for a recorded vote. */
   refreshApproval(vote: SlackApprovalVote): Promise<SlackApiResult<void>>;
@@ -370,17 +373,26 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
 
   async function renderVote(vote: SlackApprovalVote) {
     const { run, approval, identity, card } = vote;
+    const restricted = (await options.isRestricted?.(run)) === true;
     const current = await options.approvals(run, approval);
     const voted = { slackUser: identity.user };
     if (current && current.run.id === run && current.approval.approvalId === approval)
       return {
-        body: approvalCard(current, { webBaseUrl: options.webBaseUrl, voted }),
+        body: approvalCard(current, {
+          webBaseUrl: options.webBaseUrl,
+          voted,
+          ...(restricted && { restricted: true }),
+        }),
         final: false,
       };
     // The Inbox says an approval no longer waits. Read its outcome to say how it closed.
     const status = await outcomeOf(run, approval);
     return {
-      body: decidedCard(card.title, { voted, status }, runUrl(options.webBaseUrl, run)),
+      body: decidedCard(
+        restricted ? "Restricted approval" : card.title,
+        { voted, status },
+        restricted ? options.webBaseUrl : runUrl(options.webBaseUrl, run),
+      ),
       final: true,
     };
   }
@@ -484,8 +496,8 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
           return { ack: true };
       }
     },
-    postApproval(channel, item, deliveryKey) {
-      const card = approvalCard(item, { webBaseUrl: options.webBaseUrl });
+    postApproval(channel, item, deliveryKey, privacy) {
+      const card = approvalCard(item, { webBaseUrl: options.webBaseUrl, ...privacy });
       return options.web.postMessage({ channel, ...card, ...(deliveryKey && { deliveryKey }) });
     },
     async refreshApproval(vote) {

@@ -220,6 +220,12 @@
         "tar-stream": "^2.1.4",
         "yaml": "2.8.1",
       },
+      "devDependencies": {
+        "@agentrail/gates": "workspace:*",
+        "@agentrail/verifier": "workspace:*",
+        "@agentrail/verify": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
     },
     "packages/context": {
       "name": "@agentrail/context",

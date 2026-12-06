@@ -349,7 +349,7 @@ describe("createGatePassRunner", () => {
       reps,
       seed,
       minimumEffect: { numerator: 1, denominator: 10 },
-      guards: {},
+      guards: { peak_rss: { numerator: 1, denominator: 10 } },
       holdout: {
         version: "v1",
         selectionInputs: [hash("c")],
@@ -422,7 +422,7 @@ describe("createGatePassRunner", () => {
           baseOutput: hash("equal"),
           headOutput: hash("equal"),
           ticks: { base: 2, head: 1 },
-          guards: {},
+          guards: { peak_rss: { base: 100, head: 100 } },
         })),
     });
     const gates = {

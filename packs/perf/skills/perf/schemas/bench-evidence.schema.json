@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/packs/perf/v1/bench-evidence.schema.json",
+  "title": "Perf paired benchmark evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "plan", "proof", "pairs"],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "passId",
+        "artifactHash",
+        "baselineHash",
+        "candidateHash",
+        "datasetHash",
+        "inputs",
+        "reps",
+        "seed",
+        "minimumEffect",
+        "guards"
+      ],
+      "properties": {
+        "mode": {
+          "enum": ["aa", "selection", "confirm"]
+        },
+        "passId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactHash": {
+          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+        },
+        "baselineHash": {
+          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+        },
+        "candidateHash": {
+          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+        },
+        "datasetHash": {
+          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+        },
+        "inputs": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          }
+        },
+        "reps": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "minimumEffect": {
+          "$ref": "#/$defs/allowance"
+        },
+        "guards": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/allowance"
+          }
+        },
+        "holdout": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "selectionDatasetHash", "selectionInputs"],
+          "properties": {
+            "version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "selectionDatasetHash": {
+              "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+            },
+            "selectionInputs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "confirm"
+          }
+        }
+      },
+      "then": {
+        "required": ["holdout"]
+      },
+      "else": {
+        "not": {
+          "required": ["holdout"]
+        }
+      }
+    },
+    "proof": {
+      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/domain.schema.json#/$defs/SignedBenchProof"
+    },
+    "pairs": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rep", "passId", "inputHash", "baseOutput", "headOutput", "ticks", "guards"],
+        "properties": {
+          "rep": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "passId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "inputHash": {
+            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          },
+          "baseOutput": {
+            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          },
+          "headOutput": {
+            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          },
+          "ticks": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["base", "head"],
+            "properties": {
+              "base": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "head": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "guards": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["base", "head"],
+              "properties": {
+                "base": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "head": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "allowance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["numerator", "denominator"],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    }
+  }
+}

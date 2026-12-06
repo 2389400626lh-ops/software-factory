@@ -30,6 +30,7 @@ import {
   TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
+  type WorkItemsResponse,
 } from "@agentrail/contracts";
 import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
@@ -43,6 +44,11 @@ import {
 } from "@agentrail/workflow";
 import { type Context, Hono } from "hono";
 import { artifactView } from "./agent-views.ts";
+import {
+  type AutonomyOperator,
+  autonomyRoutes,
+  type createAutonomyControls,
+} from "./autonomy/index.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
@@ -131,6 +137,15 @@ export interface AppOptions {
   /** Issue a run-scoped bearer for the owner on the coordinator host. */
   factoryMcpSessions?: (body: unknown) => Promise<Response>;
   factoryMcpSessionRevoke?: (body: unknown) => Promise<Response>;
+  /** Phase 4 Wave 2 (P4-10b): authenticated team/global autonomy kill switches and demotion. */
+  autonomy?: {
+    controls: ReturnType<typeof createAutonomyControls>;
+    operator?: (c: Context<ServerEnv>) => Promise<AutonomyOperator | undefined>;
+    tenantId?: string;
+    teamId?: string;
+    /** Installation-wide grant required for global switches; defaults to false in team mode. */
+    factoryOperator?: (userId: string) => boolean | Promise<boolean>;
+  };
 }
 
 /** Where the Slack link page is (P2-31): `<web app>/link`. */
@@ -588,15 +603,29 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.runs, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
     const [head, body]: [EventId | undefined, RunsResponse] = await Promise.all([
       source.head(),
       source.listRuns(),
     ]);
     if (head) c.header(HEAD_HEADER, head);
+    if (team) {
+      const publicRuns = [];
+      for (const run of body)
+        if (
+          !run.workflow.name.startsWith("sre.") &&
+          !((await source.restrictedRun?.(run.id)) ?? true)
+        )
+          publicRuns.push(run);
+      const rights = await viewerRights(team, c.get("caller"));
+      if (!rights) return denied(c, "unauthenticated");
+      return c.json(rights.restricted ? body : publicRuns);
+    }
     return c.json(body);
   });
 
   app.get(API_ROUTES.run, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
     const id = c.req.param("id");
     const [head, body]: [EventId | undefined, RunDetailResponse | undefined] = await Promise.all([
       source.head(),
@@ -622,10 +651,10 @@ export function createApp(options: AppOptions) {
       if (!rights) return denied(c, "unauthenticated");
       const artifacts = [...(body.artifacts ?? [])];
       const transcripts = [...(body.transcripts ?? [])];
-      if (!rights.restricted && source.restrictedBlob) {
+      if (!rights.restricted) {
         for (const list of [artifacts, transcripts]) {
           for (let i = list.length - 1; i >= 0; i--)
-            if (await source.restrictedBlob(list[i]!.hash)) list.splice(i, 1);
+            if ((await source.restrictedBlob?.(list[i]!.hash)) ?? true) list.splice(i, 1);
         }
       }
       if (rights.restricted && options.blobs && source.blobAvailability) {
@@ -658,8 +687,13 @@ export function createApp(options: AppOptions) {
               artifacts.push({ ...artifactView(record.manifest), availability: { state: "live" } });
           }
         }
-        if (!team || !(await viewerRights(team, who))?.restricted) return denied(c, "restricted");
       }
+      const classified =
+        body.run.workflow.name.startsWith("sre.") || ((await source.restrictedRun?.(id)) ?? true);
+      const finalRights = team && (await viewerRights(team, who));
+      if (!finalRights) return denied(c, "unauthenticated");
+      if (!finalRights.restricted && (classified || rights.restricted))
+        return error(c, 404, `unknown run: ${id}`);
       return c.json({
         ...body,
         events,
@@ -672,11 +706,48 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
+    if (team && !(await viewerRights(team, c.get("caller")))) return denied(c, "unauthenticated");
+    const caller = c.get("caller");
     const [head, body]: [EventId | undefined, InboxResponse] = await Promise.all([
       source.head(),
-      source.inbox(c.get("caller")?.actor ?? options.me),
+      source.inbox(caller?.actor ?? options.me),
     ]);
     if (head) c.header(HEAD_HEADER, head);
+    if (team) {
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      const visible: InboxResponse = [];
+      for (const item of body) {
+        if (
+          item.workflow.name.startsWith("sre.") ||
+          ((await source.restrictedRun?.(item.run.id)) ?? true)
+        )
+          continue;
+        let hasRestricted = false;
+        if (item.kind === "approval") {
+          for (const bound of item.approval.approving) {
+            if (
+              bound.type.startsWith("sre/") ||
+              ((await source.restrictedBlob?.(bound.hash)) ?? true)
+            ) {
+              hasRestricted = true;
+              break;
+            }
+          }
+        } else if (item.kind === "stale_approval") {
+          if (
+            ((await source.restrictedBlob?.(item.stale.currentHash)) ?? true) ||
+            ((await source.restrictedBlob?.(item.stale.previousHash)) ?? true)
+          ) {
+            hasRestricted = true;
+          }
+        }
+        if (!hasRestricted) visible.push(item);
+      }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? body : visible);
+    }
     return c.json(body);
   });
 
@@ -696,9 +767,25 @@ export function createApp(options: AppOptions) {
       source.ledger(window),
     ]);
     if (head) c.header(HEAD_HEADER, head);
-    return c.json(
-      groups.length ? body.filter((e) => e.groups?.some((g) => groups.includes(g))) : body,
-    );
+    const filtered = groups.length
+      ? body.filter((e) => e.groups?.some((g) => groups.includes(g)))
+      : body;
+    if (team) {
+      const caller = c.get("caller");
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      const visible: LedgerResponse = [];
+      if (!rights.restricted) {
+        for (const entry of filtered) {
+          const isRestricted = (await source.restrictedRun?.(entry.runId)) ?? true;
+          if (!isRestricted) visible.push(entry);
+        }
+      }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? filtered : visible);
+    }
+    return c.json(filtered);
   });
 
   async function events(c: Context<ServerEnv>, runId?: string) {
@@ -730,6 +817,12 @@ export function createApp(options: AppOptions) {
   app.get(API_ROUTES.runEvents, async (c) => {
     const id = c.req.param("id");
     if (!RUN_ID.test(id) || !(await source.hasRun(id))) return error(c, 404, `unknown run: ${id}`);
+    if (team) {
+      const rights = await viewerRights(team, c.get("caller"));
+      if (!rights) return denied(c, "unauthenticated");
+      if (!rights.restricted && ((await source.restrictedRun?.(id)) ?? true))
+        return error(c, 404, `unknown run: ${id}`);
+    }
     return events(c, id);
   });
 
@@ -793,6 +886,30 @@ export function createApp(options: AppOptions) {
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
     if (head) c.header(HEAD_HEADER, head);
+    if (team) {
+      const caller = c.get("caller");
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      const visible: WorkItemsResponse = [];
+      if (!rights.restricted) {
+        for (const row of body) {
+          const srcType = row.workItem.source?.type ?? "";
+          if (srcType === "pagerduty.incident_triggered" || srcType === "sentry.issue_alert")
+            continue;
+          let hasRestricted = false;
+          for (const runId of row.runIds) {
+            if ((await source.restrictedRun?.(runId)) ?? true) {
+              hasRestricted = true;
+              break;
+            }
+          }
+          if (!hasRestricted) visible.push(row);
+        }
+      }
+      const after = await viewerRights(team, caller);
+      if (!after) return denied(c, "unauthenticated");
+      return c.json(after.restricted ? body : visible);
+    }
     return c.json(body);
   });
 
@@ -932,6 +1049,53 @@ export function createApp(options: AppOptions) {
     );
   if (team && !team.replica && options.wave4?.control)
     controlRoutes(app, options.wave4.control, coordinatorCaller);
+  if (!team?.replica && options.autonomy) {
+    const autonomy = options.autonomy;
+    const resolveOperator =
+      autonomy.operator ??
+      (async (c: Context<ServerEnv>): Promise<AutonomyOperator | undefined> => {
+        if (!team) {
+          if (c.env?.listener === "tailnet" || options.me.kind !== "user") return undefined;
+          const isOp = autonomy.factoryOperator
+            ? Boolean(await autonomy.factoryOperator(options.me.id))
+            : true;
+          return {
+            userId: options.me.id,
+            roles: ["admin"],
+            tenantId: autonomy.tenantId ?? "local",
+            teamId: autonomy.teamId ?? "local",
+            factoryOperator: isOp,
+          };
+        }
+        const caller = coordinatorCaller(c);
+        if (!caller || caller.actor.kind !== "user") return undefined;
+        if (caller.via === "owner_session" && !sessions.valid(c.req.header("cookie") ?? ""))
+          return undefined;
+        const snapshot = await team.directory();
+        if (!snapshot) return undefined;
+        const current = await resolveCaller(team, snapshot, caller.proof, caller.via, c.req.raw);
+        if (
+          !current ||
+          current.actor.kind !== "user" ||
+          current.actor.id !== caller.actor.id ||
+          !current.view.can(current.actor, "read")
+        )
+          return undefined;
+        const user = current.view.user(current.actor.id);
+        if (!user || user.status !== "active") return undefined;
+        const isOp = autonomy.factoryOperator
+          ? Boolean(await autonomy.factoryOperator(current.actor.id))
+          : false;
+        return {
+          userId: current.actor.id,
+          roles: user.roles,
+          tenantId: autonomy.tenantId ?? "default",
+          teamId: autonomy.teamId ?? "default",
+          factoryOperator: isOp,
+        };
+      });
+    autonomyRoutes(app, autonomy.controls, resolveOperator);
+  }
   const closeSessions = policyRoutes(app, options.wave4, source, {
     error,
     jsonBody,

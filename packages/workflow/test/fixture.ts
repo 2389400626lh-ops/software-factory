@@ -1,10 +1,16 @@
-import type { FactoryEvent, Principal, RunActionRequest } from "@agentrail/contracts";
+import type {
+  DecisionAuthoritySnapshot,
+  FactoryEvent,
+  Principal,
+  RunActionRequest,
+} from "@agentrail/contracts";
 import { validate } from "@agentrail/contracts";
-import type { EngineOptions } from "@agentrail/core";
+import type { EngineOptions, Json } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import {
   type AgentScript,
   type ApprovalPolicies,
+  type AuditAdmission,
   type BudgetPolicy,
   type ChangeStats,
   type CompiledFactory,
@@ -144,6 +150,8 @@ export type SetupOptions = {
   scheduler?: Partial<SchedulerOptions>;
   /** Phase 2 engine options (the connection preflight, the team's directory). */
   engine?: Partial<WorkflowEngineOptions>;
+  /** Phase 4 audit sampling configuration for earned-autonomy tests. */
+  auditAdmission?: AuditAdmission;
 };
 
 export async function setup(options: SetupOptions = {}) {
@@ -229,7 +237,13 @@ export async function setup(options: SetupOptions = {}) {
         .map((s) => ({ stage: s.id, usd: 0.5, minutes: 3 })),
     }),
   };
-  const coordinator = createCoordinator({ engine, factory, estimator, scheduler });
+  const coordinator = createCoordinator({
+    engine,
+    factory,
+    estimator,
+    scheduler,
+    ...(options.auditAdmission ? { auditAdmission: options.auditAdmission } : {}),
+  });
   let deliveries = 0;
   const request = (extra: Partial<WorkItemRequest> = {}): WorkItemRequest => ({
     source: {
@@ -316,6 +330,78 @@ export async function setup(options: SetupOptions = {}) {
   };
   return t;
 }
+
+export const autoAuthoritySnapshot: DecisionAuthoritySnapshot = {
+  scopeKey: `sha256:${"a".repeat(64)}`,
+  epoch: 1,
+  transitionId: "ev_auto_1",
+  transitionSeq: 1,
+  teamSwitchGen: 0,
+  globalSwitchGen: 0,
+  policyDigest: `sha256:${"b".repeat(64)}`,
+  mode: "auto",
+  shadowPrediction: { wouldAutoApprove: true, vetoes: [] },
+};
+
+/** Opt-in audit admission for tests exercising earned-autonomy auto-approval. */
+export const autoAuditAdmission: AuditAdmission = {
+  auditKeyId: "test-key-fixture",
+  key: new TextEncoder().encode("test-token-fixture-audit"),
+  resolve: (req) => ({
+    tenantId: "t",
+    teamId: "eng",
+    workItemLineage: req.dedupeKey ?? req.source.externalId ?? "lineage",
+    scopeKey: autoAuthoritySnapshot.scopeKey,
+    rate: 0.1,
+  }),
+};
+
+/** Opt-in scheduler hooks for tests exercising earned-autonomy auto-approval with a snapshot. */
+export const autoScheduler = (
+  extra: Partial<SchedulerOptions> = {},
+): Partial<SchedulerOptions> => ({
+  authoritySnapshot: async () => autoAuthoritySnapshot,
+  submissionFence: {
+    submit: async (req) => ({
+      ok: true,
+      value: {
+        ok: true,
+        result: {
+          status: "merged",
+          mergeSha: "c".repeat(40),
+          headSha: req.change?.git.headSha ?? "",
+          number: 1,
+          url: "https://github.example/acme/app/pull/1",
+        },
+      },
+    }),
+  },
+  ...extra,
+});
+
+/** Opt-in engine + coordinator + scheduler options for earned-autonomy tests. */
+export const autoSetupOptions = (
+  extra: Pick<SetupOptions, "engine" | "scheduler"> = {},
+): Pick<SetupOptions, "auditAdmission" | "engine" | "scheduler"> => ({
+  auditAdmission: autoAuditAdmission,
+  engine: {
+    autonomyProjections: {
+      [`autonomy:${autoAuthoritySnapshot.scopeKey}`]: {
+        version: 1,
+        initial: {} as Json,
+        reduce: (s: Json) => s,
+      },
+    } as NonNullable<WorkflowEngineOptions["autonomyProjections"]>,
+    ...extra.engine,
+  },
+  scheduler: autoScheduler(extra.scheduler),
+});
+
+/** Recorded auto-approval vetoes from the durable audit log (redacted from approvers). */
+export const vetoesOf = (events: readonly FactoryEvent[]): string[] =>
+  events.flatMap((e) =>
+    e.type === "approval.requested" ? (e.payload.authority?.shadowPrediction.vetoes ?? []) : [],
+  );
 
 export type Harness = Awaited<ReturnType<typeof setup>>;
 export { NO_CHANGE };

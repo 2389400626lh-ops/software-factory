@@ -1,0 +1,18 @@
+name: devops
+version: "1.0.0"
+description: Saved Terraform plans with independent review and scoped apply.
+files:
+  - path: profiles/iac.yaml
+    sha256: 449bf1532d111691727e3a573a053813a237b8cf51c2b523e39ffb91bf05ffdf
+  - path: runners/infra-tools.yaml
+    sha256: 15094ed1a8e53c782dd6062c560354971a1c79677b8fb82ea28b381a26dc776b
+  - path: skills/devops/SKILL.md
+    sha256: 215784d239f849e6630f7f2d91078d39b0fb6a94b2f19fcc762b92097cfedcb8
+  - path: skills/devops/floor.rego
+    sha256: c68783556d5beb5da9ff9383492deae43ede161ccc587cdbc9deeaaef6687069
+  - path: skills/devops/gate-receipt.schema.json
+    sha256: 07b792e5a2f4868be6edf28a6659990fbf86a247207831600c5cfd575bb171dc
+  - path: skills/devops/plan.schema.json
+    sha256: 36bcb0d4278250083ddd98bc3f9f0194336c77eef9503c4c7e5ac0178258b221
+  - path: workflows/devops.plan-apply.yaml
+    sha256: 39a1c227416e751c1a0e2ba0cb3545b53006a1f0c71d3c4ab0e83bbef80e1e6a

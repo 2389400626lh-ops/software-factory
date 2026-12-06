@@ -1,3 +1,4 @@
+export * from "./audit-sampling.ts";
 export { dispatchGatePass } from "./bench-dispatch.ts";
 export * from "./blob-ledger.ts";
 export * from "./blob-refs.ts";

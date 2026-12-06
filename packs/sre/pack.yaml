@@ -1,0 +1,15 @@
+name: sre
+version: "1.0.0"
+files:
+  - path: profiles/sre-readonly.yaml
+    sha256: 3ef5629a8ab3cf43f7797903fd950c3f951278385d5a029c5611d9612841a468
+  - path: skills/sre/schemas/incident.v1.json
+    sha256: 8ac6cd043fba86610c7d9ed2f895b12d4f0dcc446d80ca6c3fae8cc2310c32a5
+  - path: skills/sre/schemas/reproduction.v1.json
+    sha256: 90a2e4880ef35345da577e81861399c1a47668f67ebbc5ae74c7f4383b5c0354
+  - path: skills/sre/schemas/runbook.v1.json
+    sha256: f3221e3d27705dba8eecc096dc1b58a022383ffce0a779c081f254e39e63e8bf
+  - path: workflows/sre.investigate.yaml
+    sha256: 6ec836b4d8e5466788465aa52c31448f35c4c3b3fe343d4bdac556b93f65eca8
+  - path: workflows/web.issue-to-pr.v1.yaml
+    sha256: 99ed744c741135b9f3735c09f6462a822fe8a74f05dc95c78cdeafe979656763

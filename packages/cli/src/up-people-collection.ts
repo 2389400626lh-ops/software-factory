@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { EventId, InboxItem, Principal } from "@agentrail/contracts";
 import {
   type Notification,
@@ -22,6 +23,8 @@ export type Job =
 type Cursor = EventId | null;
 type Destination = { cursor: Cursor; active?: Record<string, string[]> };
 export type Destinations = Record<string, Destination>;
+export type OpaqueRefRecord = { runId: string; itemId: string; kind: InboxItem["kind"] };
+
 type Options = {
   source: Pick<ReadModelSource, "events" | "head"> & { sync?: () => Promise<number> };
   slackEnabled: boolean;
@@ -31,6 +34,10 @@ type Options = {
   routes: readonly NotificationRoute[];
   webhooks: ReadonlyMap<string, unknown>;
   backfill?: boolean;
+  /** Keyed HMAC secret for opaque restricted notification references (H3). */
+  opaqueKey: Uint8Array | string;
+  /** Persist opaque reference -> run/item mapping for role-checked lookup (H3). */
+  recordRef?: (ref: string, target: OpaqueRefRecord) => void;
 };
 
 function groupBy<T, K>(rows: T[], keyOf: (row: T) => K) {
@@ -73,6 +80,11 @@ export function notificationCollection(options: Options) {
     for await (const event of events(null, cursor)) projection.apply(event);
   }
 
+  function opaqueRefFor(item: InboxItem): string {
+    const payload = JSON.stringify(["opaque-inbox.v1", item.run.id, item.id, item.kind]);
+    return `sha256:${createHmac("sha256", options.opaqueKey).update(payload).digest("hex")}`;
+  }
+
   function recordItems(
     items: InboxItem[],
     directory: DirectoryView,
@@ -82,7 +94,17 @@ export function notificationCollection(options: Options) {
   ) {
     const keys: string[] = [];
     for (const item of items) {
-      for (const route of routeNotification(item, directory, options.routes)) {
+      const restricted =
+        projection.restrictedRun(item.run.id) ||
+        item.workflow.name.startsWith("sre.") ||
+        (item.kind === "approval" &&
+          item.approval.approving.some((a) => a.type.startsWith("sre/")));
+      const requestRef = restricted ? opaqueRefFor(item) : undefined;
+      if (requestRef) {
+        options.recordRef?.(requestRef, { runId: item.run.id, itemId: item.id, kind: item.kind });
+      }
+      const privacy = requestRef ? { restricted: true, requestRef } : undefined;
+      for (const route of routeNotification(item, directory, options.routes, privacy)) {
         if (route.channel !== channel) continue;
         const key = JSON.stringify([
           item.id,

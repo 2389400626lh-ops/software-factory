@@ -65,6 +65,7 @@ export function submitRun(
     // The groups owning the repository now: the same groups admission checks.
     ...groupsField(m),
   });
+  if (body.auditSample) emit(m, "autonomy.audit_sampled", body.auditSample);
   // The parent's tier is the child's from the start: its guards and reviews read it.
   if (body.spawn?.riskFloor !== undefined)
     emit(m, "run.risk_classified", {

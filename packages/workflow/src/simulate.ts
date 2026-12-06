@@ -55,6 +55,7 @@ export type ScriptedDecision =
   | { decision: "approve" | "request_changes" | "reject"; comment?: string };
 
 export type Scenario = {
+  benchPlacement?: import("@agentrail/gates").BenchPlacement;
   /** What triage answers. Default: a low-risk bugfix. */
   triage?: Partial<TriageResult>;
   /** Per agent stage id, one entry per attempt. Missing entries submit. */
@@ -149,6 +150,7 @@ export async function simulate(
       ...(scenario.triage ? { triage: scenario.triage } : {}),
       ...(scenario.summaries ? { summaries: scenario.summaries } : {}),
     }),
+    ...(scenario.benchPlacement && { benchPlacement: scenario.benchPlacement }),
     integrator: scriptedIntegrator(scenario.integrations),
     gates: scriptedGates({
       blobs,

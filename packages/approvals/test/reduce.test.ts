@@ -96,7 +96,9 @@ describe("reduceApproval", () => {
       bindsTo,
       sampledForAudit: false,
     });
-    expect(reduceApproval([requested(), auto])?.status).toBe("satisfied");
+    expect(
+      reduceApproval([requested(), auto, ev("approval.satisfied", { ...base, bindsTo })])?.status,
+    ).toBe("open");
     const stale = { name: "change", hash: hash("a") };
     const invalidated = ev("approval.invalidated", {
       ...base,

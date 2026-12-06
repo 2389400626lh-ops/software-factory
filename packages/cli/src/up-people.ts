@@ -139,6 +139,7 @@ export async function wirePeople(options: PeopleOptions) {
         await source.sync?.();
         return (await source.getRun(run))?.approvals?.find((a) => a.approvalId === id);
       },
+      isRestricted: (run) => (source.restrictedRun ? source.restrictedRun(run) : true),
     });
     const socket = createSocketModeClient({
       openConnection: web.openConnection,
@@ -203,7 +204,19 @@ export async function wirePeople(options: PeopleOptions) {
             return channel.web.openDm(identity.user);
           },
           lookup: channel.web.findMessage,
-          post({ item }, conversation, key) {
+          post({ item, notification }, conversation, key) {
+            if (notification.ref) {
+              return item.kind === "approval"
+                ? channel.app.postApproval(conversation, item, key, {
+                    restricted: true,
+                    requestRef: notification.ref,
+                  })
+                : channel.web.postMessage({
+                    channel: conversation,
+                    deliveryKey: key,
+                    text: `Restricted Inbox item: ${notification.ref}`,
+                  });
+            }
             return item.kind === "approval"
               ? channel.app.postApproval(conversation, item, key)
               : channel.web.postMessage({
@@ -244,6 +257,7 @@ export async function wirePeople(options: PeopleOptions) {
     push,
     slack: channel?.app,
     link: channel?.links.handle,
+    resolveOpaqueRef: outbox.resolveOpaqueRef,
     poll: outbox.poll,
     start: () =>
       (starting ??= start().catch((error) => {

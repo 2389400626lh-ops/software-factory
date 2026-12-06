@@ -4,7 +4,12 @@ import { directoryView, soloDirectory } from "@agentrail/directory";
 import { createProjection, toEvents } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
 import { demoAgent } from "../../server/src/demo-agent.ts";
-import { type NotificationChannel, routeNotification } from "../src/index.ts";
+import {
+  type NotificationChannel,
+  routeNotification,
+  routeOnCallEscalation,
+  routeRestrictedInbox,
+} from "../src/index.ts";
 
 const user = (id: string, roles: User["roles"], status: User["status"] = "active"): User => ({
   id,
@@ -142,4 +147,77 @@ describe("Inbox routing", () => {
       ),
     ).toEqual(["local-owner"]);
   });
+
+  it("routes opaque SRE on-call escalation notices once per requestRef to active recipients only", () => {
+    const requestRef = `sha256:${"a".repeat(64)}`;
+    const seen = new Set<string>();
+    const first = routeOnCallEscalation(
+      { kind: "sre.oncall_escalation", requestRef },
+      "group:platform/sre",
+      directory,
+      ["slack", "mobile_push"],
+      seen,
+    );
+    expect(first).toEqual([
+      {
+        channel: "slack",
+        notification: {
+          userId: "alice.user",
+          itemId: requestRef,
+          ref: requestRef,
+          runId: "opaque",
+          kind: "approval",
+        },
+      },
+      {
+        channel: "mobile_push",
+        notification: {
+          userId: "alice.user",
+          itemId: requestRef,
+          ref: requestRef,
+          runId: "opaque",
+          kind: "approval",
+        },
+      },
+    ]);
+    // Duplicate escalation for the same requestRef is suppressed.
+    expect(
+      routeOnCallEscalation(
+        { kind: "sre.oncall_escalation", requestRef },
+        "group:platform/sre",
+        directory,
+        ["slack", "mobile_push"],
+        seen,
+      ),
+    ).toEqual([]);
+    // Malformed requestRef is refused.
+    expect(
+      routeOnCallEscalation(
+        { kind: "sre.oncall_escalation", requestRef: "not-a-digest" },
+        "group:platform/sre",
+        directory,
+        ["slack"],
+        seen,
+      ),
+    ).toEqual([]);
+  });
+});
+
+it("routes a restricted child question using only its reference", () => {
+  const ref = `sha256:${"b".repeat(64)}`;
+  const child = { ...item, kind: "question" as const, owner: "user:alice.user" as const };
+  const routes = [{ channels: ["web_push" as const] }];
+  expect(routeRestrictedInbox(child, ref, directory, routes)).toEqual([
+    {
+      channel: "web_push",
+      notification: { kind: "question", userId: "alice.user", ref, itemId: ref, runId: "opaque" },
+    },
+  ]);
+  expect(
+    routeNotification(
+      { ...child, workflow: { name: "sre.investigate", version: 1 } },
+      directory,
+      routes,
+    ),
+  ).toEqual([]);
 });
