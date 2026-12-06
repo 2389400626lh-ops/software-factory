@@ -20,6 +20,7 @@ import { parseArgs } from "node:util";
 import { createGzip } from "node:zlib";
 import {
   archiveEntries,
+  byteOrder,
   DEFAULT_OUT,
   layout,
   ROOT,
@@ -27,6 +28,7 @@ import {
   type Target,
   version,
 } from "./layout.ts";
+import { writeZip } from "./zip.ts";
 
 const GO_MODULE = join(ROOT, "go/factory-net");
 const WEB_APP = join(ROOT, "apps/web");
@@ -73,12 +75,17 @@ export function copyGateway(source: string, context: string) {
   }
 }
 
+/** Darwin signing identity: ad hoc by default; PR-10 sets a Developer ID through the env. */
+export function signingIdentity(env: Record<string, string | undefined> = process.env): string {
+  const identity = env.APPLE_SIGNING_IDENTITY?.trim();
+  return identity ? identity : "-";
+}
+
 function buildTarget(stage: string, target: Target) {
   const paths = layout(target);
   const prefix = join(stage, paths.directory);
   const binary = join(prefix, paths.factory);
   const net = join(prefix, paths.factoryNet);
-  const [os, arch] = target.split("-");
   mkdirSync(dirname(binary), { recursive: true });
   run(
     "go",
@@ -92,7 +99,7 @@ function buildTarget(stage: string, target: Target) {
       "./cmd/factory-net",
     ],
     GO_MODULE,
-    { ...process.env, CGO_ENABLED: "0", GOOS: os, GOARCH: arch === "x64" ? "amd64" : arch },
+    { ...process.env, CGO_ENABLED: "0", GOOS: paths.goos, GOARCH: paths.goarch },
   );
   run(
     "bun",
@@ -101,16 +108,17 @@ function buildTarget(stage: string, target: Target) {
       "--compile",
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
-      `--target=bun-${target}`,
+      `--target=${paths.bunTarget}`,
       "packages/cli/src/bin.ts",
       "--outfile",
       binary,
     ],
     ROOT,
   );
-  if (os === "darwin") {
+  if (paths.os === "darwin") {
+    const identity = signingIdentity();
     for (const executable of [binary, net])
-      run("codesign", ["--force", "--sign", "-", executable], ROOT);
+      run("codesign", ["--force", "--sign", identity, executable], ROOT);
   }
   cpSync(join(WEB_APP, "dist"), join(prefix, paths.web), { recursive: true });
   assertTracked(GO_MODULE, gatewayInputs(GO_MODULE));
@@ -119,13 +127,17 @@ function buildTarget(stage: string, target: Target) {
     cpSync(join(ROOT, file), join(prefix, file));
 }
 
-async function archive(stage: string, target: Target, epoch: number) {
-  const paths = layout(target);
-  const entries = archiveEntries(stage, paths.directory);
+/** Archive permissions: directories and `bin/` executables 0755, everything else 0644. */
+export function entryMode(directory: string, entry: string, isDirectory: boolean): number {
+  return isDirectory || entry.startsWith(`${directory}/bin/`) ? 0o755 : 0o644;
+}
+
+/** A reproducible tarball: ustar, root-owned, fixed mtimes, byte-ordered entries. */
+export async function writeTarGz(stage: string, directory: string, output: string, epoch: number) {
+  const entries = archiveEntries(stage, directory);
   for (const entry of entries) {
     const path = join(stage, entry);
-    const executable = lstatSync(path).isDirectory() || entry.startsWith(`${paths.directory}/bin/`);
-    chmodSync(path, executable ? 0o755 : 0o644);
+    chmodSync(path, entryMode(directory, entry, lstatSync(path).isDirectory()));
     utimesSync(path, epoch, epoch);
   }
   const manifest = join(stage, "entries");
@@ -148,14 +160,33 @@ async function archive(stage: string, target: Target, epoch: number) {
         "--no-mac-metadata",
       ]
     : ["--owner=root:0", "--group=root:0"];
-  run(
-    "tar",
-    ["-cf", tar, "--format", "ustar", ...owners, "--no-recursion", "--null", "-T", manifest],
-    stage,
-  );
+  try {
+    run(
+      "tar",
+      ["-cf", tar, "--format", "ustar", ...owners, "--no-recursion", "--null", "-T", manifest],
+      stage,
+    );
+    await pipeline(createReadStream(tar), createGzip({ level: 9 }), createWriteStream(output));
+  } finally {
+    rmSync(tar, { force: true });
+    rmSync(manifest, { force: true });
+  }
+}
+
+/** A reproducible ZIP from the pure-TS writer: no `zip` binary, same bytes on every host. */
+export function writeZipArchive(stage: string, directory: string, output: string, epoch: number) {
+  const inputs = archiveEntries(stage, directory).map((entry) => {
+    const path = join(stage, entry);
+    return { name: entry, path, mode: entryMode(directory, entry, lstatSync(path).isDirectory()) };
+  });
+  writeZip(output, inputs, epoch);
+}
+
+async function archive(stage: string, target: Target, epoch: number) {
+  const paths = layout(target);
   const output = join(stage, paths.archive);
-  await pipeline(createReadStream(tar), createGzip({ level: 9 }), createWriteStream(output));
-  rmSync(tar);
+  if (paths.archiveFormat === "zip") writeZipArchive(stage, paths.directory, output, epoch);
+  else await writeTarGz(stage, paths.directory, output, epoch);
   rmSync(join(stage, paths.directory), { recursive: true });
 }
 
@@ -163,6 +194,14 @@ async function checksum(file: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest("hex");
+}
+
+/** `SHA256SUMS` content for archives in `dir`, in byte order, as `sha256sum -c` reads it. */
+export async function checksums(dir: string, archives: readonly string[]): Promise<string> {
+  const sums: string[] = [];
+  for (const name of [...archives].sort(byteOrder))
+    sums.push(`${await checksum(join(dir, name))}  ${name}`);
+  return `${sums.join("\n")}\n`;
 }
 
 async function main() {
@@ -200,9 +239,7 @@ async function main() {
       await archive(stage, target, epoch);
       archives.push(paths.archive);
     }
-    const sums: string[] = [];
-    for (const name of archives.sort()) sums.push(`${await checksum(join(stage, name))}  ${name}`);
-    writeFileSync(join(stage, "SHA256SUMS"), `${sums.join("\n")}\n`);
+    writeFileSync(join(stage, "SHA256SUMS"), await checksums(stage, archives));
     for (const name of [...archives, "SHA256SUMS"]) renameSync(join(stage, name), join(out, name));
     console.log(`release: wrote ${archives.length} archive(s) and SHA256SUMS in ${out}`);
   } finally {
