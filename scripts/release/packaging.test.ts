@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -153,12 +152,8 @@ interface WorkflowJob {
   permissions?: Record<string, string>;
   steps: { id?: string; run?: string; uses?: string }[];
 }
-const template = join(ROOT, "scripts/release/github-release.yml");
 const workflow = Bun.YAML.parse(
-  readFileSync(
-    existsSync(template) ? template : join(ROOT, ".github/workflows/github-release.yml"),
-    "utf8",
-  ),
+  readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8"),
 ) as {
   permissions: Record<string, string>;
   jobs: Record<"build" | "release" | "attest", WorkflowJob>;

@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -410,11 +409,6 @@ func checkPrivateSocket(path string) error {
 		return errors.New("private exposure requires an owner-only 0600 socket")
 	}
 	return nil
-}
-
-func ownedByUser(fi os.FileInfo) bool {
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && int(st.Uid) == os.Geteuid()
 }
 
 type apiError struct {

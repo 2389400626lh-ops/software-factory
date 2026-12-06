@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // ListenUnix listens on a Unix socket only the current user can open. A
@@ -31,13 +30,5 @@ func ListenUnix(path string) (net.Listener, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	// Create the socket as 0600 from the start, so there is no window in
-	// which another user could connect.
-	old := syscall.Umask(0o177)
-	ln, err := net.Listen("unix", path)
-	syscall.Umask(old)
-	if err != nil {
-		return nil, err
-	}
-	return ln, nil
+	return listenOwnerOnly(path)
 }

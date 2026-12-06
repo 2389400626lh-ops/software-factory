@@ -1,0 +1,361 @@
+# Release: on a v<version> tag, build the eight factory archives, attest them and draft a GitHub
+# Release with SHA256SUMS, the Homebrew formula and the Winget manifests. Publishing the draft
+# (the `release: published` event) runs the opt-in channel jobs, each gated by a repository
+# variable so forks and unconfigured repositories skip them:
+#   ENABLE_GHCR_PUBLISH=true      push ghcr.io/agentrail-co/factory-runner (linux/amd64, linux/arm64)
+#   ENABLE_NPM_PUBLISH=true       publish agentrail-cli through npm Trusted Publishing (OIDC)
+#   ENABLE_HOMEBREW_PUBLISH=true  open a formula PR on agentrail-co/homebrew-tap (secret HOMEBREW_TAP_TOKEN)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+
+jobs:
+  build:
+    name: Build archives (${{ matrix.os }})
+    if: github.event_name != 'release'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
+    strategy:
+      matrix:
+        include:
+          - os: darwin
+            runner: macos-15
+            targets: darwin-arm64,darwin-x64
+          - os: linux
+            runner: ubuntu-latest
+            targets: linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl
+          - os: windows
+            runner: windows-latest
+            targets: windows-x64,windows-arm64
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/factory-net/go.mod
+          cache-dependency-path: go/factory-net/go.sum
+
+      - name: Require a release commit on main with a matching version tag
+        id: revision
+        shell: bash
+        run: |
+          version="$(node -p 'require("./packages/cli/package.json").version')"
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Run this workflow on the existing tag v$version." >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install, build and smoke-test the host archive
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+          FACTORY_SMOKE_SKIP_DOCKER: "1"
+        run: |
+          bun install --frozen-lockfile
+          bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts
+          bun scripts/release/build.ts --targets "$TARGETS"
+          bun scripts/release/smoke.ts
+
+      - name: Upload release files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: factory-release-${{ matrix.os }}
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
+            dist/release/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  attest:
+    name: Attest the uploaded archives
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: factory-release-*
+          path: artifacts
+
+      - name: Attest archive provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            artifacts/factory-release-*/*.tar.gz
+            artifacts/factory-release-*/*.zip
+
+  release:
+    name: Create draft GitHub Release
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Download all builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: factory-release-*
+          path: artifacts
+
+      - name: Verify archives
+        shell: bash
+        run: |
+          export LC_ALL=C
+          version="${GITHUB_REF_NAME#v}"
+          mkdir release
+          for os in darwin linux windows; do
+            (cd "artifacts/factory-release-$os" && sha256sum -c SHA256SUMS)
+          done
+          for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64 linux-x64-musl \
+            linux-arm64-musl windows-x64 windows-arm64; do
+            case "$target" in
+              windows-*) archive="factory-$version-$target.zip" ;;
+              *) archive="factory-$version-$target.tar.gz" ;;
+            esac
+            cp "artifacts/factory-release-${target%%-*}/$archive" release/
+          done
+          cd release
+          sha256sum factory-* > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 8
+
+      - name: Generate the Homebrew formula and Winget manifests
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bun scripts/release/homebrew.ts --sums release/SHA256SUMS --version "$version" \
+            --out release/factory.rb
+          bun scripts/release/winget.ts --sums release/SHA256SUMS --version "$version" \
+            --out release/winget
+
+      - name: Upload package manifests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: factory-package-manifests
+          path: |
+            release/factory.rb
+            release/winget/*.yaml
+          if-no-files-found: error
+
+      - name: Confirm the release tag and create a draft
+        id: draft
+        shell: bash
+        env:
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          gh auth setup-git
+          git init -q "$RUNNER_TEMP/tag-check"
+          git -C "$RUNNER_TEMP/tag-check" fetch --quiet --no-tags --depth=1 \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          if [[ "$(git -C "$RUNNER_TEMP/tag-check" rev-parse 'FETCH_HEAD^{commit}')" != "$BUILT_COMMIT" ]]; then
+            echo "Release tag moved after the build." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes \
+            ./factory-*.tar.gz ./factory-*.zip SHA256SUMS factory.rb winget/*.yaml
+
+  # The jobs below run when the owner publishes a reviewed draft, never on the tag push.
+
+  ghcr-build:
+    name: Build runner image (${{ matrix.arch }})
+    if: github.event_name == 'release' && vars.ENABLE_GHCR_PUBLISH == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Build and push the native image
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/factory-runner"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "linux/$ARCH" -f Dockerfile.runner \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:${TAG#v}-$ARCH" --push .
+
+  ghcr-publish:
+    name: Publish multi-arch runner image
+    needs: ghcr-build
+    if: github.event_name == 'release' && vars.ENABLE_GHCR_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Combine the per-architecture images
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/factory-runner"
+          version="${TAG#v}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(--tag "$image:$version")
+          if [[ "$PRERELEASE" != true ]]; then tags+=(--tag "$image:latest"); fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$image:$version-amd64" "$image:$version-arm64"
+
+  npm:
+    name: Publish agentrail-cli to npm
+    if: github.event_name == 'release' && vars.ENABLE_NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Download and verify the published archives
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern 'factory-*.tar.gz' --pattern 'factory-*.zip' --pattern SHA256SUMS
+          (cd release && sha256sum -c SHA256SUMS)
+
+      - name: Stage and publish through Trusted Publishing
+        shell: bash
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          dist_tag=latest
+          if [[ "$PRERELEASE" == true ]]; then dist_tag=next; fi
+          bun scripts/release/npm-stage.ts --from release --out npm
+          bun scripts/release/npm-publish.ts --from npm --provenance --tag "$dist_tag"
+
+  homebrew:
+    name: Open the Homebrew tap pull request
+    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ENABLE_HOMEBREW_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Download the formula from the release
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern factory.rb --dir formula
+
+      - name: Push a branch and open the pull request
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP: ${{ github.repository_owner }}/homebrew-tap
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "Set the HOMEBREW_TAP_TOKEN secret to update $TAP." >&2
+            exit 1
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
+          branch="factory-${TAG#v}"
+          gh auth setup-git
+          gh repo clone "$TAP" tap -- --depth=1
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          mkdir -p Formula
+          cp ../formula/factory.rb Formula/factory.rb
+          git add Formula/factory.rb
+          git commit -m "factory ${TAG#v}"
+          git push origin "$branch"
+          gh pr create --repo "$TAP" --head "$branch" --title "factory ${TAG#v}" \
+            --body "Formula generated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID for $TAG."

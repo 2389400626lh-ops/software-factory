@@ -100,20 +100,22 @@ const executable = (path: string) => {
   }
 };
 
-/** The factory-net binary from the override, install, checkout or PATH. */
+/** The factory-net binary (`factory-net.exe` on Windows) from the override, install, checkout or PATH. */
 export function findFactoryNet(
   env: Record<string, string | undefined>,
   options: InstallPathOptions = {},
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (env.FACTORY_NET_BIN) return executable(env.FACTORY_NET_BIN) ? env.FACTORY_NET_BIN : undefined;
+  const name = platform === "win32" ? "factory-net.exe" : "factory-net";
   const prefix = installPrefix(options.executablePath);
-  const installed = prefix && join(prefix, "bin/factory-net");
+  const installed = prefix && join(prefix, "bin", name);
   if (installed) return executable(installed) ? installed : undefined;
-  const checkout = join(checkoutRoot(options.checkoutRoot), "go/factory-net/bin/factory-net");
+  const checkout = join(checkoutRoot(options.checkoutRoot), "go/factory-net/bin", name);
   if (executable(checkout)) return checkout;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, "factory-net");
+    const candidate = join(dir, name);
     if (executable(candidate)) return candidate;
   }
   return undefined;
