@@ -1,0 +1,12 @@
+{
+  "name": "@agentrail/hosted-runner",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./platform": "./src/platform.ts",
+    "./prepare": "./src/prepare.ts"
+  }
+}

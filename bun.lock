@@ -23,6 +23,7 @@
         "@agentrail/core": "workspace:*",
         "@agentrail/directory": "workspace:*",
         "@agentrail/factory-mcp": "workspace:*",
+        "@agentrail/hosted-runner": "workspace:*",
         "@agentrail/intake": "workspace:*",
         "@agentrail/model-proxy": "workspace:*",
         "@agentrail/notify": "workspace:*",
@@ -404,6 +405,10 @@
         "@agentrail/agent-stage": "workspace:*",
         "fast-check": "^4.3.0",
       },
+    },
+    "packages/hosted-runner": {
+      "name": "@agentrail/hosted-runner",
+      "version": "0.0.0",
     },
     "packages/intake": {
       "name": "@agentrail/intake",
@@ -905,6 +910,8 @@
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
 
     "@agentrail/hosted": ["@agentrail/hosted@workspace:apps/hosted"],
+
+    "@agentrail/hosted-runner": ["@agentrail/hosted-runner@workspace:packages/hosted-runner"],
 
     "@agentrail/intake": ["@agentrail/intake@workspace:packages/intake"],
 
