@@ -40,7 +40,16 @@ export interface Repo {
   status: "connected" | "verified";
   connectedAt: string;
 }
-export type RunnerCapabilities = { docker: boolean; claude: boolean; codex: boolean; os?: string };
+export type RunnerCapabilities = {
+  docker: boolean;
+  claude: boolean;
+  codex: boolean;
+  os?: string;
+  version?: string;
+  arch?: string;
+  libc?: string;
+  isolation?: import("@agentrail/hosted-runner").IsolationMode;
+};
 export type LocalRunnerView = {
   id: string;
   name: string;

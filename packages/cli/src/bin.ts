@@ -11,11 +11,12 @@ import { gateRun } from "./gate.ts";
 import { gateResolve } from "./gate-resolve.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
-import { run, runAsync } from "./main.ts";
+import { run, runAsync, VERSION } from "./main.ts";
 import { isPhase4Command, runPhase4OwnerCommand } from "./phase4/index.ts";
 import { plan } from "./plan.ts";
 import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
+import { runner } from "./runner.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 import { worker } from "./worker.ts";
@@ -106,6 +107,24 @@ if (isPhase4Command(argv)) {
     err: (text) => process.stderr.write(text),
     stop: stopSignal(),
   });
+} else if (parsed.command === "runner") {
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    process.exitCode = await runner(parsed.args, {
+      cwd: process.cwd(),
+      env: process.env,
+      version: VERSION,
+      out: (text) => process.stdout.write(text),
+      err: (text) => process.stderr.write(text),
+      signal: abort.signal,
+    });
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
 } else if (parsed.command === "worker") {
   process.exitCode = await worker(parsed.args, {
     cwd: process.cwd(),

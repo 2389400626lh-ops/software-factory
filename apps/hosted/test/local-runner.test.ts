@@ -427,6 +427,43 @@ it("reassigns an expired lease and requires a different eligible reviewer in a s
   }
 });
 
+it("stores optional heartbeat metadata through legacy updates and rejects invalid fields", async () => {
+  const f = await fixture();
+  try {
+    const c = f.client();
+    await c.register();
+    const { id } = await c.workspace();
+    const { token } = await enroll(c, id);
+    const metadata = { version: "0.1.0", arch: "arm64", libc: "musl", isolation: "preisolated" };
+    expect((await send(f, token, "heartbeat", { capabilities: metadata })).status).toBe(200);
+    expect((await send(f, token, "heartbeat", { capabilities: { claude: true } })).status).toBe(
+      200,
+    );
+    for (const invalid of [
+      { isolation: "invalid" },
+      { arch: [] },
+      { libc: " " },
+      { version: "1".repeat(100) },
+    ]) {
+      expect(
+        (await send(f, token, "heartbeat", { capabilities: { claude: false, ...invalid } })).status,
+      ).toBe(400);
+    }
+    const result = await c.json<{ runners: LocalRunnerView[] }>(
+      "GET",
+      `/api/hosted/workspaces/${id}/runners`,
+    );
+    expect(result.runners[0]?.capabilities).toEqual({
+      ...metadata,
+      claude: true,
+      docker: false,
+      codex: false,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 const localJob: Job = { runId: "r_local", revision: 1, title: "Update docs", repo: repo.fullName };
 const localCaps = { claude: true, codex: false, docker: false };
 async function checkout() {
