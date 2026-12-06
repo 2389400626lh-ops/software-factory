@@ -443,3 +443,4 @@ export {
   type VerifiedDelivery as ForgeVerifiedDelivery,
   type VerifyResult as ForgeVerifyResult,
 } from "./gitlab.ts";
+export * from "./jira/index.ts";

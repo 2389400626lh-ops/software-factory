@@ -51,6 +51,12 @@ import {
   summary,
   type Workspace,
 } from "./model.ts";
+import {
+  type HostedGovernanceOptions,
+  handleGovernanceExternal,
+  handleWorkspaceGovernance,
+  isGovernanceExternalRoute,
+} from "./phase5-governance.ts";
 import { type HostedPlacement, hostedSinks } from "./placement.ts";
 import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
 import { identifyRunner, manageRunners, runnerView, updateCapabilities } from "./runners.ts";
@@ -69,6 +75,7 @@ import { type MobileLinks, wellKnown } from "./well-known.ts";
 
 export { ApplyRefused, type PoolDriver } from "./executor.ts";
 export * from "./owner-authority.ts";
+export type { HostedGovernanceOptions } from "./phase5-governance.ts";
 export { type HostedDirectory, type HostedScimOptions, hostedDirectory } from "./scim.ts";
 export interface HostedExecutor extends BaseExecutor {
   prepare(task: Task, signal?: AbortSignal): Promise<ReviewChange>;
@@ -81,6 +88,7 @@ export interface HostedOptions {
   mobileSso?: MobileSsoOptions;
   scim?: HostedScimOptions;
   mobilePush?: MobilePushOptions;
+  governance?: HostedGovernanceOptions;
   delayMs?: number;
   executorMode?: Mode;
   executor?: HostedExecutor;
@@ -271,16 +279,22 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const exchange = credentialExchange(req.method, path);
     const hasAuth = req.headers.has("authorization");
     const scimRoute = directory && path.startsWith("/api/hosted/scim/v2/");
+    const govExternal = Boolean(options.governance) && isGovernanceExternalRoute(req.method, path);
     const origin = guard.origin(
       req,
       Boolean(protocol) ||
         Boolean(scimRoute) ||
+        govExternal ||
         hasAuth ||
         exchange ||
         Boolean(hook) ||
         path === "/api/v0/sso/saml/acs",
     );
     if (scimRoute) return directory.route(req, path);
+    if (govExternal) {
+      const handled = await handleGovernanceExternal(options.governance, req, path);
+      if (handled) return handled;
+    }
     if (protocol) {
       const auth = req.headers.get("authorization");
       await catalog(false, async (s) => identifyRunner(s, auth, directory));
@@ -516,6 +530,18 @@ export async function createHostedApp(options: HostedOptions = {}) {
           return members(s, w, b, method, ["owner", "admin"].includes(role), role === "owner");
         if (p[2] === "runners")
           return manageRunners(w, role, p.slice(3), method, b, origin, u.id, directory);
+        if (p[2] === "governance")
+          return handleWorkspaceGovernance(
+            options.governance,
+            w,
+            u.id,
+            role,
+            p.slice(3),
+            method,
+            b,
+            directory,
+            req.signal,
+          );
         return credentials(
           w,
           role,
