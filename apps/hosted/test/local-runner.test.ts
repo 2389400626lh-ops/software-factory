@@ -14,6 +14,7 @@ function enroll(c: Client, id: string) {
     runner: LocalRunnerView;
     token: string;
     setupCommand: string;
+    setupCommands: Record<string, string>;
     enrollToken: string;
     enrollExpiresAt: string;
   }>("POST", `/api/hosted/workspaces/${id}/runners`, { name: "  laptop  " }, 201);
@@ -38,7 +39,8 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
     const { id } = await c.workspace();
     const root = `/api/hosted/workspaces/${id}`,
       path = `${root}/runners`;
-    const { runner, token, setupCommand, enrollToken, enrollExpiresAt } = await enroll(c, id);
+    const { runner, token, setupCommand, setupCommands, enrollToken, enrollExpiresAt } =
+      await enroll(c, id);
     expect(/^sfe_[\w-]{43}$/.test(enrollToken)).toBe(true);
     expect(Date.parse(enrollExpiresAt)).toBeGreaterThan(Date.now());
     expect(runner).toMatchObject({
@@ -47,10 +49,19 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
       capabilities: { claude: false, docker: false, codex: false },
     });
     expect(/^sfr_[\w-]{43}$/.test(token)).toBe(true);
-    expect(
-      setupCommand ===
-        `bun apps/hosted/src/runner-cli.ts --url ${f.origin} --token ${token} --repo-dir /path/to/your/repo`,
-    ).toBe(true);
+    expect(setupCommand).toBe(
+      `curl -fsSL https://get.agentrail.co | sh -s -- --enroll ${f.origin} ${enrollToken} --service`,
+    );
+    expect(setupCommands).toEqual({
+      unix: setupCommand,
+      windows: `irm https://get.agentrail.co/install.ps1 | iex; factory runner enroll --url ${f.origin} --token ${enrollToken} && factory runner service install`,
+      npx: `npx -y agentrail-cli runner enroll --url ${f.origin} --token ${enrollToken} && npx -y agentrail-cli runner run`,
+      docker: `docker run -d --restart unless-stopped -e FACTORY_URL=${f.origin} -e FACTORY_ENROLL_TOKEN=${enrollToken} ghcr.io/agentrail-co/factory-runner`,
+      macAppUrl: `agentrail://connect-runner?url=${encodeURIComponent(f.origin)}&token=${encodeURIComponent(enrollToken)}`,
+    });
+    for (const command of Object.values(setupCommands)) {
+      expect(/git clone|--repo-dir|sfr_|[\r\n]/.test(command)).toBe(false);
+    }
     const db = await readFile(join(f.dir, "catalog.sqlite"));
     expect(db.includes(token)).toBe(false);
     expect(db.includes(digest(token))).toBe(true);

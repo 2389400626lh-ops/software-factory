@@ -9,6 +9,7 @@ import { router } from "../router.tsx";
 import { createHostedClient, type HostedSessionResponse, missingSetupSteps } from "./client.ts";
 import { HostedContext, type ResourceCount, useHostedAction } from "./context.tsx";
 import { parseWebRunHandoff, resolveWebRunHandoff } from "./handoff.ts";
+import RunnerApproveScreen, { runnerApprovalCode } from "./RunnerApproveScreen.tsx";
 import "./hosted.css";
 
 const HostedAuthScreen = lazy(() => import("./HostedAuthScreen.tsx"));
@@ -24,6 +25,9 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
   const [workspace, setWorkspace] = useState(initial.activeWorkspace);
   const [creating, setCreating] = useState(false);
   const [handoff] = useState(() => parseWebRunHandoff(window.location.pathname));
+  const [approvalCode] = useState(() =>
+    runnerApprovalCode(window.location.pathname, window.location.search),
+  );
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const updateCount = useCallback((kind: ResourceCount, count: number) => {
     setWorkspace((current) =>
@@ -71,11 +75,21 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
             ({ startUrl }) => typeof startUrl === "string" && startUrl.length > 0,
           )}
           onSignedIn={() => {
-            // Preserve links to a run across sign-in. The gate still handles first-workspace setup.
+            // Keep the current URL across sign-in, including a runner approval query.
             window.location.reload();
           }}
         />
       </Suspense>
+    );
+  }
+  if (approvalCode !== undefined) {
+    return (
+      <RunnerApproveScreen
+        client={client}
+        initialCode={approvalCode}
+        workspaces={initial.workspaces}
+        activeWorkspaceId={workspace?.id}
+      />
     );
   }
   if (handoffError) {

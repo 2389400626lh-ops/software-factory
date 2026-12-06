@@ -57,13 +57,15 @@ export function manageRunners(
       enrollExpiresAt: enroll.expiresAt,
     };
     runners.push(runner);
+    const setupCommands = runnerSetupCommands(origin, enroll.token);
     return Response.json(
       {
         runner: runnerView(runner),
         token,
-        setupCommand: `bun apps/hosted/src/runner-cli.ts --url ${origin} --token ${token} --repo-dir /path/to/your/repo`,
         enrollToken: enroll.token,
         enrollExpiresAt: enroll.expiresAt,
+        setupCommand: setupCommands.unix,
+        setupCommands,
       },
       { status: 201 },
     );
@@ -75,6 +77,20 @@ export function manageRunners(
     return Response.json({ ok: true });
   }
   return fail(404, "Unknown runner route");
+}
+
+function runnerSetupCommands(origin: string, token: string) {
+  // Quote IPv6 literals and any hostname characters interpreted by a shell.
+  const safe = /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(origin);
+  const posix = safe ? origin : `'${origin.replaceAll("'", "'\\''")}'`;
+  const powershell = safe ? origin : `'${origin.replaceAll("'", "''")}'`;
+  return {
+    unix: `curl -fsSL https://get.agentrail.co | sh -s -- --enroll ${posix} ${token} --service`,
+    windows: `irm https://get.agentrail.co/install.ps1 | iex; factory runner enroll --url ${powershell} --token ${token} && factory runner service install`,
+    npx: `npx -y agentrail-cli runner enroll --url ${posix} --token ${token} && npx -y agentrail-cli runner run`,
+    docker: `docker run -d --restart unless-stopped -e FACTORY_URL=${posix} -e FACTORY_ENROLL_TOKEN=${token} ghcr.io/agentrail-co/factory-runner`,
+    macAppUrl: `agentrail://connect-runner?url=${encodeURIComponent(origin)}&token=${encodeURIComponent(token)}`,
+  };
 }
 
 /** A durable runner bearer token. */
