@@ -1,0 +1,26 @@
+# Runs a Software Factory hosted runner. Put FACTORY_URL and FACTORY_RUNNER_TOKEN in a
+# `.env` file next to this file (never commit it), then: docker compose up -d
+services:
+  runner:
+    image: ghcr.io/agentrail-co/factory-runner:latest
+    container_name: sf-runner
+    environment:
+      FACTORY_URL: ${FACTORY_URL:?set FACTORY_URL in .env}
+      FACTORY_RUNNER_TOKEN: ${FACTORY_RUNNER_TOKEN:?set FACTORY_RUNNER_TOKEN in .env}
+      FACTORY_PREISOLATED: "1"
+      FACTORY_WORKSPACE_DIR: /var/lib/agentrail/workspaces
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+      - /home/runner:size=128m,uid=10001,gid=10001
+    volumes:
+      - runner-workspaces:/var/lib/agentrail/workspaces
+
+volumes:
+  runner-workspaces:
