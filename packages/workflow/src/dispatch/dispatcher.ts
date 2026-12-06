@@ -198,7 +198,7 @@ import type { NodeId } from "@agentrail/contracts";
 import type { PathReservations, WorkClaim, WorkerHello, WorkerService } from "../contract.ts";
 import type { RunView } from "../state.ts";
 import { claimFor, claimRun } from "./claim.ts";
-import { drainForHandoff, release } from "./close.ts";
+import { close, drainForHandoff, release } from "./close.ts";
 import { createDispatchContext, kick } from "./context.ts";
 import { controlService } from "./control.ts";
 import { ineligibleFor, type MatchingGrant, welcomeWorker } from "./matching.ts";
@@ -254,6 +254,19 @@ export function createDispatcher(options: DispatcherOptions) {
   };
   return {
     ...service,
+    async revokeRunAccess(runId: string) {
+      // The open index includes grants issued before a coordinator restart. Close records
+      // first so a grant arriving late follows the normal tombstone/revocation path.
+      const recordsToClose = [...(await records.open()), ...(await records.unrevoked())].filter(
+        (r) => r.runId === runId,
+      );
+      for (const rec of recordsToClose) {
+        if ((await close(context, rec, "canceled", { release: true })) === "not-authority")
+          throw Error("Coordinator lost writer authority.");
+      }
+      if ((await records.unrevoked()).some((r) => r.runId === runId))
+        throw Error("Run still has outstanding lease revocations.");
+    },
     drainForHandoff: (operation: string, deadline: number) =>
       drainForHandoff(context, operation, deadline),
     reviews,
@@ -273,8 +286,8 @@ export function createDispatcher(options: DispatcherOptions) {
     },
     /** What is kept for a worker between its calls: its grant and its check (tests, the node list). */
     admitted: (worker: NodeId) => grants.get(worker),
-    claimRun: (worker: NodeId, runId: string, claim: WorkClaim, signal: AbortSignal) =>
-      claimRun(context, worker, runId, claim, signal),
+    claimRun: (runId: string, worker: NodeId, claim: WorkClaim, signal: AbortSignal) =>
+      claimRun(context, runId, worker, claim, signal),
     /**
      * The path reservations attempts take from now on (`DispatcherOptions.reservations`), for a
      * port built once the dispatcher exists (`factory up`'s, over the context service).

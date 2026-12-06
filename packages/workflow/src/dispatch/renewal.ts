@@ -4,7 +4,7 @@ import type { LeaseId, LeaseRenewal, Result, WorkerRefusal } from "../contract.t
 import { extendAccess } from "./access.ts";
 import { close } from "./close.ts";
 import type { DispatchContext } from "./context.ts";
-import { current, forgetReply, own, takeUp } from "./lease.ts";
+import { current, forgetReply, own, renewCapped, takeUp } from "./lease.ts";
 import { notTheRuns, ok, refuse, stale } from "./refusals.ts";
 import { pathsUntil } from "./reservations.ts";
 import { guidanceFor } from "./sessions.ts";
@@ -14,7 +14,7 @@ export async function renew(
   worker: NodeId,
   fence: Fence,
 ): Promise<Result<LeaseRenewal, WorkerRefusal>> {
-  const { engine, core, records, ttl, heartbeatMs, reporting } = context;
+  const { engine, records, ttl, heartbeatMs, reporting } = context;
   const owned = await own(context, worker, fence);
   if (!owned.ok) return owned;
   const rec = owned.value;
@@ -23,7 +23,7 @@ export async function renew(
   if (rec?.closed || rec?.handingBack) return stale(context, rec, "The lease has ended.");
   if (!rec) {
     // A lease this dispatcher never granted (one from before Phase 2): renewed, nothing more.
-    const renewed = await core.leases.renew(fence, ttl);
+    const renewed = await renewCapped(context, fence, Infinity);
     if (!renewed.ok) {
       if (renewed.error === "not-authority")
         return refuse("not_coordinator", "This node no longer renews leases.");

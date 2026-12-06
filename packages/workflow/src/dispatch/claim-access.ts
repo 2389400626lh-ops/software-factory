@@ -28,7 +28,15 @@ import { before, follow, openAccess } from "./access.ts";
 import { close } from "./close.ts";
 import { awhile, type DispatchContext, kick } from "./context.ts";
 import { type Handover, handover, minLeft } from "./handover.ts";
-import { confirmCapped, current, leaseIdOf, recordOutcome, runIn, takeBack } from "./lease.ts";
+import {
+  confirmCapped,
+  current,
+  leaseIdOf,
+  recordOutcome,
+  runIn,
+  takeBack,
+  withdrawalCheck,
+} from "./lease.ts";
 import { fits, grantNow, heldAway, holderOf } from "./matching.ts";
 import type { Confirmed } from "./options.ts";
 import {
@@ -410,7 +418,12 @@ export async function grantAttempt(
   const stream = runStream(v.runId);
   // A fanout branch's lease is its own, under its own key (P2-37); its events are the run's.
   const leaseStream = leaseStreamOf(v.runId, cur.stage);
-  const claimed = await core.leases.claim(leaseStream, worker, ttl);
+  const claimed = await core.leases.claim(
+    leaseStream,
+    worker,
+    ttl,
+    withdrawalCheck(context, leaseStream),
+  );
   if (!claimed.ok) return claimed.error === "not-authority" ? notCoordinator() : undefined;
   const lease = claimed.lease;
   const fence: Fence = {

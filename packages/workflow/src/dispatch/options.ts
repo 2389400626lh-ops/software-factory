@@ -159,7 +159,7 @@ export type LeaseAccess = {
       modelToken?: string;
     }): Promise<Result<void>>;
     renewGrant(id: string, expiresAt: number): Promise<Result<void>>;
-    revokeGrant(id: string): Promise<Result<void>>;
+    revokeGrant(id: string, maxExpiresAt?: number): Promise<Result<void>>;
   };
   /**
    * The broker's lease deadline per run token (P2-07), in epoch seconds. `renewLease` says what it
