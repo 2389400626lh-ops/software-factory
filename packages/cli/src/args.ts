@@ -62,6 +62,12 @@ import {
   REPLICA_USAGE_LINE,
   type ReplicaArgs,
 } from "./replica-args.ts";
+import {
+  parseRunnerCommand,
+  RUNNER_USAGE,
+  RUNNER_USAGE_LINE,
+  type RunnerArgs,
+} from "./runner-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import {
   parseReplayArgs,
@@ -122,6 +128,8 @@ export type Parsed =
   | { command: "up"; args: UpArgs }
   | { command: "relay"; args: RelayArgs }
   | { command: "relay-help" }
+  | { command: "runner"; args: RunnerArgs }
+  | { command: "runner-help" }
   | { command: "worker"; args: WorkerArgs }
   | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
@@ -203,6 +211,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return relay.ok
       ? { command: "relay", args: relay.args }
       : { command: "error", message: relay.message };
+  }
+  if (command === "runner") {
+    const runner = parseRunnerCommand(args);
+    if (runner === "help") return { command: "runner-help" };
+    return runner.ok
+      ? { command, args: runner.args }
+      : { command: "error", message: runner.message };
   }
   if (command === "worker") {
     const worker = parseWorkerArgs(args);
@@ -369,6 +384,7 @@ Usage:
   ${UP_USAGE_LINE}
   ${RELAY_USAGE_LINE}
   ${WORKER_USAGE_LINE}
+  ${RUNNER_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
   ${CONNECT_USAGE}
   ${MCP_SESSION_USAGE}
@@ -427,6 +443,7 @@ ${SCHEMAS_USAGE}
 ${UP_USAGE}
 ${RELAY_USAGE}
 ${WORKER_USAGE}
+${RUNNER_USAGE}
 ${REPLICA_USAGE}
 ${GATE_USAGE}
 ${GATE_RESOLVE_USAGE}

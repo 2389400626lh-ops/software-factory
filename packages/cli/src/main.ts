@@ -14,6 +14,7 @@ import { nodeCommand } from "./node.ts";
 import { packCommand } from "./pack.ts";
 import { RELAY_USAGE } from "./relay-args.ts";
 import { replayCommand } from "./replay.ts";
+import { RUNNER_USAGE } from "./runner-args.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import { simulateCommand } from "./simulate.ts";
@@ -44,6 +45,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
       return { code: 0, stdout: USAGE, stderr: "" };
     case "relay-help":
       return { code: 0, stdout: RELAY_USAGE, stderr: "" };
+    case "runner-help":
+      return { code: 0, stdout: RUNNER_USAGE, stderr: "" };
     case "version":
       return { code: 0, stdout: `${VERSION}\n`, stderr: "" };
     case "error":
@@ -57,6 +60,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "up":
     case "relay":
     case "worker":
+    case "runner":
     case "replica":
       // bin.ts owns the runtime adapters and signal handlers for long-running commands.
       return {

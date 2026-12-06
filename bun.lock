@@ -216,6 +216,7 @@
         "@agentrail/github": "workspace:*",
         "@agentrail/github-app": "workspace:*",
         "@agentrail/harness": "workspace:*",
+        "@agentrail/hosted-runner": "workspace:*",
         "@agentrail/intake": "workspace:*",
         "@agentrail/judge": "workspace:*",
         "@agentrail/ledger": "workspace:*",

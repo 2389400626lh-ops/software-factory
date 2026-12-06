@@ -1,0 +1,229 @@
+import { resolve } from "node:path";
+import {
+  createExecutor,
+  detectIsolation,
+  type Exec,
+  type IsolationMode,
+  isolationModes,
+  type Job,
+  probeTool,
+  type RunnerCapabilities,
+  runRunner,
+} from "@agentrail/hosted-runner";
+import type { RunnerArgs } from "./runner-args.ts";
+import {
+  countWorkspaceRepos,
+  ensureWorkspaceRepo,
+  resolveWorkspaceDir,
+} from "./runner-workspaces.ts";
+
+type FetchRequest = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+interface RunnerIo {
+  cwd: string;
+  version: string;
+  env: NodeJS.ProcessEnv;
+  out: (text: string) => void;
+  err: (text: string) => void;
+  signal?: AbortSignal;
+  fetch?: FetchRequest;
+  exec?: Exec;
+  probe?: (tool: string) => boolean;
+}
+
+function parseOrigin(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("--url requires an HTTPS origin or loopback HTTP origin");
+  }
+  if (
+    url.href !== `${url.origin}/` ||
+    !(
+      url.protocol === "https:" ||
+      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+    )
+  ) {
+    throw new Error("--url requires an HTTPS origin or loopback HTTP origin");
+  }
+  return url.origin;
+}
+
+function capabilities(io: RunnerIo): RunnerCapabilities {
+  const probe = io.probe ?? ((tool: string) => probeTool(tool, { env: io.env }));
+  return {
+    docker: probe("docker"),
+    claude: probe("claude"),
+    codex: probe("codex"),
+    os: process.platform,
+  };
+}
+
+async function checkHealth(url: string, io: RunnerIo) {
+  try {
+    const timeout = AbortSignal.timeout(5000);
+    const res = await (io.fetch ?? fetch)(`${url}/healthz`, {
+      redirect: "error",
+      signal: io.signal ? AbortSignal.any([io.signal, timeout]) : timeout,
+    });
+    await res.body?.cancel();
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function doctor(
+  args: Extract<RunnerArgs, { op: "doctor" }>,
+  io: RunnerIo,
+  isolation: IsolationMode,
+  workspaceDir: string,
+  origin: string | undefined,
+) {
+  const { docker, claude, codex } = capabilities(io);
+  const git = io.probe ? io.probe("git") : probeTool("git", { env: io.env });
+  const health = origin ? await checkHealth(origin, io) : undefined;
+  const ok =
+    git && (claude || codex) && (isolation !== isolationModes[0] || docker) && (health?.ok ?? true);
+  const tools = { git, claude, codex, docker };
+  if (args.json) {
+    io.out(
+      `${JSON.stringify({ ok, isolation, workspaceDir, tools, ...(health && { health }) }, null, 2)}\n`,
+    );
+  } else {
+    const lines = [
+      `Isolation: ${isolation}`,
+      `Workspace cache: ${workspaceDir}`,
+      ...Object.entries(tools).map(
+        ([name, available]) => `${name}: ${available ? "available" : "missing"}`,
+      ),
+    ];
+    if (!git) lines.push("Install Git and add it to PATH.");
+    if (!claude && !codex) lines.push("Install Claude Code or Codex CLI and add it to PATH.");
+    if (isolation === isolationModes[0] && !docker)
+      lines.push("Install Docker and add it to PATH for docker isolation.");
+    if (health) {
+      lines.push(
+        `${origin}/healthz: ${health.ok ? "reachable" : "unhealthy"}${health.status === undefined ? "" : ` (HTTP ${health.status})`}`,
+      );
+      if (!health.ok) lines.push("Check the hosted URL, network access, and server health.");
+    }
+    io.out(`${lines.join("\n")}\n`);
+  }
+  return ok ? 0 : 1;
+}
+
+async function runHosted(
+  args: Extract<RunnerArgs, { op: "run" }>,
+  io: RunnerIo,
+  url: string,
+  token: string,
+  isolation: IsolationMode,
+  workspaceDir: string,
+): Promise<void> {
+  const configuredRepo = args.repoDir ?? io.env.FACTORY_REPO_DIR;
+  const exec = io.exec ?? createExecutor({ env: io.env });
+  const fetchImpl = io.fetch ?? fetch;
+  const signal = io.signal ?? new AbortController().signal;
+  let repoDir = configuredRepo ? resolve(io.cwd, configuredRepo) : undefined;
+  let cacheError: Error | undefined;
+  // PR-1 reads repoDir during preparation. Resolve each claim through its existing request seam.
+  const fetchWithWorkspace: FetchRequest = async (input, init) => {
+    const response = await fetchImpl(input, init);
+    if (String(input) !== `${url}/api/hosted/runner/claim` || !response.ok) return response;
+    const { job } = (await response.clone().json()) as { job: (Job & { repoUrl?: string }) | null };
+    repoDir = undefined;
+    cacheError = undefined;
+    if (job) {
+      try {
+        repoDir = await ensureWorkspaceRepo(workspaceDir, job.repo, {
+          ...(job.repoUrl === undefined ? {} : { remoteUrl: job.repoUrl }),
+          exec,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        });
+        if (!repoDir)
+          io.err(
+            "Workspace checkout missing. Previewing the job. Set --repo-dir or populate the workspace cache.\n",
+          );
+      } catch {
+        cacheError = new Error("Could not prepare workspace checkout");
+        if (!signal.aborted)
+          io.err("Could not prepare workspace checkout. Check the cache and repository access.\n");
+      }
+    }
+    return response;
+  };
+  const metadata = { ...capabilities(io), version: io.version, arch: process.arch, isolation };
+  await runRunner(
+    {
+      ...args,
+      url,
+      token,
+      isolation,
+      get repoDir(): string {
+        if (cacheError) throw cacheError;
+        // The hosted runner previews when repoDir is empty.
+        return repoDir ?? "";
+      },
+    },
+    {
+      capabilities: metadata,
+      env: io.env,
+      exec,
+      signal,
+      // The shared runner uses the fetch call signature. Bun also types fetch.preconnect.
+      fetch: (configuredRepo || args.dryRun ? fetchImpl : fetchWithWorkspace) as typeof fetch,
+      log: (message) => io.out(`${message}\n`),
+    },
+  );
+}
+
+export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
+  let isolation: IsolationMode;
+  let url: string | undefined;
+  let token: string | undefined;
+  try {
+    isolation = detectIsolation(args.op === "run" ? args.isolation : undefined, io.env);
+    if (args.op === "run") {
+      const raw = args.url ?? io.env.FACTORY_URL;
+      token = args.token ?? io.env.FACTORY_RUNNER_TOKEN;
+      if (!raw || !token?.trim())
+        throw new Error(
+          "runner run requires --url and --token or FACTORY_URL and FACTORY_RUNNER_TOKEN",
+        );
+      url = parseOrigin(raw);
+    } else if (args.op === "doctor" && args.url) {
+      url = parseOrigin(args.url);
+    }
+  } catch (error) {
+    io.err(`factory runner: ${error instanceof Error ? error.message : "Invalid configuration"}\n`);
+    return 2;
+  }
+  try {
+    const workspaceDir = resolveWorkspaceDir(
+      args.op === "doctor" ? undefined : args.workspaceDir,
+      io.env,
+      io.cwd,
+    );
+    if (args.op === "doctor") return await doctor(args, io, isolation, workspaceDir, url);
+    if (args.op === "status") {
+      const cachedRepoCount = await countWorkspaceRepos(workspaceDir);
+      const { platform: os, arch } = process;
+      const status = { version: io.version, os, arch, isolation, workspaceDir, cachedRepoCount };
+      io.out(
+        args.json
+          ? `${JSON.stringify(status, null, 2)}\n`
+          : `Factory ${io.version} (${os}/${arch})\nIsolation: ${isolation}\nWorkspace cache: ${workspaceDir}\nCached repositories: ${cachedRepoCount}\n`,
+      );
+      return 0;
+    }
+    if (url && token) await runHosted(args, io, url, token, isolation, workspaceDir);
+    return 0;
+  } catch (error) {
+    if (io.signal?.aborted) return 0;
+    const message = error instanceof Error ? error.message : "Command failed";
+    io.err(`factory runner: ${token ? message.replaceAll(token, "[redacted]") : message}\n`);
+    return 1;
+  }
+}

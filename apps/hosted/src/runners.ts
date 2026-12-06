@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { isIsolationMode } from "@agentrail/hosted-runner";
 import {
   type Catalog,
   fail,
@@ -83,13 +84,24 @@ export function updateCapabilities(r: RunnerRecord, input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     fail(400, "Invalid capabilities");
   const values = input as Record<string, unknown>;
+  const capabilities = { ...r.capabilities };
   for (const name of ["docker", "claude", "codex"] as const) {
     const value = values[name];
     if (value === undefined) continue;
     if (typeof value !== "boolean") fail(400, "Invalid capability");
-    r.capabilities[name] = value;
+    capabilities[name] = value;
   }
-  if (values.os !== undefined) r.capabilities.os = field(values, "os", 40).trim();
+  for (const name of ["os", "version", "arch", "libc"] as const) {
+    if (values[name] !== undefined) {
+      capabilities[name] = field(values, name, name === "version" ? 64 : 40).trim();
+    }
+  }
+  if (values.isolation !== undefined) {
+    if (typeof values.isolation !== "string" || !isIsolationMode(values.isolation))
+      fail(400, "Invalid isolation");
+    capabilities.isolation = values.isolation;
+  }
+  r.capabilities = capabilities;
 }
 
 /** A native worker consumes its reservation for the lifetime of the prepared job. */
