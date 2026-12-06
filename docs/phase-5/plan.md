@@ -1,6 +1,6 @@
 # Phase 5 Plan — Scale & Enterprise
 
-**Status:** Wave 0 accepted (`P5-R0r` GO on `ca6a039e`). Wave 1 accepted (`P5-R1r` GO on `fb2f46b5`, merged in PR #33). Phase 4 Wave 2 merged in PR #34; Wave 2 execution underway (H3 broker grants, peer device keys, owner MCP holds, and durable merge journal tracked for `P5-I2`).
+**Status:** Wave 0 (`P5-R0r` GO, PR #32) and Wave 1 (`P5-R1r` GO, PR #33) merged into `main`. Wave 2 (`P5-06`–`P5-10`, `P5-I2`) reviewed (`P5-R2r` CONDITIONAL GO on `895a011b`; all nine `P5-R2` findings `B1`, `H1`–`H6`, `M1`, `M2` closed), unlocking Wave 3 (`P5-P2`, `P5-11`, `P5-12`). Governance stays opt-in/disabled by default pending the Wave 2 enablement residuals tracked in §6.
 
 **Target release:** Opt-in enterprise capabilities, qualified by deployment cell, provider and runner OS.
 
@@ -156,3 +156,12 @@ I1 adds an import-graph check from `packages/cli` and `packages/core`. Fail on a
 Lead releases the six Wave 1 briefs (01, 02, 03a, 03b, 04, 05) on the merged P5-P1 base. Land shared `packages/contracts/` additions after P4-01 and keep `packages/workflow/src/` outside every Wave 1 lane so Phase 4 Wave 1 can proceed concurrently. Hold all Phase 5 Wave 2 and later briefs until Phase 4 Wave 2 merges. Check P5-10 and P5-12 against the merged P4-01 fence/generation and kill-switch interfaces and reject duplicate interfaces.
 
 Confirm the supported jurisdictions, enterprise test tenants, native host images, Kubernetes CNI/CSI/runtime combinations and outage/withdrawal targets before enabling the corresponding capability. Record those choices and the qualification evidence in the release review. Lead owns shared contract edits, ADR index registration, wave integration and all live provider calls. Every commit is DCO signed (`git commit -s`).
+
+### Tracked Wave 2 enablement residuals (`P5-R2` / `P5-R2r`)
+
+Each capability stays disabled by default until its tracked residual closes:
+
+- **N1 (Model withdrawal auto-submission gap — Lead / `P5-I3`):** Wire `createModelWithdrawal().assertEffect(tx, effect)` into the composed `createAutonomySubmissionAuthority.resolve` path and propagate cancellation abort signals before enabling live model withdrawal with auto-approval.
+- **N2 (Hosted restart settlement after landed change — Lead / `P5-I3`):** Reconcile durable `applied/<runId>` receipts (recording `change.resolved` or preserving `outcome_unknown`) in `apps/hosted/src/coordinator.ts:settleWithdrawal` before enabling live hosted model withdrawal.
+- **M3 (Jira uncertain-return lock — Lead / `P5-I3`):** Add operator reconciliation/override and explicit lock semantics for ambiguous Jira return writes before enabling live Jira return transitions.
+- **M4 (Native host VM driver — Lead / Execution gate):** Provide a concrete macOS Virtualization.framework / Windows Hyper-V+WSL2 backend driver and pass `bun run packages/runner-native/scripts/qualify.ts` on real macOS and Windows hosts before enabling native worker pools.
