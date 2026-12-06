@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/packs/design/visual_evidence.v1.json",
+  "title": "design/visual_evidence_v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["revision_hash", "baseline", "candidate", "diffs", "max_changed_basis_points"],
+  "properties": {
+    "revision_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "baseline": {
+      "$ref": "#/$defs/render_set"
+    },
+    "candidate": {
+      "$ref": "#/$defs/render_set"
+    },
+    "diffs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["story", "changed_pixels", "total_pixels"],
+        "properties": {
+          "story": {
+            "type": "string",
+            "minLength": 1
+          },
+          "changed_pixels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_pixels": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "minItems": 1
+    },
+    "max_changed_basis_points": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    }
+  },
+  "$defs": {
+    "render_set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["renderer", "stories"],
+      "properties": {
+        "renderer": {
+          "$ref": "#/$defs/renderer"
+        },
+        "stories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["story", "digest"],
+            "properties": {
+              "story": {
+                "type": "string",
+                "minLength": 1
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              }
+            }
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "renderer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["viewport", "fonts_digest", "browser_version", "fixtures_digest"],
+      "properties": {
+        "viewport": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["width", "height"],
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "fonts_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "browser_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fixtures_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

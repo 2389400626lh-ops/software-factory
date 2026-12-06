@@ -1,0 +1,18 @@
+name: design
+version: "1.0.0"
+description: Verify pinned Figma and Storybook revisions before designer-approved publication.
+files:
+  - path: profiles/design-update.yaml
+    sha256: c34c9ebb4ed65ce342bdab2238f39d85ea38de16d3bd64ea9912e36a1f491166
+  - path: skills/design/SKILL.md
+    sha256: 74d073c67eee60e72d0d7fea78140cfaea4c905b295a098a57cb3fb19e9afce0
+  - path: skills/design/schemas/axe_report.v1.json
+    sha256: d1cb7899d901f6698a0031d27fce65f0714c3c243ac78afc4850042ddb61bed3
+  - path: skills/design/schemas/revision.v1.json
+    sha256: 7de41eb1b70b460ae37316e3f40c440f4b8cab7ad210af030e3c0f2ac89cfc1f
+  - path: skills/design/schemas/token_report.v1.json
+    sha256: cd475f40a47f9778492a0384b213997620f495da980d987741948acef3631e1d
+  - path: skills/design/schemas/visual_evidence.v1.json
+    sha256: 082db7c8b1efaa65755624ddf5e4c7d66bdc060795d9d51e7e55488094da5c06
+  - path: workflows/design.update.yaml
+    sha256: 6b14a592a939ce2467d5a0780c153ae69937be898530f0f5ba039ba581275265
