@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import type { RunDetailResponse } from "@agentrail/contracts";
+import type { Principal, RunCreatedPayload, RunDetailResponse } from "@agentrail/contracts";
+import type { JiraWorkItem } from "@agentrail/intake";
 import type { Notifier } from "@agentrail/notify";
 import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
-import type { BlobStore } from "@agentrail/workflow";
+import { type BlobStore, TERMINAL, type WorkItemRequest } from "@agentrail/workflow";
 import { batch, config, estimate, gatePass, intake, review, stage, workflows } from "./events.ts";
 import {
   type Applied,
@@ -16,6 +17,7 @@ import {
 } from "./executor.ts";
 import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
+import type { HostedGovernanceOptions } from "./phase5-governance.ts";
 import { dispatchRunPush } from "./push.ts";
 import { feedbackFor, localKeyId, modelFor, reportedChange } from "./runner-jobs.ts";
 import { runnerEligible } from "./runners.ts";
@@ -36,40 +38,75 @@ export function coordinator(
   delay: number,
   notifier?: Notifier,
   directory?: import("./scim.ts").HostedDirectory,
+  governance?: HostedGovernanceOptions,
+  nativeProviderId?: string,
 ) {
+  const withdrawal = governance?.modelWithdrawal;
+  const pinnedConfig = JSON.parse(config);
+  for (const rule of [pinnedConfig.approvals.review, pinnedConfig.approvals.review_medium])
+    rule.channels.push("teams");
+  const teamsConfig = JSON.stringify(pinnedConfig);
   const policies = blobPolicies(blobs);
   const queueLocal = (w: Workspace) =>
-    mode === "byo_worker" ||
-    w.runners?.some((r) => runnerStatus(r) === "online" && runnerEligible(r, directory));
+    !nativeProviderId &&
+    (mode === "byo_worker" ||
+      w.runners?.some((r) => runnerStatus(r) === "online" && runnerEligible(r, directory)));
   const queueKey = (runId: string) => `local-runner/${runId}`;
   const jobs = new Set<Promise<void>>();
   let closing = false;
   // Commit all facts for a transition and its receipt under the store's workspace lock.
   // Publish to the long-lived SSE source only after the outer transaction commits.
+  async function withWriter<T>(
+    tx: StoreTransaction,
+    work: (writer: CoreSource, tx: StoreTransaction) => Promise<T>,
+  ) {
+    const writer = await coreSource(
+      { transaction: (fn) => fn(tx), close: async () => {} },
+      { readOnly: true, policies },
+    );
+    try {
+      return await work(writer, tx);
+    } finally {
+      await writer.close();
+    }
+  }
   async function command<T>(work: (writer: CoreSource, tx: StoreTransaction) => Promise<T>) {
-    const result = await store.transaction(async (tx) => {
-      const writer = await coreSource(
-        { transaction: (fn) => fn(tx), close: async () => {} },
-        { readOnly: true, policies },
-      );
-      try {
-        return await work(writer, tx);
-      } finally {
-        await writer.close();
-      }
-    });
+    const result = await store.transaction((tx) => withWriter(tx, work));
     await source.sync();
     return result;
   }
-  const append = (writer: CoreSource, b: ReturnType<typeof batch>) =>
-    writer.append(b.facts.map((f) => ({ ...f, key: id() })));
+  async function append(writer: CoreSource, b: ReturnType<typeof batch>, tx: StoreTransaction) {
+    await writer.append(b.facts.map((f) => ({ ...f, key: id() })));
+    for (const f of b.facts)
+      if (f.type === "approval.requested") {
+        const { approvalId, runId } = f.payload as { approvalId: string; runId: string };
+        await tx.put("checkpoint", "approval-run/" + approvalId, runId);
+      }
+    if (withdrawal) {
+      for (const fact of b.facts) {
+        if (fact.type !== "run.status_changed") continue;
+        const { runId, to } = fact.payload as {
+          runId: string;
+          to: RunDetailResponse["run"]["status"];
+        };
+        if (TERMINAL.has(to)) await withdrawal.withdrawal.finish(tx, runId);
+      }
+    }
+  }
+  const allowed = (tx: StoreTransaction, runId: string) =>
+    !withdrawal || withdrawal.withdrawal.allows(tx, runId);
   function taskOf(w: Workspace, r: RunDetailResponse): Task {
     const wi = r.workItem;
     if (!wi?.repo) throw Error("Missing work item");
     const pinned = r.events.find((e) => e.type === "run.created")?.payload.params;
     const repo = w.repos.find((row) => row.id === pinned?.repoId),
       key = w.keys.find((k) => k.id === pinned?.modelKeyId);
-    if (!repo || (!key && pinned?.modelKeyId !== localKeyId) || pinned?.executorMode !== mode)
+    if (
+      !repo ||
+      (!key && pinned?.modelKeyId !== localKeyId) ||
+      pinned?.executorMode !== mode ||
+      pinned.nativeProviderId !== nativeProviderId
+    )
       throw Error("Run binding unavailable");
     return {
       repoId: repo.id,
@@ -164,10 +201,10 @@ export function coordinator(
     task: Task,
     r: RunDetailResponse,
     stamp?: string,
+    controller = new AbortController(),
   ) {
     const owner = r.workItem?.requester;
-    if (!directory || owner?.kind !== "user") return executor.prepare(task);
-    const controller = new AbortController();
+    if (!directory || owner?.kind !== "user") return executor.prepare(task, controller.signal);
     const stopped = Promise.withResolvers<never>();
     const stop = () => {
       controller.abort();
@@ -181,11 +218,12 @@ export function coordinator(
       unsubscribe();
     }
   }
+  const preparing = new Map<string, AbortController>();
   async function advance(runId: string) {
     const w = await workspace();
     const committed = await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (!r) return;
+      if (!r || !(await allowed(tx, runId))) return;
       const status = r.run.status;
       const ownerStamp = await tx.get("checkpoint", "owner/" + runId);
       if (
@@ -194,7 +232,7 @@ export function coordinator(
       ) {
         const b = batch(runId);
         cancelOwner(b, r);
-        await append(writer, b);
+        await append(writer, b, tx);
         await tx.put("checkpoint", queueKey(runId), "");
         return;
       }
@@ -206,12 +244,18 @@ export function coordinator(
         const task = taskOf(w, r);
         if (status === "running") {
           const feedback = feedbackFor(r);
-          const change = await prepareRun(
-            executor,
-            { ...task, ...(feedback && { feedback }) },
-            r,
-            ownerStamp,
-          );
+          const request = { ...task, ...(feedback && { feedback }) };
+          if (withdrawal) {
+            if (preparing.has(runId)) return;
+            const controller = new AbortController();
+            preparing.set(runId, controller);
+            // Hand off under the admission lock, then release it while the worker runs.
+            const result = prepareRun(executor, request, r, ownerStamp, controller)
+              .catch(() => undefined)
+              .finally(() => preparing.delete(runId));
+            return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
+          }
+          const change = await prepareRun(executor, request, r, ownerStamp);
           await recordReview(b, task, change, w, r);
         } else {
           const a = r.approvals?.at(-1),
@@ -223,7 +267,7 @@ export function coordinator(
           const approverStamp = await tx.get("checkpoint", "approver/" + a.approvalId);
           if (!approvalEligible(directory, a, w, approverStamp)) {
             requestFresh(b, r, w);
-            await append(writer, b);
+            await append(writer, b, tx);
             return { facts: b.facts, previous: r };
           }
           b.add(
@@ -250,7 +294,7 @@ export function coordinator(
             });
           }
 
-          await append(writer, b);
+          await append(writer, b, tx);
           return {
             dispatch: {
               task: { ...task, revision: task.revision - 1 },
@@ -276,9 +320,34 @@ export function coordinator(
         });
       }
       if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
-      await append(writer, b);
+      await append(writer, b, tx);
       return { facts: b.facts, previous: r };
     });
+    if (committed?.prepare) {
+      const { result, task, ownerStamp } = committed.prepare;
+      const change = await result;
+      committed.facts = await command(async (writer, tx) => {
+        const b = batch(runId),
+          r = await writer.getRun(runId);
+        if (
+          !(await allowed(tx, runId)) ||
+          r?.run.status !== "running" ||
+          taskOf(w, r).revision !== task.revision
+        )
+          return [];
+        if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
+        else if (change) await recordReview(b, task, change, w, r);
+        else
+          b.add("run.status_changed", {
+            runId,
+            from: "running",
+            to: "failed",
+            reason: "executor_failed",
+          });
+        await append(writer, b, tx);
+        return b.facts;
+      });
+    }
     if (committed && "dispatch" in committed && committed.dispatch) {
       const { task, binding, blob, approval, run, ownerStamp, approverStamp } = committed.dispatch;
       const b = batch(runId);
@@ -298,7 +367,9 @@ export function coordinator(
         await dispatchApply(task, binding.hash, blob.content);
         return;
       }
-      await command(async (writer) => append(writer, b));
+      await command(async (writer, tx) => {
+        if (await allowed(tx, runId)) await append(writer, b, tx);
+      });
       committed.facts = b.facts;
     }
     if (committed && notifier) {
@@ -318,7 +389,11 @@ export function coordinator(
   ) {
     await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (r?.run.status === "canceled") {
+      if (
+        r &&
+        (r.run.status === "canceled" ||
+          (withdrawal && (await withdrawal.withdrawal.status(tx, runId))?.state === "pending"))
+      ) {
         if (!r.events.some((e) => e.type === "change.resolved")) {
           const b = batch(runId);
           b.add("change.resolved", {
@@ -328,11 +403,15 @@ export function coordinator(
             ...applied,
             observedVia,
           });
-          await append(writer, b);
+          await append(writer, b, tx);
         }
         return;
       }
-      if (r?.run.status !== "applying" && r?.run.status !== "stalled") return;
+      if (
+        !(await allowed(tx, runId)) ||
+        (r?.run.status !== "applying" && r?.run.status !== "stalled")
+      )
+        return;
       const stamp = await tx.get("checkpoint", "owner/" + runId);
       const b = batch(runId);
       b.add("stage.completed", { runId, stage: stage("apply"), outcome: "succeeded" });
@@ -351,7 +430,7 @@ export function coordinator(
           ? "completed"
           : "reconciled_after_deprovision",
       });
-      await append(writer, b);
+      await append(writer, b, tx);
     });
   }
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -378,9 +457,9 @@ export function coordinator(
   }
 
   async function pending(runId: string) {
-    await command(async (writer) => {
+    await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (r?.run.status !== "applying") return;
+      if (!(await allowed(tx, runId)) || r?.run.status !== "applying") return;
       const b = batch(runId);
       b.add("run.status_changed", {
         runId,
@@ -394,7 +473,7 @@ export function coordinator(
           deadline: new Date(Date.now() + 60_000).toISOString(),
         },
       });
-      await append(writer, b);
+      await append(writer, b, tx);
     });
   }
 
@@ -419,16 +498,30 @@ export function coordinator(
     try {
       let applied: Applied;
       try {
-        applied = await executor!.apply(task, hash, content);
+        if (withdrawal) {
+          const started = await store.transaction(async (tx) => {
+            if (!(await allowed(tx, runId))) return;
+            return {
+              result: executor!.apply(task, hash, content).then(
+                (value) => ({ ok: true as const, value }),
+                (error) => ({ ok: false as const, error }),
+              ),
+            };
+          });
+          if (!started) return;
+          const result = await started.result;
+          if (!result.ok) throw result.error;
+          applied = result.value;
+        } else applied = await executor!.apply(task, hash, content);
       } catch (error) {
         if (!(error instanceof ApplyRefused)) {
           await pending(runId);
           retry(runId);
           return;
         }
-        await command(async (writer) => {
+        await command(async (writer, tx) => {
           const r = await writer.getRun(runId);
-          if (r?.run.status !== "applying") return;
+          if (!(await allowed(tx, runId)) || r?.run.status !== "applying") return;
           const b = batch(runId);
           b.add("run.status_changed", {
             runId,
@@ -437,7 +530,7 @@ export function coordinator(
             reason: "executor_failed",
             detail: "The executor refused the approved change.",
           });
-          await append(writer, b);
+          await append(writer, b, tx);
         });
         return;
       }
@@ -455,7 +548,11 @@ export function coordinator(
     const w = await workspace();
     const recovery = await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
-      if (r?.run.status !== "applying" && r?.run.status !== "stalled") return;
+      if (
+        !(await allowed(tx, runId)) ||
+        (r?.run.status !== "applying" && r?.run.status !== "stalled")
+      )
+        return;
       const approval = r.approvals?.at(-1);
       const binding = approval?.bindsTo.find((b) => b.name === "change");
       if (!approval || !binding) throw Error("Missing apply binding");
@@ -500,7 +597,7 @@ export function coordinator(
           },
           { kind: "effector", name: "hosted.apply", approvalId: approval.approvalId },
         );
-        await append(writer, b);
+        await append(writer, b, tx);
       }
       return {
         task,
@@ -547,6 +644,244 @@ export function coordinator(
     jobs.add(job);
     void job.finally(() => jobs.delete(job));
   }
+  async function submitWorkItem(
+    req: WorkItemRequest,
+    jira?: { connectionId: string; issueId: string },
+  ) {
+    const w = await workspace(),
+      key = modelFor(w, directory),
+      repo = req.repo
+        ? w.repos.find((v) => v.fullName.toLowerCase() === req.repo?.toLowerCase())
+        : w.repos[0];
+    if (!key || !repo)
+      return refuse(
+        "needs_connection",
+        "Add a model key and connect the selected repository in /setup.",
+      );
+    if (!executor && !queueLocal(w))
+      return refuse(
+        "no_capacity",
+        "The configured executor requires a connected runner and forge adapter.",
+      );
+    if (req.workflow && !workflows.some((v) => v.name === req.workflow))
+      return refuse("invalid_workflow", "Unknown workflow.");
+    const dedupe = digest(
+      JSON.stringify(
+        jira
+          ? ["jira", jira.connectionId, jira.issueId]
+          : [repo.fullName, req.title.trim().toLowerCase()],
+      ),
+    );
+    const result = await command(async (writer, tx) => {
+      const seen = await tx.get("checkpoint", `hosted-submit/${dedupe}`);
+      if (seen)
+        return {
+          ...(JSON.parse(seen) as { runId: string; workItemId: string }),
+          duplicate: true,
+        };
+      const suffix = id().replaceAll("-", ""),
+        runId = `r_${suffix}`,
+        workItemId = `w_${suffix}`,
+        b = batch(runId);
+      if (withdrawal) {
+        const models = withdrawal.models(w, req.workflow ?? workflows[0]!.name, key.provider);
+        if (!models.length) return refuse("unknown_model", "No model binding for workflow.");
+        const admission = await withdrawal.withdrawal.admit(
+          tx,
+          runId,
+          {
+            kind: "workflow",
+            tenantId: w.tenantId,
+            teamId: w.teamId,
+            workflow: req.workflow ?? workflows[0]!.name,
+          },
+          models,
+        );
+        if (!admission.ok) return refuse(admission.error, admission.error);
+      }
+      if (jira) await tx.put("checkpoint", "jira/" + runId, JSON.stringify(jira));
+      if (queueLocal(w)) await tx.put("checkpoint", queueKey(runId), "{}");
+      if (directory && req.requester.kind === "user") {
+        const stamp = directory.capture(req.requester.id);
+        if (stamp) await tx.put("checkpoint", "owner/" + runId, stamp);
+      }
+      const configDigest = await blobs.put(
+        governance?.teams ? teamsConfig : config,
+        "application/json",
+      );
+      intake(
+        b,
+        {
+          tenantId: w.tenantId,
+          teamId: w.teamId,
+          runId,
+          title: req.title,
+          repo: repo.fullName,
+          repoId: repo.id,
+          modelKeyId: key.id,
+          executorMode: mode,
+          revision: 1,
+        },
+        workItemId,
+        req,
+        estimate(key),
+      );
+      const created = b.facts.find((f) => f.type === "run.created")!.payload as RunCreatedPayload;
+      if (nativeProviderId) created.params = { ...created.params, nativeProviderId };
+      created.configDigest = configDigest;
+      created.template.digest = configDigest;
+      await append(writer, b, tx);
+      await tx.put("checkpoint", `hosted-submit/${dedupe}`, JSON.stringify({ runId, workItemId }));
+      return { runId, workItemId, duplicate: false };
+    });
+    if ("error" in result) return result;
+    if (!result.duplicate) schedule(result.runId);
+    return ok(result);
+  }
+  type Act = NonNullable<NonNullable<AppOptions["coordinator"]>["act"]>;
+  async function act(
+    [runId, action, caller, key, context]: Parameters<Act>,
+    existingTx?: StoreTransaction,
+  ) {
+    const channel = context?.channel ?? "web";
+    if (channel === "mobile_push" && action.kind !== "decide")
+      return refuse("channel_not_allowed", "Mobile sessions may only submit approval decisions.");
+    const w = await workspace(),
+      member = w.members.find((m) => m.userId === caller.id);
+    if (
+      !member ||
+      member.role === "viewer" ||
+      (member.role === "reviewer" && action.kind !== "decide")
+    )
+      return refuse("not_eligible", "Workspace role cannot perform this action.");
+    const transact = existingTx
+      ? <T>(fn: (writer: CoreSource, tx: StoreTransaction) => Promise<T>) =>
+          withWriter(existingTx, fn)
+      : command;
+    const result = await transact(async (writer, tx) => {
+      const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, channel, key]))}`,
+        sig = digest(JSON.stringify(action));
+      // Before channel attribution all hosted receipts came from the web.
+      const seen =
+        (await tx.get("checkpoint", receipt)) ??
+        (channel === "web"
+          ? await tx.get(
+              "checkpoint",
+              `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
+            )
+          : undefined);
+      if (seen)
+        return seen === sig ? ok(undefined) : refuse("stale_binding", "Action key already used.");
+      if (!(await allowed(tx, runId)) || (directory && !directory.active(caller.id)))
+        return refuse("not_eligible", "Run authority revoked.");
+      const r = await writer.getRun(runId, caller);
+      if (!r) return refuse("not_applicable", "Unknown run.");
+      const b = batch(runId),
+        actor = { kind: "user" as const, id: caller.id },
+        status = r.run.status;
+      if (action.kind === "decide") {
+        const a = r.approvals?.at(-1);
+        if (channel === "mobile_push" && (!r.run.riskTier || r.run.riskTier === "high"))
+          return refuse(
+            "channel_not_allowed",
+            "High-risk or unclassified runs must be decided on the web.",
+          );
+        const channels = a?.rules?.channels;
+        if (
+          (channels && !channels.includes(channel)) ||
+          (channel === "mobile_push" && !a?.rules) ||
+          (channel === "mobile_push" && r.run.riskTier === "medium" && !channels)
+        )
+          return refuse("channel_not_allowed", "This approval cannot be decided on this channel.");
+        if (
+          !a ||
+          a.approvalId !== action.approvalId ||
+          action.bindsTo.length !== a.bindsTo.length ||
+          !a.bindsTo.every((x) => action.bindsTo.some((y) => isDeepStrictEqual(x, y)))
+        )
+          return refuse("stale_binding", "The reviewed artifact has changed.");
+        if (status !== "awaiting_approval" || !a.viewer.canDecide)
+          return refuse(
+            a.viewer.refusal ?? "already_decided",
+            "This approval is no longer available.",
+          );
+        if (action.decision !== "approve" && !action.comment?.trim())
+          return refuse("reason_required", "Explain the requested change or rejection.");
+        if (action.decision === "request_changes")
+          await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
+        if (directory && action.decision === "approve") {
+          const stamp = directory.capture(caller.id);
+          if (stamp) {
+            const key = "approver/" + a.approvalId;
+            const raw = await tx.get("checkpoint", key);
+            const stamps = raw?.startsWith("{") ? JSON.parse(raw) : {};
+            await tx.put("checkpoint", key, JSON.stringify({ ...stamps, [caller.id]: stamp }));
+          }
+        }
+        const { kind: _, ...decision } = action;
+        b.add("approval.decided", { runId, ...decision, group: "reviewers", channel }, actor);
+        if (action.decision === "approve")
+          b.add("approval.satisfied", { runId, approvalId: a.approvalId, bindsTo: a.bindsTo });
+        b.add("run.status_changed", {
+          runId,
+          from: status,
+          to:
+            action.decision === "approve"
+              ? "approved"
+              : action.decision === "reject"
+                ? "rejected"
+                : "running",
+          stage: stage(action.decision === "approve" ? "apply" : "review"),
+        });
+      } else if (
+        status === "running" ||
+        status === "awaiting_approval" ||
+        (status === "stalled" && action.kind === "cancel")
+      ) {
+        if (
+          status === "stalled" &&
+          (receipts.has(runId) || (await tx.get("checkpoint", "applied/" + runId)))
+        )
+          return refuse("not_applicable", "The change landed and its receipt is being recorded.");
+        if (action.kind === "cancel")
+          b.add("run.status_changed", {
+            runId,
+            from: status,
+            to: "canceled",
+            ...(action.reason && { detail: action.reason }),
+          });
+        else if (action.kind === "guide" && status === "running")
+          b.add(
+            "session.guidance_sent",
+            {
+              runId,
+              stage: stage("implement"),
+              guidanceId: id(),
+              mode: action.live ?? "next_turn",
+              message: action.message,
+            },
+            actor,
+          );
+        else if (
+          action.kind === "rerun_gate" &&
+          status === "awaiting_approval" &&
+          (!action.gate || gates.some((g) => g === action.gate))
+        ) {
+          const hash = r.approvals?.at(-1)?.bindsTo.find((x) => x.name === "change")?.hash;
+          if (!hash || !executor?.rerun) return refuse("not_applicable", "No verifier available.");
+          const task = taskOf(w, r),
+            evidence: Change["evidence"] = await executor.rerun(task, hash);
+          await gatePass(b, task, blobs, hash, evidence, id());
+        } else return refuse("not_applicable", "Action unavailable at this stage.");
+      } else return refuse("not_applicable", "Run is no longer active.");
+      await append(writer, b, tx);
+      await tx.put("checkpoint", receipt, sig);
+      return ok(undefined);
+    });
+    if (!existingTx && result.ok && action.kind === "decide" && action.decision !== "reject")
+      schedule(runId);
+    return result;
+  }
   const api: NonNullable<AppOptions["coordinator"]> = {
     async estimate() {
       const w = await workspace(),
@@ -555,207 +890,8 @@ export function coordinator(
         ? ok(estimate(key))
         : refuse("needs_connection", "Add a model key or subscription in /setup.");
     },
-    async submitWorkItem(req) {
-      const w = await workspace(),
-        key = modelFor(w, directory),
-        repo = req.repo
-          ? w.repos.find((v) => v.fullName.toLowerCase() === req.repo?.toLowerCase())
-          : w.repos[0];
-      if (!key || !repo)
-        return refuse(
-          "needs_connection",
-          "Add a model key and connect the selected repository in /setup.",
-        );
-      if (!executor && !queueLocal(w))
-        return refuse(
-          "no_capacity",
-          "The configured executor requires a connected runner and forge adapter.",
-        );
-      if (req.workflow && !workflows.some((v) => v.name === req.workflow))
-        return refuse("invalid_workflow", "Unknown workflow.");
-      const dedupe = digest(JSON.stringify([repo.fullName, req.title.trim().toLowerCase()]));
-      const result = await command(async (writer, tx) => {
-        const seen = await tx.get("checkpoint", `hosted-submit/${dedupe}`);
-        if (seen)
-          return {
-            ...(JSON.parse(seen) as { runId: string; workItemId: string }),
-            duplicate: true,
-          };
-        const suffix = id().replaceAll("-", ""),
-          runId = `r_${suffix}`,
-          workItemId = `w_${suffix}`,
-          b = batch(runId);
-        if (queueLocal(w)) await tx.put("checkpoint", queueKey(runId), "{}");
-        if (directory && req.requester.kind === "user") {
-          const stamp = directory.capture(req.requester.id);
-          if (stamp) await tx.put("checkpoint", "owner/" + runId, stamp);
-        }
-        await blobs.put(config, "application/json");
-        intake(
-          b,
-          {
-            tenantId: w.tenantId,
-            teamId: w.teamId,
-            runId,
-            title: req.title,
-            repo: repo.fullName,
-            repoId: repo.id,
-            modelKeyId: key.id,
-            executorMode: mode,
-            revision: 1,
-          },
-          workItemId,
-          req,
-          estimate(key),
-        );
-        await append(writer, b);
-        await tx.put(
-          "checkpoint",
-          `hosted-submit/${dedupe}`,
-          JSON.stringify({ runId, workItemId }),
-        );
-        return { runId, workItemId, duplicate: false };
-      });
-      if (!result.duplicate) schedule(result.runId);
-      return ok(result);
-    },
-    async act(runId, action, caller, key, context) {
-      const channel = context?.channel ?? "web";
-      if (channel === "mobile_push" && action.kind !== "decide")
-        return refuse("channel_not_allowed", "Mobile sessions may only submit approval decisions.");
-      const w = await workspace(),
-        member = w.members.find((m) => m.userId === caller.id);
-      if (
-        !member ||
-        member.role === "viewer" ||
-        (member.role === "reviewer" && action.kind !== "decide")
-      )
-        return refuse("not_eligible", "Workspace role cannot perform this action.");
-      const result = await command(async (writer, tx) => {
-        const receipt = `hosted-action/${digest(JSON.stringify([runId, caller.id, channel, key]))}`,
-          sig = digest(JSON.stringify(action));
-        // Before channel attribution all hosted receipts came from the web.
-        const seen =
-          (await tx.get("checkpoint", receipt)) ??
-          (channel === "web"
-            ? await tx.get(
-                "checkpoint",
-                `hosted-action/${digest(JSON.stringify([runId, caller.id, key]))}`,
-              )
-            : undefined);
-        if (seen)
-          return seen === sig ? ok(undefined) : refuse("stale_binding", "Action key already used.");
-        const r = await writer.getRun(runId, caller);
-        if (!r) return refuse("not_applicable", "Unknown run.");
-        const b = batch(runId),
-          actor = { kind: "user" as const, id: caller.id },
-          status = r.run.status;
-        if (action.kind === "decide") {
-          const a = r.approvals?.at(-1);
-          if (channel === "mobile_push" && (!r.run.riskTier || r.run.riskTier === "high"))
-            return refuse(
-              "channel_not_allowed",
-              "High-risk or unclassified runs must be decided on the web.",
-            );
-          const channels = a?.rules?.channels;
-          if (
-            (channels && !channels.includes(channel)) ||
-            (channel === "mobile_push" && !a?.rules) ||
-            (channel === "mobile_push" && r.run.riskTier === "medium" && !channels)
-          )
-            return refuse(
-              "channel_not_allowed",
-              "This approval cannot be decided on this channel.",
-            );
-          if (
-            !a ||
-            a.approvalId !== action.approvalId ||
-            action.bindsTo.length !== a.bindsTo.length ||
-            !a.bindsTo.every((x) => action.bindsTo.some((y) => isDeepStrictEqual(x, y)))
-          )
-            return refuse("stale_binding", "The reviewed artifact has changed.");
-          if (status !== "awaiting_approval" || !a.viewer.canDecide)
-            return refuse(
-              a.viewer.refusal ?? "already_decided",
-              "This approval is no longer available.",
-            );
-          if (action.decision !== "approve" && !action.comment?.trim())
-            return refuse("reason_required", "Explain the requested change or rejection.");
-          if (action.decision === "request_changes")
-            await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
-          if (directory && action.decision === "approve") {
-            const stamp = directory.capture(caller.id);
-            if (stamp) {
-              const key = "approver/" + a.approvalId;
-              const raw = await tx.get("checkpoint", key);
-              const stamps = raw?.startsWith("{") ? JSON.parse(raw) : {};
-              await tx.put("checkpoint", key, JSON.stringify({ ...stamps, [caller.id]: stamp }));
-            }
-          }
-          const { kind: _, ...decision } = action;
-          b.add("approval.decided", { runId, ...decision, group: "reviewers", channel }, actor);
-          if (action.decision === "approve")
-            b.add("approval.satisfied", { runId, approvalId: a.approvalId, bindsTo: a.bindsTo });
-          b.add("run.status_changed", {
-            runId,
-            from: status,
-            to:
-              action.decision === "approve"
-                ? "approved"
-                : action.decision === "reject"
-                  ? "rejected"
-                  : "running",
-            stage: stage(action.decision === "approve" ? "apply" : "review"),
-          });
-        } else if (
-          status === "running" ||
-          status === "awaiting_approval" ||
-          (status === "stalled" && action.kind === "cancel")
-        ) {
-          if (
-            status === "stalled" &&
-            (receipts.has(runId) || (await tx.get("checkpoint", "applied/" + runId)))
-          )
-            return refuse("not_applicable", "The change landed and its receipt is being recorded.");
-          if (action.kind === "cancel")
-            b.add("run.status_changed", {
-              runId,
-              from: status,
-              to: "canceled",
-              ...(action.reason && { detail: action.reason }),
-            });
-          else if (action.kind === "guide" && status === "running")
-            b.add(
-              "session.guidance_sent",
-              {
-                runId,
-                stage: stage("implement"),
-                guidanceId: id(),
-                mode: action.live ?? "next_turn",
-                message: action.message,
-              },
-              actor,
-            );
-          else if (
-            action.kind === "rerun_gate" &&
-            status === "awaiting_approval" &&
-            (!action.gate || gates.some((g) => g === action.gate))
-          ) {
-            const hash = r.approvals?.at(-1)?.bindsTo.find((x) => x.name === "change")?.hash;
-            if (!hash || !executor?.rerun)
-              return refuse("not_applicable", "No verifier available.");
-            const task = taskOf(w, r),
-              evidence: Change["evidence"] = await executor.rerun(task, hash);
-            await gatePass(b, task, blobs, hash, evidence, id());
-          } else return refuse("not_applicable", "Action unavailable at this stage.");
-        } else return refuse("not_applicable", "Run is no longer active.");
-        await append(writer, b);
-        await tx.put("checkpoint", receipt, sig);
-        return ok(undefined);
-      });
-      if (result.ok && action.kind === "decide" && action.decision !== "reject") schedule(runId);
-      return result;
-    },
+    submitWorkItem: (req) => submitWorkItem(req),
+    act: (...args) => act(args),
   };
   async function resume(event?: import("@agentrail/directory").Revocation) {
     const runs = await source.listRuns();
@@ -807,13 +943,96 @@ export function coordinator(
   });
   return {
     api,
+    store,
+    withWriter,
+    schedule,
+    async indexExisting(tx: StoreTransaction, w: Workspace) {
+      if (!withdrawal) return;
+      await withWriter(tx, async (writer) => {
+        for (const run of await writer.listRuns()) {
+          if (TERMINAL.has(run.status) || (await withdrawal.withdrawal.status(tx, run.id)))
+            continue;
+          const detail = await writer.getRun(run.id);
+          const pin = detail?.events.find((e) => e.type === "run.created")?.payload;
+          const keyId = pin?.params?.modelKeyId;
+          const key =
+            keyId === localKeyId ? modelFor(w, directory) : w.keys.find((k) => k.id === keyId);
+          if (!key || key.id !== keyId || !pin)
+            throw Error("Missing model binding for existing hosted run");
+          const workflow = pin.template.name;
+          const models = withdrawal.models(w, workflow, key.provider);
+          if (!models.length) throw Error("Missing pinned models for existing hosted run");
+          const admission = await withdrawal.withdrawal.admit(
+            tx,
+            run.id,
+            { kind: "workflow", tenantId: w.tenantId, teamId: w.teamId, workflow },
+            models,
+          );
+          if (!admission.ok) throw Error("Existing run admission refused: " + admission.error);
+        }
+      });
+    },
+    async submitJira(connectionId: string, item: JiraWorkItem, requester: Principal) {
+      const w = await workspace();
+      if (
+        requester.kind !== "user" ||
+        !w.members.some(
+          (m) => m.userId === requester.id && ["owner", "maintainer", "admin"].includes(m.role),
+        ) ||
+        (directory && !directory.active(requester.id))
+      )
+        throw Error("Invalid Jira principal");
+      const result = await submitWorkItem(
+        { ...item, requester },
+        { connectionId, issueId: item.issue.issueId },
+      );
+      if (!result.ok) throw Error(result.error.code);
+    },
+    decideTeams(tx: StoreTransaction, ...args: Parameters<Act>) {
+      return act(args, tx);
+    },
+    async terminateWithdrawal(runId: string) {
+      preparing.get(runId)?.abort();
+      await withdrawal!.reconcile.terminateWorker(runId);
+      if (preparing.has(runId) || inFlight.has(runId))
+        throw Error("Worker acknowledgement pending");
+    },
+    async settleWithdrawal(tx: StoreTransaction, runId: string) {
+      await withWriter(tx, async (writer) => {
+        const run = await writer.getRun(runId);
+        if (!run) throw Error("Missing withdrawal run");
+        const from = run.run.status;
+        if (
+          from === "canceled" ||
+          from === "succeeded" ||
+          from === "failed" ||
+          from === "expired" ||
+          from === "rolled_back" ||
+          from === "no_op" ||
+          from === "rejected"
+        )
+          throw Error("Inconsistent terminal run");
+        const b = batch(runId);
+        const reservation = run.events.findLast((e) => e.type === "budget.reserved");
+        const budget = { runId, usd: reservation?.payload.usd ?? 0, spentUsd: run.run.cost.usd };
+        b.add("budget.released", budget);
+        b.add("run.status_changed", { runId, from, to: "canceled", reason: "model_withdrawn" });
+        await append(writer, b, tx);
+        await tx.put("checkpoint", queueKey(runId), "");
+        await tx.put(
+          "checkpoint",
+          "budget.settled/" + runId,
+          JSON.stringify({ ...budget, reason: "model_withdrawn", at: new Date().toISOString() }),
+        );
+      });
+    },
     async claim(w: Workspace, runnerId: string) {
       return command(async (writer, tx) => {
         const runs = (await writer.listRuns()).filter((r) => r.status === "running").reverse();
         for (const run of runs) {
           const key = queueKey(run.id),
             raw = await tx.get("checkpoint", key);
-          if (!raw) continue;
+          if (!raw || !(await allowed(tx, run.id))) continue;
           const lease = JSON.parse(raw);
           if (
             lease.until > Date.now() &&
@@ -838,7 +1057,7 @@ export function coordinator(
               reason: "executor_failed",
               detail: "The run's repository or execution binding is no longer available.",
             });
-            await append(writer, b);
+            await append(writer, b, tx);
             await tx.put("checkpoint", key, "");
             continue;
           }
@@ -868,6 +1087,7 @@ export function coordinator(
         const lease = JSON.parse((await tx.get("checkpoint", queueKey(runId))) || "{}");
         const r = await writer.getRun(runId);
         if (
+          !(await allowed(tx, runId)) ||
           r?.run.status !== "running" ||
           !runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)) ||
           lease.owner !== runnerId ||
@@ -888,11 +1108,14 @@ export function coordinator(
           const task = taskOf(w, r);
           if (task.revision !== lease.revision) fail(409, "Revision changed");
           await recordReview(b, task, reportedChange(input), w, r);
+          const contributor = w.runners?.find((row) => row.id === runnerId)?.ownerId;
+          if (contributor)
+            await tx.put("checkpoint", `review-contributor/${runId}/${task.revision}`, contributor);
         } else fail(400, "Invalid outcome");
         if (!runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)))
           fail(409, "Run owner deprovisioned");
         checkRunner(w, runnerId);
-        await append(writer, b);
+        await append(writer, b, tx);
         await tx.put("checkpoint", queueKey(runId), "");
         return { facts: b.facts, previous: r };
       });

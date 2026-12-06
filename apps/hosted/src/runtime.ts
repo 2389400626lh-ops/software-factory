@@ -1,4 +1,5 @@
 import type { ApprovalChannel } from "@agentrail/contracts";
+import { createWithdrawalProxy } from "@agentrail/model-proxy";
 import type { Notifier } from "@agentrail/notify";
 import { coreSource, createApp } from "@agentrail/server";
 import { coordinator } from "./coordinator.ts";
@@ -6,7 +7,9 @@ import { workflows } from "./events.ts";
 import { type Mode, pooledExecutor, simulatedExecutor } from "./executor.ts";
 import type { HostedOptions } from "./index.ts";
 import type { User, Workspace } from "./model.ts";
+import { globalPolicyStore, reconcileHosted } from "./phase5-governance.ts";
 import { hostedSinks } from "./placement.ts";
+import { nativeExecutor } from "./runners.ts";
 import type { openStorage } from "./storage.ts";
 export async function runtime(
   w: Workspace,
@@ -21,17 +24,24 @@ export async function runtime(
   sinks = hostedSinks(options.placement),
 ) {
   const scope = { tenantId: w.tenantId, teamId: w.teamId },
-    store = await storage.open(scope);
+    base = await storage.open(scope),
+    withdrawal = options.governance?.modelWithdrawal,
+    store = withdrawal ? globalPolicyStore(base, storage.catalog, withdrawal.withdrawal) : base;
   try {
     const blobs = storage.blobs(scope),
-      source = await coreSource(store, { pollMs: storage.mode === "postgres" ? 1000 : 0 });
+      source = await coreSource(base, { pollMs: storage.mode === "postgres" ? 1000 : 0 });
+    const providerId = options.governance?.nativeProviderFor?.(w);
+    const provider = providerId && options.governance?.nativeProviders?.[providerId];
+    if (providerId && (!provider || !options.poolDriver)) throw Error("Native runner unavailable");
     const adapter =
-      options.executor ??
-      (mode === "simulated"
-        ? simulatedExecutor()
-        : (mode === "e2b" || mode === "vercel") && options.poolDriver
-          ? pooledExecutor(mode, sinks.store(scope, storage.catalog), scope, options.poolDriver)
-          : undefined);
+      provider && options.poolDriver
+        ? nativeExecutor(w, provider, options.poolDriver)
+        : (options.executor ??
+          (mode === "simulated"
+            ? simulatedExecutor()
+            : (mode === "e2b" || mode === "vercel") && options.poolDriver
+              ? pooledExecutor(mode, sinks.store(scope, storage.catalog), scope, options.poolDriver)
+              : undefined));
     const worker = coordinator(
       store,
       source,
@@ -42,10 +52,41 @@ export async function runtime(
       delay,
       notifier,
       directory,
+      options.governance,
+      providerId,
     );
     const clients = new Map<string, ReturnType<typeof createApp>>();
+    const proxy =
+      withdrawal &&
+      createWithdrawalProxy({
+        heartbeatMs: 30000,
+        withBinding: (selection, accept) =>
+          store.transaction(async (tx) => {
+            const binding = await withdrawal.withdrawal.binding(tx, selection.runId, selection);
+            if (!binding) throw Error("Model authority revoked");
+            accept(binding);
+          }),
+        revokeTokens: withdrawal.reconcile.revokeGrants,
+        revokeGrants: () => {},
+        terminateWorker: worker.terminateWithdrawal,
+      });
+    const governance = {
+      proxy,
+      worker,
+      workspace: getWorkspace,
+      directory,
+      sync: async () => {
+        await source.sync();
+      },
+    };
+    if (withdrawal) {
+      // Index runs that predate governance before replaying global withdrawals.
+      await base.transaction((tx) => worker.indexExisting(tx, w));
+      await reconcileHosted(withdrawal, governance);
+    }
     await worker.resume();
     return {
+      governance,
       claim: worker.claim,
       report: worker.report,
       async receipt(forge: string, deliveryId: string) {
@@ -98,6 +139,7 @@ export async function runtime(
         return app.fetch(new Request(forwarded, { headers }));
       },
       async close() {
+        proxy?.disconnect();
         for (const app of clients.values()) app.closeStreams();
         await worker.close();
         await source.close();
