@@ -49,6 +49,8 @@ import {
   autonomyRoutes,
   type createAutonomyControls,
 } from "./autonomy/index.ts";
+import { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
+import { type ConfigStudioOptions, configStudioRoutes } from "./config-routes.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
@@ -149,6 +151,10 @@ export interface AppOptions {
     /** Phase 4 Wave 3 (P4-15): authenticated operator evidence, audit, calibration, replay & opaque ref views. */
     views?: Omit<Phase4ViewsOptions, "source" | "viewer">;
   };
+  /** ADR-0028: Turnkey Web Config Studio over `.factory/`. */
+  configStudio?: ConfigStudioOptions;
+  /** ADR-0028: Multi-variant Benchmark Suites & Pareto Frontier API. */
+  benchmarks?: BenchmarkRoutesOptions;
 }
 
 /** Where the Slack link page is (P2-31): `<web app>/link`. */
@@ -1147,6 +1153,17 @@ export function createApp(options: AppOptions) {
     stillMay,
   });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
+  configStudioRoutes(app, options.configStudio, {
+    error,
+    jsonBody,
+    replica: Boolean(team?.replica),
+    me: options.me,
+  });
+  benchmarkRoutes(app, options.benchmarks, {
+    error,
+    jsonBody,
+    replica: Boolean(team?.replica),
+  });
 
   if (options.link) {
     const link = options.link;
@@ -1180,6 +1197,15 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.workItems, "GET, HEAD, POST"],
     [API_ROUTES.estimate, "POST"],
     [API_ROUTES.workflows, "GET, HEAD"],
+    [API_ROUTES.configTree, "GET, HEAD"],
+    [API_ROUTES.configFile, "GET, HEAD"],
+    [API_ROUTES.configValidate, "POST"],
+    [API_ROUTES.configTestFilter, "POST"],
+    [API_ROUTES.configApply, "POST"],
+    [API_ROUTES.benchmarks, "GET, HEAD"],
+    [API_ROUTES.benchmarkSuite, "GET, HEAD"],
+    [API_ROUTES.benchmarkRun, "POST"],
+    [API_ROUTES.benchmarkCases, "POST"],
     [API_ROUTES.blob, "GET, HEAD"],
   ];
   if (team)

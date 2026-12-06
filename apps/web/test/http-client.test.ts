@@ -130,6 +130,15 @@ describe("routes", () => {
     await c.listBudgets();
     await c.listPreviews(VERIFY_ID);
     await c.listFindingsReports();
+    await c.configStudio?.tree();
+    await c.configStudio?.readFile("factory.yaml");
+    await c.configStudio?.validate({ files: [] });
+    await c.configStudio?.testFilter({ source: "github.issue", payload: {} });
+    await c.configStudio?.apply({ files: [] });
+    await c.benchmarks?.list();
+    await c.benchmarks?.get("core");
+    await c.benchmarks?.run("core");
+    await c.benchmarks?.addCase("core", { title: "t", expectedGates: { tests: "pass" } });
     const stopSession = c.watchSession(VERIFY_ID, { onEvent: () => {} });
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});

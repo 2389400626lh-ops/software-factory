@@ -10,6 +10,8 @@ export type NavPath =
   | "/runs"
   | "/work-items"
   | "/workflows"
+  | "/config"
+  | "/benchmarks"
   | "/review"
   | "/insights"
   | "/runners"
@@ -41,6 +43,8 @@ const NAV: NavItem[] = [
   { to: "/runs", label: "Runs", count: "runs" },
   { to: "/work-items", label: "Work items", needs: "workItems" },
   { to: "/workflows", label: "Workflows", needs: "workflows" },
+  { to: "/config", label: "Config Studio", needs: "workflows" },
+  { to: "/benchmarks", label: "Benchmarks", needs: "ledger" },
   { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
   { to: "/insights", label: "Insights", needs: "ledger" },
   { to: "/context", label: "Context", team: "member" },

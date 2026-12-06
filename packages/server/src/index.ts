@@ -12,7 +12,15 @@ export {
 } from "./app.ts";
 export * from "./audit-export.ts";
 export * from "./autonomy/index.ts";
+export { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
+export {
+  type ConfigStudioOptions,
+  configStudioRoutes,
+  normalizeConfigRelPath,
+  type ProposeConfigPrInput,
+  type ProposeConfigPrResult,
+} from "./config-routes.ts";
 export {
   type ConnectionsOptions,
   connectionRoutes,

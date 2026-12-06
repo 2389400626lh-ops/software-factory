@@ -54,11 +54,16 @@ export function WorkflowsSummary({ count }: { count: number | undefined }) {
           </div>
         )}
         <p className="sf-muted sf-ready-hero__desc">
-          Edit workflow definitions in <code>.factory/workflows</code>.
+          Edit workflow definitions in <code>.factory/workflows</code> or directly in Config Studio.
         </p>
       </div>
-      {(canCreate || client.operatorRequest) && (
+      {(canCreate || client.configStudio || client.operatorRequest) && (
         <div className="sf-runs__controls">
+          {client.configStudio && (
+            <Link to="/config" className="sf-linkbutton">
+              Open Config Studio →
+            </Link>
+          )}
           {canCreate && (
             <Link to="/work-items/new" className="sf-linkbutton">
               New work item →
