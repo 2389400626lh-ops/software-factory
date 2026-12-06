@@ -17,4 +17,5 @@ export {
   type ReplayCase,
   type ReplaySource,
 } from "./manifest.ts";
+export * from "./meta/index.ts";
 export { type ReplayPlan, runReplay } from "./replay.ts";

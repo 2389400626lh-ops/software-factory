@@ -5,6 +5,7 @@ import { envelopes, untilAbort } from "./sse.ts";
 
 export { buildMobileWebHandoffUrl, parseMobileRunLink } from "@agentrail/contracts";
 export { HostedMobileClient, type HostedMobileClientOptions } from "./hosted.ts";
+export * from "./phase4/index.ts";
 export { type ReconnectOptions, type StreamStatus, streamEventsWithReconnect } from "./sse.ts";
 
 export interface ClientOptions {

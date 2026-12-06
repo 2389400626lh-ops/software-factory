@@ -12,6 +12,7 @@ import { gateResolve } from "./gate-resolve.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
+import { isPhase4Command, runPhase4OwnerCommand } from "./phase4/index.ts";
 import { plan } from "./plan.ts";
 import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
@@ -42,7 +43,9 @@ const sqlite = async () =>
     ? await import("@agentrail/store/sqlite-bun")
     : await import("@agentrail/store/sqlite-node")
   ).open;
-if (parsed.command === "connect") {
+if (isPhase4Command(argv)) {
+  process.exitCode = await runPhase4OwnerCommand(argv);
+} else if (parsed.command === "connect") {
   process.exitCode = await connectCommand(
     parsed.args,
     join(defaultStateDir(process.cwd()), "owner.sock"),

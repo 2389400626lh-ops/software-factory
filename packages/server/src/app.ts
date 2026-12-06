@@ -53,6 +53,7 @@ import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.t
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
 import { directoryCommand, nodeGrant } from "./directory-request.ts";
+import { mountPhase4Views, type Phase4ViewsOptions, phase4Viewer } from "./phase4-views/index.ts";
 import { blobPolicies } from "./policies.ts";
 import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
 import { type PushOptions, pushRoutes } from "./push-routes.ts";
@@ -137,7 +138,7 @@ export interface AppOptions {
   /** Issue a run-scoped bearer for the owner on the coordinator host. */
   factoryMcpSessions?: (body: unknown) => Promise<Response>;
   factoryMcpSessionRevoke?: (body: unknown) => Promise<Response>;
-  /** Phase 4 Wave 2 (P4-10b): authenticated team/global autonomy kill switches and demotion. */
+  /** Phase 4 Wave 2/3 (P4-10b / P4-15): authenticated team/global autonomy kill switches, demotion and operator views. */
   autonomy?: {
     controls: ReturnType<typeof createAutonomyControls>;
     operator?: (c: Context<ServerEnv>) => Promise<AutonomyOperator | undefined>;
@@ -145,6 +146,8 @@ export interface AppOptions {
     teamId?: string;
     /** Installation-wide grant required for global switches; defaults to false in team mode. */
     factoryOperator?: (userId: string) => boolean | Promise<boolean>;
+    /** Phase 4 Wave 3 (P4-15): authenticated operator evidence, audit, calibration, replay & opaque ref views. */
+    views?: Omit<Phase4ViewsOptions, "source" | "viewer">;
   };
 }
 
@@ -1095,6 +1098,13 @@ export function createApp(options: AppOptions) {
         };
       });
     autonomyRoutes(app, autonomy.controls, resolveOperator);
+    if (autonomy.views) {
+      mountPhase4Views(app, {
+        ...autonomy.views,
+        source,
+        viewer: async (c) => phase4Viewer(await resolveOperator(c), team, coordinatorCaller(c)),
+      });
+    }
   }
   const closeSessions = policyRoutes(app, options.wave4, source, {
     error,

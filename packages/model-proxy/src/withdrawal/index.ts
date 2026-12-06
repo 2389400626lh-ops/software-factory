@@ -71,8 +71,11 @@ export function createWithdrawalProxy(ports: Ports) {
       function check() {
         if (signal.aborted || !(now() < expires)) throw Error("withdrawal authority unavailable");
       }
-      const stopped = Promise.withResolvers<never>();
-      const onAbort = () => stopped.reject(Error("withdrawal authority unavailable"));
+      let rejectStopped!: (reason?: unknown) => void;
+      const stoppedPromise = new Promise<never>((_resolve, reject) => {
+        rejectStopped = reject;
+      });
+      const onAbort = () => rejectStopped(Error("withdrawal authority unavailable"));
       async function accept() {
         check();
         let result: Promise<Awaited<T>> | undefined;
@@ -105,7 +108,7 @@ export function createWithdrawalProxy(ports: Ports) {
       }
       signal.addEventListener("abort", onAbort, { once: true });
       try {
-        return await Promise.race([stopped.promise, accept()]);
+        return await Promise.race([stoppedPromise, accept()]);
       } catch (error) {
         close();
         throw error;

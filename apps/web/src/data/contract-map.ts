@@ -883,7 +883,12 @@ export function narrate(e: FactoryEvent): Narrative {
       return {
         kind: "approval",
         text: `Approvals on ${hashShort(e.payload.stale.hash)} no longer count`,
-        detail: e.payload.cause === "base_changed" ? "the base changed" : "a new version",
+        detail:
+          e.payload.cause === "base_changed"
+            ? "the base changed"
+            : e.payload.cause === "approver_ineligible"
+              ? "an approver is no longer eligible"
+              : "a new version",
       };
     case "approval.carried_over":
       return {
@@ -1699,7 +1704,12 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
       added: s.interdiff?.added ?? 0,
       removed: s.interdiff?.removed ?? 0,
       files: s.interdiff?.files ?? 0,
-      why: s.cause === "base_changed" ? "the base changed" : "a new version was pushed",
+      why:
+        s.cause === "base_changed"
+          ? "the base changed"
+          : (s.cause as string) === "approver_ineligible"
+            ? "an approver is no longer eligible"
+            : "a new version was pushed",
     };
   } else if ("question" in item) {
     out.question = {
