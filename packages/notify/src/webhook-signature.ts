@@ -1,10 +1,14 @@
+import type { webcrypto } from "node:crypto";
 import { base64, concat, fromBase64, utf8 } from "./bytes.ts";
 
 const toleranceSeconds = 300;
 export const webhookIdPattern = /^[A-Za-z0-9_:-]+$/;
 const hmac = { name: "HMAC", hash: "SHA-256" };
 
-export function importWebhookKey(secret: Uint8Array, usage: "sign" | "verify"): Promise<CryptoKey> {
+export function importWebhookKey(
+  secret: Uint8Array,
+  usage: "sign" | "verify",
+): Promise<webcrypto.CryptoKey> {
   return crypto.subtle.importKey("raw", Uint8Array.from(secret), hmac, false, [usage]);
 }
 
@@ -12,7 +16,7 @@ const signedBytes = (id: string, timestamp: number, body: Uint8Array) =>
   concat(utf8.encode(`${id}.${timestamp}.`), body);
 
 export async function signWebhook(
-  key: CryptoKey,
+  key: webcrypto.CryptoKey,
   id: string,
   timestamp: number,
   body: Uint8Array,
