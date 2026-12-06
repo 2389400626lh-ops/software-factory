@@ -1958,3 +1958,249 @@ export type ControlPoll = {
   expiresAt?: number;
   maxExpiresAt?: number;
 };
+
+// ─── Phase 5 Wave 3: Neutral Orchestrator port (P5-P2, ADR-0027) ───────────────────────────────
+
+export type OrchestratorBackend = "local" | "temporal";
+
+export type OrchestratorTimerKind = "approval" | "lease" | "budget" | "sleep";
+
+export type OrchestratorSignalKind = "approval" | "timer" | "action" | "effect_receipt" | "cancel";
+
+export type OrchestratorErrorCode =
+  | "already_started"
+  | "backend_pin_mismatch"
+  | "version_pin_mismatch"
+  | "placement_mismatch"
+  | "not_found"
+  | "stale_epoch"
+  | "already_terminal"
+  | "timer_not_found"
+  | "activity_failed"
+  | "backend_unavailable";
+
+export interface OrchestratorError {
+  readonly code: OrchestratorErrorCode;
+  readonly message: string;
+}
+
+/** Pinned for the life of a run: backend, workflow version, cell and scope cannot drift. */
+export interface OrchestratorRunPin {
+  readonly executionId: string;
+  readonly tenantId: string;
+  readonly teamId: string;
+  readonly cellId: string;
+  readonly runId: string;
+  readonly backend: OrchestratorBackend;
+  readonly workflowVersion: string;
+}
+
+export interface OrchestratorStartRequest {
+  readonly tenantId: string;
+  readonly teamId: string;
+  readonly cellId: string;
+  readonly runId: string;
+  readonly workflowVersion: string;
+  readonly coordinatorEpoch: number;
+  readonly commandId: string;
+  readonly input?: Record<string, unknown>;
+}
+
+export interface OrchestratorHandle {
+  readonly pin: OrchestratorRunPin;
+  readonly commandId: string;
+  readonly startedAt: string;
+  readonly duplicate: boolean;
+}
+
+export interface OrchestratorSignalInput {
+  readonly executionId: string;
+  readonly commandId: string;
+  readonly kind: OrchestratorSignalKind;
+  readonly coordinatorEpoch: number;
+  readonly payload?: Record<string, unknown>;
+}
+
+export interface OrchestratorSignal {
+  readonly executionId: string;
+  readonly commandId: string;
+  readonly kind: OrchestratorSignalKind;
+  readonly seq: number;
+  readonly coordinatorEpoch: number;
+  readonly receivedAt: string;
+  readonly payload: Record<string, unknown>;
+}
+
+export interface OrchestratorSignalReceipt {
+  readonly signal: OrchestratorSignal;
+  readonly duplicate: boolean;
+}
+
+export interface OrchestratorSignalFilter {
+  readonly kind?: OrchestratorSignalKind;
+  readonly afterSeq?: number;
+  readonly commandId?: string;
+}
+
+/** Coordinator timer table owns all deadlines (approval, lease, budget, sleep) on every backend. */
+export interface OrchestratorSleepRequest {
+  readonly executionId: string;
+  readonly timerId: string;
+  readonly kind: OrchestratorTimerKind;
+  readonly dueAtMs: number;
+  readonly coordinatorEpoch: number;
+}
+
+export interface OrchestratorTimerRecord {
+  readonly executionId: string;
+  readonly timerId: string;
+  readonly kind: OrchestratorTimerKind;
+  readonly dueAtMs: number;
+  readonly coordinatorEpoch: number;
+  readonly status: "pending" | "fired" | "canceled";
+  readonly firedAt?: string;
+  readonly signalCommandId?: string;
+}
+
+export interface OrchestratorSleepReceipt {
+  readonly timer: OrchestratorTimerRecord;
+  readonly duplicate: boolean;
+}
+
+export interface CoordinatorTimerFire {
+  readonly executionId: string;
+  readonly timerId: string;
+  readonly coordinatorEpoch: number;
+  readonly firedAtMs?: number;
+}
+
+export interface OrchestratorActivityRequest<T = unknown> {
+  readonly executionId: string;
+  readonly activityId: string;
+  readonly idempotencyKey: string;
+  readonly coordinatorEpoch: number;
+  readonly maxAttempts?: number;
+  readonly execute: (context: {
+    readonly executionId: string;
+    readonly activityId: string;
+    readonly idempotencyKey: string;
+    readonly attempt: number;
+    readonly coordinatorEpoch: number;
+  }) => Promise<T>;
+}
+
+export interface OrchestratorActivityReceipt<T = unknown> {
+  readonly executionId: string;
+  readonly activityId: string;
+  readonly idempotencyKey: string;
+  readonly coordinatorEpoch: number;
+  readonly attempts: number;
+  readonly replayed: boolean;
+  readonly result: T;
+  readonly committedAt: string;
+}
+
+export type OrchestratorHistoryEntry =
+  | {
+      readonly seq: number;
+      readonly type: "started";
+      readonly commandId: string;
+      readonly workflowVersion: string;
+      readonly coordinatorEpoch: number;
+    }
+  | {
+      readonly seq: number;
+      readonly type: "signal";
+      readonly commandId: string;
+      readonly kind: OrchestratorSignalKind;
+      readonly coordinatorEpoch: number;
+      readonly payload: Record<string, unknown>;
+    }
+  | {
+      readonly seq: number;
+      readonly type: "timer_registered";
+      readonly timerId: string;
+      readonly kind: OrchestratorTimerKind;
+      readonly dueAtMs: number;
+      readonly coordinatorEpoch: number;
+    }
+  | {
+      readonly seq: number;
+      readonly type: "timer_fired";
+      readonly timerId: string;
+      readonly kind: OrchestratorTimerKind;
+      readonly commandId: string;
+      readonly coordinatorEpoch: number;
+    }
+  | {
+      readonly seq: number;
+      readonly type: "activity_committed";
+      readonly activityId: string;
+      readonly idempotencyKey: string;
+      readonly coordinatorEpoch: number;
+      readonly result: unknown;
+    }
+  | {
+      readonly seq: number;
+      readonly type: "completed";
+      readonly commandId: string;
+      readonly outcome: "succeeded" | "failed" | "canceled";
+      readonly coordinatorEpoch: number;
+      readonly detail?: Record<string, unknown>;
+    };
+
+export interface OrchestratorRunSnapshot {
+  readonly pin: OrchestratorRunPin;
+  readonly status: "running" | "succeeded" | "failed" | "canceled";
+  readonly lastEpoch: number;
+  readonly signals: readonly OrchestratorSignal[];
+  readonly timers: readonly OrchestratorTimerRecord[];
+  readonly receipts: readonly {
+    readonly activityId: string;
+    readonly idempotencyKey: string;
+    readonly coordinatorEpoch: number;
+    readonly result: unknown;
+  }[];
+  readonly history: readonly OrchestratorHistoryEntry[];
+  readonly finalDecision?: {
+    readonly outcome: "succeeded" | "failed" | "canceled";
+    readonly commandId: string;
+    readonly detail?: Record<string, unknown>;
+  };
+}
+
+export interface OrchestratorCompleteRequest {
+  readonly executionId: string;
+  readonly commandId: string;
+  readonly outcome: "succeeded" | "failed" | "canceled";
+  readonly coordinatorEpoch: number;
+  readonly detail?: Record<string, unknown>;
+}
+
+/** Smallest neutral workflow orchestration port over local interpreter and Temporal (ADR-0027). */
+export interface Orchestrator {
+  readonly backend: OrchestratorBackend;
+  start(request: OrchestratorStartRequest): Promise<Result<OrchestratorHandle, OrchestratorError>>;
+  deliverSignal(
+    signal: OrchestratorSignalInput,
+  ): Promise<Result<OrchestratorSignalReceipt, OrchestratorError>>;
+  awaitSignal(
+    executionId: string,
+    filter?: OrchestratorSignalFilter,
+  ): Promise<Result<OrchestratorSignal, OrchestratorError>>;
+  sleep(
+    request: OrchestratorSleepRequest,
+  ): Promise<Result<OrchestratorSleepReceipt, OrchestratorError>>;
+  fireTimer(
+    timer: CoordinatorTimerFire,
+  ): Promise<Result<OrchestratorSignalReceipt, OrchestratorError>>;
+  retry<T>(
+    request: OrchestratorActivityRequest<T>,
+  ): Promise<Result<OrchestratorActivityReceipt<T>, OrchestratorError>>;
+  complete(
+    request: OrchestratorCompleteRequest,
+  ): Promise<Result<OrchestratorRunSnapshot, OrchestratorError>>;
+  pin(executionId: string): Promise<OrchestratorRunPin | undefined>;
+  inspect(executionId: string): Promise<OrchestratorRunSnapshot | undefined>;
+  history(executionId: string): Promise<readonly OrchestratorHistoryEntry[]>;
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@agentrail/spike-enterprise",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "@agentrail/broker": "workspace:*",
+    "@agentrail/change-groups": "workspace:*",
+    "@agentrail/cli": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/core": "workspace:*",
+    "@agentrail/directory": "workspace:*",
+    "@agentrail/forges": "workspace:*",
+    "@agentrail/hosted": "workspace:*",
+    "@agentrail/intake": "workspace:*",
+    "@agentrail/model-proxy": "workspace:*",
+    "@agentrail/net": "workspace:*",
+    "@agentrail/notify": "workspace:*",
+    "@agentrail/orchestrator-temporal": "workspace:*",
+    "@agentrail/residency": "workspace:*",
+    "@agentrail/runner-native": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
+    "@agentrail/sandbox-kubernetes": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
+    "@agentrail/teams": "workspace:*",
+    "@agentrail/transport-nats": "workspace:*",
+    "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
+  }
+}
