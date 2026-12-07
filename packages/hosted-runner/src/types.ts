@@ -56,6 +56,7 @@ export type Exec = (
   signal: AbortSignal,
   input?: string,
   onChunk?: (data: Uint8Array) => void,
+  env?: NodeJS.ProcessEnv,
 ) => Promise<string>;
 
 export type CheckScriptRunner = (
@@ -79,6 +80,8 @@ export interface PrepareOptions {
   env?: NodeJS.ProcessEnv;
   /** Host-supplied check executor for native isolation (e.g. @agentrail/runner-native). */
   runNativeCheck?: CheckScriptRunner;
+  /** Maximum follow-up agent turns to fix genuine check regressions (default 1, 0 disables). */
+  checkRepairAttempts?: number;
 }
 
 export interface RunnerOptions extends PrepareOptions {

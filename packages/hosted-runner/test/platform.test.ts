@@ -111,12 +111,21 @@ describe("platform helpers", () => {
     expect(calls[0]?.command).toBe("C:\\Windows\\System32\\cmd.exe");
     expect(calls[0]?.verbatim).toBe(true);
 
+    const probeCalls: Array<{ cmd: string; args: readonly string[] }> = [];
     const caps = detectCapabilities({
       platform: "linux",
-      spawn: vi.fn((cmd: string) => ({
-        status: cmd === "claude" ? 0 : 1,
-      })) as unknown as typeof import("node:child_process").spawnSync,
+      spawn: vi.fn((cmd: string, args?: readonly string[]) => {
+        probeCalls.push({ cmd, args: args ?? [] });
+        return {
+          status: cmd === "claude" ? 0 : 1,
+        } as SpawnSyncReturns<Buffer>;
+      }) as unknown as typeof import("node:child_process").spawnSync,
     });
     expect(caps).toEqual({ docker: false, claude: true, codex: false, os: "linux" });
+    expect(probeCalls).toEqual([
+      { cmd: "docker", args: ["info"] },
+      { cmd: "claude", args: ["--version"] },
+      { cmd: "codex", args: ["--version"] },
+    ]);
   });
 });

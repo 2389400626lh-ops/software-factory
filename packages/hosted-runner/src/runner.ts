@@ -168,7 +168,7 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
                 ? "timeout"
                 : "agent_failed";
           log(
-            `Revision ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
+            `${job.runId} rev ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
           );
           report = {
             outcome: "failed",
@@ -189,10 +189,10 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
           : AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
         try {
           await post("report", { ...claim, ...report }, reportSignal);
-          log(`Revision ${job.revision} ${report.outcome}.`);
+          log(`${job.runId} rev ${job.revision} ${report.outcome}.`);
         } catch (error) {
           if (!signal.aborted) throw error;
-          log(`Revision ${job.revision} shutdown report skipped.`);
+          log(`${job.runId} rev ${job.revision} shutdown report skipped.`);
         }
       }
       if (options.once || signal.aborted) break;
@@ -231,8 +231,10 @@ export function parseRunnerArgs(
   const url = v.url ?? env.FACTORY_URL;
   const token = v.token ?? env.FACTORY_RUNNER_TOKEN;
   if (!url || !token) throw new Error("Expected --url and --token");
-  const agent = (v.agent ?? "auto") as RunnerAgent;
-  const checks = (v["skip-checks"] ? "skip" : (v.checks ?? "auto")) as RunnerCheckMode;
+  const agent = (v.agent ?? env.FACTORY_AGENT ?? "auto") as RunnerAgent;
+  const checks = (
+    v["skip-checks"] ? "skip" : (v.checks ?? env.FACTORY_CHECKS ?? "auto")
+  ) as RunnerCheckMode;
   if (agent !== "auto" && agent !== "claude" && agent !== "codex") {
     throw new Error("Invalid --agent");
   }

@@ -13,6 +13,8 @@ export const runnerFailureMessages = {
   secret_detected: "Proposed diff matched a secret pattern and was blocked before upload.",
   symlink_escape: "Proposed changes included an unsafe symlink outside the repository.",
   docker_required: "Docker is required to run isolated repository checks (or pass --skip-checks).",
+  runtime_mismatch:
+    "Local runner runtime (e.g. Node.js) does not satisfy the repository's minimum version requirement.",
   checks_failed: "Repository verification checks failed on the proposed changes.",
   timeout: "Local runner timed out while preparing this revision.",
 } as const;

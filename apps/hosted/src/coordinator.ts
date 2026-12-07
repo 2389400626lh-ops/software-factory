@@ -1242,6 +1242,14 @@ export function coordinator(
             reason: "executor_failed",
             detail: failureDetail(input.reasonCode),
           });
+          console.warn(
+            JSON.stringify({
+              event: "runner.failed",
+              runId,
+              revision: lease.revision,
+              reasonCode: code,
+            }),
+          );
         } else if (input.outcome === "prepared") {
           const task = taskOf(w, r);
           if (task.revision !== lease.revision) fail(409, "Revision changed");

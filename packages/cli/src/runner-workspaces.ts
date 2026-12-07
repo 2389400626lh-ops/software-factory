@@ -87,6 +87,11 @@ export async function ensureWorkspaceRepo(
     (await isCacheDirectory(ownerDir)) &&
     (await isCheckout(dir))
   ) {
+    if (remoteUrl) {
+      validateRemote(remoteUrl, repoFullName);
+      // Best-effort refresh so cached clones track newly pushed commits on origin.
+      await exec("git", ["fetch", "--prune", "origin"], dir, signal).catch(() => {});
+    }
     return dir;
   }
   if (!remoteUrl) return undefined;

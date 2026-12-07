@@ -1,5 +1,11 @@
 import { parseArgs } from "node:util";
-import { type IsolationMode, isIsolationMode, isolationModes } from "@agentrail/hosted-runner";
+import {
+  type IsolationMode,
+  isIsolationMode,
+  isolationModes,
+  type RunnerAgent,
+  type RunnerCheckMode,
+} from "@agentrail/hosted-runner";
 
 export type RunnerArgs =
   | { op: "doctor"; url?: string; json?: boolean }
@@ -14,6 +20,8 @@ export type RunnerArgs =
       repoDir?: string;
       workspaceDir?: string;
       isolation?: IsolationMode;
+      agent?: RunnerAgent;
+      checks?: RunnerCheckMode;
       dryRun?: boolean;
       once?: boolean;
       pollMs?: number;
@@ -98,6 +106,9 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
         token: stringOption,
         "repo-dir": stringOption,
         isolation: stringOption,
+        agent: stringOption,
+        checks: stringOption,
+        "skip-checks": booleanOption,
         "dry-run": booleanOption,
         once: booleanOption,
         "poll-ms": stringOption,
@@ -110,6 +121,9 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
       "repo-dir": repoDir,
       "workspace-dir": workspaceDir,
       isolation,
+      agent: rawAgent,
+      checks: rawChecks,
+      "skip-checks": skipChecks,
       once,
       "dry-run": dryRun,
       "poll-ms": rawPoll,
@@ -119,6 +133,24 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
     }
     if (isolation !== undefined && !isIsolationMode(isolation)) {
       return { ok: false, message: `--isolation expects ${isolationModes.join(", ")}` };
+    }
+    if (
+      rawAgent !== undefined &&
+      rawAgent !== "auto" &&
+      rawAgent !== "claude" &&
+      rawAgent !== "codex"
+    ) {
+      return { ok: false, message: "--agent expects auto, claude, or codex" };
+    }
+    const checks = skipChecks ? "skip" : rawChecks;
+    if (
+      checks !== undefined &&
+      checks !== "auto" &&
+      checks !== "docker" &&
+      checks !== "host" &&
+      checks !== "skip"
+    ) {
+      return { ok: false, message: "--checks expects auto, docker, host, or skip" };
     }
     const pollMs = rawPoll === undefined ? undefined : Number(rawPoll);
     if (rawPoll !== undefined && (!/^\d+$/.test(rawPoll) || !pollMs || pollMs > 2_147_483_647)) {
@@ -133,6 +165,8 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
         ...(repoDir && { repoDir }),
         ...(workspaceDir && { workspaceDir }),
         ...(isolation && { isolation }),
+        ...(rawAgent && { agent: rawAgent }),
+        ...(checks && { checks }),
         ...(once && { once }),
         ...(dryRun && { dryRun }),
         ...(pollMs && { pollMs }),
@@ -151,6 +185,7 @@ export const RUNNER_USAGE = `Run and inspect a local runner connected to a hoste
   factory runner logout [--url <origin>] [--json]
   factory runner run [--url <origin>] [--token <token>] [--repo-dir <dir>]
                      [--workspace-dir <dir>] [--isolation docker|native|preisolated]
+                     [--agent auto|claude|codex] [--checks auto|docker|host|skip | --skip-checks]
                      [--dry-run] [--once] [--poll-ms <ms>]
   factory runner doctor [--url <origin>] [--json]
   factory runner status [--workspace-dir <dir>] [--json]

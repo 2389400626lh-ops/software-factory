@@ -53,7 +53,9 @@ describe("runner workspace cache", () => {
     const calls: string[][] = [];
     const exec: Exec = async (program, args) => {
       calls.push([program, ...args]);
-      await mkdir(join(String(args.at(-1)), ".git"), { recursive: true });
+      if (args[0] === "clone") {
+        await mkdir(join(String(args.at(-1)), ".git"), { recursive: true });
+      }
       return "";
     };
     const options = { signal: new AbortController().signal, exec };
@@ -65,6 +67,9 @@ describe("runner workspace cache", () => {
       expect(await ensureWorkspaceRepo(cwd, "owner/project", options)).toBe(dir);
       expect(calls).toHaveLength(1);
       expect(calls[0]?.slice(0, -1)).toEqual(["git", "clone", "--", remoteUrl]);
+      expect(await ensureWorkspaceRepo(cwd, "owner/project", { ...options, remoteUrl })).toBe(dir);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toEqual(["git", "fetch", "--prune", "origin"]);
       expect(await readdir(join(cwd, "owner"))).toEqual(["project"]);
     } finally {
       await rm(cwd, { recursive: true, force: true });
