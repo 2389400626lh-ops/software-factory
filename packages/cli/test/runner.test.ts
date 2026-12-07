@@ -50,6 +50,11 @@ describe("factory runner", () => {
       "runner",
     );
     expect(parseArgs(["runner", "run", "--checks", "bogus"]).command).toBe("error");
+    expect(parseArgs(["runner", "run", "--allow-baseline-failures"])).toMatchObject({
+      command: "runner",
+      args: { op: "run", baselineTolerance: true },
+    });
+    expect(parseArgs(["runner", "run"])).not.toHaveProperty("args.baselineTolerance");
   });
 
   it("reports the active mode, required tools and health check as JSON", async () => {

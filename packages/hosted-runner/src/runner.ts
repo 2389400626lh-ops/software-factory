@@ -144,6 +144,7 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
                     isolation,
                     platform,
                     env,
+                    log,
                     ...(deps.runNativeCheck ? { runNativeCheck: deps.runNativeCheck } : {}),
                     onEvent(event) {
                       options.onEvent?.(event);
@@ -208,6 +209,12 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   }
 }
 
+/** Reads boolean environment switches such as `FACTORY_ALLOW_BASELINE_FAILURES=1`. */
+export function isTruthyFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
 export function parseRunnerArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -226,6 +233,7 @@ export function parseRunnerArgs(
       once: { type: "boolean" },
       "poll-ms": { type: "string" },
       "dry-run": { type: "boolean" },
+      "allow-baseline-failures": { type: "boolean" },
     },
   });
   const url = v.url ?? env.FACTORY_URL;
@@ -243,6 +251,8 @@ export function parseRunnerArgs(
   }
   const repoDir = v["repo-dir"] ?? env.FACTORY_REPO_DIR;
   const isolation = detectIsolation(v.isolation, env);
+  const baselineTolerance =
+    Boolean(v["allow-baseline-failures"]) || isTruthyFlag(env.FACTORY_ALLOW_BASELINE_FAILURES);
   return {
     url,
     token,
@@ -250,6 +260,7 @@ export function parseRunnerArgs(
     agent,
     checks,
     isolation,
+    ...(baselineTolerance && { baselineTolerance }),
     once: Boolean(v.once),
     dryRun: Boolean(v["dry-run"]),
     timeoutMs: Number(v["timeout-ms"] ?? DEFAULT_TIMEOUT_MS),

@@ -30,6 +30,10 @@ export interface Change {
   diff: string;
   summary: string;
   evidence: Record<RunnerGate, string>;
+  /** Gates whose check failed on the change and on the unmodified base (opt-in tolerance). */
+  baselineFailures?: RunnerGate[];
+  /** Commit the change was prepared against (may be newer than the operator's HEAD). */
+  baseSha?: string;
 }
 
 export interface RunnerCapabilities {
@@ -82,6 +86,13 @@ export interface PrepareOptions {
   runNativeCheck?: CheckScriptRunner;
   /** Maximum follow-up agent turns to fix genuine check regressions (default 1, 0 disables). */
   checkRepairAttempts?: number;
+  /**
+   * Accept a failing check when the unmodified base commit fails the same script. Off by default.
+   * Tolerated gates are reported as `baselineFailures` and recorded as inconclusive, never as passes.
+   */
+  baselineTolerance?: boolean;
+  /** Operator-facing progress messages (for example, a fresher base commit was selected). */
+  log?: (message: string) => void;
 }
 
 export interface RunnerOptions extends PrepareOptions {

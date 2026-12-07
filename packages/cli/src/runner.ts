@@ -5,6 +5,7 @@ import {
   type Exec,
   type IsolationMode,
   isolationModes,
+  isTruthyFlag,
   type Job,
   probeTool,
   type RunnerCapabilities,
@@ -188,12 +189,15 @@ async function runHosted(
   ) {
     throw new Error("Invalid FACTORY_CHECKS; expected auto, docker, host, or skip");
   }
+  const baselineTolerance =
+    args.baselineTolerance === true || isTruthyFlag(io.env.FACTORY_ALLOW_BASELINE_FAILURES);
   const metadata = { ...capabilities(io), version: io.version, arch: process.arch, isolation };
   await runRunner(
     {
       ...args,
       ...(rawAgent && { agent: rawAgent }),
       ...(rawChecks && { checks: rawChecks }),
+      ...(baselineTolerance && { baselineTolerance }),
       url,
       token,
       isolation,

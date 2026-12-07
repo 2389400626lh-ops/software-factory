@@ -12,6 +12,17 @@ import { redact } from "./failures.ts";
 import type { Telemetry } from "./types.ts";
 
 const limit = 1536 * 1024;
+/** Upper bound for the combined transcript of every agent turn in one revision. */
+export const TRANSCRIPT_LIMIT = limit;
+
+export interface CaptureTurnOptions {
+  /** 1-based turn number within the revision (repair turns follow the first). */
+  turn?: number;
+  /** Sequence number of this turn's first record, continuing the previous turn. */
+  firstSeq?: number;
+  /** Bytes still available for this turn's transcript. */
+  budget?: number;
+}
 
 // Work on decoded strings, including object keys, so escaping cannot hide a credential
 // or cause a replacement to consume a JSON delimiter.
@@ -30,6 +41,8 @@ export function syntheticTranscript(
   telemetry: Telemetry,
   path?: string,
   failed = false,
+  turn = 1,
+  firstSeq = 1,
 ): string {
   const events: HarnessEventBody[] = [
     { type: "turn.started" },
@@ -64,18 +77,22 @@ export function syntheticTranscript(
     },
     cost: { usd: telemetry.costUsd, source: "reported" },
   });
-  return events.map((e, i) => safeJson({ ...e, turn: 1, seq: i + 1 })).join("\n");
+  return events.map((e, i) => safeJson({ ...e, turn, seq: firstSeq + i })).join("\n");
 }
 
 export function captureTurn(
   agent: "claude" | "codex",
   sessionId: string,
   onEvent?: (e: HarnessEvent) => void,
+  options: CaptureTurnOptions = {},
 ) {
   const startedAt = Date.now();
+  const turn = options.turn ?? 1;
+  const firstSeq = options.firstSeq ?? 1;
+  const budget = Math.max(0, Math.min(limit, options.budget ?? limit));
   const tracker = createTurnTracker({
-    turn: 1,
-    firstSeq: 1,
+    turn,
+    firstSeq,
     mapper: agent === "claude" ? createClaudeStreamJsonMapper() : createCodexExecJsonMapper(),
     permissions: DEFAULT_PERMISSION_POLICY,
     maxMalformedEvents: 0,
@@ -95,19 +112,19 @@ export function captureTurn(
     if (event.type === "message.delta") return;
     if ((event.type === "usage" || event.type === "session.started") && event.model)
       model = redact(event.model).slice(0, 256);
-    let line = safeJson({ ...event, seq: lines.length + 1 });
+    let line = safeJson({ ...event, seq: firstSeq + lines.length });
     // Reserve room for the terminal record even when omitting large tool payloads.
     if (event.type === "turn.completed" && Buffer.byteLength(line) > 4095)
       line = safeJson({
         type: event.type,
-        seq: lines.length + 1,
+        seq: firstSeq + lines.length,
         turn: event.turn,
         status: event.status,
         usage: event.usage,
         cost: event.cost,
       });
     const size = Buffer.byteLength(line) + 1;
-    if (bytes + size <= limit - (event.type === "turn.completed" ? 0 : 4096)) {
+    if (bytes + size <= budget - (event.type === "turn.completed" ? 0 : 4096)) {
       lines.push(line);
       bytes += size;
     }
@@ -153,13 +170,15 @@ export function captureTurn(
           usage.outputTokens >= 0 && { outputTokens: usage.outputTokens }),
         costUsd: cost.usd !== null && Number.isFinite(cost.usd) && cost.usd >= 0 ? cost.usd : 0,
       };
+      const transcript = structured
+        ? lines.join("\n")
+        : syntheticTranscript(sessionId, plain, telemetry, undefined, failed, turn, firstSeq);
       return {
         output: result?.match(/^diff --git /m) ? result : rawDiff || plain || result || output,
         failed: structured && status !== "completed",
         telemetry,
-        transcript: structured
-          ? lines.join("\n")
-          : syntheticTranscript(sessionId, plain, telemetry, undefined, failed),
+        transcript: Buffer.byteLength(transcript) + 1 <= budget ? transcript : "",
+        records: transcript ? transcript.split("\n").length : 0,
       };
     },
   };

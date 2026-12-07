@@ -1,11 +1,11 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readlink, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readlink, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { isScriptExitFailure, lstatIfPresent, verifyScripts } from "./checks.ts";
-import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./failures.ts";
+import { CheckScriptError, isManifestPath, lstatIfPresent, runChecks } from "./checks.ts";
+import { diagnostic, type RunnerFailureCode, RunnerPrepareError, redact } from "./failures.ts";
 import { buildSpawnSpec, detectIsolation } from "./platform.ts";
-import { captureTurn } from "./transcript.ts";
+import { captureTurn, TRANSCRIPT_LIMIT } from "./transcript.ts";
 import type {
   Change,
   CheckScriptRunner,
@@ -13,10 +13,14 @@ import type {
   Job,
   PrepareOptions,
   RunnerCapabilities,
+  RunnerGate,
 } from "./types.ts";
 
 export type { Change, CheckScriptRunner, Exec, Job, PrepareOptions, RunnerCapabilities };
 export { RunnerPrepareError };
+
+/** Characters of combined stdout/stderr kept on a failed command for diagnosis. */
+const OUTPUT_TAIL = 16_384;
 
 export function createExecutor(
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
@@ -91,8 +95,12 @@ export function createExecutor(
           if (error) {
             const err = new Error(
               `${program} failed (${error.code ?? error.signal ?? "unknown"}): ${diagnostic(stderr ?? "")}`,
-            ) as Error & { exitCode?: number };
+            ) as Error & { exitCode?: number; output?: string };
             if (typeof error.code === "number") err.exitCode = error.code;
+            // Compilers and linters report on stdout, so keep both streams (redacted first,
+            // so truncation cannot cut a credential and expose its tail).
+            const output = [stdout, stderr].filter(Boolean).join("\n");
+            if (output) err.output = redact(output).slice(-OUTPUT_TAIL);
             reject(err);
           } else {
             accept(stdout);
@@ -158,7 +166,7 @@ export async function resolveFresherBaseCommit(
   exec: Exec,
   repo: string,
   signal: AbortSignal,
-): Promise<{ ref: string; sha: string; behind: number } | null> {
+): Promise<{ ref: string; sha: string; behind: number; from: string } | null> {
   const headSha = (
     await exec("git", ["rev-parse", "--verify", "HEAD"], repo, signal).catch(() => "")
   ).trim();
@@ -201,7 +209,7 @@ export async function resolveFresherBaseCommit(
   ).trim();
   const behind = Number(behindRaw);
   if (!Number.isSafeInteger(behind) || behind <= 0) return null;
-  return { ref: remoteRef.replace(/^refs\/remotes\//, ""), sha: remoteSha, behind };
+  return { ref: remoteRef.replace(/^refs\/remotes\//, ""), sha: remoteSha, behind, from: headSha };
 }
 
 async function checkLinks(cwd: string, paths: string[]) {
@@ -281,6 +289,18 @@ function mergeTelemetry(
   };
 }
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+
+/** Readable, redacted tail of a failed check for the repair prompt. */
+function checkFailureDetail(error: CheckScriptError): string {
+  const text = redact(error.output || error.message)
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?![\n\t])\p{Cc}/gu, " ")
+    .trim();
+  return text.length > 4000 ? `...${text.slice(-4000)}` : text;
+}
+
 async function collectAndValidateDiff(
   run: (name: string, args: string[], input?: string) => Promise<string>,
   cwd: string,
@@ -332,7 +352,22 @@ export async function prepareChange(
   let stage: RunnerFailureCode = "repo_mismatch";
   let capture: ReturnType<typeof captureTurn> | undefined;
   let trace: Pick<Change, "transcript" | "telemetry"> = {};
+  let turn = 0;
+  let nextSeq = 1;
+  // A check failure the repair turn has not resolved yet; it outranks a later timeout.
+  let pendingCheckFailure: CheckScriptError | undefined;
   let tmp: string | undefined;
+  // Keep every turn's records: the first turn wrote most of the change.
+  const settle = (finished: ReturnType<ReturnType<typeof captureTurn>["finish"]>) => {
+    capture = undefined;
+    nextSeq += finished.records;
+    const transcript = [trace.transcript, finished.transcript].filter(Boolean).join("\n");
+    trace = {
+      ...(transcript && { transcript }),
+      telemetry: mergeTelemetry(trace.telemetry, finished.telemetry),
+    };
+    return finished;
+  };
   try {
     if ((await repositoryOrigin(exec, repo, signal)).toLowerCase() !== job.repo.toLowerCase())
       throw new RunnerPrepareError("repo_mismatch");
@@ -345,26 +380,77 @@ export async function prepareChange(
       tmp,
       signal,
     );
-    const fresher = await resolveFresherBaseCommit(exec, repo, signal).catch(() => null);
-    if (fresher) {
-      await exec("git", ["fetch", "--no-tags", "--", repo, fresher.sha], cwd, signal);
-      await exec("git", ["checkout", "--detach", "FETCH_HEAD"], cwd, signal);
-    }
     const run = (name: string, args: string[], input?: string) =>
       exec(name, args, cwd, signal, input);
+    // Checks link the operator's node_modules into this clone. A `node_modules/` ignore rule
+    // matches directories only, not that symlink, so exclude it for every later diff.
+    await mkdir(join(cwd, ".git", "info"), { recursive: true });
+    await appendFile(join(cwd, ".git", "info", "exclude"), "\n/node_modules\n");
+
+    let baseManifestChanged = false;
+    const fresher = await resolveFresherBaseCommit(exec, repo, signal).catch(() => null);
+    if (fresher) {
+      const moved = await run("git", ["fetch", "--no-tags", "--", repo, fresher.sha])
+        .then(() => run("git", ["checkout", "--detach", "FETCH_HEAD"]))
+        .then(
+          () => true,
+          () => false,
+        );
+      signal.throwIfAborted();
+      if (moved) {
+        // The operator's node_modules match their checkout, not the fresher base.
+        const drift = await run("git", [
+          "diff",
+          "--name-only",
+          "--no-renames",
+          "-z",
+          fresher.from,
+          fresher.sha,
+        ]).catch(() => null);
+        baseManifestChanged = drift === null || drift.split("\0").some(isManifestPath);
+        options.log?.(
+          `Preparing on ${diagnostic(fresher.ref)} (${fresher.sha.slice(0, 12)}), ${fresher.behind} commit(s) ahead of the local checkout${baseManifestChanged ? "; dependency manifests differ, so host checks treat dependencies as changed" : ""}.`,
+        );
+      } else {
+        options.log?.(
+          `Could not check out ${diagnostic(fresher.ref)}; preparing on the local checkout instead.`,
+        );
+      }
+    }
+    const headSha = (await run("git", ["rev-parse", "--verify", "HEAD"]).catch(() => ""))
+      .trim()
+      .toLowerCase();
+    const baseSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha) ? headSha : undefined;
 
     const runAgent = async (prompt: string, turnSuffix = "") => {
       stage = "agent_failed";
-      capture = captureTurn(agent, `${job.runId}-${job.revision}${turnSuffix}`, options.onEvent);
-      const raw = await exec(agent, agentArgs(agent), cwd, signal, prompt, capture.chunk);
-      const finished = capture.finish(raw, false);
-      capture = undefined;
-      trace = {
-        transcript: finished.transcript,
-        telemetry: mergeTelemetry(trace.telemetry, finished.telemetry),
-      };
+      turn += 1;
+      const turnCapture = captureTurn(
+        agent,
+        `${job.runId}-${job.revision}${turnSuffix}`,
+        options.onEvent,
+        {
+          turn,
+          firstSeq: nextSeq,
+          budget:
+            TRANSCRIPT_LIMIT - (trace.transcript ? Buffer.byteLength(trace.transcript) + 1 : 0),
+        },
+      );
+      capture = turnCapture;
+      const raw = await exec(agent, agentArgs(agent), cwd, signal, prompt, turnCapture.chunk);
+      const finished = settle(turnCapture.finish(raw, false));
       if (finished.failed) throw new RunnerPrepareError("agent_failed");
       return finished.output;
+    };
+
+    // Return the clone to "agent edits only" before a repair turn: drop files the checks
+    // wrote and unlink the operator's node_modules so the agent cannot write through it.
+    const resetAfterChecks = async () => {
+      const link = join(cwd, "node_modules");
+      if ((await lstatIfPresent(link))?.isSymbolicLink()) await unlink(link);
+      await run("git", ["checkout-index", "--all", "--force"]);
+      await run("git", ["clean", "-d", "--force", "--quiet"]);
+      await run("git", ["reset", "--quiet"]);
     };
 
     const initialPrompt = [
@@ -380,33 +466,47 @@ export async function prepareChange(
     let diff = "";
     let changed: string[] = [];
     let evidence: Change["evidence"] | undefined;
+    let baselineFailures: RunnerGate[] = [];
 
     for (let attempt = 0; ; attempt += 1) {
       stage = "patch_invalid";
       ({ diff, changed } = await collectAndValidateDiff(run, cwd, output));
       stage = "checks_failed";
       try {
-        evidence = await verifyScripts(exec, repo, cwd, signal, caps, changed, options.checks, {
-          isolation,
-          platform,
-          ...(options.env ? { env: options.env } : {}),
-          ...(options.runNativeCheck ? { runNativeCheck: options.runNativeCheck } : {}),
-        });
+        ({ evidence, baselineFailures } = await runChecks(
+          exec,
+          repo,
+          cwd,
+          signal,
+          caps,
+          changed,
+          options.checks,
+          {
+            isolation,
+            platform,
+            baseManifestChanged,
+            ...(options.baselineTolerance === true && { baselineTolerance: true }),
+            ...(options.env ? { env: options.env } : {}),
+            ...(options.runNativeCheck ? { runNativeCheck: options.runNativeCheck } : {}),
+          },
+        ));
+        pendingCheckFailure = undefined;
         break;
       } catch (checkError) {
-        const canRepair =
-          attempt < maxRepairAttempts &&
-          !signal.aborted &&
-          options.checks !== "docker" &&
-          !(checkError instanceof RunnerPrepareError) &&
-          isScriptExitFailure(checkError);
-        if (!canRepair) throw checkError;
-        await run("git", ["reset"]);
-        const detail = diagnostic(checkError instanceof Error ? checkError.message : "");
+        if (
+          !(checkError instanceof CheckScriptError) ||
+          attempt >= maxRepairAttempts ||
+          signal.aborted
+        )
+          throw checkError;
+        pendingCheckFailure = checkError;
+        await resetAfterChecks();
+        const detail = checkFailureDetail(checkError);
         output = await runAgent(
           [
             "Verification checks failed after your edits. Fix the failing check errors below directly in the repository without committing or touching protected paths (.git, .github, .env, .claude, auth, billing, migrations, infra, .factory). Finish with a brief 1-2 sentence summary.",
-            detail,
+            `Failing check script: ${checkError.script} (exit code ${checkError.exitCode ?? "unknown"}).`,
+            detail && `Check output (tail):\n${detail}`,
           ]
             .filter(Boolean)
             .join("\n\n"),
@@ -419,6 +519,8 @@ export async function prepareChange(
       diff,
       summary: job.title,
       evidence,
+      ...(baselineFailures.length > 0 && { baselineFailures }),
+      ...(baseSha && { baseSha }),
       ...trace,
     };
   } catch (error) {
@@ -426,17 +528,16 @@ export async function prepareChange(
       error instanceof RunnerPrepareError && error.code === "secret_detected"
         ? error
         : signal.aborted
-          ? new RunnerPrepareError("timeout")
+          ? pendingCheckFailure
+            ? new RunnerPrepareError(
+                "checks_failed",
+                `${pendingCheckFailure.message} The repair turn did not finish before the deadline.`,
+              )
+            : new RunnerPrepareError("timeout")
           : error instanceof RunnerPrepareError
             ? error
             : new RunnerPrepareError(stage, error instanceof Error ? error.message : "");
-    if (capture) {
-      const finished = capture.finish("", true);
-      trace = {
-        transcript: finished.transcript,
-        telemetry: mergeTelemetry(trace.telemetry, finished.telemetry),
-      };
-    }
+    if (capture) settle(capture.finish("", true));
     if (trace.telemetry) failure.telemetry = trace.telemetry;
     if (failure.code !== "secret_detected" && trace.transcript)
       failure.transcript = trace.transcript;

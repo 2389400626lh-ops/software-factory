@@ -255,6 +255,80 @@ it("binds the claimed revision and artifact to its workspace and completes a key
   }
 });
 
+it("records baseline-tolerated checks as inconclusive with the base commit, not as passes", async () => {
+  const f = await fixture();
+  try {
+    const c = f.client();
+    await c.register();
+    const w = await c.workspace(),
+      root = `/api/hosted/workspaces/${w.id}`;
+    await c.json("POST", `${root}/repos`, repo, 201);
+    const { token } = await enroll(c, w.id);
+    await send(f, token, "heartbeat", { capabilities: { claude: true } });
+    const form = { title: "Revise the readme", repo: repo.fullName };
+    await c.json("POST", "/api/v0/estimate", form);
+    const { runId } = await c.json<{ runId: string }>("POST", "/api/v0/work-items", form, 202),
+      path = `/api/v0/runs/${runId}`;
+    expect(await claim(f, token)).toMatchObject({ runId, revision: 1 });
+    const diff =
+      "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
+    const baseSha = "a".repeat(40);
+    const report = {
+      runId,
+      revision: 1,
+      outcome: "prepared",
+      diff,
+      summary: "Readme update",
+      evidence: { tests: "pnpm run test failed on proposed changes and also fails on the base." },
+      baselineFailures: ["tests"],
+      baseSha,
+    };
+    for (const invalid of [
+      { baselineFailures: ["secret_scan"] },
+      { baselineFailures: "tests" },
+      { baseSha: "HEAD" },
+    ])
+      expect((await send(f, token, "report", { ...report, ...invalid })).status).toBe(400);
+    expect((await send(f, token, "report", report)).status).toBe(200);
+    const detail = await c.json<RunDetailResponse>("GET", path);
+    for (const e of detail.events) expect(validate("Event", e).ok).toBe(true);
+    const results = Object.fromEntries(
+      detail.events.flatMap((e) =>
+        e.type === "gate.result_recorded" ? [[e.payload.gate, e.payload]] : [],
+      ),
+    );
+    expect(results.tests).toMatchObject({ result: "inconclusive", baseSha });
+    for (const gate of ["protected_paths", "secret_scan", "typecheck", "lint"])
+      expect(results[gate]).toMatchObject({ result: "pass", baseSha });
+    expect(detail.events.find((e) => e.type === "gate.pass_completed")?.payload).toMatchObject({
+      outcome: "inconclusive",
+    });
+    // A person still decides: the run waits for approval and the gate is in the inbox.
+    expect(detail.run.status).toBe("awaiting_approval");
+    expect(JSON.stringify(await c.json("GET", "/api/v0/inbox"))).toContain(`inconclusive:`);
+    const approval = detail.approvals![0]!;
+    await c.json(
+      "POST",
+      `${path}/actions`,
+      {
+        kind: "decide",
+        decision: "approve",
+        approvalId: approval.approvalId,
+        bindsTo: approval.bindsTo,
+      },
+      202,
+    );
+    let status = detail.run.status;
+    for (let i = 0; i < 100 && status !== "succeeded"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      status = (await c.json<RunDetailResponse>("GET", path)).run.status;
+    }
+    expect(status).toBe("succeeded");
+  } finally {
+    await f.close();
+  }
+});
+
 it("verifies setup tokens and queues BYO work before a runner connects", async () => {
   const f = await fixture({ executorMode: "byo_worker" });
   try {
