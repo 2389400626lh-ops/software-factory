@@ -450,6 +450,34 @@ export type InterdiffSummary = {
   diff?: string;
 };
 
+/**
+ * One version of the run's change as its evidence card recorded it: the commits it pointed at and
+ * the files it touched. Over the API there is one per evidence card; the fixtures set them directly.
+ */
+export type ArtifactVersion = {
+  hash: string;
+  version?: number;
+  /** The commit at the head of the change */
+  headSha?: string;
+  base?: { ref: string; sha: string };
+  /** `git patch-id` of the change; equal patch-ids mean the same code change */
+  patchId?: string;
+  repo?: string;
+  /** The pull request's page, when one was open for this version */
+  prUrl?: string;
+  files?: FileChange[];
+  diffStat?: DiffStat;
+};
+
+/** Why earlier decisions on an approval stopped counting (`approval.invalidated`). */
+export type ApprovalInvalidation = {
+  approvalId: string;
+  cause: "new_artifact_version" | "base_changed" | "approver_ineligible";
+  fromHash: string;
+  toHash: string;
+  at: number;
+};
+
 /** How a verified pull request ended on the forge. */
 export type ChangeResolution = {
   kind: "merged" | "closed";
@@ -477,6 +505,10 @@ export type RunDetail = RunSummary & {
   question?: Question;
   /** Set when the artifact changed after someone approved an earlier version */
   interdiff?: InterdiffSummary;
+  /** Every version of the change, newest first, with its commits and files */
+  versions?: ArtifactVersion[];
+  /** Approvals whose decisions stopped counting, in log order */
+  invalidations?: ApprovalInvalidation[];
   /** A verify-only run's pull request was merged or closed on the forge (`change.resolved`) */
   resolution?: ChangeResolution;
   /** Artifact-type specific payloads, rendered by the Artifact tab */

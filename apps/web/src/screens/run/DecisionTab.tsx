@@ -13,7 +13,6 @@ import { TextArea } from "../../components/ui/text-area.tsx";
 import { toast } from "../../components/ui/toaster.tsx";
 import { NOT_AVAILABLE } from "../../data/client.ts";
 import { useCaps, useDiffViewed, useFactory, useMe, usePeople } from "../../data/react.tsx";
-import { plural } from "../../lib/format.ts";
 import {
   bindingOf,
   checkApproval,
@@ -27,7 +26,9 @@ import {
 } from "../../model/approval.ts";
 import { short } from "../../model/events.ts";
 import { diagnoseRun } from "../../model/failure.ts";
+import { sinceApproval } from "../../model/since-approval.ts";
 import type { Decision, RunDetail } from "../../model/types.ts";
+import { SinceApprovalPanel } from "./SinceApprovalPanel.tsx";
 import type { RunTab } from "./tabs.ts";
 
 const DECIDED: Record<Decision, string> = {
@@ -69,12 +70,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
   const canStart = canDecide && hard.length === 0 && !diffMissing;
   const canSendBack = canDecide && (run.policy?.eligible.includes(me.id) ?? false);
   const waiting = run.state === "awaiting_approval";
-  const myLatest = latestDecisions(run.approvals).find((a) => a.approverId === me.id);
-  const myStale =
-    myLatest &&
-    artifact &&
-    myLatest.decision === "approve" &&
-    bindingOf(myLatest, artifact) === "stale";
+  const since = sinceApproval(run, me.id);
   const q =
     run.policy && artifact ? quorumStatus(run, run.policy, run.approvals, artifact, people) : null;
 
@@ -202,29 +198,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
             </Section>
           )}
 
-          {run.interdiff &&
-            artifact &&
-            (myStale ||
-              run.approvals.some(
-                (a) =>
-                  a.artifactHash === run.interdiff?.fromHash && bindingOf(a, artifact) === "stale",
-              )) && (
-              <Section title={myStale ? "Changed since you approved" : "Changed since an approval"}>
-                <div className="sf-interdiff">
-                  <p>
-                    <span className="sf-s" data-s="stale">
-                      ↻ Approval of <code>{short(run.interdiff.fromHash)}</code> no longer counts.
-                    </span>{" "}
-                    Now <code>{short(run.interdiff.toHash)}</code>: {run.interdiff.why}.{" "}
-                    <span className="sf-mono">
-                      +{run.interdiff.added} −{run.interdiff.removed} in{" "}
-                      {plural(run.interdiff.files, "file")}
-                    </span>
-                  </p>
-                  {run.interdiff.diff && <DiffView diff={run.interdiff.diff} />}
-                </div>
-              </Section>
-            )}
+          {since && <SinceApprovalPanel since={since} people={people} />}
 
           <Section
             title="Evidence · verified in a fresh sandbox"
