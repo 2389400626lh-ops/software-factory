@@ -8,7 +8,12 @@ import { DiffView, Hash, Section } from "../../components/bits.tsx";
 import { toast } from "../../components/ui/toaster.tsx";
 import { plural } from "../../lib/format.ts";
 import { short } from "../../model/events.ts";
-import type { FileDelta, Recheck, SinceApproval } from "../../model/since-approval.ts";
+import {
+  type FileDelta,
+  type Recheck,
+  type SinceApproval,
+  shortSha,
+} from "../../model/since-approval.ts";
 import { semanticOfGate } from "../../model/states.ts";
 import type { ArtifactVersion, GateResult, Principal } from "../../model/types.ts";
 import { EvidenceLinks } from "./GatesTab.tsx";
@@ -57,7 +62,8 @@ function Revision({ v }: { v: ArtifactVersion }) {
       {v.headSha && (
         <>
           {" "}
-          <span className="sf-muted">head</span> <code title={v.headSha}>{short(v.headSha)}</code>
+          <span className="sf-muted">head</span>{" "}
+          <code title={v.headSha}>{shortSha(v.headSha)}</code>
         </>
       )}
       {v.base && (
@@ -65,7 +71,7 @@ function Revision({ v }: { v: ArtifactVersion }) {
           {" "}
           <span className="sf-muted">on</span>{" "}
           <code title={v.base.sha}>
-            {v.base.ref} @ {short(v.base.sha)}
+            {v.base.ref} @ {shortSha(v.base.sha)}
           </code>
         </>
       )}
@@ -238,7 +244,7 @@ export function SinceApprovalPanel({
             {since.to.headSha && (
               <span className="sf-muted">
                 {" "}
-                · head <code>{short(since.to.headSha)}</code>
+                · head <code>{shortSha(since.to.headSha)}</code>
               </span>
             )}
             {since.checks.length > 0 && (

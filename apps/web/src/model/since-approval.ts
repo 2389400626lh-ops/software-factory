@@ -94,7 +94,9 @@ export type SinceApproval = {
   checks: Recheck[];
 };
 
-const short = (sha: string) => sha.slice(0, 7);
+/** A git commit in its usual 7-character form. */
+export const shortSha = (sha: string) => sha.slice(0, 7);
+const short = shortSha;
 
 /** The version with this hash, from the run's versions or, for the current one, its artifact. */
 export function versionOf(run: RunDetail, hash: string): ArtifactVersion {

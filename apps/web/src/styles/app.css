@@ -888,6 +888,28 @@ h3 {
 .sf-interdiff p {
   margin: 0;
 }
+.sf-coverage {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-sunken);
+  font-size: 12px;
+}
+.sf-coverage p {
+  margin: 0;
+}
+.sf-coverage__later {
+  display: grid;
+  gap: 2px;
+  color: var(--sf-muted);
+}
+.sf-gate__evidence {
+  padding: 0 0 6px 24px;
+  font-size: 11.5px;
+}
 .sf-since__revs {
   font-size: 12px;
 }
