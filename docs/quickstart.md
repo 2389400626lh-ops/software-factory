@@ -184,6 +184,14 @@ spec:
 
 Then run `factory validate` again. Measured: this image took 17 seconds for a project with no dependencies, with the base image already pulled. Your dependencies set the real time.
 
+Then check that the image can run your gates, and that they pass on your default branch before any change touches it:
+
+```sh
+factory baseline
+```
+
+Success: every command gate passes, for example `✓ tests  pass: Command exited with code 0`, and the last line says a failure on a change will be the change's own. `factory baseline` runs the command gates (tests, lint, type-check, build) once on your current commit, in the same sandbox and image the verifier uses. A gate that already fails here would fail on every change too, so fix it, or its command in the runner file, first. Exit code 3 means a gate couldn't run at all: usually Docker isn't running or the image is missing something. The commit is checked out fresh, so uncommitted changes aren't included. Gates that need a change (fail-to-pass, diff limits, protected paths) are listed, not run.
+
 For Python or Go, start from an image with Python 3.12+ and your toolchain, and install your dependencies the same way. For a fuller example, see [`action/runner/Dockerfile.agent`](../action/runner/Dockerfile.agent) in this repository: it pins its base images by digest. When `package-lock.json` (or your lockfile) changes, rebuild the image.
 
 Commit `.factory/` and `.vscode/settings.json`, and push them to your default branch. `factory up` reads `.factory/` from your clone when it starts. After you edit it, restart `factory up`.
