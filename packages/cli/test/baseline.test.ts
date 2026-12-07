@@ -4,21 +4,113 @@
  * already fails is reported as the baseline's failure, uncommitted changes are left out, and a
  * missing or broken `.factory/` is a usage error.
  */
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type FixtureRepo, factoryFiles, fixtureRepo } from "../../verify/test/support.ts";
 import { parseArgs } from "../src/args.ts";
 import { type BaselineResult, defaultWorkflow, runBaseline } from "../src/baseline.ts";
 import { BASELINE_EXIT, parseBaselineArgs } from "../src/baseline-args.ts";
 import { run, runAsync } from "../src/main.ts";
 
-let repo: FixtureRepo;
+const exec = promisify(execFile);
+type Files = Record<string, string>;
+
+/** A temporary git repository on `main`; `commit` writes files and returns the new commit. */
+function fixtureRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "sf-baseline-"));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: dir,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = async (...args: string[]) =>
+    (await exec("git", args, { cwd: dir, env })).stdout.trim();
+  return {
+    dir,
+    init: () => git("init", "--template=", "--initial-branch=main"),
+    async commit(files: Files) {
+      for (const [path, content] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), content);
+      }
+      await git("add", "-A");
+      await git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "fixture",
+      );
+      return git("rev-parse", "HEAD");
+    },
+    dispose: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/** A verify-only `.factory/`: one gate stage with two diff checks and a `tests` command gate. */
+function factoryFiles(extra: Files = {}): Files {
+  return {
+    ".factory/factory.yaml": `apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: fixture }
+spec:
+  intake:
+    sources:
+      - id: verify_prs
+        type: github.pull_request
+        filter: { labels: ["factory:verify"] }
+        workflow: verify.pull-request
+  pools:
+    laptop:
+      providers: [{ type: docker, isolation: container }]
+  routing:
+    - { default: laptop }
+  defaults: { runner: fixture }
+`,
+    ".factory/workflows/verify.pull-request.yaml": `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: verify.pull-request, domain: software, version: 1 }
+spec:
+  stages:
+    - id: verify
+      kind: gate
+      gates: [protected_paths, diff_limits, tests]
+  gates:
+    diff_limits: { kind: builtin.diff_limits, max_files: 20, max_lines: 400, enforcement: hard_mandatory }
+    tests: { kind: command, run: "{{ runner.verify_commands.test }}", timeout: 2m, enforcement: hard_mandatory }
+`,
+    ".factory/gates/protected_paths.yaml": `apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: protected_paths }
+spec: { kind: builtin.protected_paths, enforcement: hard_mandatory }
+`,
+    ".factory/runners/fixture.yaml": `apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: fixture }
+spec:
+  verify_commands: { test: "sh ./check.sh" }
+`,
+    "check.sh": "grep -q '^ok$' status.txt\n",
+    "status.txt": "ok\n",
+    ...extra,
+  };
+}
+
+let repo: ReturnType<typeof fixtureRepo>;
 beforeEach(async () => {
-  repo = await fixtureRepo("sf-baseline-");
+  repo = fixtureRepo();
+  await repo.init();
 });
-afterEach(async () => {
-  await repo.dispose();
+afterEach(() => {
+  repo.dispose();
 });
 
 const args = (more: string[] = []) => {

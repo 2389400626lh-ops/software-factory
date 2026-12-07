@@ -149,7 +149,7 @@ export function SinceApprovalPanel({
           <dd>
             <Revision v={since.to} />
           </dd>
-          {(since.from.patchId || since.to.patchId) && (
+          {since.from.patchId && since.to.patchId && (
             <>
               <dt>Patch</dt>
               <dd>
