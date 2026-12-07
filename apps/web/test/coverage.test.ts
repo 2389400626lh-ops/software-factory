@@ -13,14 +13,11 @@ import { manualScheduler, NOW } from "./helpers.ts";
 
 const G = (head: string) => `${head}${"0".repeat(40 - head.length)}`;
 
-const within = (el: ReactNode) =>
-  renderToStaticMarkup(
-    // biome-ignore lint/correctness/noChildrenProp: FactoryProvider requires children in its props type.
-    createElement(FactoryProvider, {
-      client: createFixtureClient({ scheduler: manualScheduler() }),
-      children: el,
-    }),
-  );
+const within = (el: ReactNode) => {
+  const client = createFixtureClient({ scheduler: manualScheduler() });
+  // biome-ignore lint/correctness/noChildrenProp: FactoryProvider requires children in its props type.
+  return renderToStaticMarkup(createElement(FactoryProvider, { client, children: el }));
+};
 
 describe("coverageOf", () => {
   it("names the head and base the gates ran on, and what they don't cover", () => {
