@@ -1,4 +1,13 @@
-export { lstatIfPresent, type VerifyScriptsOptions, verifyScripts } from "./checks.ts";
+export {
+  type CheckMode,
+  type CheckResults,
+  CheckScriptError,
+  isScriptExitFailure,
+  lstatIfPresent,
+  runChecks,
+  type VerifyScriptsOptions,
+  verifyScripts,
+} from "./checks.ts";
 export {
   diagnostic,
   failureDetail,
@@ -30,7 +39,7 @@ export {
   repositoryOrigin,
   resolveFresherBaseCommit,
 } from "./prepare.ts";
-export { parseRunnerArgs, runRunner, runRunnerCli } from "./runner.ts";
+export { isTruthyFlag, parseRunnerArgs, runRunner, runRunnerCli } from "./runner.ts";
 export {
   compareSemver,
   formatSemver,
@@ -41,7 +50,13 @@ export {
   resolveHostNodeEnv,
   type SemverTuple,
 } from "./runtime-env.ts";
-export { captureTurn, safeJson, syntheticTranscript } from "./transcript.ts";
+export {
+  type CaptureTurnOptions,
+  captureTurn,
+  safeJson,
+  syntheticTranscript,
+  TRANSCRIPT_LIMIT,
+} from "./transcript.ts";
 export {
   type Change,
   type CheckScriptRunner,

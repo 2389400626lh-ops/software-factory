@@ -22,6 +22,7 @@ export type RunnerArgs =
       isolation?: IsolationMode;
       agent?: RunnerAgent;
       checks?: RunnerCheckMode;
+      baselineTolerance?: boolean;
       dryRun?: boolean;
       once?: boolean;
       pollMs?: number;
@@ -110,6 +111,7 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
         checks: stringOption,
         "skip-checks": booleanOption,
         "dry-run": booleanOption,
+        "allow-baseline-failures": booleanOption,
         once: booleanOption,
         "poll-ms": stringOption,
       },
@@ -126,6 +128,7 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
       "skip-checks": skipChecks,
       once,
       "dry-run": dryRun,
+      "allow-baseline-failures": allowBaselineFailures,
       "poll-ms": rawPoll,
     } = values;
     if ([url, token, repoDir, workspaceDir].some((value) => value !== undefined && !value.trim())) {
@@ -169,6 +172,7 @@ export function parseRunnerCommand([op, ...args]: readonly string[]): RunnerPars
         ...(checks && { checks }),
         ...(once && { once }),
         ...(dryRun && { dryRun }),
+        ...(allowBaselineFailures && { baselineTolerance: true }),
         ...(pollMs && { pollMs }),
       },
     };
@@ -186,6 +190,7 @@ export const RUNNER_USAGE = `Run and inspect a local runner connected to a hoste
   factory runner run [--url <origin>] [--token <token>] [--repo-dir <dir>]
                      [--workspace-dir <dir>] [--isolation docker|native|preisolated]
                      [--agent auto|claude|codex] [--checks auto|docker|host|skip | --skip-checks]
+                     [--allow-baseline-failures]
                      [--dry-run] [--once] [--poll-ms <ms>]
   factory runner doctor [--url <origin>] [--json]
   factory runner status [--workspace-dir <dir>] [--json]

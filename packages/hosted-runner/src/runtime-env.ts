@@ -45,7 +45,21 @@ export function formatSemver(v: SemverTuple): string {
   return `${v[0]}.${v[1]}.${v[2]}`;
 }
 
+/** Parses a possibly partial version ("22", "22.x", "22.12") and counts its numeric parts. */
+function parsePartial(raw: string): { version: SemverTuple; parts: number } | null {
+  const version = parseSemver(raw.replace(/\.[xX*]/g, ".0"));
+  if (!version) return null;
+  const parts = raw
+    .replace(/^v/, "")
+    .split(".")
+    .filter((part) => /^\d+$/.test(part)).length;
+  return { version, parts };
+}
+
 function minFromRangeBranch(branch: string): SemverTuple | null {
+  // Hyphen range "A - B": the lower bound is A.
+  const hyphen = /^\s*(\S+)\s+-\s+\S+\s*$/.exec(branch);
+  if (hyphen?.[1]) return parsePartial(hyphen[1])?.version ?? null;
   let min: SemverTuple | null = null;
   // Match lower-bound comparators (>=, >, ^, ~) or bare version specs (22, 22.x, 22.12.0).
   const tokens = branch
@@ -54,13 +68,18 @@ function minFromRangeBranch(branch: string): SemverTuple | null {
     .filter(Boolean);
   for (const token of tokens) {
     if (token.startsWith("<")) continue;
-    const stripped = token.replace(/^(?:>=|>|\^|~|=)/, "").replace(/\.[xX*]/g, ".0");
-    const parsed = parseSemver(stripped);
-    if (!parsed) continue;
+    const partial = parsePartial(token.replace(/^(?:>=|>|\^|~|=)/, ""));
+    if (!partial) continue;
+    const [major, minor, patch] = partial.version;
+    // ">22" excludes all of 22.x, ">22.1" all of 22.1.x, ">22.1.2" only that release.
     const floor: SemverTuple =
       token.startsWith(">") && !token.startsWith(">=")
-        ? [parsed[0], parsed[1], parsed[2] + 1]
-        : parsed;
+        ? partial.parts <= 1
+          ? [major + 1, 0, 0]
+          : partial.parts === 2
+            ? [major, minor + 1, 0]
+            : [major, minor, patch + 1]
+        : partial.version;
     if (!min || compareSemver(floor, min) > 0) min = floor;
   }
   return min;
@@ -116,6 +135,7 @@ function probeNodeVersion(
   env: NodeJS.ProcessEnv,
   spawn: typeof spawnSync,
   exists: (path: string) => boolean,
+  cwd?: string,
 ): SemverTuple | null {
   const spec = buildSpawnSpec(executable, ["-v"], { platform, env, exists });
   const result = spawn(spec.command, spec.args, {
@@ -123,6 +143,8 @@ function probeNodeVersion(
     timeout: 3000,
     windowsHide: true,
     env,
+    // Version-manager shims (asdf, mise, volta) choose a version from the working directory.
+    ...(cwd && exists(cwd) ? { cwd } : {}),
     ...(spec.viaShell ? { windowsVerbatimArguments: true } : {}),
   });
   if (result.status !== 0 || typeof result.stdout !== "string") return null;
@@ -143,6 +165,7 @@ function candidateBinDirs(
   home: string,
   readdir: (path: string) => string[],
   exists: (path: string) => boolean,
+  probe: (nodePath: string) => SemverTuple | null,
 ): Array<{ binDir: string; version: SemverTuple }> {
   const found: Array<{ binDir: string; version: SemverTuple }> = [];
   const win = isWindows(platform);
@@ -196,15 +219,22 @@ function candidateBinDirs(
 
   scanVersionRoot(join(home, ".local", "share", "mise", "installs", "node"), ["bin"]);
 
-  for (const brewRoot of ["/opt/homebrew/opt", "/usr/local/opt"]) {
+  for (const brewRoot of [
+    "/opt/homebrew/opt",
+    "/usr/local/opt",
+    "/home/linuxbrew/.linuxbrew/opt",
+  ]) {
     for (const entry of safeReaddir(brewRoot, readdir)) {
-      const match = /^node@(\d+)$/.exec(entry);
+      const match = /^node(?:@(\d+))?$/.exec(entry);
       if (!match) continue;
       const binDir = join(brewRoot, entry, "bin");
-      const major = Number(match[1]);
-      if (Number.isSafeInteger(major) && exists(join(binDir, nodeExe))) {
-        found.push({ binDir, version: [major, 0, 0] });
-      }
+      const nodePath = join(binDir, nodeExe);
+      if (!exists(nodePath)) continue;
+      // Formula names carry only the major version; ask the binary for the full one.
+      const major = match[1] === undefined ? Number.NaN : Number(match[1]);
+      const version =
+        probe(nodePath) ?? (Number.isSafeInteger(major) ? ([major, 0, 0] as const) : null);
+      if (version) found.push({ binDir, version });
     }
   }
   return found;
@@ -216,7 +246,12 @@ async function readRcVersion(
 ): Promise<string | null> {
   for (const file of [".nvmrc", ".node-version"]) {
     const content = await readText(join(cwd, file));
-    if (content?.trim()) return content.trim();
+    const line = content
+      ?.split(/\r?\n/)
+      .map((entry) => entry.replace(/#.*/, "").trim())
+      .find(Boolean);
+    // Aliases such as "lts/*" or "node" name no version; keep looking.
+    if (line && parseSemver(line)) return line;
   }
   return null;
 }
@@ -251,14 +286,19 @@ export async function resolveHostNodeEnv(
   const readdir = options.readdir ?? ((dir: string) => readdirSync(dir));
   const home = options.home ?? effectiveEnv.HOME ?? homedir();
 
-  const current = probeNodeVersion("node", platform, effectiveEnv, spawn, exists);
+  const current = probeNodeVersion("node", platform, effectiveEnv, spawn, exists, cwd);
   if (current && compareSemver(current, required) >= 0) return undefined;
 
-  const candidates = candidateBinDirs(platform, effectiveEnv, home, readdir, exists)
+  const probe = (nodePath: string) =>
+    probeNodeVersion(nodePath, platform, effectiveEnv, spawn, exists);
+  // Prefer the version the rc file pins, then the closest compatible major (newest within it),
+  // which is least likely to break an unstated upper bound such as "^22".
+  const pinned = rcVersion ? parseSemver(rcVersion) : null;
+  const candidates = candidateBinDirs(platform, effectiveEnv, home, readdir, exists, probe)
     .filter((c) => compareSemver(c.version, required) >= 0)
-    .sort((a, b) => compareSemver(b.version, a.version));
-
-  const best = candidates[0];
+    .sort((a, b) => a.version[0] - b.version[0] || compareSemver(b.version, a.version));
+  const best =
+    (pinned && candidates.find((c) => compareSemver(c.version, pinned) === 0)) || candidates[0];
   if (!best) {
     throw new RunnerPrepareError(
       "runtime_mismatch",

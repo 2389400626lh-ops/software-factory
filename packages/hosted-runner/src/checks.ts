@@ -11,6 +11,7 @@ import type {
   IsolationMode,
   RunnerCapabilities,
   RunnerCheckMode,
+  RunnerGate,
 } from "./types.ts";
 
 const lockfiles = [
@@ -124,14 +125,66 @@ export interface VerifyScriptsOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   runNativeCheck?: CheckScriptRunner;
+  /** Accept a failure the unmodified base commit shares. Off unless set to true. */
   baselineTolerance?: boolean;
+  /** The base commit changed a manifest or lockfile relative to the operator's checkout. */
+  baseManifestChanged?: boolean;
 }
 
-export function isScriptExitFailure(error: unknown): boolean {
-  if (!error || error instanceof RunnerPrepareError || !(error instanceof Error)) return false;
+export type CheckMode = "host" | "preisolated" | "docker" | "native";
+
+/** A repository check script ran to completion and exited non-zero. */
+export class CheckScriptError extends Error {
+  readonly script: string;
+  readonly mode: CheckMode;
+  readonly exitCode: number | undefined;
+  /** Redacted tail of the script's stdout and stderr. */
+  readonly output: string;
+  constructor(script: string, mode: CheckMode, cause: Error) {
+    super(cause.message);
+    this.name = "CheckScriptError";
+    this.script = script;
+    this.mode = mode;
+    this.exitCode = scriptExitCode(cause);
+    const output = (cause as { output?: unknown }).output;
+    this.output = typeof output === "string" ? output : "";
+  }
+}
+
+export function isManifestPath(path: string): boolean {
+  const file = path.split("/").at(-1);
+  return file === "package.json" || lockfiles.some(([lock]) => file === lock);
+}
+
+function scriptExitCode(error: unknown): number | undefined {
+  if (!(error instanceof Error) || error instanceof RunnerPrepareError) return undefined;
   const code = (error as { exitCode?: unknown }).exitCode;
-  if (typeof code === "number" && Number.isInteger(code) && code >= 1 && code <= 125) return true;
-  return /failed \(([1-9]\d?|1[01]\d|12[0-5])\):/.test(error.message);
+  if (typeof code === "number" && Number.isInteger(code)) return code;
+  const match = /^\S+ failed \((\d{1,3})\):/.exec(error.message);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * True when a script exited with an ordinary failure code. 126/127 mean the command could not
+ * run, 128+ means a signal killed it, and `docker run` reserves 125 for its own errors.
+ */
+export function isScriptExitFailure(error: unknown, mode?: CheckMode): boolean {
+  const code = scriptExitCode(error);
+  if (code === undefined || code < 1) return false;
+  return code <= (mode === "docker" ? 124 : 125);
+}
+
+function asCheckFailure(error: unknown, script: string, mode: CheckMode): unknown {
+  return error instanceof Error && isScriptExitFailure(error, mode)
+    ? new CheckScriptError(script, mode, error)
+    : error;
+}
+
+function gatesFor(script: string): RunnerGate[] {
+  if (script === "check") return ["tests", "typecheck", "lint"];
+  if (script === "test") return ["tests"];
+  if (script === "lint" || script === "typecheck") return [script];
+  return [];
 }
 
 async function baseAlsoFails(
@@ -194,21 +247,27 @@ async function runHostScript(
   signal: AbortSignal,
   checkEnv: NodeJS.ProcessEnv | undefined,
   allowBaseline: boolean,
+  mode: CheckMode,
 ): Promise<{ baselineFailure: boolean }> {
   try {
     await exec(manager, ["run", script], cwd, signal, undefined, undefined, checkEnv);
     return { baselineFailure: false };
   } catch (error) {
+    if (signal.aborted || !isScriptExitFailure(error, mode)) throw error;
     if (
-      !signal.aborted &&
       allowBaseline &&
-      isScriptExitFailure(error) &&
       (await baseAlsoFails(exec, cwd, modules, hasModules, manager, script, signal, checkEnv))
     ) {
       return { baselineFailure: true };
     }
-    throw error;
+    throw asCheckFailure(error, script, mode);
   }
+}
+
+export interface CheckResults {
+  evidence: Record<RunnerGate, string>;
+  /** Gates whose script failed on both the change and the unmodified base commit. */
+  baselineFailures: RunnerGate[];
 }
 
 export async function verifyScripts(
@@ -220,22 +279,43 @@ export async function verifyScripts(
   changed: string[],
   checks: RunnerCheckMode | undefined,
   options: VerifyScriptsOptions = {},
-) {
-  const evidence = {
+): Promise<Record<RunnerGate, string>> {
+  return (await runChecks(exec, repo, cwd, signal, caps, changed, checks, options)).evidence;
+}
+
+export async function runChecks(
+  exec: Exec,
+  repo: string,
+  cwd: string,
+  signal: AbortSignal,
+  caps: RunnerCapabilities,
+  changed: string[],
+  checks: RunnerCheckMode | undefined,
+  options: VerifyScriptsOptions = {},
+): Promise<CheckResults> {
+  const evidence: Record<RunnerGate, string> = {
     protected_paths: "Checked changed paths for protected configuration.",
     secret_scan: "Scanned the patch for credential patterns.",
     tests: "No test script declared.",
     typecheck: "No typecheck script declared.",
     lint: "No lint script declared.",
   };
+  const baselineFailures: RunnerGate[] = [];
+  const done = () => ({ evidence, baselineFailures });
+  const record = (script: string, note: string, baselineFailure = false) => {
+    for (const gate of gatesFor(script)) {
+      evidence[gate] = note;
+      if (baselineFailure && !baselineFailures.includes(gate)) baselineFailures.push(gate);
+    }
+  };
   if (checks === "skip") {
     const note = "Skipped by operator (--skip-checks).";
     Object.assign(evidence, { tests: note, typecheck: note, lint: note });
-    return evidence;
+    return done();
   }
   const manifest = join(cwd, "package.json");
   const info = await lstatIfPresent(manifest);
-  if (!info) return evidence;
+  if (!info) return done();
   if (!info.isFile()) throw new Error("Invalid package manifest");
 
   const pkg = JSON.parse(await readFile(manifest, "utf8"));
@@ -246,16 +326,16 @@ export async function verifyScripts(
   const platform = options.platform ?? process.platform;
   const os = caps.os ?? platform;
   const isolation = options.isolation ?? "docker";
-  const manifestChanged = changed.some((path) => {
-    const file = path.split("/").at(-1);
-    return file === "package.json" || lockfiles.some(([lock]) => file === lock);
-  });
+  const manifestChanged = options.baseManifestChanged === true || changed.some(isManifestPath);
   const commands = scripts.check
     ? ["check"]
     : ["test", "typecheck", "lint"].filter((k) => scripts[k]);
-  if (commands.length === 0) return evidence;
+  if (commands.length === 0) return done();
 
-  const allowBaseline = options.baselineTolerance !== false && !manifestChanged;
+  // Stale or changed dependencies make base and change fail alike, so never tolerate then.
+  const allowBaseline = options.baselineTolerance === true && !manifestChanged;
+  const baselineNote = (script: string, where: string) =>
+    `${manager} run ${script} failed on proposed changes and also fails on the unmodified base commit (pre-existing baseline failure; ${where}). Recorded as inconclusive.`;
 
   if (isolation === "preisolated") {
     const nodeRuntime = await resolveHostNodeEnv(cwd, pkg, {
@@ -276,39 +356,44 @@ export async function verifyScripts(
         signal,
         nodeRuntime?.env,
         allowBaseline,
+        "preisolated",
       );
-      const note = baselineFailure
-        ? `${manager} run ${script} failed on proposed changes and also fails on the unmodified base commit (pre-existing baseline failure; pre-isolated sandbox).`
-        : `${manager} run ${script} exited successfully (pre-isolated sandbox).`;
-      if (script === "check") Object.assign(evidence, { tests: note, typecheck: note, lint: note });
-      else if (script === "test") evidence.tests = note;
-      else if (script === "lint" || script === "typecheck") evidence[script] = note;
+      record(
+        script,
+        baselineFailure
+          ? baselineNote(script, "pre-isolated sandbox")
+          : `${manager} run ${script} exited successfully (pre-isolated sandbox).`,
+        baselineFailure,
+      );
     }
-    return evidence;
+    return done();
   }
 
   if (isolation === "native") {
-    if (!options.runNativeCheck) {
+    const runNativeCheck = options.runNativeCheck;
+    if (!runNativeCheck) {
       throw new RunnerPrepareError(
         "checks_failed",
         "Native isolation requires a host driver; use --isolation docker or --isolation preisolated",
       );
     }
     for (const script of commands) {
-      const customNote = await options.runNativeCheck(script, {
+      const customNote = await runNativeCheck(script, {
         repo,
         cwd,
         exec,
         signal,
         platform,
         manager,
+      }).catch((error: unknown) => {
+        throw asCheckFailure(error, script, "native");
       });
-      const note = customNote ?? `${manager} run ${script} exited successfully (native isolation).`;
-      if (script === "check") Object.assign(evidence, { tests: note, typecheck: note, lint: note });
-      else if (script === "test") evidence.tests = note;
-      else if (script === "lint" || script === "typecheck") evidence[script] = note;
+      record(
+        script,
+        customNote ?? `${manager} run ${script} exited successfully (native isolation).`,
+      );
     }
-    return evidence;
+    return done();
   }
 
   const host =
@@ -341,6 +426,7 @@ export async function verifyScripts(
         signal,
         checkEnv,
         allowBaseline,
+        "host",
       ));
     } else {
       await dockerCheck(
@@ -353,14 +439,17 @@ export async function verifyScripts(
         image,
         os === "linux" && hasModules,
         platform,
-      );
+      ).catch((error: unknown) => {
+        throw asCheckFailure(error, script, "docker");
+      });
     }
-    const note = baselineFailure
-      ? `${manager} run ${script} failed on proposed changes and also fails on the unmodified base commit (pre-existing baseline failure; host check).`
-      : `${manager} run ${script} exited successfully${host ? " (host check)" : ""}.`;
-    if (script === "check") Object.assign(evidence, { tests: note, typecheck: note, lint: note });
-    else if (script === "test") evidence.tests = note;
-    else if (script === "lint" || script === "typecheck") evidence[script] = note;
+    record(
+      script,
+      baselineFailure
+        ? baselineNote(script, "host check")
+        : `${manager} run ${script} exited successfully${host ? " (host check)" : ""}.`,
+      baselineFailure,
+    );
   }
-  return evidence;
+  return done();
 }

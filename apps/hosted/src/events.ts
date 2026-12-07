@@ -108,6 +108,7 @@ export async function gatePass(
   hash: string,
   evidence: Change["evidence"],
   passId: string,
+  change: Pick<Change, "baselineFailures" | "baseSha"> = {},
 ) {
   const base = {
     runId: task.runId,
@@ -115,6 +116,7 @@ export async function gatePass(
     artifactHash: hash,
     passId,
   };
+  const inconclusive = new Set<string>(change.baselineFailures ?? []);
   const plan = gates.map((gate) => ({
     gate,
     kind: "command" as const,
@@ -133,7 +135,9 @@ export async function gatePass(
         gate,
         kind: "command",
         enforcement: "hard_mandatory",
-        result: "pass",
+        // A check that fails on the base too did not pass: a person has to decide.
+        result: inconclusive.has(gate) ? "inconclusive" : "pass",
+        ...(change.baseSha && { baseSha: change.baseSha }),
         definitionDigest: digest(gate),
         cached: false,
         execution: 1,
@@ -143,7 +147,11 @@ export async function gatePass(
       { kind: "system", component: "verifier" },
     );
   }
-  b.add("gate.pass_completed", { ...base, outcome: "satisfied" });
+  const stoppedAt = gates.find((gate) => inconclusive.has(gate));
+  b.add(
+    "gate.pass_completed",
+    stoppedAt ? { ...base, outcome: "inconclusive", stoppedAt } : { ...base, outcome: "satisfied" },
+  );
 }
 export type ReviewChange = Change & { riskTier?: RiskTier };
 
@@ -236,7 +244,15 @@ export async function review(
   if (leaseId) b.add("lease.released", { runId, leaseId, epoch: 1, reason: "completed" });
   b.add("run.status_changed", { runId, from: "running", to: "verifying", stage: verify });
   b.add("stage.started", { runId, stage: verify, kind: "gate" });
-  await gatePass(b, task, blobs, bindsTo[0]!.hash, change.evidence, `${runId}-pass-${revision}`);
+  await gatePass(
+    b,
+    task,
+    blobs,
+    bindsTo[0]!.hash,
+    change.evidence,
+    `${runId}-pass-${revision}`,
+    change,
+  );
   b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
   const barred = reviewers.length > 1 && requester?.kind === "user" ? requester : undefined;
   const eligible = barred ? reviewers.filter((r) => r.id !== barred.id) : reviewers;

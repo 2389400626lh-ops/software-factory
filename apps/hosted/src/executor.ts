@@ -32,6 +32,10 @@ export interface Change {
   diff: string;
   summary: string;
   evidence: Record<Gate, string>;
+  /** Gates whose check also failed on the unmodified base; recorded as inconclusive. */
+  baselineFailures?: Gate[];
+  /** Commit the change was prepared against. */
+  baseSha?: string;
 }
 export type Applied = { headSha: string; mergeSha: string; url?: string };
 export class ApplyRefused extends Error {}

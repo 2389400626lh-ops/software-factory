@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -220,13 +220,34 @@ describe("prepare helpers", () => {
     ).rejects.toMatchObject({ code: "secret_detected" });
   });
 
-  it("tolerates pre-existing base check failures while still rejecting regressions", async () => {
+  it("tolerates pre-existing base check failures only when asked, and reports them", async () => {
     const repoDir = await makeTempRepo({ check: "echo check" });
     const signal = new AbortController().signal;
     const makeExitErr = (code: number) =>
       Object.assign(new Error(`bun failed (${code}): type error`), { exitCode: code });
 
-    // Base commit already fails check -> keep diff and record baseline warning evidence.
+    // Off by default: a failing check fails the revision without consulting the base.
+    let defaultCalls = 0;
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: false, os: "linux" },
+        (program, args, cwd, sig, input) => {
+          if (program === "claude") return Promise.resolve(validPatch);
+          if (program === "bun") {
+            defaultCalls += 1;
+            return Promise.reject(makeExitErr(1));
+          }
+          return execute(program, args, cwd, sig, input);
+        },
+        signal,
+        { isolation: "preisolated", checkRepairAttempts: 0 },
+      ),
+    ).rejects.toMatchObject({ code: "checks_failed" });
+    expect(defaultCalls).toBe(1);
+
+    // Opted in and the base commit already fails check -> keep the diff, flag the gates.
     const preexisting = await prepareChange(
       sampleJob,
       repoDir,
@@ -237,10 +258,11 @@ describe("prepare helpers", () => {
         return execute(program, args, cwd, sig, input);
       },
       signal,
-      { isolation: "preisolated" },
+      { isolation: "preisolated", baselineTolerance: true },
     );
     expect(preexisting.diff).toContain("+new");
     expect(preexisting.evidence.tests).toContain("pre-existing baseline failure");
+    expect(preexisting.baselineFailures).toEqual(["tests", "typecheck", "lint"]);
 
     // Base commit passes check, proposed change fails -> reject with checks_failed when repair is disabled.
     let bunCalls = 0;
@@ -258,7 +280,7 @@ describe("prepare helpers", () => {
           return execute(program, args, cwd, sig, input);
         },
         signal,
-        { isolation: "preisolated", checkRepairAttempts: 0 },
+        { isolation: "preisolated", checkRepairAttempts: 0, baselineTolerance: true },
       ),
     ).rejects.toMatchObject({ code: "checks_failed" });
     expect(bunCalls).toBe(2);
@@ -289,9 +311,128 @@ describe("prepare helpers", () => {
     );
     expect(agentTurns).toBe(2);
     expect(prompts[1]).toContain("Verification checks failed after your edits");
+    expect(prompts[1]).toContain("Failing check script: check (exit code 1)");
     expect(prompts[1]).toContain("type error");
     expect(repaired.diff).toContain("+fixed");
     expect(repaired.evidence.tests).toContain("exited successfully");
+    expect(repaired.baselineFailures).toBeUndefined();
+  });
+
+  it("repairs from a clean tree: no node_modules link, check artifacts or lost transcript", async () => {
+    const repoDir = await makeTempRepo({ test: "echo tests" });
+    await writeFile(join(repoDir, ".gitignore"), "node_modules/\n");
+    await execute("git", ["add", ".gitignore"], repoDir, new AbortController().signal);
+    await execute(
+      "git",
+      ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-m", "ignore"],
+      repoDir,
+      new AbortController().signal,
+    );
+    await mkdir(join(repoDir, "node_modules", "dep"), { recursive: true });
+    const signal = new AbortController().signal;
+    let turns = 0;
+    const prompts: string[] = [];
+    let linkDuringRepair: boolean | undefined;
+    const change = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: false, os: "darwin" },
+      async (program, args, cwd, sig, input) => {
+        if (program === "claude") {
+          turns += 1;
+          prompts.push(input ?? "");
+          if (turns === 2) {
+            linkDuringRepair = Boolean(await lstat(join(cwd, "node_modules")).catch(() => null));
+            expect(await readFile(join(cwd, "README.md"), "utf8")).toBe("broken\n");
+          }
+          await writeFile(join(cwd, "README.md"), turns === 1 ? "broken\n" : "fixed\n");
+          return turns === 1 ? "Initial edit" : "Fixed";
+        }
+        if (program === "bun") {
+          // Checks leave artifacts behind and print their errors on stdout.
+          await writeFile(join(cwd, "coverage-summary.json"), "{}\n");
+          await writeFile(join(cwd, "README.md.orig"), "tmp\n");
+          if ((await readFile(join(cwd, "README.md"), "utf8")) === "broken\n")
+            throw Object.assign(new Error("bun failed (1): ELIFECYCLE"), {
+              exitCode: 1,
+              output: "README.md:1 expected heading, got 'broken'\nELIFECYCLE",
+            });
+          return "";
+        }
+        return execute(program, args, cwd, sig, input);
+      },
+      signal,
+      { isolation: "preisolated" },
+    );
+    expect(turns).toBe(2);
+    expect(linkDuringRepair).toBe(false);
+    expect(prompts[1]).toContain("expected heading");
+    const files = [...change.diff.matchAll(/^diff --git a\/(\S+)/gm)].map((m) => m[1]);
+    expect(files).toEqual(["README.md"]);
+    // Both turns are kept, numbered, with sequence numbers that keep increasing.
+    const records = (change.transcript ?? "").split("\n").map((line) => JSON.parse(line));
+    expect(new Set(records.map((r) => r.turn))).toEqual(new Set([1, 2]));
+    const seqs = records.map((r) => r.seq as number);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    expect(new Set(seqs).size).toBe(seqs.length);
+    // The operator's node_modules is untouched.
+    expect((await lstat(join(repoDir, "node_modules"))).isDirectory()).toBe(true);
+  });
+
+  it("reports the check failure, not a timeout, when the repair turn runs out of time", async () => {
+    const repoDir = await makeTempRepo({ test: "echo tests" });
+    const control = new AbortController();
+    let turns = 0;
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: false, os: "linux" },
+        async (program, args, cwd, sig, input) => {
+          if (program === "claude") {
+            turns += 1;
+            if (turns === 2) {
+              control.abort();
+              throw new Error("claude failed (SIGKILL): aborted");
+            }
+            await writeFile(join(cwd, "README.md"), "broken\n");
+            return "Edit";
+          }
+          if (program === "bun")
+            throw Object.assign(new Error("bun failed (1): failing test"), { exitCode: 1 });
+          return execute(program, args, cwd, sig, input);
+        },
+        control.signal,
+        { isolation: "preisolated" },
+      ),
+    ).rejects.toMatchObject({ code: "checks_failed" });
+    expect(turns).toBe(2);
+  });
+
+  it("does not repair failures that are not a check script exiting non-zero", async () => {
+    const repoDir = await makeTempRepo({ test: "echo tests" });
+    let turns = 0;
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: false, os: "linux" },
+        async (program, args, cwd, sig, input) => {
+          if (program === "claude") {
+            turns += 1;
+            await writeFile(join(cwd, "README.md"), "edit\n");
+            return "Edit";
+          }
+          // 127: the check command was not found, an environment problem the agent cannot fix.
+          if (program === "bun")
+            throw Object.assign(new Error("bun failed (127): not found"), { exitCode: 127 });
+          return execute(program, args, cwd, sig, input);
+        },
+        new AbortController().signal,
+        { isolation: "preisolated" },
+      ),
+    ).rejects.toMatchObject({ code: "checks_failed" });
+    expect(turns).toBe(1);
   });
 
   it("starts temporary run clones from origin/main when local HEAD is behind it", async () => {
@@ -315,6 +456,7 @@ describe("prepare helpers", () => {
     await git("reset", "--hard", oldSha);
 
     let seenReadme = "";
+    const logs: string[] = [];
     const change = await prepareChange(
       sampleJob,
       repoDir,
@@ -328,14 +470,90 @@ describe("prepare helpers", () => {
         return execute(program, args, cwd, sig, input);
       },
       signal,
-      { checks: "skip" },
+      { checks: "skip", log: (message) => logs.push(message) },
     );
 
     expect(seenReadme).toBe("upstream\n");
+    expect(change.baseSha).toBe(upstreamSha);
+    expect(logs.join("\n")).toContain(
+      `origin/main (${upstreamSha.slice(0, 12)}), 1 commit(s) ahead`,
+    );
     expect(change.diff).toContain("-upstream");
     expect(change.diff).toContain("+upstream + edit");
     // Operator's checkout stays untouched at oldSha.
     expect((await git("rev-parse", "HEAD")).trim()).toBe(oldSha);
     expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("old\n");
+  });
+
+  async function repoBehindOrigin(upstream: Record<string, string>) {
+    const repoDir = await makeTempRepo({});
+    const signal = new AbortController().signal;
+    const git = (...args: string[]) => execute("git", args, repoDir, signal);
+    const oldSha = (await git("rev-parse", "HEAD")).trim();
+    for (const [file, content] of Object.entries(upstream))
+      await writeFile(join(repoDir, file), content);
+    await git("add", ".");
+    await git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-m", "Up");
+    const upstreamSha = (await git("rev-parse", "HEAD")).trim();
+    await git("update-ref", "refs/remotes/origin/main", upstreamSha);
+    await git("reset", "--hard", oldSha);
+    return { repoDir, oldSha, upstreamSha };
+  }
+
+  it("falls back to the local checkout when the fresher base cannot be fetched", async () => {
+    const { repoDir, oldSha } = await repoBehindOrigin({ "README.md": "upstream\n" });
+    const logs: string[] = [];
+    const change = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: false },
+      async (program, args, cwd, sig, input) => {
+        if (program === "git" && args[0] === "fetch")
+          throw new Error("git failed (128): simulated fetch failure");
+        if (program === "claude") {
+          await writeFile(join(cwd, "README.md"), "local edit\n");
+          return "Updated";
+        }
+        return execute(program, args, cwd, sig, input);
+      },
+      new AbortController().signal,
+      { checks: "skip", log: (message) => logs.push(message) },
+    );
+    expect(change.diff).toContain("-old");
+    expect(change.baseSha).toBe(oldSha);
+    expect(logs.join("\n")).toContain("preparing on the local checkout instead");
+  });
+
+  it("treats dependency drift on the fresher base as a manifest change", async () => {
+    const { repoDir } = await repoBehindOrigin({
+      "package.json": JSON.stringify({
+        scripts: { test: "echo tests" },
+        dependencies: { zod: "4" },
+      }),
+    });
+    await mkdir(join(repoDir, "node_modules"), { recursive: true });
+    const logs: string[] = [];
+    let ranHostCheck = false;
+    // On macOS with node_modules present, auto mode would run host checks against the
+    // operator's (stale) dependencies. Drift must route checks to Docker instead.
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: false, os: "darwin" },
+        async (program, args, cwd, sig, input) => {
+          if (program === "claude") {
+            await writeFile(join(cwd, "README.md"), "edit\n");
+            return "Updated";
+          }
+          if (program === "bun") ranHostCheck = true;
+          return execute(program, args, cwd, sig, input);
+        },
+        new AbortController().signal,
+        { checks: "auto", log: (message) => logs.push(message) },
+      ),
+    ).rejects.toMatchObject({ code: "docker_required" });
+    expect(ranHostCheck).toBe(false);
+    expect(logs.join("\n")).toContain("dependency manifests differ");
   });
 });

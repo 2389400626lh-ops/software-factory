@@ -23,6 +23,16 @@ describe("hosted runner loop", () => {
     });
 
     expect(() => parseRunnerArgs([], {})).toThrow(/Expected --url and --token/);
+
+    const env = { FACTORY_URL: "https://factory.example.test", FACTORY_RUNNER_TOKEN: "sfr_t" };
+    expect(parseRunnerArgs([], env)).not.toHaveProperty("baselineTolerance");
+    expect(parseRunnerArgs(["--allow-baseline-failures"], env).baselineTolerance).toBe(true);
+    expect(
+      parseRunnerArgs([], { ...env, FACTORY_ALLOW_BASELINE_FAILURES: "1" }).baselineTolerance,
+    ).toBe(true);
+    expect(
+      parseRunnerArgs([], { ...env, FACTORY_ALLOW_BASELINE_FAILURES: "0" }),
+    ).not.toHaveProperty("baselineTolerance");
   });
 
   it("validates runner origin and poll interval", async () => {

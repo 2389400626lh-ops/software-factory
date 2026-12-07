@@ -1208,6 +1208,7 @@ export function coordinator(
     },
     async report(w: Workspace, runnerId: string, input: Record<string, unknown>) {
       const runId = field(input, "runId");
+      let failedReport: { revision: number; reasonCode: string } | undefined;
       const committed = await command(async (writer, tx) => {
         const { lease, r } = await activeClaim(writer, tx, w, runnerId, input, runId);
         const b = batch(runId);
@@ -1242,14 +1243,7 @@ export function coordinator(
             reason: "executor_failed",
             detail: failureDetail(input.reasonCode),
           });
-          console.warn(
-            JSON.stringify({
-              event: "runner.failed",
-              runId,
-              revision: lease.revision,
-              reasonCode: code,
-            }),
-          );
+          failedReport = { revision: lease.revision, reasonCode: code };
         } else if (input.outcome === "prepared") {
           const task = taskOf(w, r);
           if (task.revision !== lease.revision) fail(409, "Revision changed");
@@ -1265,6 +1259,9 @@ export function coordinator(
         await tx.put("checkpoint", queueKey(runId), "");
         return { facts: b.facts, previous: r };
       });
+      // Log after the commit so a rejected or rolled-back report is not counted as a failure.
+      if (committed && failedReport)
+        console.warn(JSON.stringify({ event: "runner.failed", runId, ...failedReport }));
       if (committed && notifier) {
         try {
           await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);

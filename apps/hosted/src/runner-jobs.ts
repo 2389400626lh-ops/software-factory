@@ -119,5 +119,29 @@ export function reportedChange(input: Record<string, unknown>): Change {
     evidence[gate] =
       record[gate] === undefined ? "No additional runner note." : field(record, gate, 65536);
   }
-  return { diff, summary, evidence, ...reportTrace(input) };
+  // The runner tolerated these failing checks because the base fails them too. Only
+  // check gates qualify; protected_paths and secret_scan never fail softly.
+  const baseline = input.baselineFailures;
+  const tolerable: readonly string[] = ["tests", "typecheck", "lint"];
+  if (
+    baseline !== undefined &&
+    (!Array.isArray(baseline) ||
+      baseline.some((g) => typeof g !== "string" || !tolerable.includes(g)))
+  )
+    fail(400, "Invalid baselineFailures");
+  const baselineFailures = gates.filter((g) => (baseline as string[] | undefined)?.includes(g));
+  const baseSha = input.baseSha;
+  if (
+    baseSha !== undefined &&
+    (typeof baseSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseSha))
+  )
+    fail(400, "Invalid baseSha");
+  return {
+    diff,
+    summary,
+    evidence,
+    ...(baselineFailures.length > 0 && { baselineFailures }),
+    ...(typeof baseSha === "string" && { baseSha }),
+    ...reportTrace(input),
+  };
 }

@@ -14,6 +14,9 @@ Configuration is environment-only:
 | `FACTORY_ENROLL_TOKEN` | Single-use enrollment token, an alternative to the runner token. |
 | `FACTORY_WORKSPACE_DIR` | Workspace cache (default `/var/lib/agentrail/workspaces`). |
 | `FACTORY_PREISOLATED` | `1` selects `--isolation preisolated`. |
+| `FACTORY_AGENT` | `auto` (default), `claude` or `codex`; same as `--agent`. |
+| `FACTORY_CHECKS` | `auto` (default), `docker`, `host` or `skip`; same as `--checks`. |
+| `FACTORY_ALLOW_BASELINE_FAILURES` | `1` accepts a failing check when the unmodified base commit fails it too (`--allow-baseline-failures`). Such gates are recorded as inconclusive for a person to decide, never as passed. Off by default. |
 
 Never bake tokens into an image or commit them. Pass them as environment variables or secrets.
 

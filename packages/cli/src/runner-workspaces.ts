@@ -89,8 +89,12 @@ export async function ensureWorkspaceRepo(
   ) {
     if (remoteUrl) {
       validateRemote(remoteUrl, repoFullName);
-      // Best-effort refresh so cached clones track newly pushed commits on origin.
-      await exec("git", ["fetch", "--prune", "origin"], dir, signal).catch(() => {});
+      // Best-effort refresh so cached clones track newly pushed commits on origin. Never
+      // prompt for credentials: a prompt would block the claim until the timeout.
+      await exec("git", ["fetch", "--prune", "origin"], dir, signal, undefined, undefined, {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+      }).catch(() => {});
     }
     return dir;
   }
