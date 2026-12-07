@@ -118,6 +118,9 @@ function nextSteps(
     steps.push(
       "No test command was found. Add `verify_commands.test` to .factory/runners/default.yaml and a `tests` gate in .factory/gates/ (kind: command), then list it in the workflow.",
     );
+  steps.push(
+    "Run `factory baseline`: it runs the command gates once on this commit in the verifier's sandbox, so you see whether the runner image can run them and whether they already fail.",
+  );
   steps.push("Review .factory/, then commit it. `factory plan` shows what a later change changes.");
   if (verifyOnly) {
     steps.push(

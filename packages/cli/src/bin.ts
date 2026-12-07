@@ -5,6 +5,7 @@ import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { baselineCommand } from "./baseline.ts";
 import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
@@ -81,6 +82,17 @@ if (isPhase4Command(argv)) {
   } else if (parsed.command === "gate-resolve") {
     process.exitCode = await gateResolve(parsed.args, { ...io, env: process.env });
   } else process.exitCode = await ledgerImport(parsed.args, io);
+} else if (parsed.command === "baseline") {
+  // Gates can run for minutes: stream the result as it is printed, and stop on a signal
+  const abort = new AbortController();
+  process.once("SIGINT", () => abort.abort());
+  process.once("SIGTERM", () => abort.abort());
+  process.exitCode = await baselineCommand(parsed.args, {
+    cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    signal: abort.signal,
+  });
 } else if (parsed.command === "plan") {
   const abort = new AbortController();
   process.once("SIGINT", () => abort.abort());

@@ -739,6 +739,31 @@ function webhookRetry(ctx: Ctx): RunDetail {
       why: "rebased with new code: main changed webhooks/deliver.ts, and the agent added a jitter cap",
       diff: `--- webhooks/deliver.ts (approved)\n+++ webhooks/deliver.ts (now)\n@@ -24,3 +24,6 @@ function backoff(attempt: number, opts: Opts) {\n-  return opts.baseMs * 2 ** attempt;\n+  const exp = opts.baseMs * 2 ** attempt;\n+  const capped = Math.min(exp, opts.maxMs);\n+  // full jitter\n+  return Math.random() * capped;\n }`,
     },
+    // What the evidence cards recorded for each version: version 1 was approved on an older main;
+    // main then changed webhooks/deliver.ts, and the change was rebuilt on it (literal SHAs, so
+    // the seeded values above stay where they are)
+    versions: [
+      {
+        hash,
+        version: 2,
+        headSha: head,
+        prUrl: "https://github.com/acme/api/pull/902",
+        files,
+      },
+      {
+        hash: oldHash,
+        version: 1,
+        headSha: "a0b1c2d4e5f60718293a4b5c6d7e8f9012345678",
+        base: { ref: "main", sha: "5e2d9b1c0a8f7e6d5c4b3a29180716f5e4d3c2b1" },
+        patchId: "0f9e8d7c6b5a49382716051f2e3d4c5b6a798877",
+        repo: "acme/api",
+        prUrl: "https://github.com/acme/api/pull/902",
+        files: [
+          { path: "webhooks/deliver.ts", added: 38, removed: 9 },
+          { path: "webhooks/deliver.test.ts", added: 28, removed: 0 },
+        ],
+      },
+    ],
     policy: {
       ...devPolicy(["u_avery", "u_priya"], ctx, "CODEOWNERS /webhooks"),
       escalateAt: now + 18 * HOUR,

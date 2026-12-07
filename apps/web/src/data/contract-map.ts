@@ -11,6 +11,7 @@
  */
 import type {
   ApprovalChannel,
+  ArtifactView,
   BoundArtifact,
   BudgetBlock,
   ApprovalRecord as ContractApprovalRecord,
@@ -36,9 +37,11 @@ import type {
 import type { RunEvent } from "../model/events.ts";
 import { spawnedChildren } from "../model/spawn.ts";
 import type {
+  ApprovalInvalidation,
   ApprovalPolicy,
   ApprovalRecord,
   ArtifactRef,
+  ArtifactVersion,
   AttemptSummary,
   BlockedInfo,
   BlockedReason,
@@ -363,6 +366,68 @@ export function flattenEvidence(
     }
   }
   return out;
+}
+
+/**
+ * Each version of the run's change, newest first: one per evidence card (the server renders a card
+ * per artifact version), then any version of the same artifact that has no card yet. A card gives
+ * the commits and the files; the run's artifact list fills in commits a card lacks.
+ */
+export function versionsOf(
+  cards: readonly EvidenceCard[],
+  artifacts: readonly ArtifactView[] | undefined,
+  name: string | undefined,
+): ArtifactVersion[] {
+  const out: ArtifactVersion[] = [];
+  const view = (hash: string) => artifacts?.find((a) => a.hash === hash);
+  for (const card of cards) {
+    const bound =
+      card.approving.find((b) => b.name === name) ??
+      card.approving.find((b) => b.type !== "evidence/bundle");
+    if (!bound || out.some((v) => v.hash === bound.hash)) continue;
+    const git = bound.git;
+    const fallback = view(bound.hash)?.git;
+    const head = git?.commit ?? fallback?.headSha;
+    const baseSha = git?.baseCommit ?? fallback?.baseSha;
+    const v: ArtifactVersion = { hash: bound.hash };
+    if (bound.version !== undefined) v.version = bound.version;
+    if (head) v.headSha = head;
+    if (baseSha) v.base = { ref: git?.baseRef ?? "base", sha: baseSha };
+    if (git?.patchId) v.patchId = git.patchId;
+    if (git?.repo ?? fallback?.repo) v.repo = git?.repo ?? fallback?.repo;
+    if (git?.pullRequest?.url) v.prUrl = git.pullRequest.url;
+    if (card.files) v.files = card.files;
+    if (card.diffStat) v.diffStat = card.diffStat;
+    out.push(v);
+  }
+  for (const a of [...(artifacts ?? [])].reverse()) {
+    if (a.name !== name || !a.git || out.some((v) => v.hash === a.hash)) continue;
+    out.push({
+      hash: a.hash,
+      headSha: a.git.headSha,
+      base: { ref: "base", sha: a.git.baseSha },
+      repo: a.git.repo,
+      ...(a.pullRequest?.url ? { prUrl: a.pullRequest.url } : {}),
+    });
+  }
+  return out;
+}
+
+/** Why approvals stopped counting, from `approval.invalidated`, in log order. */
+export function invalidationsOf(events: readonly FactoryEvent[]): ApprovalInvalidation[] {
+  return events.flatMap((e) =>
+    e.type === "approval.invalidated"
+      ? [
+          {
+            approvalId: e.payload.approvalId,
+            cause: e.payload.cause,
+            fromHash: e.payload.stale.hash,
+            toHash: e.payload.currentHash,
+            at: ms(e.occurredAt),
+          },
+        ]
+      : [],
+  );
 }
 
 /* ------------------------------------------------------------------ approvals */
@@ -1522,6 +1587,10 @@ export function toRunDetail(
     detail.artifact = artifact;
     detail.artifactHash = artifact.hash;
   }
+  const versions = versionsOf(res.evidence, res.artifacts, bound?.name);
+  if (versions.length > 0) detail.versions = versions;
+  const invalidations = invalidationsOf(res.events);
+  if (invalidations.length > 0) detail.invalidations = invalidations;
   const policy = policyOf(card?.quorum ?? res.run.approvals);
   if (policy) detail.policy = policy;
   if (card?.diffStat) detail.diffStat = card.diffStat;

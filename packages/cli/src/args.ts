@@ -1,6 +1,12 @@
 import { parseArgs as parseOptions } from "node:util";
 import type { ApplyArgs } from "./apply.ts";
 import { BACKUP_USAGE, type BackupArgs, parseBackupArgs } from "./backup.ts";
+import {
+  BASELINE_USAGE,
+  BASELINE_USAGE_LINE,
+  type BaselineArgs,
+  parseBaselineArgs,
+} from "./baseline-args.ts";
 import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import { COORDINATOR_USAGE, type CoordinatorArgs, parseCoordinatorArgs } from "./coordinator.ts";
 import {
@@ -126,6 +132,7 @@ export type Parsed =
       teamPolicy?: string;
     }
   | { command: "init"; args: InitArgs }
+  | { command: "baseline"; args: BaselineArgs }
   | { command: "schemas"; args: SchemasArgs }
   | { command: "plan"; args: PlanArgs }
   | { command: "explain"; args: ExplainArgs }
@@ -313,6 +320,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "init", args: init.args }
       : { command: "error", message: init.message };
   }
+  if (command === "baseline") {
+    const baseline = parseBaselineArgs(args);
+    if (baseline === "help") return { command: "help" };
+    return baseline.ok
+      ? { command: "baseline", args: baseline.args }
+      : { command: "error", message: baseline.message };
+  }
   if (command === "schemas") {
     const schemas = parseSchemasArgs(args);
     if (schemas === "help") return { command: "help" };
@@ -400,6 +414,7 @@ Usage:
   ${BACKUP_USAGE}
   ${NODE_USAGE}
   ${INIT_USAGE_LINE}
+  ${BASELINE_USAGE_LINE}
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}
   ${SIMULATE_USAGE_LINE}
@@ -461,6 +476,7 @@ validate exit code: 0 when there are no errors (warnings never fail the run), 1 
 errors, 2 when the command line is wrong.
 
 ${INIT_USAGE}
+${BASELINE_USAGE}
 ${PLAN_USAGE}
 ${EXPLAIN_USAGE}
 ${SIMULATE_USAGE}

@@ -29,8 +29,8 @@ merged pull request:
 - `agents/triage.md`, `plan.md` and `implement.md`: the default agents, from the copies
   embedded in `@agentrail/agent-stage`, so the compiled binary needs no files on disk.
 
-It prints the next steps: `factory simulate`, `factory github-app create --preset 1b`,
-then `factory up --agents`, then label an issue.
+It prints the next steps: `factory baseline`, `factory simulate`,
+`factory github-app create --preset 1b`, then `factory up --agents`, then label an issue.
 
 Use `factory init --verify-only` for PR verification only. Its intake matches a PR with
 the `factory:verify` label or a listed bot author and selects a single gate-stage
@@ -38,6 +38,26 @@ workflow; it writes no agents. Existing files are never changed unless you suppl
 `--force`: each is reported as skipped, and the missing ones are still written, so
 running `factory init` again restores a deleted agent. Both modes accept a project
 directory, `--json` for automation and `--no-editor` to omit workspace settings.
+
+## `factory baseline`
+
+Run `factory baseline` after `factory init`, before the first change. It runs the verify
+workflow's `command` gates (tests, lint, type-check, build) once on a commit of the default
+branch (`--ref`, default `HEAD`), through the gate engine and the verifier sandbox the real
+gates use: the runner's image, no network, a fresh checkout. So it answers two questions
+early: can the runner image run the checks at all, and do they already fail? A gate that
+fails on the default branch fails on every change too, and a reviewer would read that as
+the change's fault.
+
+The gates come from the working tree's `.factory/`, validated as `factory gate run`
+validates the base revision's, so it works before `.factory/` is committed. Uncommitted code
+is not included. Gates that need a change (`fail_to_pass`, the diff checks), a forge
+(`required_checks`) or a model (`llm_judge`) are listed with the reason and not run; when the
+workflow has `fail_to_pass`, it also says whether that gate supports the detected test runner.
+A gate that doesn't pass prints the end of its logs; `--evidence-dir` keeps every log by
+content hash. `--isolation local` runs the commands on this machine instead of the sandbox.
+Exit codes: 0 every command gate passed, 1 one already fails, 2 usage or `.factory/` problems,
+3 a gate couldn't run (Docker, the image, a timeout).
 
 ## `factory schemas`
 

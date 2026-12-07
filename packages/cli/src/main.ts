@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import cliPackage from "../package.json" with { type: "json" };
 import { applyCommand } from "./apply.ts";
 import { parseArgs, USAGE } from "./args.ts";
+import { baselineCommand } from "./baseline.ts";
 import { defaultSeams } from "./defaults.ts";
 import { findingsCommand } from "./findings.ts";
 import { formatHuman, formatJson } from "./format.ts";
@@ -94,6 +95,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
       const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
       return { code, stdout, stderr };
     }
+    case "baseline":
     case "pack":
     case "apply":
     case "mcp-session":
@@ -241,6 +243,8 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     }
     case "init":
       return { code: await initAsync(parsed.args, rt), stdout, stderr };
+    case "baseline":
+      return { code: await baselineCommand(parsed.args, rt), stdout, stderr };
     case "simulate":
       return { code: await simulateCommand(parsed.args, rt), stdout, stderr };
     case "replay": {
