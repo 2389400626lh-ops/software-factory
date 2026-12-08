@@ -1,6 +1,6 @@
-# Phase 2 design partners
+# Team pilot guide
 
-We’re looking for 3–5 teams of 3–15 engineers to run the factory on peer machines for four weeks. Use a real repository where you can start with small, low-risk issues and review every change. This guide is a draft for the owner-approved pilot.
+A four-week plan for a team of 3–15 engineers to try the factory on their own machines, with a coordinator and laptop workers. Use a real repository where you can start with small, low-risk issues and review every change.
 
 ## Set up
 
@@ -40,15 +40,17 @@ The coordinator reads the run ledger for the last complete week, Monday to Monda
 
 ## Share feedback
 
-The factory is local-first and sends nothing home to the project team. Your configured providers still handle the work and notifications you route to them. Each week, share whatever you choose through **[design-partner contact channel]**. That could be the weekly findings report, an exported run you’ve reviewed, or notes. Include what you tried, the run state or reason you saw, and what you expected to happen. Review what you share for private repository, team or credential details.
+The factory is local-first and sends nothing home to the project team. Your configured providers still handle the work and notifications you route to them. Each week, share whatever you choose as a [GitHub issue](https://github.com/agentrail-co/software-factory/issues/new/choose). That could be the weekly findings report, an exported run you’ve reviewed, or notes. Include what you tried, the run state or reason you saw, and what you expected to happen. Review what you share for private repository, team or credential details.
 
-## What Phase 2 doesn't promise
+## Current limits
+
+These are the limits of 0.2.0. [CHANGELOG.md](../CHANGELOG.md) has the current list.
 
 - One coordinator runs the team. If its machine goes away, the team waits for it to return with its store. Replicas serve stale copies. There is no standby or promotion, and restoring a coordinator from backup is unsupported.
 - A provider can still create a duplicate pull request or comment if it commits the original request more than two minutes after the factory lost track of it. An unresolved outcome waits for a person. Notifications may be repeated.
 - Full offline replicas are for maintainers and admins on their own machines. Other roles browse the coordinator while online. Slack and Linear requesters need directory accounts, and privileged GitHub and tailnet bindings need stable provider IDs. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
 - The relay can read what it carries. Self-host it or use a hosted relay under its terms. Deliveries evicted before the coordinator pulls them are lost.
-- Workers use factory-net or a Unix socket. HTTPS workers are unsupported. Preview access requires tailnet policy that permits the worker's preview ports, and lasts only while the attempt's lease lives. Joining lets you watch and guide an attempt. Taking control of the sandbox and previews during review are Phase 3 work.
+- Workers use factory-net or a Unix socket. HTTPS workers are unsupported. Preview access requires tailnet policy that permits the worker's preview ports, and lasts only while the attempt's lease lives. Joining lets you watch and guide an attempt. Taking control of the sandbox, and previews during review, aren't part of 0.2.0.
 
 ## Stop the pilot
 

@@ -1,10 +1,10 @@
 # ADR-0018: Coordinator identity and restart
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md))
+- **Date:** 2026-11-25 (revised in P2-00c after the P2-R0b re-check)
 - **Task:** P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §5.2 (receipts, outbox, timers, leases and the epoch), §5.9 (one coordinator, no election), §2.5 (artifacts)
-- **Related:** ADR-0013 (sync), ADR-0014 (workers), ADR-0015 (identity); the reviews [P2-R0](../reviews/p2-r0-design.md) (H1–H6) and [P2-R0b](../reviews/p2-r0b-recheck.md) (problems 1–7)
+- **Related:** ADR-0013 (sync), ADR-0014 (workers), ADR-0015 (identity); the reviews P2-R0 (H1–H6) and P2-R0b (problems 1–7)
 
 ## Question
 

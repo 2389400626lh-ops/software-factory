@@ -1,6 +1,6 @@
 # ADR-0021: Coordinator promotion, recovery and backup
 
-- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
+- **Status:** accepted (revised after P3-R2a cross-vendor review)
 - **Date:** 2026-11-29
 - **Task:** P3-20 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
 - **Plan sections:** [Architecture §2.5, §5.2 and §5.9](../architecture-plan.md), [Phase 3 Wave 2](../phase-3/plan.md)
@@ -28,7 +28,7 @@ Source inspection at `1c8fc6c`. The following searches reproduce the design inpu
 | `rg -n -e maxExpiresAt -e MaxExpiresAt -e leaseCap -e renewLease -e WithDeadline packages/{net,broker,model-proxy}/src go/factory-net/internal/gitproxy` | Git sessions, relay grants, broker leases and model lease tokens already have bounded lifetimes. The data plane has a separate management interface. |
 | `rg -n -e AuthorityChange -e WorkerRefusal -e BlobReferences -e NodeView -e CommitRef packages/{sync,workflow}/src/contract.ts packages/contracts/src/api.ts` | The initial start includes a baseline, commit cursors include the chain, and run events supply blob references. |
 
-The failure cases and legacy migration ordering come from [ADR-0018, including its appendix](0018-coordinator-authority.md), the [P2-R0b re-check](../reviews/p2-r0b-recheck.md) and [ADR-0013](0013-peer-sync.md). No promotion spike accompanies this design.
+The failure cases and legacy migration ordering come from [ADR-0018, including its appendix](0018-coordinator-authority.md), the P2-R0b re-check and [ADR-0013](0013-peer-sync.md). No promotion spike accompanies this design.
 
 ## Decision
 

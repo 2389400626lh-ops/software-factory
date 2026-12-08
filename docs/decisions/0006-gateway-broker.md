@@ -3,7 +3,7 @@
 - **Status:** proposed
 - **Date:** 2026-11-24
 - **Task:** P0-08 · **Author:** task agent (Claude Fable 5.2)
-- **Amended:** 2026-11-24 by P0-20, after the cross-vendor review P0-14b ([docs/reviews/p0-14b-gateway.md](../reviews/p0-14b-gateway.md)). The review's ten gateway and broker findings (GW-01 to GW-10) are fixed. What changed in the threat model and the guarantees is in "What the P0-14b review changed" below; the tables in this ADR describe the system after the fixes.
+- **Amended:** 2026-11-24 by P0-20, after the cross-vendor review P0-14b. The review's ten gateway and broker findings (GW-01 to GW-10) are fixed. What changed in the threat model and the guarantees is in "What the P0-14b review changed" below; the tables in this ADR describe the system after the fixes.
 - **Plan sections:** docs/architecture-plan.md §5.6, §5.7, §2.1, §10 (risk row "Gateway or broker becomes the new attack surface")
 
 ## Question

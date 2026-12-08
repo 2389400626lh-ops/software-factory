@@ -76,8 +76,8 @@ Each security- or correctness-critical piece was reviewed by a model from the *o
 
 | Review | Reviewer | Findings | Outcome |
 |---|---|---|---|
-| [Core engine and run state machine](../reviews/p0-14a-core.md) | Claude Fable 5.2 (code by GPT-6.2 Astra) | 2 high, 7 medium, 4 low, 2 on test strength | All fixed in P0-18; 26 proof tests pass |
-| [Gateway, broker and model proxy](../reviews/p0-14b-gateway.md) | GPT-6.2 Astra (code by Claude Fable 5.2 and Sonnet 5.5) | 4 high, 8 medium, 1 low | All fixed in P0-20; mutation check grew from 18 to 35 controls, all caught |
+| Core engine and run state machine | Claude Fable 5.2 (code by GPT-6.2 Astra) | 2 high, 7 medium, 4 low, 2 on test strength | All fixed in P0-18; 26 proof tests pass |
+| Gateway, broker and model proxy | GPT-6.2 Astra (code by Claude Fable 5.2 and Sonnet 5.5) | 4 high, 8 medium, 1 low | All fixed in P0-20; mutation check grew from 18 to 35 controls, all caught |
 
 The most important catches: the coordinator could not act on a run once a worker had leased it; an applied change could end "expired" with no rollback; every event rewrote every run (69 ms per event at 6,000 runs); a second gateway listener accepted run tokens; model output without usage was charged as zero.
 

@@ -4,7 +4,7 @@
 - **Date:** 2026-11-29
 - **Task:** P3-30 through P3-37 · **Author:** Codex (GPT-6.2 Astra)
 - **Plan sections:** §5.2, §5.3, §5.6, §5.9 and §9 Phase 3. [Architecture plan](../architecture-plan.md) · [Phase 3 task board](../phase-3/plan.md)
-- **Review:** [P3-R3a findings and resolutions](../reviews/p3-r3a-design.md)
+- **Review:** P3-R3a findings and resolutions
 
 ## Question
 
