@@ -132,9 +132,10 @@ export function checkInventory(
   host: TargetLayout,
   builtAssets = join(ROOT, "apps/web/dist/assets"),
 ) {
+  // Vite's hashed output: code-split chunks, stylesheets, and the bundled brand fonts
   const assets = readdirSync(builtAssets, { withFileTypes: true }).map((entry) => {
     assert(
-      entry.isFile() && /^[A-Za-z0-9._-]+-[A-Za-z0-9_-]{6,}\.(js|css)$/.test(entry.name),
+      entry.isFile() && /^[A-Za-z0-9._-]+-[A-Za-z0-9_-]{6,}\.(js|css|woff2?)$/.test(entry.name),
       `unexpected built web asset: ${entry.name}`,
     );
     return `${host.web}/assets/${entry.name}`;
@@ -154,7 +155,7 @@ export function checkInventory(
     host.factory,
     host.factoryNet,
     `${host.web}/index.html`,
-    // Vite copies apps/web/public as it is: the favicon, the service worker, the manifest.
+    // Vite copies apps/web/public as it is: the favicons, app icons, service worker, manifest.
     ...readdirSync(join(ROOT, "apps/web/public"), { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile())
       .map((entry) =>
