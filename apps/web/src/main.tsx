@@ -10,6 +10,11 @@ import { type HostedSessionResponse, probeHostedSession } from "@/hosted/client"
 import { holdStillWhileHidden } from "@/lib/still";
 import { applyTheme, initialTheme, PrefsProvider } from "@/theme/prefs";
 import { router } from "./router.tsx";
+// AgentRail's typefaces, bundled so the app works offline and under font-src 'self'
+import "@fontsource-variable/outfit/wght.css";
+import "@fontsource-variable/jetbrains-mono/wght.css";
+import "@fontsource/chakra-petch/500.css";
+import "@fontsource/chakra-petch/600.css";
 import "./styles/tokens.css";
 import "./styles/app.css";
 

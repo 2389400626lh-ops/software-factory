@@ -1,9 +1,12 @@
 /*
- * Design tokens for the factory UI: the one place our semantic states get their colors.
+ * Design tokens for the factory UI: the one place our colors, type and radii are set.
  *
- * Sets both --aui-* (so vendored affectUI components harmonize cleanly) and --sf-* tokens.
- * Palette is modeled on the Agentrail dashboard prototype: calm monochrome surfaces with crisp
- * hairline borders and high-contrast primary actions, reserving color strictly for semantic state.
+ * Sets both --aui-* (so vendored affectUI components follow them) and --sf-* tokens. Values are
+ * AgentRail's brand tokens (agentrail.co/design): Ink Navy actions on Page Fog and Clear White
+ * surfaces in light mode, true black surfaces in dark mode, 4px corners, Chakra Petch for labels
+ * and headings, Outfit for body copy, and JetBrains Mono for code and IDs. Color is kept for
+ * semantic state. Status hues are the brand's Signal Green, Amber and Alert Red; their text
+ * variants are darkened in light mode so 13px text meets WCAG AA on its soft background.
  *
  *   state     affectUI color   badge tone   used for
  *   pass      success          success      gate passed, run succeeded
@@ -21,26 +24,58 @@
   color-scheme: light;
 
   --aui-font:
-    "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Outfit Variable", "Outfit", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     sans-serif;
+  --aui-font-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --aui-mono: var(--aui-font-mono);
+
+  /* Brand neutrals: Clear White panels on Page Fog, Steel for strong borders */
   --aui-surface: #ffffff;
-  --aui-subtle: #f7f7f8;
-  --aui-ink: #111113;
-  --aui-muted: #64646d;
-  --aui-border: #e6e6e9;
-  --aui-border-strong: #d4d4d8;
-  --aui-blue: #2563eb;
-  --aui-focus: rgba(37, 99, 235, 0.55);
-  --aui-radius: 10px;
-  --aui-radius-sm: 7px;
-  --aui-radius-lg: 12px;
+  --aui-subtle: #f4f6f8;
+  --aui-overlay: #ffffff;
+  --aui-ink: #0f1419;
+  --aui-muted: #52606d;
+  --aui-placeholder: #7b8794;
+  --aui-border: #e2e6eb;
+  --aui-border-strong: #c5ccd6;
+
+  /* Ink Navy is the primary action; the accent is the navy family's readable blue */
+  --aui-primary: #101a38;
+  --aui-on-primary: #ffffff;
+  --aui-blue: #3d5a99;
+  --aui-focus: rgba(16, 26, 56, 0.5);
+
+  /* Brand status hues for fills (dots, bars), darker text variants for words */
+  --aui-green: #3f9d6e;
+  --aui-amber: #feb800;
+  --aui-red: #eb5757;
+  --aui-success: #277350;
+  --aui-success-soft: #e8f4ee;
+  --aui-warning: #875e00;
+  --aui-warning-soft: #fff5d6;
+  --aui-danger: #c23838;
+  --aui-danger-soft: #fdecec;
+  --aui-info: #3d5a99;
+  --aui-info-soft: #edf1f8;
+  --aui-purple: #6d4ab8;
+
+  --aui-shadow-card: 0 0 0 1px var(--aui-border), 0 1px 2px rgba(16, 26, 56, 0.04);
+  --aui-shadow-popover:
+    0 0 0 1px rgba(16, 26, 56, 0.08), 0 18px 40px -12px rgba(16, 26, 56, 0.2),
+    0 4px 12px -4px rgba(16, 26, 56, 0.08);
+
+  --aui-radius: 4px;
+  --aui-radius-sm: 3px;
+  --aui-radius-lg: 6px;
 
   --sf-font: var(--aui-font);
-  --sf-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  /* Chakra Petch: page titles, section labels, buttons and the nav (never body copy) */
+  --sf-display: "Chakra Petch", var(--aui-font);
+  --sf-mono: var(--aui-font-mono);
 
   --sf-surface: var(--aui-surface);
   --sf-tray: var(--aui-subtle);
-  --sf-sunken: #f3f3f5;
+  --sf-sunken: #eef1f4;
   --sf-ink: var(--aui-ink);
   --sf-muted: var(--aui-muted);
   --sf-border: var(--aui-border);
@@ -50,83 +85,155 @@
   --sf-radius: var(--aui-radius);
   --sf-radius-sm: var(--aui-radius-sm);
   --sf-radius-lg: var(--aui-radius-lg);
-  --sf-shadow: 0 0 0 1px var(--sf-border), 0 1px 2px rgba(0, 0, 0, 0.03);
+  --sf-shadow: var(--aui-shadow-card);
   --sf-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
 
-  --sf-banner-bg: #1e3a8a;
-  --sf-banner-fg: #f8fafc;
+  /* The logo's color: Ink Navy on light, white on dark */
+  --sf-brand: #101a38;
+  --sf-primary: var(--aui-primary);
+  --sf-primary-hover: #243556;
+  --sf-on-primary: var(--aui-on-primary);
+
+  --sf-banner-bg: #101a38;
+  --sf-banner-fg: #ffffff;
   --sf-banner-cta-bg: #ffffff;
-  --sf-banner-cta-fg: #111113;
+  --sf-banner-cta-fg: #101a38;
 
-  --sf-pass-fg: var(--aui-success, #16794b);
-  --sf-pass-bg: var(--aui-success-soft, #e8f7ef);
-  --sf-fail-fg: var(--aui-danger, #c62828);
-  --sf-fail-bg: var(--aui-danger-soft, #fef2f2);
-  --sf-fail-border: rgba(220, 38, 38, 0.28);
-  --sf-waiting-fg: var(--aui-warning, #b45309);
-  --sf-waiting-bg: var(--aui-warning-soft, #fffbeb);
-  --sf-waiting-border: rgba(217, 119, 6, 0.28);
-  --sf-blocked-fg: var(--aui-danger, #c62828);
-  --sf-blocked-bg: var(--aui-danger-soft, #fef2f2);
-  --sf-stale-fg: #7e22ce;
-  --sf-stale-bg: #f5f3ff;
-  --sf-running-fg: var(--aui-info, #2563eb);
-  --sf-running-bg: var(--aui-info-soft, #eff6ff);
-  --sf-neutral-fg: #52525b;
-  --sf-neutral-bg: #f1f1f3;
+  --sf-pass-fg: var(--aui-success);
+  --sf-pass-bg: var(--aui-success-soft);
+  --sf-fail-fg: var(--aui-danger);
+  --sf-fail-bg: var(--aui-danger-soft);
+  --sf-fail-border: rgba(235, 87, 87, 0.35);
+  --sf-waiting-fg: var(--aui-warning);
+  --sf-waiting-bg: var(--aui-warning-soft);
+  --sf-waiting-border: rgba(254, 184, 0, 0.5);
+  --sf-blocked-fg: var(--aui-danger);
+  --sf-blocked-bg: var(--aui-danger-soft);
+  --sf-stale-fg: var(--aui-purple);
+  --sf-stale-bg: #f3effb;
+  --sf-running-fg: var(--aui-info);
+  --sf-running-bg: var(--aui-info-soft);
+  --sf-neutral-fg: #52606d;
+  --sf-neutral-bg: #eef1f4;
 
-  --sf-diff-add-bg: #e8f7ef;
-  --sf-diff-del-bg: #fef2f2;
+  --sf-diff-add-bg: #e8f4ee;
+  --sf-diff-del-bg: #fdecec;
   --sf-selected-bg: color-mix(in srgb, var(--sf-accent) 8%, transparent);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --aui-surface: #141416;
-  --aui-subtle: #0c0c0e;
-  --aui-ink: #f4f4f5;
-  --aui-muted: #8b8b94;
-  --aui-border: #232327;
-  --aui-border-strong: #323238;
-  --aui-blue: #60a5fa;
-  --aui-focus: rgba(96, 165, 250, 0.65);
+  /* True black page, near-black panels, lifted popovers */
+  --aui-surface: #0a0a0a;
+  --aui-subtle: #000000;
+  --aui-overlay: #121212;
+  --aui-ink: #ededed;
+  --aui-muted: #a1a1a1;
+  --aui-placeholder: #7a7a7a;
+  --aui-border: #262626;
+  --aui-border-strong: #404040;
+
+  --aui-primary: #c5d0e4;
+  --aui-on-primary: #0a1128;
+  --aui-blue: #9fb0cf;
+  --aui-focus: rgba(107, 131, 176, 0.85);
+
+  --aui-green: #3f9d6e;
+  --aui-amber: #feb800;
+  --aui-red: #eb5757;
+  --aui-success: #4fb383;
+  --aui-success-soft: rgba(63, 157, 110, 0.14);
+  --aui-warning: #feb800;
+  --aui-warning-soft: rgba(254, 184, 0, 0.12);
+  --aui-danger: #f06a6a;
+  --aui-danger-soft: rgba(235, 87, 87, 0.14);
+  --aui-info: #9fb0cf;
+  --aui-info-soft: rgba(159, 176, 207, 0.14);
+  --aui-purple: #b89cf0;
+
+  --aui-shadow-card: 0 0 0 1px var(--aui-border);
+  --aui-shadow-popover: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 18px 40px -12px rgba(0, 0, 0, 0.7);
 
   --sf-surface: var(--aui-surface);
   --sf-tray: var(--aui-subtle);
-  --sf-sunken: #101012;
+  --sf-sunken: #141414;
   --sf-ink: var(--aui-ink);
   --sf-muted: var(--aui-muted);
   --sf-border: var(--aui-border);
   --sf-border-strong: var(--aui-border-strong);
   --sf-accent: var(--aui-blue);
   --sf-focus: var(--aui-focus);
-  --sf-shadow: 0 0 0 1px var(--sf-border);
+  --sf-shadow: var(--aui-shadow-card);
 
-  --sf-banner-bg: #1e3264;
-  --sf-banner-fg: #f1f5f9;
-  --sf-banner-cta-bg: #ffffff;
-  --sf-banner-cta-fg: #111113;
+  --sf-brand: #ffffff;
+  --sf-primary: var(--aui-primary);
+  --sf-primary-hover: #dce3f0;
+  --sf-on-primary: var(--aui-on-primary);
 
-  --sf-pass-fg: var(--aui-success, #4ade80);
-  --sf-pass-bg: var(--aui-success-soft, rgba(34, 197, 94, 0.12));
-  --sf-fail-fg: var(--aui-danger, #f87171);
-  --sf-fail-bg: var(--aui-danger-soft, rgba(220, 38, 38, 0.12));
-  --sf-fail-border: rgba(239, 68, 68, 0.3);
-  --sf-waiting-fg: var(--aui-warning, #fbbf24);
-  --sf-waiting-bg: var(--aui-warning-soft, rgba(245, 158, 11, 0.12));
-  --sf-waiting-border: rgba(245, 158, 11, 0.3);
-  --sf-blocked-fg: var(--aui-danger, #f87171);
-  --sf-blocked-bg: var(--aui-danger-soft, rgba(220, 38, 38, 0.12));
-  --sf-stale-fg: #c084fc;
-  --sf-stale-bg: rgba(168, 85, 247, 0.14);
-  --sf-running-fg: var(--aui-info, #60a5fa);
-  --sf-running-bg: var(--aui-info-soft, rgba(59, 130, 246, 0.14));
-  --sf-neutral-fg: #9ca3af;
-  --sf-neutral-bg: #1f1f23;
+  --sf-banner-bg: #101a38;
+  --sf-banner-fg: #ededed;
+  --sf-banner-cta-bg: #c5d0e4;
+  --sf-banner-cta-fg: #0a1128;
 
-  --sf-diff-add-bg: rgba(34, 197, 94, 0.12);
-  --sf-diff-del-bg: rgba(239, 68, 68, 0.12);
+  --sf-pass-fg: var(--aui-success);
+  --sf-pass-bg: var(--aui-success-soft);
+  --sf-fail-fg: var(--aui-danger);
+  --sf-fail-bg: var(--aui-danger-soft);
+  --sf-fail-border: rgba(235, 87, 87, 0.35);
+  --sf-waiting-fg: var(--aui-warning);
+  --sf-waiting-bg: var(--aui-warning-soft);
+  --sf-waiting-border: rgba(254, 184, 0, 0.35);
+  --sf-blocked-fg: var(--aui-danger);
+  --sf-blocked-bg: var(--aui-danger-soft);
+  --sf-stale-fg: var(--aui-purple);
+  --sf-stale-bg: rgba(184, 156, 240, 0.14);
+  --sf-running-fg: var(--aui-info);
+  --sf-running-bg: var(--aui-info-soft);
+  --sf-neutral-fg: #a1a1a1;
+  --sf-neutral-bg: #1a1a1a;
+
+  --sf-diff-add-bg: rgba(63, 157, 110, 0.14);
+  --sf-diff-del-bg: rgba(235, 87, 87, 0.14);
+}
+
+/*
+ * affectUI's Button reads its colors from --ui-btn-* (its documented theming hook). Primary
+ * becomes an Ink Navy fill (pale navy on dark), and every button label uses the display face.
+ * :root raises specificity above the component's own injected rules.
+ */
+:root .ui-button {
+  --ui-btn-on-ink: #ffffff;
+  --ui-btn-dark-top: #1a2647;
+  --ui-btn-dark-bottom: #101a38;
+  --ui-btn-dark-hover-top: #2a3b61;
+  --ui-btn-dark-hover-bottom: #243556;
+  --ui-btn-edge-top: #33476f;
+  --ui-btn-edge-mid: #1a2647;
+  --ui-btn-edge-bottom: #0a1128;
+  --ui-btn-ring: #0a1128;
+  --ui-btn-dark-shadow: rgba(16, 26, 56, 0.16);
+  --ui-btn-surface-hover: #f4f6f8;
+  --ui-btn-hover: #101a38;
+  --ui-btn-fill: #eef1f4;
+  font-family: var(--sf-display);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+:root[data-theme="dark"] .ui-button {
+  --ui-btn-on-ink: #0a1128;
+  --ui-btn-dark-top: #d4dcec;
+  --ui-btn-dark-bottom: #c5d0e4;
+  --ui-btn-dark-hover-top: #e6ebf5;
+  --ui-btn-dark-hover-bottom: #dce3f0;
+  --ui-btn-edge-top: #eef2f9;
+  --ui-btn-edge-mid: #d4dcec;
+  --ui-btn-edge-bottom: #9fb0cf;
+  --ui-btn-ring: rgba(0, 0, 0, 0.6);
+  --ui-btn-dark-shadow: rgba(0, 0, 0, 0.4);
+  --ui-btn-surface-hover: #141414;
+  --ui-btn-hover: #ededed;
+  --ui-btn-fill: rgba(255, 255, 255, 0.06);
 }
 
 /* Text and dot colors for a semantic state: class="sf-s" data-s="pass" */

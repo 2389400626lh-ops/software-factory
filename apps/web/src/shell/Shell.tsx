@@ -8,6 +8,7 @@
  */
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
+import { AgentRailLogo } from "@/components/brand";
 import { ReplicaBannerView } from "@/components/team/ReplicaBanner";
 import { Badge } from "@/components/ui/badge";
 import { IconButton } from "@/components/ui/icon-button";
@@ -350,11 +351,14 @@ export function Shell() {
           data-open={navOpen ? "true" : undefined}
         >
           <div className="sf-nav__team">
-            <span className="sf-nav__logo" aria-hidden="true">
-              ◆
-            </span>
-            Factory
-            <DataSourceBadge />
+            <div className="sf-brand">
+              <AgentRailLogo className="sf-brand__logo" height={22} />
+              <div className="sf-brand__row">
+                <span className="sf-sr">AgentRail </span>
+                <span className="sf-brand__product">Factory</span>
+                <DataSourceBadge />
+              </div>
+            </div>
             <button
               type="button"
               className="sf-nav__close"

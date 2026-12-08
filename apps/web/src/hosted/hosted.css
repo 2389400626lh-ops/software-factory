@@ -6,13 +6,18 @@
   margin-inline: auto;
 }
 .sf-hosted-entry__brand {
-  color: var(--sf-ink);
-  font-size: 18px;
-  font-weight: 650;
-  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--sf-brand);
+  line-height: 1;
 }
-.sf-hosted-entry__brand span {
-  margin-inline-end: 4px;
+.sf-hosted-entry__brand svg {
+  display: block;
+}
+.sf-hosted-entry__brand .sf-brand__product {
+  font-size: 11px;
 }
 .sf-hosted-entry__steps {
   display: grid;
