@@ -53,6 +53,7 @@ export type WatchState =
   | "retrying"
   | "auth-required"
   | "forbidden"
+  | "no-workspace"
   | "copying"
   | "stopped";
 
@@ -131,7 +132,11 @@ export function watchInbox(options: WatchOptions): InboxWatch {
     let state: WatchState = "retrying";
     if (res.status === 401) state = "auth-required";
     if (res.status === 403) state = "forbidden";
-    if (res.status === 503) {
+    if (res.status === 409) {
+      const body = await res.json().catch(() => null);
+      if (typeof body === "object" && body && "code" in body && body.code === "no_workspace")
+        state = "no-workspace";
+    } else if (res.status === 503) {
       const body = await res.json().catch(() => null);
       if (typeof body === "object" && body && "code" in body && body.code === "replica_syncing")
         state = "copying";

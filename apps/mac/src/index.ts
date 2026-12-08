@@ -9,6 +9,25 @@ export {
   URL_SCHEME,
 } from "./deep-link.ts";
 export {
+  clearHostedSession,
+  createMacDeviceId,
+  type FetchFn,
+  type HostedProbeFailure,
+  type HostedProbeResult,
+  type HostedSession,
+  type HostedTransportOptions,
+  hostedLogin,
+  hostedLogout,
+  hostedRefresh,
+  hostedTransport,
+  hostedWindowPath,
+  hostedWorkspaces,
+  normalizeHostedOrigin,
+  probeHostedServer,
+  readHostedSession,
+  writeHostedSession,
+} from "./hosted.ts";
+export {
   type InboxUpdate,
   type InboxWatch,
   inboxTracker,

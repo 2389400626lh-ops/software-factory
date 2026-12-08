@@ -40,6 +40,29 @@ bun run --cwd apps/mac build             # app bundle + DMG (ad-hoc signed)
 
 The first `dev` or `build` downloads Electrobun's toolchain (Hutch 0.30.0, Bun 1.4.4, the Electrobun 2.0.7 core; ≈120 MB) from Electrobun's GitHub Releases into `apps/mac/.hutch-home/`, checking each SHA-256. Set `HUTCH_HOME` to share one copy between checkouts. Nothing is installed outside the repo, and `electrobun init` (which would install Hutch globally) is never run.
 
+## Hosted connections
+
+The Mac app connects directly to a hosted Software Factory instance (`apps/hosted`, such as `https://app.agentrail.co` or a local `http://127.0.0.1:8787` dev server) with live menu-bar inbox counts, desktop notifications, workspace switching, and one-click local runner enrollment (`agentrail://connect-runner`).
+
+- **From the menu bar:** choose **Connect to Hosted…**, enter the hosted server URL, email, and password. The app probes `GET /api/hosted/session`, signs in with a macOS device session (`POST /api/hosted/mobile/auth/login`), saves rotating tokens at mode `0600` in `~/Library/Application Support/<bundle-id>/hosted-session.json`, and persists the server URL and active workspace in `settings.json`.
+- **From the CLI (dev mode):**
+  ```sh
+  bun run --cwd apps/mac dev -- --hosted-url https://app.agentrail.co
+  bun run --cwd apps/mac dev -- --hosted-url http://127.0.0.1:8787 --workspace <workspace-id>
+  ```
+- **Switching workspaces / signing out / returning to local:** pick any workspace in the **Hosted workspaces** section of the tray menu, choose **Sign out of Hosted** to revoke the device session, or choose **Switch to Local Engine** to go back to solo mode.
+- **Note on HTTPS:** Hosted HTTP is allowed only for loopback (`127.0.0.1`, `localhost`, `[::1]`). Remote hosted servers must use HTTPS.
+
+## Installing from a Release DMG
+
+Until the Mac app is signed and notarized with an Apple Developer ID, prebuilt DMGs are **ad-hoc signed** and **Apple Silicon (`arm64`) only**. After downloading from GitHub Releases, clear macOS's quarantine flag before opening:
+
+```sh
+xattr -d com.apple.quarantine "Agentrail Factory.dmg"
+# or after dragging the app to /Applications:
+xattr -dr com.apple.quarantine "/Applications/Agentrail Factory.app"
+```
+
 ## Team connections
 
 The dev launcher accepts these connection options. In the installed app, set the same strings in the `connectionArgs` array in `settings.json` and reopen the app. Use absolute paths in installed settings.

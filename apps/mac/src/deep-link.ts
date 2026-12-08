@@ -13,6 +13,7 @@ export const URL_SCHEME = "agentrail";
 
 /** The run id pattern from schemas/v1beta1/common.schema.json (RunId). */
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
+const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** The run detail tabs apps/web knows (`/runs/$runId?tab=`). */
 const TABS = new Set([
   "decision",
@@ -27,7 +28,7 @@ const TABS = new Set([
 
 export type DeepLink =
   | { kind: "inbox"; path: "/" }
-  | { kind: "run"; runId: string; path: string }
+  | { kind: "run"; runId: string; workspaceId?: string; path: string }
   | { kind: "connect-runner"; origin: string; token: string };
 
 function runnerOrigin(value: string | null): string | undefined {
@@ -75,6 +76,19 @@ export function parseDeepLink(link: string, scheme: string = URL_SCHEME): DeepLi
   }
   if (segments.length === 0 || (segments.length === 1 && segments[0] === "inbox"))
     return { kind: "inbox", path: "/" };
+  if (segments.length === 4 && segments[0] === "workspaces" && segments[2] === "runs") {
+    const workspaceId = segments[1] as string;
+    const runId = segments[3] as string;
+    if (!WORKSPACE_ID.test(workspaceId) || !RUN_ID.test(runId)) return null;
+    const tab = url.searchParams.get("tab");
+    const query = tab && TABS.has(tab) ? `?tab=${tab}` : "";
+    return {
+      kind: "run",
+      runId,
+      workspaceId,
+      path: `/web/workspaces/${workspaceId}/runs/${runId}${query}`,
+    };
+  }
   if (segments.length !== 2 || segments[0] !== "runs") return null;
   const runId = segments[1] as string;
   if (!RUN_ID.test(runId)) return null;

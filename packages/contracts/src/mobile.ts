@@ -18,6 +18,7 @@ export const MOBILE_WEB_HANDOFF_PREFIX = "/web";
 export const MOBILE_RUN_ID_PATTERN = /^r_[A-Za-z0-9]{1,40}$/;
 
 export type MobilePlatform = "ios" | "android";
+export type DevicePlatform = MobilePlatform | "macos";
 export type MobilePushEnvironment = "sandbox" | "production";
 
 export interface MobileLoginRequest {
@@ -25,7 +26,7 @@ export interface MobileLoginRequest {
   password: string;
   deviceId: string;
   deviceName: string;
-  platform: MobilePlatform;
+  platform: DevicePlatform;
 }
 
 export interface MobileRefreshRequest {
@@ -64,7 +65,7 @@ export interface MobileSessionSummary {
   deviceSessionId: string;
   deviceId: string;
   deviceName: string;
-  platform: MobilePlatform;
+  platform: DevicePlatform;
   createdAt: string;
   lastUsedAt: string;
 }
@@ -156,6 +157,10 @@ function isPlatform(value: unknown): value is MobilePlatform {
   return value === "ios" || value === "android";
 }
 
+function isDevicePlatform(value: unknown): value is DevicePlatform {
+  return isPlatform(value) || value === "macos";
+}
+
 function isPushEnvironment(value: unknown): value is MobilePushEnvironment {
   return value === "sandbox" || value === "production";
 }
@@ -187,7 +192,7 @@ export function parseMobileLoginRequest(value: unknown): MobileLoginRequest | un
     !isBoundedText(password, 1024) ||
     !isId(deviceId) ||
     !isBoundedText(deviceName, 120) ||
-    !isPlatform(platform)
+    !isDevicePlatform(platform)
   )
     return;
   return {
@@ -387,7 +392,7 @@ export function parseMobileSsoStartRequest(
     !isCallback(redirectUri, httpsCallback) ||
     !isId(deviceId) ||
     !isBoundedText(deviceName, 120) ||
-    !isPlatform(platform)
+    !isDevicePlatform(platform)
   )
     return;
   return {

@@ -115,6 +115,21 @@ describe("hosted mobile contract", () => {
     });
     expect(
       parseMobileLoginRequest({
+        email: "mac@example.com",
+        password: "test-password-123",
+        deviceId: "dev-mac-1",
+        deviceName: "MacBook Pro",
+        platform: "macos",
+      }),
+    ).toEqual({
+      email: "mac@example.com",
+      password: "test-password-123",
+      deviceId: "dev-mac-1",
+      deviceName: "MacBook Pro",
+      platform: "macos",
+    });
+    expect(
+      parseMobileLoginRequest({
         email: "not-an-email",
         password: "test-password-123",
         deviceId: "dev-1",
