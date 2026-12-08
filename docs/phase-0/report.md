@@ -144,7 +144,7 @@ Takeaways: cross-vendor review paid for itself (28 real findings, 6 of them high
 
 ## Needs you
 
-1. **The schema `$id` domain.** The schemas use `https://schemas.agentrail.dev/factory/v1beta1/`. Confirm the domain, or name another, so v1beta1 can be frozen and tagged. *Open: the owner is deciding.*
+1. **The schema `$id` domain.** The schemas use `https://schemas.agentrail.co/factory/v1beta1/`. Confirm the domain, or name another, so v1beta1 can be frozen and tagged. *Open: the owner is deciding.*
 
 Settled on 2026-11-24:
 

@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Software Factory
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, workflow config (redacted), or UI steps to reproduce the issue.
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Bun version, Node version, and Software Factory version or commit SHA.
+      placeholder: "macOS 15 arm64, Bun 1.4.5, Node 24, v0.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Paste relevant logs (remove any tokens, secrets, or private URLs first).
+      render: text

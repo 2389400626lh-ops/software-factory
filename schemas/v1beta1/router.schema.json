@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/router.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/router.schema.json",
   "title": "ModelRouter",
   "description": "A declarative model router stored under .factory/routers/<name>.yaml. Routes an agent stage to a concrete model (and optional harness) via deterministic CEL rules or a bounded classifier with fail-closed fallback.",
   "type": "object",

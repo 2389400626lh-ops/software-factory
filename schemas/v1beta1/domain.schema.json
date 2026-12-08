@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/domain.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/domain.schema.json",
   "title": "DomainContracts",
   "description": "Operator API, behavioral scope, placement and benchmark proof wire contracts (ADR-0026).",
   "$defs": {

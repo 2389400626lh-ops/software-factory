@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/stage.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/stage.schema.json",
   "title": "Stage",
   "description": "One step of a workflow. 'kind' selects the remaining fields.",
   "type": "object",

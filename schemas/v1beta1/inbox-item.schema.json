@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/inbox-item.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/inbox-item.schema.json",
   "title": "InboxItem",
   "description": "Read model: one row of the Inbox ('Needs you'). It carries enough to decide a low-risk item without opening it. 'kind' selects the remaining fields.",
   "type": "object",

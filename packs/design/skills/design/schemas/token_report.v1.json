@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/packs/design/token_report.v1.json",
+  "$id": "https://schemas.agentrail.co/packs/design/token_report.v1.json",
   "title": "design/token_report_v1",
   "type": "object",
   "additionalProperties": false,

@@ -15,8 +15,8 @@ files:
   - path: skills/perf/agents/perf-optimize.md
     sha256: f727e8d5cd749206559f2ba9d24a1e1ba3848f45e443c56cbcb9287423ca2f1e
   - path: skills/perf/schemas/bench-evidence.schema.json
-    sha256: 8c484685e8ae045d5a59946f76361a6b336cd5c37d1ac8a762ba4808f2c398fa
+    sha256: 7d19c44e63251c7d11ff4ab4cd764353d8764db77bdde65c37c3c4ed64d19aa8
   - path: skills/perf/schemas/bench-spec.schema.json
-    sha256: de7ecfd5102e69aa8ca3918910d2abd2da4a1383109d0edc2e16f1704cfde327
+    sha256: 3cbd00c15cc330c176e1503ba017fc062b687537869cab0c10b0b844a2da05f1
   - path: workflows/perf.optimize.yaml
-    sha256: faa86e36208cefa7b40a7f42ee0ede1d10f3e89286e9d93513449d127ef77ed4
+    sha256: 76a32cab7ca6344802f5be0926a1d11b30cab34cbe8601128b9f0b7288b2b5bc

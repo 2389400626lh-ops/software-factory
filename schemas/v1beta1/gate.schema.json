@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/gate.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/gate.schema.json",
   "title": "Gate",
   "description": "A reusable gate definition, stored in .factory/gates/. Stages refer to it by metadata.name.",
   "type": "object",

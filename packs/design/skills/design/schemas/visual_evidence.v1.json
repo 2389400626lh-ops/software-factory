@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/packs/design/visual_evidence.v1.json",
+  "$id": "https://schemas.agentrail.co/packs/design/visual_evidence.v1.json",
   "title": "design/visual_evidence_v1",
   "type": "object",
   "additionalProperties": false,

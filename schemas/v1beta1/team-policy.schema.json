@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/team-policy.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/team-policy.schema.json",
   "title": "TeamPolicy",
   "description": "Team policy, the second of the four configuration layers (architecture plan §3.3, ADR-0019): floors a repository may tighten but never loosen, the harnesses, model providers, models and task profiles the team allows, and a team-wide budget. Kept on the coordinator as versioned events (team_policy.set), edited by admins (team_policy.manage), and pinned by every run; never in a repository. Every key is optional, and an absent key sets nothing, so an empty spec is a policy that does nothing. Solo mode has none.",
   "type": "object",

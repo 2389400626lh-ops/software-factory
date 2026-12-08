@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/packs/perf/v1/bench-spec.schema.json",
+  "$id": "https://schemas.agentrail.co/packs/perf/v1/bench-spec.schema.json",
   "title": "Perf benchmark yardstick v1",
   "type": "object",
   "additionalProperties": false,
@@ -47,16 +47,16 @@
       "maximum": 9007199254740991
     },
     "harnessHash": {
-      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+      "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
     },
     "oracleHash": {
-      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+      "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
     },
     "baselineHash": {
-      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+      "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
     },
     "publicDatasetHash": {
-      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+      "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
     },
     "reps": {
       "type": "object",
@@ -100,7 +100,7 @@
           "minLength": 1
         },
         "datasetHash": {
-          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
         }
       }
     }

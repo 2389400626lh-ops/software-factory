@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/approval-policy.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/approval-policy.schema.json",
   "title": "ApprovalPolicy",
   "description": "A reusable approval policy, stored in .factory/approvals/. Approval stages refer to it by metadata.name.",
   "type": "object",

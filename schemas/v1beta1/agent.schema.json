@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/agent.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/agent.schema.json",
   "title": "Agent",
   "description": "The front matter of an agent written in Markdown, `.factory/agents/<name>.md`. The Markdown after the front matter is the agent's instructions. An agent stage names its agent in 'agent', or gets the one named after the stage id. Values set on the stage override the agent's, and the agent's override the workflow's defaults.",
   "type": "object",

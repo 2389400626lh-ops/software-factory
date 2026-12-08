@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/run-summary.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/run-summary.schema.json",
   "title": "RunSummary",
   "description": "Read model: one run as the Runs board, the run header and the live fanout view show it. A projection of the event log; it can always be rebuilt.",
   "type": "object",

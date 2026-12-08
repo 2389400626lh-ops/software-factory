@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/events.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/events.schema.json",
   "title": "FactoryEvent",
   "description": "The event catalog. 'type' selects one event schema; each is the envelope with a typed payload. Event types and payload fields are only ever added within v1beta1; a breaking payload change raises that type's typeVersion.",
   "type": "object",

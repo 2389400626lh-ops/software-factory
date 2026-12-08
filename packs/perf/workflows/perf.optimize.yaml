@@ -16,7 +16,7 @@ spec:
   artifacts:
     bench_spec:
       type: bench/spec
-      schema_digest: sha256:de7ecfd5102e69aa8ca3918910d2abd2da4a1383109d0edc2e16f1704cfde327
+      schema_digest: sha256:3cbd00c15cc330c176e1503ba017fc062b687537869cab0c10b0b844a2da05f1
     yardstick_change: { type: git/change }
     candidate: { type: git/change }
 

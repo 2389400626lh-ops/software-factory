@@ -1877,7 +1877,7 @@ Full task board and audit backlog: [docs/phase-3/plan.md](phase-3/plan.md).
 **Decisions that are yours to make (updated 2026-11-29):**
 
 1. **License and business model.** Apache-2.0 + DCO is set on the repo (2026-11-24), and affectUI Pro is approved inside binaries only. Still open: open-core split for hosted multi-tenancy/SSO/relay, and how to remove/replace the 40 affectUI Pro source files before making the repo public.
-2. **Schema `$id` domain and `v1beta1` freeze.** Confirm `https://schemas.agentrail.dev/factory/v1beta1/` (or name another) so `v1beta1` can freeze and tag.
+2. **Schema `$id` domain and `v1beta1` freeze.** Confirm `https://schemas.agentrail.co/factory/v1beta1/` (or name another) so `v1beta1` can freeze and tag.
 3. **First cloud sandbox provider.** E2B (pause and resume, egress lists, `Secret.fill`) or Vercel Sandbox (fork, `networkPolicy`, credentials injection, usage reports on `stop()`).
 4. **Hosted ARR:** ADR-0003 rated self-hosted ARR optional and default/hosted no-go; decide whether design partners or hosted tenants need ARR at all.
 5. **Name**, CLI command and config directory. `factory` and `.factory/` are placeholders and collide with Factory.ai's branding.

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/user.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/user.schema.json",
   "title": "User",
   "description": "A person in the coordinator's directory (team mode, ADR-0015): the factory roles they hold and the identities that name them on each channel. Directory records are runtime records: the coordinator keeps them as events and replicates them to peers. They never live in a repository, so a pull request can't grant itself a role.",
   "type": "object",

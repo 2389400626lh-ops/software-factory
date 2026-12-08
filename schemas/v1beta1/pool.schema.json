@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/pool.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/pool.schema.json",
   "title": "Pool",
   "description": "A group of workers and sandbox providers that runs are routed to.",
   "type": "object",
