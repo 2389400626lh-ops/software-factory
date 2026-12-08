@@ -275,6 +275,18 @@ describe("Mac hosted connection", () => {
     expect(session?.accessToken).not.toBe(previousAccess);
     expect(expired).toBe(false);
 
+    // 4b. Hosted workspace serves Benchmarks, Config Studio, Resources, and Quick Commands (200, never 405).
+    expect(await hosted.webJson("GET", "/api/v0/benchmarks")).toEqual({ suites: [] });
+    expect(await hosted.webJson("GET", "/api/v0/config/tree")).toMatchObject({
+      writable: false,
+      entries: [],
+    });
+    expect(await hosted.webJson("GET", "/api/v0/quick-commands")).toEqual({ commands: [] });
+    expect(await hosted.webJson("GET", "/api/v0/resources")).toMatchObject({
+      totalWorktrees: 0,
+      worktrees: [],
+    });
+
     // 5. Trigger a work item in hosted -> simulated executor reaches approval gate -> Mac watcher receives it live!
     await hosted.webJson(
       "POST",

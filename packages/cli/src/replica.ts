@@ -225,6 +225,9 @@ export function replicaServer(options: {
         webDir: options.webDir,
         blobs: input.blobs,
         ownerSocket: input.ownerSocket,
+        configStudio: { writable: false },
+        benchmarks: {},
+        resources: {},
         // One context reader for the process, over the store the server reads.
         context: { service: replicaContext(input.store, input.blobs) },
         // The team policy, read from the copy (ADR-0019 §2); a write is refused by its engine.

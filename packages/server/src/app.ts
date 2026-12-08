@@ -1205,20 +1205,29 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.workItems, "GET, HEAD, POST"],
     [API_ROUTES.estimate, "POST"],
     [API_ROUTES.workflows, "GET, HEAD"],
-    [API_ROUTES.configTree, "GET, HEAD"],
-    [API_ROUTES.configFile, "GET, HEAD"],
-    [API_ROUTES.configValidate, "POST"],
-    [API_ROUTES.configTestFilter, "POST"],
-    [API_ROUTES.configApply, "POST"],
-    [API_ROUTES.benchmarks, "GET, HEAD"],
-    [API_ROUTES.benchmarkSuite, "GET, HEAD"],
-    [API_ROUTES.benchmarkRun, "POST"],
-    [API_ROUTES.benchmarkCases, "POST"],
-    [API_ROUTES.resources, "GET, HEAD"],
-    [API_ROUTES.resourcesPrune, "POST"],
-    [API_ROUTES.quickCommands, "GET, HEAD"],
     [API_ROUTES.blob, "GET, HEAD"],
   ];
+  if (options.configStudio)
+    allowed.push(
+      [API_ROUTES.configTree, "GET, HEAD"],
+      [API_ROUTES.configFile, "GET, HEAD"],
+      [API_ROUTES.configValidate, "POST"],
+      [API_ROUTES.configTestFilter, "POST"],
+      [API_ROUTES.configApply, "POST"],
+    );
+  if (options.benchmarks)
+    allowed.push(
+      [API_ROUTES.benchmarks, "GET, HEAD"],
+      [API_ROUTES.benchmarkSuite, "GET, HEAD"],
+      [API_ROUTES.benchmarkRun, "POST"],
+      [API_ROUTES.benchmarkCases, "POST"],
+    );
+  if (options.resources)
+    allowed.push(
+      [API_ROUTES.resources, "GET, HEAD"],
+      [API_ROUTES.resourcesPrune, "POST"],
+      [API_ROUTES.quickCommands, "GET, HEAD"],
+    );
   if (team)
     allowed.push(
       [TEAM_API_ROUTES.users, "GET, HEAD, POST"],

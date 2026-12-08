@@ -514,7 +514,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
         !(
           req.method === "POST" &&
           role !== "viewer" &&
-          ((role !== "reviewer" && ["/api/v0/work-items", "/api/v0/estimate"].includes(path)) ||
+          ((role !== "reviewer" &&
+            [
+              "/api/v0/work-items",
+              "/api/v0/estimate",
+              "/api/v0/config/validate",
+              "/api/v0/config/test-filter",
+            ].includes(path)) ||
             /^\/api\/v0\/runs\/r_\w+\/actions$/.test(path))
         )
       )

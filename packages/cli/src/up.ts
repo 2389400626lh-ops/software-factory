@@ -399,7 +399,11 @@ export async function startUp(
               benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
               resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }
-          : {}),
+          : {
+              configStudio: { writable: false },
+              benchmarks: {},
+              resources: {},
+            }),
         version: VERSION,
         me: owner,
         port: args.port,
