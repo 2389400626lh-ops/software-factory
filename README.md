@@ -1,86 +1,28 @@
+<div align="center">
+
 # Software Factory
 
-**Open-source, local-first orchestration and verification for AI coding agents** — part of **[AgentRail](https://agentrail.co)**.
+**Verified, human-approved pull requests from AI coding agents, with no write credentials in the agent's sandbox.**
 
-Software Factory turns issues and pull requests into verified, human-approved changes without handing write credentials to an LLM. Coding agents (**Claude Code**, **Codex**, **Gemini CLI**, **OpenCode**, **Pi**) work inside isolated sandboxes, deterministic verification gates test every commit in a fresh offline container, a human approves the **exact commit hash**, and only then does a separate effector open or merge the PR.
+Software Factory is an open-source, local-first orchestration and verification layer for developers and teams who run Claude Code, Codex, Gemini CLI, OpenCode or Pi and want every change tested in a clean sandbox and approved by a person before it merges.
 
-Built for **solo developers and engineering teams** who want CI-grade verification gates, credential isolation, declarative `.factory/` workflows, and audit-ready human-in-the-loop approvals — running locally on a laptop, across team machines over a tailnet, in GitHub Actions, or self-hosted.
+[![CI](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)](CHANGELOG.md)
 
-[Quickstart](#quickstart) · [How It Works](#how-it-works) · [Documentation](#documentation) · [AgentRail](https://agentrail.co)
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Docs](#documentation) · [Contributing](#contributing) · [AgentRail](https://agentrail.co/?utm_source=github&utm_medium=readme&utm_campaign=software-factory)
 
----
+<img src="docs/ui/screens/decision.png" alt="The Software Factory decision view: a reviewer approves one exact commit, with test, diff-limit, protected-path and secret-scan gate evidence from a fresh sandbox listed beside the agent's summary" width="880">
 
-## How It Works
+</div>
 
-### Issue to verified, merged PR — with zero write credentials in the agent sandbox
-
-```text
-GitHub Issue (label: factory)
-  └─► Triage & Plan       sandboxed agent classifies risk & writes a plan
-        └─► Plan Review   human approves plan (medium & high risk)
-              └─► Implement   isolated sandbox with deny-by-default egress gateway
-                    └─► Deterministic Gates   fresh offline container: tests, lint, typecheck,
-                                              secret scan, diff limits, protected paths
-                          └─► Exact-Hash Approval   approve the verified commit in Web UI, Slack, or GitHub
-                                └─► Effector applies PR/merge + watches post-merge CI
-```
-
-Want to start smaller? **Verify-only mode** runs the same deterministic gates and evidence cards as a required GitHub check on PRs opened by *any* coding agent or human — no orchestrator required. See [`action/README.md`](action/README.md).
-
-### What a run looks like
-
-Run the deterministic workflow engine offline against a repository's `.factory/` configuration to see every stage, human checkpoint, and event before spending a token:
-
-```sh
-bun packages/cli/src/bin.ts simulate --title "Rotate session signing keys" --labels factory:high-risk
-```
-
-```text
-Stages:
-   1. triage#1         agent
-   2. plan#1           agent
-   3. plan_review#1    approval
-   4. implement#1      agent
-   5. open_pr#1        effect
-   6. review#1         approval
-   7. mark_ready#1     effect
-   8. merge#1          effect
-   9. verify_live#1    verify_live
-
-People:
-  approve at plan_review
-  approve at review
-
-Result: succeeded (completed)
-...
-replay: folding the log again gives the same run.
-```
-
-### Why Software Factory
-
-- **Deterministic verification gates first:** Tests, lint, typecheck, secret scanning, diff limits, and protected-path rules run in a fresh offline verifier sandbox and fail closed.
-- **Credential isolation:** Agent sandboxes never receive GitHub tokens, deploy keys, or upstream LLM API keys. Traffic passes through scoped model, git, and MCP gateways outside the sandbox.
-- **Exact-artifact approvals:** Every human approval binds to the exact plan or commit SHA. Pushing new code automatically invalidates prior approval.
-- **Factory as code:** Workflows, gates, approval policies, CEL risk rules, and Markdown agent instructions live in `.factory/` with JSON Schema editor completion and `factory plan` PR diffs.
-- **One codebase, local to team:** Start as a single process with SQLite on your laptop, expand to peer workers over Tailscale/Headscale or HTTPS, or self-host the web app.
-
----
+Coding agents can write the code, but you shouldn't give them your GitHub token, and "tests pass on my machine" from the agent's own sandbox isn't evidence. Software Factory runs the agent in an isolated sandbox with no credentials. It then re-runs your gates on the agent's commit in a fresh offline container and asks a person to approve that exact commit hash. Only then does a separate component, which the agent can't reach, open or merge the PR.
 
 ## Quickstart
 
-Go from a fresh checkout to your first verified workflow run and live web UI in about **2 minutes** — no API key, Docker, or GitHub App required.
+You can see a run and the web UI in about two minutes. You don't need an API key, Docker or a GitHub App. You need **git**, **[Bun](https://bun.sh) ≥ 1.4.5** and **Node.js 24** (the repo's `.nvmrc` pins it; with nvm, run `nvm use`).
 
-> **Release status:** Prebuilt release archives aren't published yet (current source version: `0.2.0`), so install from source below.
-
-### Prerequisites
-
-- **git**
-- **[Bun](https://bun.sh) ≥ 1.4.5** — runs the CLI and workspace packages
-- **Node.js ≥ 24** — required to build the web UI (`.nvmrc` pins `24`)
-
-*(Docker and Go ≥ 1.24 are only needed when you move on to live sandboxed agent runs in the [full solo quickstart](docs/quickstart.md).)*
-
-### 1. Clone, install, and build the web UI
+**1. Install and build the web UI**
 
 ```sh
 git clone https://github.com/agentrail-co/software-factory.git
@@ -89,30 +31,15 @@ bun install --frozen-lockfile
 bun run web:build
 ```
 
-*(If you use `nvm` and your default Node is older than 24, run `nvm use` before `bun run web:build`.)*
-
-Verify the CLI works:
-
-```sh
-bun packages/cli/src/bin.ts --version
-```
-
-Success prints:
-
-```text
-0.2.0
-```
-
-### 2. Validate `.factory/` and run your first workflow
-
-Validate the repository's `.factory/` configuration (schemas, references, CEL expressions, and workflow compilation) and execute your first deterministic workflow run:
+**2. Simulate a workflow run.** This validates the repository's own `.factory/` configuration, then runs the deterministic workflow engine offline. Nothing runs and nothing is written.
 
 ```sh
 bun packages/cli/src/bin.ts validate
 bun packages/cli/src/bin.ts simulate --title "Fix typo in README"
 ```
 
-Success looks like:
+<details>
+<summary>Expected output</summary>
 
 ```text
 factory validate: ok. 0 errors, 0 warnings in 14 files.
@@ -139,21 +66,20 @@ Result: succeeded (completed)
 replay: folding the log again gives the same run.
 ```
 
-Try a high-risk label to see the `plan` and `plan_review` stages activate:
+Add `--labels factory:high-risk` to see the `plan` and `plan_review` stages switch on, with a second human approval.
 
-```sh
-bun packages/cli/src/bin.ts simulate --title "Rotate session signing keys" --labels factory:high-risk
-```
+</details>
 
-### 3. Start the local coordinator and web UI
-
-Launch the local server with an in-memory demo store to explore the approval inbox, gate evidence cards, run timelines, and live streaming updates:
+**3. Open the web UI with demo data**
 
 ```sh
 bun packages/cli/src/bin.ts up --demo
 ```
 
-Success looks like:
+Open **http://127.0.0.1:7347** to browse the approval inbox, gate evidence cards, run timelines and live updates. Press `Ctrl+C` to stop; demo data is discarded on exit. If the port is taken, pass `--port <n>`.
+
+<details>
+<summary>Expected output</summary>
 
 ```text
 factory up: serving http://127.0.0.1:7347
@@ -162,50 +88,91 @@ factory up: serving http://127.0.0.1:7347
 Press Ctrl+C to stop.
 ```
 
-Open **http://127.0.0.1:7347** in your browser (pass `--port <n>` if `7347` is already in use). Press `Ctrl+C` to stop; demo state is discarded on exit.
+</details>
 
-### 4. Next: run on your own repository
+Prebuilt release archives aren't published yet, so for now you install from source. Something not working? See [Troubleshooting](#troubleshooting).
 
-Ready to run live verification gates or sandboxed coding agents against your own GitHub repo?
+## Why Software Factory
 
-- **Solo issue-to-PR setup:** Follow the **[Full Solo Quickstart](docs/quickstart.md)** to run `factory init` in your repo, build the Docker egress gateway and runner image, connect a GitHub App (`factory github-app create --preset 1b`), and merge an agent-authored PR via `factory up --agents`.
-- **Verify-only mode (GitHub Action or local):** Run deterministic gates on pull requests opened by any agent or human — see [`action/README.md`](action/README.md) or run `factory init --verify-only`.
-- **Team mode:** Connect peer worker machines over Tailscale/Headscale, add Slack/Linear/Sentry/PagerDuty intake, enforce team policies and group budgets, and browse offline replicas — see the **[Team Quickstart](docs/team-quickstart.md)**.
-- **Hosted / Render deployment:** Run the hosted app locally or deploy with the Render Blueprint — see **[Deploy on Render](docs/deploy-render.md)**.
-- **Mac app:** Run the native macOS menu-bar & desktop app against a local engine or a hosted Software Factory server — see **[Mac App](apps/mac/README.md)** (`bun run --cwd apps/mac dev -- --demo`, or `bun run --cwd apps/mac build` to package a `.dmg`).
+- **Deterministic gates first.** Tests, lint, typecheck, secret scanning, diff limits and protected-path rules run in a fresh offline verifier sandbox, never in the agent's own box, and fail closed.
+- **No credentials in the sandbox.** Agents never receive GitHub tokens, deploy keys or upstream model API keys. Their traffic goes through scoped model, git and MCP gateways outside the sandbox, with deny-by-default egress.
+- **Approvals bind to the exact artifact.** Every human approval is for one plan or commit SHA. Pushing new code makes the approval stale and shows the reviewer an interdiff.
+- **Factory as code.** Workflows, gates, approval policies, CEL risk rules and Markdown agent instructions live in `.factory/`, with JSON Schema completion in your editor and `factory plan` diffs on pull requests.
+- **Local first, then team.** Start with a single process and SQLite on your laptop. Add peer workers over Tailscale or Headscale, run the gates in GitHub Actions, or self-host the web app.
 
----
+## How it works
+
+```mermaid
+flowchart LR
+    A["Issue, PR, Slack<br/>or Linear item"] --> B["Triage and plan<br/>(sandboxed agent)"]
+    B --> C{"Plan review<br/>(medium and high risk)"}
+    C --> D["Implement<br/>isolated sandbox,<br/>deny-by-default egress"]
+    D --> E["Deterministic gates<br/>fresh offline container"]
+    E -- "a gate fails" --> D
+    E --> F{"A person approves<br/>the exact commit SHA"}
+    F --> G["Effector opens or merges the PR<br/>and watches post-merge CI"]
+```
+
+Each stage is recorded in an append-only event log, so you can replay any run and get the same result. Low-risk work skips the plan review, and the risk rules are CEL expressions you control.
+
+**Verify-only mode.** You don't have to use the orchestrator. Verify-only mode runs the same gates and evidence cards as a required GitHub check on pull requests from *any* agent or person. See [`action/README.md`](action/README.md), or run `factory init --verify-only`.
+
+**Agents and environments.** Drivers ship for Claude Code, Codex, Gemini CLI, OpenCode, Pi and ACP-compatible agents. Each agent runs with only the instructions, skills and MCP servers its task profile grants, never your own `~/.claude` or `~/.codex`. Docker is the sandbox locally, and Codex can also run over SSH.
+
+## Use it on your own repository
+
+- **Solo, issue to merged PR:** the [Solo Quickstart](docs/quickstart.md) covers running `factory init` in your repo, building the Docker egress gateway and runner image, connecting a GitHub App (`factory github-app create --preset 1b`) and merging an agent-authored PR with `factory up --agents`.
+- **Gates only:** add the [GitHub Action](action/README.md) or run `factory init --verify-only`.
+- **Team:** a coordinator with peer workers over a tailnet; Slack, Linear, Sentry and PagerDuty intake; a team directory, policies and group budgets; offline replicas. See the [Team Quickstart](docs/team-quickstart.md).
+- **Self-hosted:** run `apps/hosted` locally or deploy it with the Render Blueprint. See [Deploy on Render](docs/deploy-render.md).
+- **Mac app:** a menu-bar and desktop app for a local engine or a hosted server. See [apps/mac](apps/mac/README.md).
+
+## Project status
+
+Software Factory is **pre-1.0** (source version `0.2.0`, unreleased). The `factory/v1beta1` configuration schemas may still change before they're frozen. The workflow engine, gates, approvals and web UI are covered by unit and integration suites that run on both Node and Bun, plus a Docker red-team suite. Several integrations are still being qualified against live services. [CHANGELOG.md](CHANGELOG.md) lists current capabilities, known limitations and what is still to be checked live.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `bun run web:build` fails with ``SyntaxError: ... 'node:util' does not provide an export named 'styleText'`` | Node is older than 24. Run `nvm use` in the repo, or install Node 24, then rebuild. |
+| `bun install --frozen-lockfile` fails | Check `bun --version`. This repo needs Bun 1.4.5 or later (`bun upgrade`). |
+| `factory up` can't bind port 7347 | Another process is using it. Pass `--port <n>`. |
+| Live agent runs fail at startup with a Docker or gateway error | Live runs need Docker plus the gateway and runner images. Follow the [Solo Quickstart](docs/quickstart.md); the quickstart above needs neither. |
 
 ## Documentation
 
 | Guide | What it covers |
-|---|---|
-| [Solo Quickstart](docs/quickstart.md) | End-to-end setup for one repo: `factory init`, Docker runner & egress gateway, GitHub App, and first live agent PR |
-| [Team Quickstart](docs/team-quickstart.md) | Multi-machine coordinator, workers over Tailscale/Headscale, Slack/Linear/Sentry/PagerDuty intake, team directory & policies |
-| [GitHub Action & Verify-Only Mode](action/README.md) | Running deterministic verification gates and config diffs on PRs in GitHub Actions |
-| [CLI Reference](packages/cli/README.md) | `init`, `validate`, `plan`, `explain`, `simulate`, `replay`, `findings`, `up`, `github-app`, and CEL scopes |
-| [Config Examples](examples/README.md) | Valid `factory/v1beta1` configs for code, fanout, SRE, DevOps, performance, and design workflows |
-| [Deploy on Render](docs/deploy-render.md) | Running `apps/hosted` locally or deploying to Render with SQLite or Postgres RLS |
-| [Mac App](apps/mac/README.md) | Building, testing, and connecting the macOS app to a local engine, team coordinator, or hosted server |
-| [Release & Install Channels](docs/release.md) | Packaging targets, installers (`get.agentrail.co`, npm, Homebrew, Winget), Mac DMG, and runner image |
-| [Operator Runbooks](docs/runbooks/) | Coordinator restarts, offline workers, backups, upgrades, and hosted operations |
-| [Architecture Plan](docs/architecture-plan.md) | System design, trust boundaries, event log, sandboxes, and roadmap |
-| [Decisions (ADRs)](docs/decisions/) | Architecture Decision Records |
-| [Changelog & Limitations](CHANGELOG.md) | Current capabilities, known limitations, and live-qualification status |
-| [Design Partner Guide](docs/design-partners.md) | Four-week pilot guide for small engineering teams |
+| --- | --- |
+| [Solo Quickstart](docs/quickstart.md) | `factory init`, the Docker runner and egress gateway, the GitHub App, and your first live agent PR |
+| [Team Quickstart](docs/team-quickstart.md) | A coordinator with workers over Tailscale or Headscale, Slack, Linear, Sentry and PagerDuty intake, the team directory and policies |
+| [GitHub Action and verify-only mode](action/README.md) | Gates and config diffs on pull requests in GitHub Actions |
+| [CLI reference](packages/cli/README.md) | `init`, `validate`, `plan`, `explain`, `simulate`, `replay`, `findings`, `up`, `github-app` and the CEL scopes |
+| [Config examples](examples/README.md) | Valid `factory/v1beta1` configs for code, fanout, SRE, DevOps, performance and design workflows |
+| [Mac app](apps/mac/README.md) | Building and testing the macOS app, and connecting it to a local engine, a team coordinator or a hosted server |
+| [Deploy on Render](docs/deploy-render.md) | Running `apps/hosted` locally or on Render with SQLite or Postgres RLS |
+| [Release and install channels](docs/release.md) | Packaging targets, planned installers, the Mac DMG and the runner image |
+| [Operator runbooks](docs/runbooks/) | Coordinator restarts, offline workers, backups, upgrades and hosted operations |
+| [Architecture plan](docs/architecture-plan.md) | System design, trust boundaries, the event log, sandboxes and the roadmap |
+| [Decisions (ADRs)](docs/decisions/) | Architecture decision records |
 
----
+## Contributing
 
-## Develop
+Contributions are welcome. The configuration contracts are still moving until `v1beta1` is frozen, so issues and design feedback are especially useful right now. Good first areas are sandbox adapters, domain packs (workflow templates, gates and artifact renderers) and harness drivers for more agent CLIs.
 
 ```sh
 source ~/.nvm/nvm.sh && nvm use   # Node 24
 bun install
-bun run check
+bun run check                     # lint, typecheck, tests on Node and on Bun
 ```
 
-Software Factory is under active pre-1.0 development; see [CHANGELOG.md](CHANGELOG.md) for current capabilities and known limitations, [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for contributor guidelines, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md). Commits need a DCO sign-off (`git commit -s`).
+- [AGENTS.md](AGENTS.md) has the workspace rules, which apply to people and coding agents alike.
+- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+- Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+If Software Factory is useful to you, star the repository to follow releases.
 
 ## License
 
-[Apache License 2.0](LICENSE). Code copied from other projects keeps its own license; [THIRD_PARTY.md](THIRD_PARTY.md) lists it. The affectUI Pro components in `apps/web/src/components/ui/` are licensed by affectUI, not under Apache 2.0, and may not be copied out of this project. [NOTICE](NOTICE) has the details.
+[Apache License 2.0](LICENSE). Code copied from other projects keeps its own license, and [THIRD_PARTY.md](THIRD_PARTY.md) lists each one. The affectUI Pro components in `apps/web/src/components/ui/` are licensed by affectUI, not under Apache 2.0, and may not be copied out of this project; [NOTICE](NOTICE) has the details.
