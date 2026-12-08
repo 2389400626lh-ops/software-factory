@@ -1,6 +1,6 @@
 /**
- * AgentRail CLI branding: pixel-block raccoon mascot, rounded welcome/status cards,
- * and TTY-safe ANSI styling.
+ * AgentRail CLI branding: Unicode Braille dot-matrix raccoon logo (from Group 18532.svg),
+ * rounded welcome/status cards, and TTY-safe ANSI styling.
  *
  * Always stays silent for machine-readable output (`--json`, `--ready-json`, `--version`,
  * non-TTY pipes) and respects `NO_COLOR` and `TERM=dumb`.
@@ -26,13 +26,7 @@ export interface Style {
   amber: string;
   red: string;
   fgWhite: string;
-  bgWhite: string;
-  fgGray: string;
-  bgGray: string;
-  fgDark: string;
-  bgDark: string;
   fgAccent: string;
-  bgAccent: string;
 }
 
 /**
@@ -64,26 +58,14 @@ export function resolveStyle(options: BrandEnv = {}): Style {
       amber: "",
       red: "",
       fgWhite: "",
-      bgWhite: "",
-      fgGray: "",
-      bgGray: "",
-      fgDark: "",
-      bgDark: "",
       fgAccent: "",
-      bgAccent: "",
     };
   }
 
-  // Matches the AgentRail periwinkle / ice-blue accent (#98ABD4) and raccoon fur palette.
+  // Matches the AgentRail periwinkle / ice-blue accent (#98ABD4) and crisp white vector mark.
   const fgAccent = truecolor ? "\x1b[38;2;152;171;212m" : "\x1b[38;5;146m";
-  const bgAccent = truecolor ? "\x1b[48;2;152;171;212m" : "\x1b[48;5;146m";
   const fgWhite = truecolor ? "\x1b[38;2;242;245;250m" : "\x1b[97m";
-  const bgWhite = truecolor ? "\x1b[48;2;242;245;250m" : "\x1b[107m";
-  const fgGray = truecolor ? "\x1b[38;2;142;150;166m" : "\x1b[38;5;247m";
-  const bgGray = truecolor ? "\x1b[48;2;142;150;166m" : "\x1b[48;5;247m";
-  const fgDark = truecolor ? "\x1b[38;2;36;41;51m" : "\x1b[38;5;236m";
-  const bgDark = truecolor ? "\x1b[48;2;36;41;51m" : "\x1b[48;5;236m";
-  const muted = fgGray;
+  const muted = truecolor ? "\x1b[38;2;142;150;166m" : "\x1b[38;5;245m";
   const border = truecolor ? "\x1b[38;2;72;78;92m" : "\x1b[38;5;240m";
 
   return {
@@ -100,52 +82,35 @@ export function resolveStyle(options: BrandEnv = {}): Style {
     amber: truecolor ? "\x1b[38;2;238;188;102m" : "\x1b[33m",
     red: truecolor ? "\x1b[38;2;238;116;116m" : "\x1b[31m",
     fgWhite,
-    bgWhite,
-    fgGray,
-    bgGray,
-    fgDark,
-    bgDark,
     fgAccent,
-    bgAccent,
   };
 }
 
 /**
- * 24×16 pixel grid of the AgentRail raccoon mascot (bandit eye mask, white snout & cheeks,
- * dark button nose, AgentRail periwinkle collar, and ringed striped tail).
- * `.` = empty, `W` = white, `G` = silver-gray fur, `D` = dark charcoal mask/stripes, `B` = periwinkle accent.
+ * 30×10 Unicode Braille dot-matrix render of the AgentRail jetpack raccoon mark
+ * (exact 1.485:1 aspect ratio of the 154×103 SVG).
  */
-export const AGENTRAIL_MASCOT_GRID: readonly string[] = [
-  "..WW..........WW........",
-  ".WDDW........WDDW.......",
-  ".WDDWGGGGGGGGWDDW.......",
-  "..WGGGGGGGGGGGGW........",
-  ".WGGWWWGGGGWWWGGW.......",
-  "WGGDDDDDGGDDDDDGGW......",
-  "WWGDDWDDGGDDWDDGWW......",
-  "WWGGDDDDWWDDDDGGWW......",
-  ".WWWGGGWWWWGGGWWW.......",
-  "..WWWWWWDDWWWWWW........",
-  "....WWWWWWWWWW..........",
-  "....GGBBBBBBGG.....WW...",
-  "...GGGGGGGGGGGG...WDDW..",
-  "...GGWWWWWWGGGG..GGWWG..",
-  "...GGWWWWWWGGGGGGGGDDG..",
-  "....DD....DD.....GGGG...",
+export const AGENTRAIL_MASCOT_ART: readonly string[] = [
+  "                     ⣼⣶⡄      ",
+  "                ⠸⣿⣿⣶⣤⣽⣶⣿⠷⠖⡀   ",
+  "                 ⢙⣿⣿⣿⡿⠋⣠⣶⣿⣻⡗⠲⡶",
+  "            ⢀⣠⣴⣶⣶⣍⢿⣿⡧  ⣽⣿⠿⠋⢀⡴⠁",
+  "          ⢠⣴⣿⣿⣛⢹⣿⣿⢸⣿⣿⣿⣶⣦ ⠠⠚⠁  ",
+  "        ⢀⣠⣤⣄⠙⣿⣿⣿⠟⢡⣿⣿⣿⣿⣿⣟⢁⣀    ",
+  "     ⢀⣠⣶⣿⣿⣿⣿⠂⠿⣋⣴⣶⣶⣦⡙⠻⣿⣿⣿⡜⠿    ",
+  "  ⢀⣠⣶⠿⠛⣫⣽⡿⠟⠁⣠⠎⠉⣸⣿⣿⡿⠁ ⠈⠉⠁      ",
+  "⠠⠒⠋⠁⣀⣴⠿⠛⠁ ⢀⣾⣿⡏ ⣽⠿⠋            ",
+  "  ⠴⠚⠉     ⡾⠿⠛⠁                ",
 ];
 
-/** Compact 16×10 pixel grid of the raccoon face for tight headers (`factory --help`). */
-export const AGENTRAIL_MINI_GRID: readonly string[] = [
-  ".WW..........WW.",
-  "WDDWGGGGGGGGWDDW",
-  "WGGWWGGGGGGWWGGW",
-  "WGDDDDGGGGDDDDGW",
-  "WGDWDDGGGGDDWDGW",
-  "WGGDDDWWWWDDDGGW",
-  ".WWWGGWWDDWWGWW.",
-  "..WWWWWWWWWWWW..",
-  "....GGBBBBGG....",
-  "...GGGGGGGGGG...",
+/** Compact 18×6 Braille mark for tight headers (`factory --help`). */
+export const AGENTRAIL_MINI_ART: readonly string[] = [
+  "          ⣤⣀⢰⣶⣀⡀  ",
+  "          ⢹⣿⡿⠋⣵⣾⠖⠶",
+  "      ⢀⣴⣾⣻⣿⣿⣧⣤⡋⠩⠒⠁",
+  "    ⣀⣴⣶⡝⡿⣛⣑⠿⣿⣿⣥⡄  ",
+  " ⣀⠴⢞⣻⠿⠛⣴⡊⣽⣿⠃⠈⠉⠁   ",
+  " ⠠⠖⠋⠁ ⡾⠟ ⠋        ",
 ];
 
 function visibleLength(text: string): number {
@@ -165,71 +130,10 @@ function padRight(text: string, width: number): string {
   return `${text}${" ".repeat(pad)}`;
 }
 
-/**
- * Renders a pixel grid into half-height Unicode block lines (`█`, `▀`, `▄`, ` `), pairing two
- * vertical pixels per terminal row so the raccoon keeps crisp square proportions.
- *
- * In monochrome (`NO_COLOR`) mode, `D` (dark charcoal mask/nose/stripes) renders as empty space
- * so the raccoon's bandit mask, ears, nose, and striped tail stay readable without ANSI color.
- */
-export function renderPixelArt(grid: readonly string[], style: Style): string[] {
-  const rows: string[] = [];
-  const fgFor = (px: string) => {
-    switch (px) {
-      case "B":
-        return style.fgAccent;
-      case "G":
-        return style.fgGray;
-      case "D":
-        return style.fgDark;
-      default:
-        return style.fgWhite;
-    }
-  };
-  const bgFor = (px: string) => {
-    switch (px) {
-      case "B":
-        return style.bgAccent;
-      case "G":
-        return style.bgGray;
-      case "D":
-        return style.bgDark;
-      default:
-        return style.bgWhite;
-    }
-  };
-
-  for (let y = 0; y < grid.length; y += 2) {
-    const topRow = grid[y] ?? "";
-    const botRow = grid[y + 1] ?? "";
-    const width = Math.max(topRow.length, botRow.length);
-    let line = "";
-    for (let x = 0; x < width; x++) {
-      const rawTop = topRow[x] ?? ".";
-      const rawBot = botRow[x] ?? ".";
-      const top = !style.color && rawTop === "D" ? "." : rawTop;
-      const bot = !style.color && rawBot === "D" ? "." : rawBot;
-      const hasTop = top !== ".";
-      const hasBot = bot !== ".";
-      if (!hasTop && !hasBot) {
-        line += " ";
-      } else if (hasTop && hasBot) {
-        if (!style.color) {
-          line += "█";
-        } else if (top === bot) {
-          line += `${fgFor(top)}█${style.reset}`;
-        } else {
-          line += `${fgFor(top)}${bgFor(bot)}▀${style.reset}`;
-        }
-      } else if (hasTop) {
-        line += style.color ? `${fgFor(top)}▀${style.reset}` : "▀";
-      } else {
-        line += style.color ? `${fgFor(bot)}▄${style.reset}` : "▄";
-      }
-    }
-    rows.push(line);
-  }
-  return rows;
+/** Styles the Braille logo lines with crisp white when color is enabled. */
+export function renderMascot(art: readonly string[], style: Style): string[] {
+  if (!style.color) return [...art];
+  return art.map((line) => `${style.fgWhite}${line}${style.reset}`);
 }
 
 function renderCard(
@@ -274,7 +178,7 @@ function renderCard(
 /** Interactive welcome screen shown when running `factory` with no arguments on a TTY. */
 export function renderWelcome(version: string, options: BrandEnv = {}): string {
   const s = resolveStyle(options);
-  const mascot = renderPixelArt(AGENTRAIL_MASCOT_GRID, s);
+  const mascot = renderMascot(AGENTRAIL_MASCOT_ART, s);
   const dot = `${s.accent}▪${s.reset}`;
   const title = `${s.bold}${s.white}AgentRail${s.reset} ${s.muted}· Software Factory v${version}${s.reset}`;
 
@@ -317,7 +221,7 @@ export function renderWelcome(version: string, options: BrandEnv = {}): string {
 /** Compact branded banner prepended to `factory --help` on an interactive TTY. */
 export function renderHelpHeader(version: string, options: BrandEnv = {}): string {
   const s = resolveStyle(options);
-  const mascot = renderPixelArt(AGENTRAIL_MINI_GRID, s);
+  const mascot = renderMascot(AGENTRAIL_MINI_ART, s);
   const title = `${s.bold}${s.white}AgentRail${s.reset} ${s.muted}v${version}${s.reset}`;
   const info = [
     `${s.bold}${s.white}AGENTRAIL${s.reset} ${s.accent}SOFTWARE FACTORY${s.reset} ${s.muted}v${version}${s.reset}`,
@@ -341,7 +245,7 @@ export interface UpBannerInfo {
 /** Interactive status card shown when `factory up` starts on a TTY (without `--ready-json`). */
 export function renderUpCard(info: UpBannerInfo, options: BrandEnv = {}): string {
   const s = resolveStyle(options);
-  const mascot = renderPixelArt(AGENTRAIL_MASCOT_GRID, s);
+  const mascot = renderMascot(AGENTRAIL_MASCOT_ART, s);
   const dot = `${s.accent}▪${s.reset}`;
   const live = `${s.green}●${s.reset}`;
   const title = `${live} ${s.bold}${s.white}AgentRail Factory${s.reset} ${s.muted}v${info.version}${s.reset}`;

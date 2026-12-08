@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  AGENTRAIL_MASCOT_GRID,
-  AGENTRAIL_MINI_GRID,
+  AGENTRAIL_MASCOT_ART,
+  AGENTRAIL_MINI_ART,
   renderHelpHeader,
-  renderPixelArt,
+  renderMascot,
   renderUpCard,
   renderWelcome,
   resolveStyle,
@@ -47,14 +47,14 @@ describe("AgentRail CLI branding", () => {
     expect(basic.fgAccent).toContain("38;5;146");
   });
 
-  it("renders half-block pixel art with exact dimensions and no ANSI when color is off", () => {
-    const plain = renderPixelArt(AGENTRAIL_MASCOT_GRID, resolveStyle({ isTTY: false }));
-    expect(plain).toHaveLength(AGENTRAIL_MASCOT_GRID.length / 2);
+  it("renders Braille mascot art with exact dimensions and no ANSI when color is off", () => {
+    const plain = renderMascot(AGENTRAIL_MASCOT_ART, resolveStyle({ isTTY: false }));
+    expect(plain).toHaveLength(AGENTRAIL_MASCOT_ART.length);
     expect(plain.join("")).not.toContain("\x1b");
-    expect(plain.join("")).toMatch(/[█▀▄]/);
+    expect(plain.join("")).toMatch(/[\u2800-\u28ff]/);
 
-    const mini = renderPixelArt(AGENTRAIL_MINI_GRID, resolveStyle({ isTTY: true, env: {} }));
-    expect(mini).toHaveLength(AGENTRAIL_MINI_GRID.length / 2);
+    const mini = renderMascot(AGENTRAIL_MINI_ART, resolveStyle({ isTTY: true, env: {} }));
+    expect(mini).toHaveLength(AGENTRAIL_MINI_ART.length);
     expect(mini.join("")).toContain("\x1b[");
   });
 
