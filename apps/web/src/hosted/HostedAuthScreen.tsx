@@ -1,4 +1,5 @@
 import { type ReactNode, useState } from "react";
+import { AgentRailLogo } from "../components/brand.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card, CardContent, CardHeader } from "../components/ui/card.tsx";
 import { SegmentedControl } from "../components/ui/segmented-control.tsx";
@@ -12,7 +13,9 @@ export function HostedEntry({ children }: { children: ReactNode }) {
   return (
     <main className="sf-page sf-hosted-entry">
       <header className="sf-hosted-entry__brand">
-        <span aria-hidden="true">◆</span> Factory
+        <AgentRailLogo height={26} />
+        <span className="sf-sr">AgentRail </span>
+        <span className="sf-brand__product">Factory</span>
       </header>
       {/* biome-ignore lint/a11y/noRedundantRoles: Safari drops list semantics with list-style: none. */}
       <ol className="sf-hosted-entry__steps" aria-label="Setup steps" role="list">

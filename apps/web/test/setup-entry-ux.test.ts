@@ -79,7 +79,10 @@ describe("hosted entry", () => {
     );
     expect(withoutSso).toContain('aria-label="Setup steps"');
     expect(withoutSso).toContain('aria-current="step"');
-    expect(withoutSso).toContain("◆");
+    // The AgentRail logo (decorative SVG) with the product name for screen readers and sight
+    expect(withoutSso).toMatch(/<svg[^>]*aria-hidden="true"/);
+    expect(withoutSso).toContain("AgentRail ");
+    expect(withoutSso).toContain(">Factory</span>");
     expect(withoutSso).toContain("Connect model &amp; repo");
     expect(withoutSso).not.toContain('aria-label="Single sign-on"');
     expect(withSso).toContain("Or use single sign-on");

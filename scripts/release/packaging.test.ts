@@ -66,7 +66,13 @@ function releaseInventoryFixture(target: Target = "linux-x64") {
   );
   const assets = join(web, "assets");
   mkdirSync(assets);
-  for (const chunk of ["index-AbCd1234.js", "index-EfGh5678.css", "ApprovalsTab-PqRs_9-0.js"]) {
+  for (const chunk of [
+    "index-AbCd1234.js",
+    "index-EfGh5678.css",
+    "ApprovalsTab-PqRs_9-0.js",
+    "outfit-latin-wght-normal-Ij_K9lMn.woff2",
+    "chakra-petch-latin-600-normal-OpQr2sTu.woff",
+  ]) {
     writeFileSync(join(assets, chunk), "");
   }
   const builtAssets = join(dir, "built-assets");
@@ -85,7 +91,7 @@ function releaseInventoryFixture(target: Target = "linux-x64") {
   };
 }
 
-it("accepts a release inventory with code-split web chunks", () => {
+it("accepts a release inventory with code-split web chunks and bundled fonts", () => {
   expect(() => releaseInventoryFixture().check()).not.toThrow();
 });
 
@@ -98,7 +104,12 @@ it("rejects a release inventory missing a built web chunk", () => {
 
 it("rejects unexpected web assets, including hashed chunks absent from the build", () => {
   const { assets, check } = releaseInventoryFixture();
-  for (const file of ["index-AbCd1234.js.map", "stray.txt", "Unused-AbCd1234.js"]) {
+  for (const file of [
+    "index-AbCd1234.js.map",
+    "stray.txt",
+    "Unused-AbCd1234.js",
+    "Unused-AbCd1234.woff2",
+  ]) {
     writeFileSync(join(assets, file), "");
     expect(check).toThrow(file);
     rmSync(join(assets, file));

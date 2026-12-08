@@ -52,6 +52,20 @@ const EXCEPTIONS: Record<string, { license: string; reason: string }> = {
     reason:
       "build-time browser/platform data table pulled in by Expo/Metro browserslist; not shipped in runtime binaries, reviewed 2026-12-04",
   },
+  // AgentRail's brand typefaces, bundled unmodified into apps/web. The SIL OFL permits bundling
+  // fonts with any software; the copyright and license travel in each font file's metadata.
+  "@fontsource/chakra-petch@5.3.1": {
+    license: "OFL-1.1",
+    reason: "brand font bundled unmodified in apps/web, reviewed 2026-12-08",
+  },
+  "@fontsource-variable/outfit@5.3.1": {
+    license: "OFL-1.1",
+    reason: "brand font bundled unmodified in apps/web, reviewed 2026-12-08",
+  },
+  "@fontsource-variable/jetbrains-mono@5.3.1": {
+    license: "OFL-1.1",
+    reason: "brand font bundled unmodified in apps/web, reviewed 2026-12-08",
+  },
 };
 
 /** Packages in this workspace are ours: Apache-2.0, the repo's license (LICENSE). */

@@ -40,6 +40,21 @@ h3 {
   margin: 0;
 }
 
+/*
+ * AgentRail type: Chakra Petch for titles, section labels and buttons (tokens.css), Outfit for
+ * everything people read, JetBrains Mono for code and IDs. Titles that carry content a person
+ * wrote (a work item's or run's title in a list or on a board card) stay in the body face.
+ */
+:where(h1, h2),
+.sf-top__title,
+.sf-railcard__title,
+:root :is(.ui-gate__label, .ui-gate__stat dt, .ui-rct__label, .ui-pvac__axis, .ui-jb__list-name) {
+  font-family: var(--sf-display);
+}
+.sf-witem h2 {
+  font-family: var(--sf-font);
+}
+
 /* Visible focus for everything we draw ourselves; affectUI items bring their own rings */
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--sf-focus);
@@ -222,19 +237,41 @@ h3 {
 }
 .sf-nav__team {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 2px 8px 6px;
-  font-weight: 650;
-  font-size: 14px;
-  letter-spacing: -0.015em;
+  padding: 6px 8px 8px;
 }
-.sf-nav__logo {
-  color: var(--sf-ink);
-  font-size: 13px;
+
+/* The AgentRail lockup: the logo, with the product name set under the wordmark */
+.sf-brand {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+  color: var(--sf-brand);
+  line-height: 1;
+}
+.sf-brand__logo {
+  display: block;
+}
+.sf-brand__product {
+  color: var(--sf-muted);
+  font-family: var(--sf-display);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+/* The wordmark starts 53.3 of the logo's 32 units of height in: 37px at 22px tall */
+.sf-brand__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  padding-left: 37px;
 }
 .sf-nav__env {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -394,16 +431,18 @@ h3 {
   height: 30px;
   padding: 0 11px;
   border-radius: var(--sf-radius-sm);
-  background: var(--sf-ink);
-  color: var(--sf-surface);
+  background: var(--sf-primary);
+  color: var(--sf-on-primary);
+  font-family: var(--sf-display);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   text-decoration: none;
   white-space: nowrap;
-  transition: opacity 120ms var(--sf-ease);
+  transition: background-color 120ms var(--sf-ease);
 }
 .sf-top__new:hover {
-  opacity: 0.88;
+  background: var(--sf-primary-hover);
 }
 .sf-content {
   flex: 1;
@@ -461,18 +500,19 @@ h3 {
   flex-wrap: wrap;
 }
 .sf-page__head h1 {
-  font-size: 20px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 .sf-page__head > :last-child:not(:first-child):not(span) {
   margin-left: auto;
 }
 
 .sf-h {
-  font-size: 10.5px;
+  font-family: var(--sf-display);
+  font-size: 11px;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.08em;
   color: var(--sf-muted);
   font-weight: 600;
 }
@@ -808,9 +848,9 @@ h3 {
   gap: 8px 10px;
 }
 .sf-run__head h1 {
-  font-size: 20px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 .sf-run__meta {
   display: flex;
@@ -1321,13 +1361,15 @@ h3 {
   align-items: center;
   padding: 6px 12px;
   border-radius: var(--sf-radius-sm);
-  background: var(--sf-ink);
-  color: var(--sf-surface);
+  background: var(--sf-primary);
+  color: var(--sf-on-primary);
+  font-family: var(--sf-display);
   font-weight: 600;
+  letter-spacing: 0.01em;
   text-decoration: none;
 }
 .sf-linkbutton:hover {
-  opacity: 0.88;
+  background: var(--sf-primary-hover);
 }
 .sf-linkish {
   border: 0;
@@ -2704,9 +2746,9 @@ h3 {
   border-color: var(--sf-border-strong);
 }
 .sf-filter-pill[aria-pressed="true"] {
-  background: var(--sf-ink);
-  border-color: var(--sf-ink);
-  color: var(--sf-surface);
+  background: var(--sf-primary);
+  border-color: var(--sf-primary);
+  color: var(--sf-on-primary);
 }
 .sf-filter-pill[data-tone="danger"]:not([aria-pressed="true"]) {
   border-color: var(--sf-fail-border);
@@ -3013,7 +3055,7 @@ h3 {
     background: color-mix(in srgb, var(--sf-ink) 5%, var(--sf-surface));
   }
   .sf-nav__close {
-    margin-left: 4px;
+    margin-left: auto;
   }
   .sf-top {
     position: sticky;
