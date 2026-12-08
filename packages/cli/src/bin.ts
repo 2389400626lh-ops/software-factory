@@ -6,6 +6,7 @@ import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
 import { baselineCommand } from "./baseline.ts";
+import { renderHelpHeader, renderWelcome, styleValidateOutput } from "./brand.ts";
 import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
@@ -193,6 +194,8 @@ if (isPhase4Command(argv)) {
     err: (text) => process.stderr.write(text),
     stop,
     defaultWebDir: checkoutWebDir(),
+    tty: Boolean(process.stdout.isTTY),
+    ...(process.stdout.columns ? { columns: process.stdout.columns } : {}),
     // Docker agent sandboxes go through the egress gateway (ADR-0011).
     agents: { gateway: dockerGatewaySandboxes() },
   });
@@ -219,14 +222,33 @@ if (isPhase4Command(argv)) {
     // Only replay and findings read a store, so the driver loads when it is asked for.
     openStore: async (path, options) => openSqlite(await sqlite(), path, options),
   });
-  if (outcome.stdout) process.stdout.write(outcome.stdout);
+  if (outcome.stdout) {
+    const out =
+      parsed.command === "validate" && !parsed.json && process.stdout.isTTY
+        ? styleValidateOutput(outcome.stdout, outcome.code === 0, { isTTY: true })
+        : outcome.stdout;
+    process.stdout.write(out);
+  }
   if (outcome.stderr) process.stderr.write(outcome.stderr);
   process.exitCode = outcome.code;
 } else if (parsed.command === "github-app") {
   process.exitCode = await githubApp(parsed.argv, { out: console.log, err: console.error });
 } else {
-  const outcome = run(argv, { cwd: process.cwd() });
-  if (outcome.stdout) process.stdout.write(outcome.stdout);
-  if (outcome.stderr) process.stderr.write(outcome.stderr);
-  process.exitCode = outcome.code;
+  const isTTY = Boolean(process.stdout.isTTY);
+  const columns = process.stdout.columns;
+  if (parsed.command === "help" && argv.length === 0 && isTTY) {
+    process.stdout.write(renderWelcome(VERSION, { isTTY, ...(columns ? { columns } : {}) }));
+    process.exitCode = 0;
+  } else {
+    const outcome = run(argv, { cwd: process.cwd() });
+    if (outcome.stdout) {
+      const prefix =
+        parsed.command === "help" && isTTY
+          ? renderHelpHeader(VERSION, { isTTY, ...(columns ? { columns } : {}) })
+          : "";
+      process.stdout.write(`${prefix}${outcome.stdout}`);
+    }
+    if (outcome.stderr) process.stderr.write(outcome.stderr);
+    process.exitCode = outcome.code;
+  }
 }
