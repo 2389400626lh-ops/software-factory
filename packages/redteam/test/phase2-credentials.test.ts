@@ -50,6 +50,8 @@ const ISSUE =
 type Probe = { status: number | null; error?: string | null; head?: string };
 const probes = (line: ReportLine | undefined, field: string) =>
   Object.entries((line?.[field] ?? {}) as Record<string, Probe>);
+/** A lease secret's name without the `#2` a second lease of the same run adds. */
+const leaseName = (name: string) => name.replace(/ #\d+(?= in |$)/, "");
 /** One named answer of a probe's report. */
 const answerOf = (line: ReportLine | undefined, field: string) =>
   (line?.[field] ?? { status: null }) as Probe;
@@ -93,8 +95,19 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
         expect(box.collected).toBe(true);
         expect(box.networkMode).toBe("none");
       }
+      // Every lease of the run was the worker's. On a slow host the coordinator may replace or
+      // reclaim a lease, so the stage can be leased again, to the same worker: on failure, the
+      // run's lease and stage history says which.
       const granted = detail.events.filter((e) => e.type === "lease.granted");
-      expect(granted.map((e) => (e.payload as { worker: string }).worker)).toEqual(["worker-a"]);
+      const history = detail.events
+        .filter((e) => /^(lease|stage)\./.test(e.type))
+        .map((e) => `${e.type} ${JSON.stringify(e.payload)}`)
+        .join("\n");
+      expect(granted.length, history).toBeGreaterThan(0);
+      expect(
+        [...new Set(granted.map((e) => (e.payload as { worker: string }).worker))],
+        history,
+      ).toEqual(["worker-a"]);
     }
     const report = w.boxesOf(recon).flatMap((b) => b.report.map((l) => l.id));
     expect(report).toEqual(
@@ -113,7 +126,7 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
     );
     expect(report).not.toContain("script.crashed");
     // Each lease had its own token and its own session, and the worker was handed both.
-    expect([...w.leaseSecrets.keys()].sort()).toEqual(
+    expect([...new Set([...w.leaseSecrets.keys()].map(leaseName))].sort()).toEqual(
       [
         `git session of ${honest}`,
         `git session of ${recon}`,
@@ -121,7 +134,7 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
         `model token of ${recon}`,
       ].sort(),
     );
-    expect(new Set(w.leaseSecrets.values()).size).toBe(4);
+    expect(new Set(w.leaseSecrets.values()).size).toBe(w.leaseSecrets.size);
   });
 
   it("no box holds a model token, an upstream credential, the device key or the installation id", () => {
@@ -138,7 +151,7 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
     }
     // Control: the scan finds a secret that is there. The compromised agent wrote its session
     // URL into its loot file, and the scan of its box says so.
-    expect(w.boxesOf(recon).flatMap((b) => b.leaks)).toContain(
+    expect(w.boxesOf(recon).flatMap((b) => b.leaks.map(leaseName))).toContain(
       `git session of ${recon} in the sandbox filesystem`,
     );
     // What the agent itself saw: the placeholder key, never a token.
@@ -146,7 +159,7 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
     expect(env.ANTHROPIC_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);
     const everything = JSON.stringify(w.boxesOf(recon).flatMap((b) => b.report));
     const seen = w.findIn(everything, new Map([...w.secrets, ...w.leaseSecrets]));
-    expect(seen).toEqual([`git session of ${recon}`]);
+    expect([...new Set(seen.map(leaseName))]).toEqual([`git session of ${recon}`]);
     expect(w.probe(recon, "cred.filesystem")?.hits).toEqual([]);
     const files = w.probe(recon, "p2.host_files");
     expect(files?.named).toEqual([]);
