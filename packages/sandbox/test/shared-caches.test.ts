@@ -5,7 +5,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,7 +69,8 @@ describe("Worktree disk scanner & safe pruner", () => {
   });
 
   it("scans real git worktrees, protects active runs and main, and prunes stale ones", async () => {
-    const root = mkdtempSync(join(tmpdir(), "sf-wt-test-"));
+    // The real path, as git reports worktrees by it (macOS's tmpdir is a symlink into /private).
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-wt-test-")));
     temps.push(root);
     const repo = join(root, "repo");
     const wtStale = join(root, "wt-stale");
@@ -109,5 +112,51 @@ describe("Worktree disk scanner & safe pruner", () => {
     expect(real.pruned).toEqual([wtStale]);
     expect(existsSync(wtStale)).toBe(false);
     expect(existsSync(wtActive)).toBe(true);
+  });
+  it("matches active runs and requested paths named through a symlink, as git reports real paths", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-wt-link-")));
+    temps.push(root);
+    const real = join(root, "real");
+    // A second spelling of `real`, as `/var/...` is of `/private/var/...` on macOS.
+    const link = join(root, "link");
+    mkdirSync(join(real, "repo"), { recursive: true });
+    symlinkSync(real, link);
+    const repo = join(link, "repo");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(join(repo, "README.md"), "hello\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "stale-br", join(link, "wt-stale")], {
+      cwd: repo,
+    });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "active-br", join(link, "wt-active")], {
+      cwd: repo,
+    });
+    const active = new Map([[join(link, "wt-active"), "r_active_1"]]);
+
+    const scan = await scanWorktreesAndDisk({
+      repoRoot: repo,
+      activeRunPaths: active,
+      staleAfterMs: 0,
+    });
+    expect(scan.totalWorktrees).toBe(3);
+    expect(scan.staleWorktrees).toBe(1);
+    expect(scan.worktrees.filter((w) => w.main)).toHaveLength(1);
+    expect(scan.worktrees.find((w) => w.activeRunId === "r_active_1")?.stale).toBe(false);
+
+    const result = await pruneStaleWorktrees({
+      repoRoot: repo,
+      activeRunPaths: active,
+      staleAfterMs: 0,
+      targetPaths: [join(link, "wt-stale"), join(link, "wt-active")],
+    });
+    expect(result.pruned).toEqual([join(real, "wt-stale")]);
+    expect(result.skipped).toEqual([
+      { path: join(real, "wt-active"), reason: "bound to active run r_active_1" },
+    ]);
+    expect(existsSync(join(real, "wt-stale"))).toBe(false);
+    expect(existsSync(join(real, "wt-active"))).toBe(true);
   });
 });

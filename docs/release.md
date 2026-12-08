@@ -21,6 +21,8 @@ Each release ships one archive per target, named `factory-<version>-<target>` wi
 
 ## Install
 
+> **Not live yet.** No release has been published, so none of the channels below works today. Install from source with the [README quickstart](../README.md#quickstart). The channels go live with the first release, once `get.agentrail.co` serves the installers and the release workflow's npm, Homebrew, Winget and GHCR jobs are enabled.
+
 Every channel installs the same archives, checked against the same `SHA256SUMS`.
 
 | Channel | Command |

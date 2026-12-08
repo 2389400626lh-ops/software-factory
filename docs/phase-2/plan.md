@@ -1,6 +1,6 @@
 # Phase 2: team on peer machines, release 0.2
 
-**Status:** engineering complete on recorded/synthetic fixtures — Waves 1–5 merged to `main` (PRs #19–#23; Wave 5 merged at `ed600b8`, 2026-11-29). Originally designed (P2-00), revised (P2-00b) to answer [P2-R0](../reviews/p2-r0-design.md), and revised again (P2-00c) to answer [P2-R0b](../reviews/p2-r0b-recheck.md).
+**Status:** engineering complete on recorded/synthetic fixtures — Waves 1–5 merged to `main` (PRs #19–#23; Wave 5 merged at `ed600b8`, 2026-11-29). Originally designed (P2-00), revised (P2-00b) to answer P2-R0, and revised again (P2-00c) to answer P2-R0b.
 
 **P2-00c's scope decision (the lead's):** Phase 2 has exactly **one coordinator per team**, the only writer; **workers**; and **trusted read-only replicas**, which browse offline but never promote. `factory coordinator promote`, standby promotion, the planned handoff, operator-fenced recovery, equal-epoch conflicts and standby blob readiness moved to **Phase 3** ([docs/phase-3/plan.md](../phase-3/plan.md)). ADR-0018's appendix keeps the deferred design.
 
@@ -205,9 +205,9 @@ Every task runs in its own worktree, branches from its base commit, and is merge
 | ID | Task | Deliverable |
 | --- | --- | --- |
 | P2-00 | Phase 2 plan, ADRs and the Wave 1 contracts | This file; ADRs 0013–0017; `packages/sync` with its contract; the additions to `workflow/src/contract.ts`, `api.ts` and the schemas; `packages/intake/src/contract.ts` |
-| P2-R0 | Cross-vendor review of P2-00 (GPT-6.2 Astra) | [`docs/reviews/p2-r0-design.md`](../reviews/p2-r0-design.md): no-go, 12 high, 5 medium, 2 low |
+| P2-R0 | Cross-vendor review of P2-00 (GPT-6.2 Astra) | P2-R0 review: no-go, 12 high, 5 medium, 2 low |
 | P2-00b | The revision that answers P2-R0 | ADR-0018; ADRs 0013–0017 revised; the contracts revised; this board, with P2-01 split |
-| P2-R0b | Re-check of P2-00b (GPT-6.2 Astra) | [`docs/reviews/p2-r0b-recheck.md`](../reviews/p2-r0b-recheck.md): 4 closed, 15 partly closed, 11 new high problems |
+| P2-R0b | Re-check of P2-00b (GPT-6.2 Astra) | P2-R0b review: 4 closed, 15 partly closed, 11 new high problems |
 | P2-00c | The scope decision (one coordinator per team) and the answer to P2-R0b | ADR-0018 rewritten as "coordinator identity and restart", with Phase 3's appendix; ADRs 0013–0017 revised; the contracts revised; this board, with P2-06b added and P2-01b and P2-02 re-briefed |
 
 ### Wave 1: foundations
@@ -872,13 +872,11 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 - **P2-R2b** (Gemini 4 Neon, at `a5099a6`), on the GPT-written tasks: 8 high, 9 medium, 11 low; no-go for 2a until H1–H4 and M1–M4.
   - Fix round 1: P2-F30 (server), P2-F31 (HTTPS, devices, nodes), P2-F32 (outbound URLs, notify, OAuth), P2-F33 (Linear, intake adapters), P2-F34 (factory-net tombstones).
   - Re-check P2-R2c (Claude Opus 5.5): **go for 2a** on R2b's findings, 16 of 17 high and medium closed. The lead fixed its N1, N2, N7 and the rest of M2.
-  - Details: [`docs/reviews/p2-r2b-wave-2.md`](../reviews/p2-r2b-wave-2.md).
 - **P2-R2a** (GPT-6.2 Astra, at `b361b5e`), on the Claude-written tasks and the lead's commits: 7 high, 11 medium, 2 low; hold 2a.
   - Fix round 2: P2-F35 (coordinator restart), P2-F36 (Docker worker routes), P2-F37 and P2-F37b (startup gate, installation id), P2-F38 (dispatcher and engine), P2-F39 (web), P2-F40 (Slack, context).
   - Re-check P2-R2d (Astra): hold. 12 closed, 6 partly closed, none open; 13 new (N1–N13).
   - Fix round 3: P2-F41 (model proxy), P2-F42 (installation id, sidecar, replica sync time), P2-F43 (factory-net takeover, git proxy keepers), P2-F44 (fractional limits, Slack outcomes).
-  - Final re-check P2-R2e (Astra, at `36c99f6`): see the review.
-  - Details: [`docs/reviews/p2-r2a-wave-2.md`](../reviews/p2-r2a-wave-2.md).
+  - Final re-check P2-R2e (Astra, at `36c99f6`).
 
 | Fix | Model | Merge | Findings |
 |---|---|---|---|
@@ -978,9 +976,9 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 - **The lead's defaults:** a run uses the team's grant unless the server's `grant` is `requester`; browser sign-in only on the coordinator host, the device flow elsewhere; solo mode serves Connect on loopback, where `own` and `team` are one grant; HTTPS from either source, the owner's choice.
 
 **Reviews and fix rounds.**
-- **P2-R3a** (GPT-6.2 Astra, at `05314df`), on the Claude-written core: 10 high, 9 medium, 3 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3a-wave-3.md`](../reviews/p2-r3a-wave-3.md).
-- **P2-R3b** (Claude Opus 5.5, at `05314df`; P2-37b at `972147f`), on the GPT-written tasks: 3 high, 5 medium, 17 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3b-wave-3.md`](../reviews/p2-r3b-wave-3.md).
-- **P2-R3c** (GPT-6.2 Sol, at `05314df`), on the web app, the red team and resources: 4 high, 9 medium, 4 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3c-wave-3.md`](../reviews/p2-r3c-wave-3.md).
+- **P2-R3a** (GPT-6.2 Astra, at `05314df`), on the Claude-written core: 10 high, 9 medium, 3 low; hold 2b and 2c.
+- **P2-R3b** (Claude Opus 5.5, at `05314df`; P2-37b at `972147f`), on the GPT-written tasks: 3 high, 5 medium, 17 low; hold 2b and 2c.
+- **P2-R3c** (GPT-6.2 Sol, at `05314df`), on the web app, the red team and resources: 4 high, 9 medium, 4 low; hold 2b and 2c.
 
 | Round | From | Re-checks |
 |---|---|---|
@@ -1104,9 +1102,9 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 - **Taken from P2-F77's proposal branch:** core's `Domain.leasesRead`, and the engine loading earlier task lists.
 
 **Reviews, re-checks and fix rounds.**
-- **P2-R2** (Fable 5.2, at `d01d4db`), on the GPT- and Gemini-written code: 2 high, 4 medium, 13 low; hold 2d(5). Details: [`docs/reviews/p2-r4b-wave-4.md`](../reviews/p2-r4b-wave-4.md).
-- **P2-R1** (GPT-6.2 Astra, at `f67d77f`), on the Claude-written code: 6 high, 8 medium, 5 low; hold 2d, (6) failing. Details: [`docs/reviews/p2-r4a-wave-4.md`](../reviews/p2-r4a-wave-4.md).
-- **P2-R3** (Gemini 4 Neon, at `f67d77f`), the whole of Phase 2 (credentials, contracts, promises): 3 high, 6 medium, 6 low. Details: [`docs/reviews/p2-r4c-wave-4.md`](../reviews/p2-r4c-wave-4.md).
+- **P2-R2** (Fable 5.2, at `d01d4db`), on the GPT- and Gemini-written code: 2 high, 4 medium, 13 low; hold 2d(5).
+- **P2-R1** (GPT-6.2 Astra, at `f67d77f`), on the Claude-written code: 6 high, 8 medium, 5 low; hold 2d, (6) failing.
+- **P2-R3** (Gemini 4 Neon, at `f67d77f`), the whole of Phase 2 (credentials, contracts, promises): 3 high, 6 medium, 6 low.
 - **P2-50,** the red team: 3 of 54 attacks succeeded, RT4-01 to RT4-03 (`packages/redteam/README.md`, "Phase 2, Wave 4").
 
 | Fix | Model | Merge | Findings |
@@ -1242,7 +1240,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 | P2-F101 | Astra | `ae1546a` | R5f L1, L2: an undeliverable intake reply stops after a day; a delivered reply's row is cleared |
 | P2-F102 | Sol | `131084b` | The gated SSH preview case, never green since P2-41. The fixture's sshd refused the preview's local forward. Now permitted to one loopback port, and run in the sandbox job |
 
-**Reviews.** Details: [`docs/reviews/p2-r5-wave-5.md`](../reviews/p2-r5-wave-5.md).
+**Reviews.**
 
 | Review | Model | At | Verdict |
 |---|---|---|---|

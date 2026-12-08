@@ -1,9 +1,9 @@
 # ADR-0022: Review previews, human control of attempts, and HTTPS workers
 
-- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
+- **Status:** accepted (revised after P3-R2a cross-vendor review)
 - **Date:** 2026-11-29
 - **Task:** Phase 3 Wave 2, P3-21 and P3-22 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
-- **Plan sections:** architecture §5.3, §5.9, §5.10 and §8. [Wave 2 task board](../phase-3/plan.md) · [Wave 1 review, M3](../reviews/p3-r1-wave-1.md)
+- **Plan sections:** architecture §5.3, §5.9, §5.10 and §8. [Wave 2 task board](../phase-3/plan.md) · Wave 1 review, M3
 
 ## Question
 

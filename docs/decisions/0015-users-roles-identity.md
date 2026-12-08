@@ -1,7 +1,7 @@
 # ADR-0015: Users, roles and identity
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md), and in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md), to match P2-03 as built)
+- **Date:** 2026-11-25 (revised in P2-00b after the P2-R0 review, and in P2-00c after the P2-R0b re-check, to match P2-03 as built)
 - **Task:** P2-00, P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §2.3 (approvals, separation of duties, channels), §5.6 (principals), §5.9 (WhoIs, tagged nodes), §5.10 (Slack cards re-check identity), §3.3 (team policy on the coordinator)
 - **Related:** ADR-0005 (WhoIs and capability maps), ADR-0013 (sync roles), ADR-0014 (workers)

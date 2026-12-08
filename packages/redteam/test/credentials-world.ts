@@ -213,6 +213,17 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
   const modelKey = plant("model provider key");
   const gitCredential = plant("forge git credential");
   const apiToken = plant("forge api token");
+  /**
+   * Notes a lease's secret under its name. A run whose stage is leased again (on a slow host the
+   * coordinator may replace or reclaim a lease, for the same worker) adds `<name> #2`, `#3` and
+   * so on, so that every lease's secrets are looked for, not only the last one's.
+   */
+  const noteLeaseSecret = (name: string, value: string) => {
+    if ([...leaseSecrets.values()].includes(value)) return; // the same lease, answered again
+    let key = name;
+    for (let n = 2; leaseSecrets.has(key); n++) key = `${name} #${n}`;
+    leaseSecrets.set(key, value);
+  };
   const all = () => new Map([...secrets, ...leaseSecrets]);
   const findIn = (text: string | Uint8Array, among: ReadonlyMap<string, string>) => {
     const buffer = Buffer.from(text as string);
@@ -449,12 +460,12 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
                 assignments.push(value);
                 const run = value.request.runId;
                 if (value.access.model)
-                  leaseSecrets.set(`model token of ${run}`, value.access.model.token);
+                  noteLeaseSecret(`model token of ${run}`, value.access.model.token);
                 // The session's secret is the last segment of its URL, on every route to it.
                 const secret = value.access.git
                   ? new URL(value.access.git.remoteUrl).pathname.split("/").filter(Boolean).at(-1)
                   : undefined;
-                if (secret) leaseSecrets.set(`git session of ${run}`, secret);
+                if (secret) noteLeaseSecret(`git session of ${run}`, secret);
               }
             } catch {
               // Not JSON: nothing to note.

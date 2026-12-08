@@ -1,6 +1,6 @@
 # ADR-0023: Restricted artifacts, retention and filtered replicas
 
-- **Status:** accepted (revised after [P3-R2a cross-vendor review](../reviews/p3-r2a-design.md))
+- **Status:** accepted (revised after P3-R2a cross-vendor review)
 - **Date:** 2026-11-29
 - **Task:** P3-23 · **Author:** Codex, GPT-6.2 Astra (revisions integrated by lead after Claude Fable 5.2 review)
 - **Plan sections:** [§2.5 and §5.9](../architecture-plan.md), [Phase 3 Wave 2](../phase-3/plan.md)

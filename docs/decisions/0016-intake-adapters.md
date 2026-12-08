@@ -1,7 +1,7 @@
 # ADR-0016: Intake adapters for push sources
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md), and in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md), to match P2-04 as built)
+- **Date:** 2026-11-25 (revised in P2-00b after the P2-R0 review, and in P2-00c after the P2-R0b re-check, to match P2-04 as built)
 - **Task:** P2-00, P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §5.1 (intake sources), §5.9 (webhooks in local or peer mode), §5.6 (who acts for alerts), §9 Phase 2 (Slack, Linear `actor=app`, Sentry, PagerDuty)
 - **Related:** ADR-0015 (identities), ADR-0017 (relay)
