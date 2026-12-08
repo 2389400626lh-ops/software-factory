@@ -44,7 +44,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Workers connect over a Unix socket or factory-net on a tailnet. HTTPS peer transport serves replica sync and enrolment only. Start factory-net separately.
 - The relay can read delivery bodies. A delivery evicted before the coordinator pulls it is lost and recorded as lost. The relay's timestamps are untrusted.
 - Slack and Linear requesters need directory accounts. Privileged GitHub and tailnet bindings need stable provider IDs. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
-- Joining means watching and sending guidance. Taking over a sandbox and previews during approval review are Phase 3 work. Tailnet policy must allow access to the worker's preview ports.
+- Joining means watching and sending guidance. Taking over a sandbox, and previews during approval review, aren't part of 0.2.0. Tailnet policy must allow access to the worker's preview ports.
 
 ### Upgrade notes
 
@@ -52,13 +52,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Keep the coordinator's installation ID with your operational records, separately from the state directory. Losing that ID locks the coordinator out of its team store. There is no rebind command. See [ADR-0018](docs/decisions/0018-coordinator-authority.md) and the [upgrade runbook](docs/runbooks/upgrade.md).
 - Stores from early, unpublished 0.2 development builds have three upgrade limits. A restored model account can retain its original scope. An old path-backed lease can outlive its reservation until renewal. A run missing its producer map can resolve an equal-content producer reference using the old lookup and differ on replay.
 
-### Still to check live
+### Not yet verified against live services
 
-- Run the first Phase 1 agent-to-PR workflow with the owner's GitHub App and model access. Then verify two machines on a real tailnet, including remote Docker, worker loss and coordinator restart, offline replica browsing and identity in the web app.
-- Check Slack cards, commands and linking, Linear app assignments and sessions, real Sentry and PagerDuty deliveries, signed outbound webhooks on a public HTTPS receiver, and web push on a phone. iOS needs the app installed from HTTPS.
-- Exercise MCP with a real OAuth server and hosted client metadata (CIMD) through PKCE, filtered tools, remote Docker and the local Factory MCP claim and submit flow. Validate Linux Docker and the real worker egress path. Run OpenCode and Pi against live harnesses with the owner's approval.
-- Try live fanout of three, spawn with dependencies, a git catalog profile, previews and guidance on two tailnet machines, concurrent group-budget admission and the weekly report. Run the four-week pilot with 3–5 teams of 3–15 engineers.
-- The owner still needs to settle relay hosting, licensing and terms, whether partners need ARR, and the release go-ahead. See the [Phase 2 owner checklist](docs/phase-2/plan.md#needs-the-owner).
+These paths pass on recorded fixtures, fakes and local Docker, but haven't yet been run end to end against the real services.
+
+- The full issue-to-PR workflow with a real GitHub App and a real model. Two machines on a real tailnet, including remote Docker, worker loss and coordinator restart, offline replica browsing and identity in the web app.
+- Slack cards, commands and linking, Linear app assignments and sessions, real Sentry and PagerDuty deliveries, signed outbound webhooks on a public HTTPS receiver, and web push on a phone. iOS needs the app installed from HTTPS.
+- MCP with a real OAuth server and hosted client metadata (CIMD) through PKCE, filtered tools, remote Docker and the local Factory MCP claim and submit flow. Linux Docker and the real worker egress path. OpenCode and Pi against their live harnesses.
+- Live fanout of three, spawn with dependencies, a git catalog profile, previews and guidance on two tailnet machines, concurrent group-budget admission and the weekly report. A four-week team pilot, following the [pilot guide](docs/design-partners.md).
 
 ## [0.1.0] - Unreleased
 
@@ -81,5 +82,5 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - macOS binaries are signed ad hoc. Notarization is pending, so downloaded archives need `xattr -d com.apple.quarantine` before extraction.
 - Native Linux and rootless Docker or Podman are lightly tested.
 - No live model run has been recorded yet.
-- The daily budget (`budgets.daily` in `factory.yaml`) is recorded but not enforced; per-run limits are. Budget admission comes in Phase 2.
+- The daily budget (`budgets.daily` in `factory.yaml`) is recorded but not enforced; per-run limits are. Budget admission comes in 0.2.0.
 - In solo mode nobody can waive a gate or settle an inconclusive one on your own issue: only the owner may waive, and separation of duties refuses the owner as requester. Guide the agent, re-run the gate, or cancel instead.
