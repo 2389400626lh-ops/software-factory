@@ -96,13 +96,21 @@ export function connectionLine(
   state: WatchState,
   node?: NodeView,
   now = Date.now(),
+  workspaceName?: string,
 ): string {
   if (state === "auth-required" || state === "forbidden") {
     const hint =
-      mode === "remote"
-        ? "Check your tailnet sign-in and team role"
-        : "Check the owner socket and team role";
+      mode === "hosted"
+        ? state === "forbidden"
+          ? "Check your hosted workspace membership"
+          : "Use Sign in to Hosted in this menu"
+        : mode === "remote"
+          ? "Check your tailnet sign-in and team role"
+          : "Check the owner socket and team role";
     return `${mode} · ${state === "forbidden" ? "Access refused" : "Sign-in required"} · ${hint}`;
+  }
+  if (state === "no-workspace") {
+    return `${mode} · No workspace selected · Open Factory to create or pick a workspace`;
   }
   if (state === "retrying") return `${mode} · Connection lost, reconnecting…`;
   if (state === "copying" || node?.baseline === "copying")
@@ -114,5 +122,6 @@ export function connectionLine(
       return `${mode} · Stale replica · ${lag} commits behind · ${Number.isFinite(age) ? `synced ${Math.max(0, Math.floor(age / 1000))} s ago` : "last sync unknown"}`;
     return `${mode} · Replica up to date`;
   }
+  if (mode === "hosted" && workspaceName) return `hosted · ${workspaceName} · ${state}`;
   return `${mode} · ${state}`;
 }

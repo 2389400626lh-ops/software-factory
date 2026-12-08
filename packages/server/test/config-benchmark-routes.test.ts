@@ -304,4 +304,56 @@ spec:
     expect(report.frontiers.costVsQuality.length).toBeGreaterThan(0);
     expect(report.recommendations.bestQuality).not.toBeNull();
   });
+
+  it("returns 404 (not 405) when optional studio/benchmark/resource routes are omitted, and 200 when mounted empty", async () => {
+    const bare = createApp({
+      source: memorySource([]),
+      version: "0.2.0",
+      me: LOCAL_OWNER,
+      port: () => 7347,
+    });
+    const headers = { host: "127.0.0.1:7347", origin: ORIGIN };
+    for (const route of [
+      API_ROUTES.benchmarks,
+      API_ROUTES.configTree,
+      API_ROUTES.resources,
+      API_ROUTES.quickCommands,
+    ]) {
+      const res = await bare.fetch(new Request(`${ORIGIN}${route}`, { headers }));
+      expect(res.status).toBe(404);
+    }
+
+    const empty = createApp({
+      source: memorySource([]),
+      version: "0.2.0",
+      me: LOCAL_OWNER,
+      port: () => 7347,
+      configStudio: { writable: false },
+      benchmarks: {},
+      resources: {},
+    });
+    const benchRes = await empty.fetch(
+      new Request(`${ORIGIN}${API_ROUTES.benchmarks}`, { headers }),
+    );
+    expect(benchRes.status).toBe(200);
+    expect((await benchRes.json()) as BenchmarkListResponse).toEqual({ suites: [] });
+
+    const treeRes = await empty.fetch(
+      new Request(`${ORIGIN}${API_ROUTES.configTree}`, { headers }),
+    );
+    expect(treeRes.status).toBe(200);
+    expect((await treeRes.json()) as ConfigTreeResponse).toMatchObject({
+      writable: false,
+      entries: [],
+    });
+
+    const resourcesRes = await empty.fetch(
+      new Request(`${ORIGIN}${API_ROUTES.resources}`, { headers }),
+    );
+    expect(resourcesRes.status).toBe(200);
+    const qcRes = await empty.fetch(
+      new Request(`${ORIGIN}${API_ROUTES.quickCommands}`, { headers }),
+    );
+    expect(qcRes.status).toBe(200);
+  });
 });

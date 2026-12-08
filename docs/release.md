@@ -117,6 +117,22 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 8. **Owner.** Winget submissions are manual for now. Copy the three manifests from the release into a fork of `microsoft/winget-pkgs` under `manifests/a/Agentrail/Factory/<version>/`, validate them with `winget validate`, and open the pull request.
 9. **Owner.** Make sure `get.agentrail.co` serves `install/install.sh` and `install/install.ps1` from the release tag.
 
+## Mac app DMG
+
+The macOS desktop app (`apps/mac`) is packaged separately from the CLI archives and is currently **Apple Silicon (`arm64`) only** and **ad-hoc signed**:
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+bun install --frozen-lockfile
+bun run --cwd apps/mac build
+```
+
+This writes `apps/mac/build/Agentrail Factory.app` and `apps/mac/build/Agentrail Factory.dmg`. When attaching an ad-hoc DMG to a GitHub Release, include the quarantine command in the release notes so Gatekeeper allows launching it after download:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Agentrail Factory.app"
+```
+
 ## macOS notarization
 
-Notarization will require an Apple Developer account, a Developer ID Application signing certificate and credentials for submitting to Apple's notarization service.
+Notarization will require an Apple Developer account, a Developer ID Application signing certificate (`ELECTROBUN_DEVELOPER_ID` for `apps/mac`), and credentials for submitting to Apple's notarization service (`ELECTROBUN_APPLEID` / `ELECTROBUN_APPLEIDPASS` / `ELECTROBUN_TEAMID` or an App Store Connect API key).

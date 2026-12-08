@@ -15,6 +15,7 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import { renderUpCard } from "./brand.ts";
 import {
   admitCoordinator,
   installationApart,
@@ -72,6 +73,10 @@ export interface UpRuntime {
    * (default `installationDir()`).
    */
   installation?: { dir?: string };
+  /** True when stdout is an interactive terminal (enables the branded AgentRail status card). */
+  tty?: boolean;
+  /** Terminal width for layout wrapping when `tty` is true. */
+  columns?: number;
 }
 
 export interface UpStarted {
@@ -394,7 +399,11 @@ export async function startUp(
               benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
               resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }
-          : {}),
+          : {
+              configStudio: { writable: false },
+              benchmarks: {},
+              resources: {},
+            }),
         version: VERSION,
         me: owner,
         port: args.port,
@@ -504,28 +513,49 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
   const s = result.started;
   // First, and one write, so a program reading stdout sees it whole before anything else.
   if (args.readyJson) rt.out(readyLine(s));
-  const lines = [
-    `factory up: serving ${s.url}`,
-    `  store:   ${s.storePath === ":memory:" ? "in memory (demo data; discarded on exit)" : s.storePath}`,
-    ...(s.agents
-      ? [
-          `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
-        ]
-      : []),
-    ...(s.agents?.hooks
-      ? [`  hooks:   http://127.0.0.1:${s.agents.hooks.port}/hooks/v1/<source id>`]
-      : []),
-    ...(s.agents?.serving
-      ? [
-          `  workers: coordinator ${s.agents.serving.identity.coordinator}, serving ${s.agents.serving.addresses.map(showAddress).join(" and ")}; agents run only on workers: factory worker --coordinator ${showAddress(s.agents.serving.addresses[0] as Parameters<typeof showAddress>[0])} --pool <name>`,
-        ]
-      : []),
-    s.webDir
-      ? `  web app: ${s.webDir}`
-      : "  web app: not built. Run `bun run web:build` in the repository (or pass --web-dir); the API works without it.",
-    "Press Ctrl+C to stop.",
-  ];
-  rt.out(`${lines.join("\n")}\n`);
+  const storeText =
+    s.storePath === ":memory:" ? "in memory (demo data; discarded on exit)" : s.storePath;
+  const agentsText = s.agents
+    ? `${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`
+    : undefined;
+  const hooksText = s.agents?.hooks
+    ? `http://127.0.0.1:${s.agents.hooks.port}/hooks/v1/<source id>`
+    : undefined;
+  const workersText = s.agents?.serving
+    ? `coordinator ${s.agents.serving.identity.coordinator}, serving ${s.agents.serving.addresses.map(showAddress).join(" and ")}; agents run only on workers: factory worker --coordinator ${showAddress(s.agents.serving.addresses[0] as Parameters<typeof showAddress>[0])} --pool <name>`
+    : undefined;
+  const webText =
+    s.webDir ??
+    "not built. Run `bun run web:build` in the repository (or pass --web-dir); the API works without it.";
+
+  if (rt.tty && !args.readyJson) {
+    rt.out(
+      renderUpCard(
+        {
+          version: VERSION,
+          url: s.url,
+          store: storeText,
+          ...(agentsText ? { agents: agentsText } : {}),
+          ...(hooksText ? { hooks: hooksText } : {}),
+          ...(workersText ? { workers: workersText } : {}),
+          webApp: webText,
+          webMissing: !s.webDir,
+        },
+        { isTTY: true, ...(rt.columns ? { columns: rt.columns } : {}) },
+      ),
+    );
+  } else {
+    const lines = [
+      `factory up: serving ${s.url}`,
+      `  store:   ${storeText}`,
+      ...(agentsText ? [`  agents:  ${agentsText}`] : []),
+      ...(hooksText ? [`  hooks:   ${hooksText}`] : []),
+      ...(workersText ? [`  workers: ${workersText}`] : []),
+      `  web app: ${webText}`,
+      "Press Ctrl+C to stop.",
+    ];
+    rt.out(`${lines.join("\n")}\n`);
+  }
   const parent =
     args.parentPid === undefined
       ? undefined

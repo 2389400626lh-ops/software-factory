@@ -70,7 +70,7 @@ replay: folding the log again gives the same run.
 
 Go from a fresh checkout to your first verified workflow run and live web UI in about **2 minutes** — no API key, Docker, or GitHub App required.
 
-> **Release status:** Prebuilt release archives aren't published yet (current source version: `0.1.0`), so install from source below.
+> **Release status:** Prebuilt release archives aren't published yet (current source version: `0.2.0`), so install from source below.
 
 ### Prerequisites
 
@@ -100,7 +100,7 @@ bun packages/cli/src/bin.ts --version
 Success prints:
 
 ```text
-0.1.0
+0.2.0
 ```
 
 ### 2. Validate `.factory/` and run your first workflow
@@ -172,6 +172,7 @@ Ready to run live verification gates or sandboxed coding agents against your own
 - **Verify-only mode (GitHub Action or local):** Run deterministic gates on pull requests opened by any agent or human — see [`action/README.md`](action/README.md) or run `factory init --verify-only`.
 - **Team mode:** Connect peer worker machines over Tailscale/Headscale, add Slack/Linear/Sentry/PagerDuty intake, enforce team policies and group budgets, and browse offline replicas — see the **[Team Quickstart](docs/team-quickstart.md)**.
 - **Hosted / Render deployment:** Run the hosted app locally or deploy with the Render Blueprint — see **[Deploy on Render](docs/deploy-render.md)**.
+- **Mac app:** Run the native macOS menu-bar & desktop app against a local engine or a hosted Software Factory server — see **[Mac App](apps/mac/README.md)** (`bun run --cwd apps/mac dev -- --demo`, or `bun run --cwd apps/mac build` to package a `.dmg`).
 
 ---
 
@@ -185,7 +186,8 @@ Ready to run live verification gates or sandboxed coding agents against your own
 | [CLI Reference](packages/cli/README.md) | `init`, `validate`, `plan`, `explain`, `simulate`, `replay`, `findings`, `up`, `github-app`, and CEL scopes |
 | [Config Examples](examples/README.md) | Valid `factory/v1beta1` configs for code, fanout, SRE, DevOps, performance, and design workflows |
 | [Deploy on Render](docs/deploy-render.md) | Running `apps/hosted` locally or deploying to Render with SQLite or Postgres RLS |
-| [Release & Install Channels](docs/release.md) | Packaging targets, installers (`get.agentrail.co`, npm, Homebrew, Winget), and runner image |
+| [Mac App](apps/mac/README.md) | Building, testing, and connecting the macOS app to a local engine, team coordinator, or hosted server |
+| [Release & Install Channels](docs/release.md) | Packaging targets, installers (`get.agentrail.co`, npm, Homebrew, Winget), Mac DMG, and runner image |
 | [Operator Runbooks](docs/runbooks/) | Coordinator restarts, offline workers, backups, upgrades, and hosted operations |
 | [Architecture Plan](docs/architecture-plan.md) | System design, trust boundaries, event log, sandboxes, and roadmap |
 | [Decisions (ADRs)](docs/decisions/) | Architecture Decision Records |
@@ -202,7 +204,7 @@ bun install
 bun run check
 ```
 
-Software Factory is under active pre-1.0 development; see [CHANGELOG.md](CHANGELOG.md) for current capabilities and known limitations, and [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for contributor guidelines and workspace rules.
+Software Factory is under active pre-1.0 development; see [CHANGELOG.md](CHANGELOG.md) for current capabilities and known limitations, [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for contributor guidelines, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## License
 

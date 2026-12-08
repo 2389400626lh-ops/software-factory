@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/task-profile.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/task-profile.schema.json",
   "title": "TaskProfile",
   "description": "Maps a classified work item to the resources an agent gets: a pinned resource bundle, a tool allowlist and a context budget.",
   "type": "object",

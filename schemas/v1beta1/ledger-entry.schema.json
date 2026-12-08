@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/ledger-entry.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/ledger-entry.schema.json",
   "title": "LedgerEntry",
   "description": "Record: one finished run or verification in the run ledger (architecture plan §5.2, §5.5, §5.10 item 7). A projection of the event log that can always be rebuilt, and the unit a GitHub Action run exports as JSONL and a laptop imports later. Entries with the same id are merged by a total order (packages/ledger README, 'Import').",
   "type": "object",

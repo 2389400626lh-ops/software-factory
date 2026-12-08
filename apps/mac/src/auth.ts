@@ -39,7 +39,10 @@ export function ownerTransport(socketPath: string): Transport {
             resolve(new Response(null, { status, headers }));
           } else {
             resolve(
-              new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }),
+              new Response(Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>, {
+                status,
+                headers,
+              }),
             );
           }
         },

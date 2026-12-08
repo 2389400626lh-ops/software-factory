@@ -77,7 +77,7 @@ export interface ProposeConfigPrResult {
 
 export interface ConfigStudioOptions {
   /** Absolute path to the repository root (containing `.factory/`) or the `.factory/` dir itself. */
-  factoryDir: string;
+  factoryDir?: string;
   /** Whether saving is enabled. False on read-only replicas. Default: true. */
   writable?: boolean;
   /** Default save mode advertised to the UI. Default: "atomic". */
@@ -265,7 +265,7 @@ const SAMPLE_WORK: WorkItem = {
 };
 
 function validateOverlay(
-  factoryRoot: string,
+  factoryRoot: string | undefined,
   edits: readonly { path: string; content: string }[],
 ): {
   diagnostics: ConfigDiagnostic[];
@@ -279,9 +279,11 @@ function validateOverlay(
   const merged = new Map<string, string>();
 
   // Load existing files
-  for (const entry of listTree(factoryRoot)) {
-    const abs = confinedPath(factoryRoot, entry.path);
-    if (abs && existsSync(abs)) merged.set(entry.path, readFileSync(abs, "utf8"));
+  if (factoryRoot) {
+    for (const entry of listTree(factoryRoot)) {
+      const abs = confinedPath(factoryRoot, entry.path);
+      if (abs && existsSync(abs)) merged.set(entry.path, readFileSync(abs, "utf8"));
+    }
   }
 
   for (const edit of edits) {
@@ -506,8 +508,8 @@ export function configStudioRoutes(
 ) {
   if (!opts) return;
   const { error, jsonBody, replica, me } = helpers;
-  const factoryRoot = resolveFactoryRoot(opts.factoryDir);
-  const writable = opts.writable !== false && !replica;
+  const factoryRoot = opts.factoryDir ? resolveFactoryRoot(opts.factoryDir) : undefined;
+  const writable = Boolean(factoryRoot) && opts.writable !== false && !replica;
   const supportedModes: ConfigSaveMode[] = writable
     ? opts.proposePr
       ? ["atomic", "pr"]
@@ -521,7 +523,7 @@ export function configStudioRoutes(
       writable,
       supportedModes,
       defaultMode,
-      entries: listTree(factoryRoot),
+      entries: factoryRoot ? listTree(factoryRoot) : [],
     };
     return c.json(response);
   });
@@ -530,7 +532,7 @@ export function configStudioRoutes(
     const rawPath = c.req.query("path") ?? "";
     const norm = normalizeConfigRelPath(rawPath);
     if (!norm) return error(c, 400, "invalid config path");
-    const abs = confinedPath(factoryRoot, norm);
+    const abs = factoryRoot ? confinedPath(factoryRoot, norm) : null;
     if (!abs || !existsSync(abs) || !statSync(abs).isFile()) {
       return error(c, 404, `config file not found: ${norm}`);
     }
@@ -765,6 +767,7 @@ export function configStudioRoutes(
     }
 
     // Atomic apply: stage YAML documents via @agentrail/config `applyConfig` and write agent Markdown safely.
+    if (!factoryRoot) return error(c, 403, "config studio is read-only on this server");
     const yamlEdits = files.filter((f) => /\.(ya?ml|json)$/i.test(f.path));
     const mdEdits = files.filter((f) => /\.md$/i.test(f.path));
 

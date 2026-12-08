@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/benchmark-suite.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/benchmark-suite.schema.json",
   "title": "BenchmarkSuite",
   "description": "A declarative benchmark suite stored under .factory/benchmarks/<name>.yaml. Compares up to six workflow/model/router/harness variants across pinned cases and computes Pareto-optimal tradeoffs across quality, cost, and latency.",
   "type": "object",

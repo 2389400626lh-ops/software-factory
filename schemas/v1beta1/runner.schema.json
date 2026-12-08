@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/runner.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/runner.schema.json",
   "title": "Runner",
   "description": "A sandbox profile: environment, resources, setup, egress and lifetime.",
   "type": "object",

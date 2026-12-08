@@ -21,7 +21,7 @@ export default {
   app: {
     name: "Agentrail Factory",
     identifier: dev ? "co.agentrail.factory.dev" : "co.agentrail.factory",
-    version: "0.0.1",
+    version: "0.2.0",
     description: "The software factory's web UI, a menu-bar count and notifications",
     urlSchemes: [dev ? "agentrail-dev" : "agentrail"],
   },

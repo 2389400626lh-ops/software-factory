@@ -38,10 +38,11 @@ export interface SavedTarget {
   at: number;
 }
 
-/** A web app path a click may open: "/" or a run page, as a deep link would give. */
+/** A web app path a click may open: "/" or a run page (optionally workspace-scoped). */
 export function safePath(path: unknown): string | undefined {
   if (typeof path !== "string" || !path.startsWith("/")) return undefined;
-  const link = parseDeepLink(`${URL_SCHEME}://${path.slice(1)}`);
+  const normalized = path.startsWith("/web/workspaces/") ? path.slice("/web".length) : path;
+  const link = parseDeepLink(`${URL_SCHEME}://${normalized.slice(1)}`);
   return link && link.kind !== "connect-runner" && link.path === path ? link.path : undefined;
 }
 

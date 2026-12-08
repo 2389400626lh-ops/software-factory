@@ -15,7 +15,7 @@ How are the factory's config documents, events and read models named, identified
 | ------ | ------ | --- | ------- |
 | `apiVersion` | **`factory/v1beta1`** | It is what the plan writes (§3.2). Short | Not qualified by a domain, so it can't be told apart from another project's `factory` group |
 | | `factory.agentrail.dev/v1beta1` | Kubernetes style, globally unique | Longer in every file. Ties documents to a domain we haven't confirmed |
-| Schema `$id` | **`https://schemas.agentrail.dev/factory/v1beta1/<name>.schema.json`** | Relative `$ref`s between files work. Editors can fetch it once it is hosted | The domain is not confirmed (see Not verified) |
+| Schema `$id` | **`https://schemas.agentrail.co/factory/v1beta1/<name>.schema.json`** | Relative `$ref`s between files work. Editors can fetch it once it is hosted | The domain is not confirmed (see Not verified) |
 | | A GitHub raw URL at the `v1beta1` tag | Resolves as soon as the repo is public | Ties a permanent identifier to one host and one tag name |
 | | `urn:agentrail:factory:v1beta1:<name>` | Needs no domain | Relative `$ref`s don't resolve against a URN, and editors can't fetch it |
 | Version scope | **One version for the whole schema set** | One thing to pin, one directory, one tag | A break in one kind bumps all of them |
@@ -70,7 +70,7 @@ What the tests show:
 
 ### 2. Schema identity
 
-- `$id` is `https://schemas.agentrail.dev/factory/v1beta1/<name>.schema.json`. The file lives at `schemas/v1beta1/<name>.schema.json`.
+- `$id` is `https://schemas.agentrail.co/factory/v1beta1/<name>.schema.json`. The file lives at `schemas/v1beta1/<name>.schema.json`.
 - An `$id` is an identifier. Nothing fetches it: the CLI bundles the schemas.
 - A published schema file is never moved or renamed.
 
@@ -146,7 +146,7 @@ What the tests show:
 
 ## Not verified
 
-- **The `$id` domain.** I could not confirm that `schemas.agentrail.dev` is ours. If it is not, the base URL is one constant in `packages/contracts/src/schemas.ts` and one prefix in the 16 schema files. Change it before the freeze, never after.
+- **The `$id` domain.** I could not confirm that `schemas.agentrail.co` is ours. If it is not, the base URL is one constant in `packages/contracts/src/schemas.ts` and one prefix in the 16 schema files. Change it before the freeze, never after.
 - **CEL.** No expression in the examples has been parsed or type-checked. P0-10 and P0-11 do that. The examples use the names the plan uses (`work`, `change`, `risk`, `run`, `params`, `loop`, `runner`, artifact names), which may not all be in P0-10's typed environment.
 - **Fit with P0-12.** It had no code to compare against when this was written. The catalog is derived from the plan, not from the reducer's needs.
 - **Fit with P0-16b, in part.** I compared the read models with the local types in its uncommitted worktree (`apps/web/src/model/types.ts`) and added the fields it used that were missing. I did not build its app against the generated types. Three differences remain for it to adapt:

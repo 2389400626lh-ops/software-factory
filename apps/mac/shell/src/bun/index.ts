@@ -3,28 +3,35 @@
  * apps/mac/src and is tested there; this file wires it to the window, the menu bar, notifications
  * and deep links.
  *
- * - Starts `factory up --ready-json --parent-pid <this pid>` on a free 127.0.0.1 port and
- *   supervises it (../../../src/supervisor.ts; an older `factory` is started without the flags).
- * - Shows the web UI that engine serves in one window.
- * - Keeps a "Needs you" count in the menu bar from GET inbox + the event stream.
- * - Posts a notification for each new item; clicking it opens that run.
- * - Opens `agentrail://runs/<id>` links.
- * - Demo data (`factory up --demo`): the menu's "Use demo data" (saved in settings.json), or
- *   AGENTRAIL_DEMO=1 in the environment. The dev launcher forwards its mode flags via the environment.
+ * - In solo/coordinator mode, starts `factory up --ready-json --parent-pid <this pid>` on a free
+ *   127.0.0.1 port and supervises it (../../../src/supervisor.ts).
+ * - In hosted mode, attaches to a hosted Software Factory server (e.g. https://app.agentrail.co),
+ *   authenticates the menu-bar watcher with a rotating macOS device session (0600 file), supports
+ *   workspace switching, and routes run clicks via `/web/workspaces/<id>/runs/<runId>`.
+ * - Shows the web UI in one window, keeps a "Needs you" count in the menu bar, posts desktop
+ *   notifications, and opens `agentrail://` deep links (including runner enrollment).
  */
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { InboxItem, NodeView } from "@agentrail/contracts";
 import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Tray, Utils } from "electrobun/main";
-import { ownerLoginUrl, ownerTransport } from "../../../src/auth.ts";
+import { ownerLoginUrl, ownerTransport, type Transport } from "../../../src/auth.ts";
 import { connectionConfig } from "../../../src/config.ts";
 import {
+  clearHostedSession,
+  createMacDeviceId,
   dispatchDeepLink,
   type EngineStatus,
   engineLine,
+  type HostedSession,
+  hostedLogin,
+  hostedLogout,
+  hostedTransport,
+  hostedWindowPath,
+  hostedWorkspaces,
   type InboxWatch,
   logFile,
   menuTitle,
@@ -32,12 +39,15 @@ import {
   noticeFor,
   notificationFor,
   notificationRouter,
+  probeHostedServer,
+  readHostedSession,
   reconcileLoginItem,
   runnerEnrollment,
   superviseEngine,
   URL_SCHEME,
   type WatchState,
   watchInbox,
+  writeHostedSession,
 } from "../../../src/index.ts";
 import { connectionLine } from "../../../src/present.ts";
 import { loginItem } from "./login-item.ts";
@@ -64,14 +74,24 @@ mkdirSync(support, { recursive: true, mode: 0o700 });
 const log = logFile(join(homedir(), "Library", "Logs", APP_NAME, "factory-up.log"));
 log.write(`[app] ${APP_NAME} starting (pid ${process.pid})`);
 
-// ---- settings ---------------------------------------------------------------------------
+// ---- settings & hosted session ----------------------------------------------------------
 
 const settingsPath = join(support, "settings.json");
+const hostedSessionPath = join(support, "hosted-session.json");
+
 /**
  * `demo`: serve demo data. `launchAtLogin`: register the app as a login item (SMAppService);
  * untested until the app is signed, so it has no menu item yet (login-item.ts).
  */
-type Settings = { demo?: boolean; launchAtLogin?: boolean; connectionArgs?: string[] };
+type Settings = {
+  demo?: boolean;
+  launchAtLogin?: boolean;
+  connectionArgs?: string[];
+  hostedUrl?: string;
+  hostedWorkspaceId?: string;
+  deviceId?: string;
+};
+
 function readSettings(): Settings {
   try {
     return JSON.parse(readFileSync(settingsPath, "utf8")) as Settings;
@@ -79,24 +99,87 @@ function readSettings(): Settings {
     return {};
   }
 }
-const settings = readSettings();
-const args = process.env.AGENTRAIL_MAC_ARGS
-  ? JSON.parse(process.env.AGENTRAIL_MAC_ARGS)
-  : (settings.connectionArgs ?? []);
-const config = connectionConfig(args, join(support, "state"), process.env.AGENTRAIL_MAC_CWD);
-const socketFetch = config.ownerSocket ? ownerTransport(config.ownerSocket) : undefined;
+
+function writeSettings(next: Settings) {
+  writeFileSync(settingsPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+}
+
+function ensureDeviceId(): string {
+  const current = readSettings();
+  if (current.deviceId && /^[A-Za-z0-9_-]{8,128}$/.test(current.deviceId)) return current.deviceId;
+  const deviceId = createMacDeviceId();
+  writeSettings({ ...current, deviceId });
+  return deviceId;
+}
+
+const initialSettings = readSettings();
+function initialArgs(s: Settings): string[] {
+  if (process.env.AGENTRAIL_MAC_ARGS) return JSON.parse(process.env.AGENTRAIL_MAC_ARGS) as string[];
+  if (s.connectionArgs && s.connectionArgs.length > 0) return s.connectionArgs;
+  if (s.hostedUrl) {
+    return [
+      "--hosted-url",
+      s.hostedUrl,
+      ...(s.hostedWorkspaceId ? ["--workspace", s.hostedWorkspaceId] : []),
+    ];
+  }
+  return [];
+}
+
+let config = connectionConfig(
+  initialArgs(initialSettings),
+  join(support, "state"),
+  process.env.AGENTRAIL_MAC_CWD,
+);
+let socketFetch: Transport | undefined = config.ownerSocket
+  ? ownerTransport(config.ownerSocket)
+  : undefined;
 let demo =
   config.mode === "solo" &&
-  (config.demo || process.env.AGENTRAIL_DEMO === "1" || settings.demo === true);
+  (config.demo || process.env.AGENTRAIL_DEMO === "1" || initialSettings.demo === true);
+
+let hostedSession: HostedSession | null =
+  config.mode === "hosted" && config.origin
+    ? readHostedSession(hostedSessionPath, config.origin)
+    : null;
+if (
+  hostedSession &&
+  config.workspaceId &&
+  hostedSession.workspaces.some((w) => w.id === config.workspaceId)
+) {
+  hostedSession = { ...hostedSession, workspaceId: config.workspaceId };
+}
+
+function activeHostedWorkspace() {
+  if (!hostedSession?.workspaceId) return undefined;
+  return hostedSession.workspaces.find((w) => w.id === hostedSession?.workspaceId);
+}
+
+function makeHostedTransport(): Transport {
+  return hostedTransport({
+    getSession: () => hostedSession,
+    onSessionChange: (updated) => {
+      hostedSession = updated;
+      writeHostedSession(hostedSessionPath, updated);
+      refreshTray();
+    },
+    onSessionExpired: () => {
+      hostedSession = null;
+      clearHostedSession(hostedSessionPath);
+      log.write("[app] hosted session expired; sign in again");
+      refreshTray();
+    },
+  });
+}
 
 // Launch at login: only touched when the setting exists, so an unsigned build (every build
 // until the Developer ID) never registers or removes a login item by accident.
-if (settings.launchAtLogin !== undefined && !DEV) {
+if (initialSettings.launchAtLogin !== undefined && !DEV) {
   const api = loginItem();
   const outcome = api
-    ? reconcileLoginItem(settings.launchAtLogin === true, api)
+    ? reconcileLoginItem(initialSettings.launchAtLogin === true, api)
     : { action: "failed", error: "SMAppService is not available" };
-  log.write(`[app] launch at login (${settings.launchAtLogin}): ${JSON.stringify(outcome)}`);
+  log.write(`[app] launch at login (${initialSettings.launchAtLogin}): ${JSON.stringify(outcome)}`);
 }
 
 // ---- the engine -------------------------------------------------------------------------
@@ -195,47 +278,73 @@ let watchedUrl: string | undefined;
 
 const tray = new Tray({ title: "◆ …" });
 
+function startWatcher(origin: string) {
+  watch?.stop();
+  watchedUrl = origin;
+  let needsReload = false;
+  const transport: Transport | undefined =
+    config.mode === "hosted" ? makeHostedTransport() : socketFetch;
+  if (config.mode === "hosted" && hostedSession && transport) {
+    void hostedWorkspaces(origin, transport).then((workspaces) => {
+      if (!workspaces || !hostedSession || hostedSession.origin !== origin) return;
+      const workspaceId =
+        hostedSession.workspaceId && workspaces.some((w) => w.id === hostedSession?.workspaceId)
+          ? hostedSession.workspaceId
+          : workspaces[0]?.id;
+      hostedSession = {
+        ...hostedSession,
+        ...(workspaceId ? { workspaceId } : {}),
+        workspaces,
+      };
+      writeHostedSession(hostedSessionPath, hostedSession);
+      refreshTray();
+    });
+  }
+  watch = watchInbox({
+    baseUrl: origin,
+    ...(transport ? { transport } : {}),
+    onHealth: (node) => {
+      healthNode = node;
+      refreshTray();
+    },
+    onUpdate: (u) => {
+      count = u.count;
+      mine = u.mine;
+      const rawNotice = noticeFor(u.added);
+      if (rawNotice) {
+        const notice: Notice =
+          config.mode === "hosted"
+            ? { ...rawNotice, path: hostedWindowPath(rawNotice.path, hostedSession?.workspaceId) }
+            : rawNotice;
+        post(notice);
+      }
+      greetDemo(u.mine);
+      refreshTray();
+    },
+    onState: (s) => {
+      if (s === "stopped") return;
+      if (s === "copying" || s === "auth-required" || s === "forbidden" || s === "no-workspace")
+        needsReload = true;
+      if (s === "live" && win && (needsReload || loginError)) {
+        needsReload = false;
+        shownUrl = undefined;
+        void showEngine(origin);
+      }
+      watchState = s;
+      if (s !== "live") {
+        count = undefined;
+        mine = [];
+      }
+      refreshTray();
+    },
+  });
+}
+
 function onEngineStatus(next: EngineStatus) {
   status = next;
   if (next.state === "running" && next.url) {
     if (next.pid) writeFileSync(pidFile, String(next.pid));
-    if (next.url !== watchedUrl) {
-      watch?.stop();
-      watchedUrl = next.url;
-      const origin = next.url;
-      let needsReload = false;
-      watch = watchInbox({
-        baseUrl: next.url,
-        ...(socketFetch ? { transport: socketFetch } : {}),
-        onHealth: (node) => {
-          healthNode = node;
-          refreshTray();
-        },
-        onUpdate: (u) => {
-          count = u.count;
-          mine = u.mine;
-          const notice = noticeFor(u.added);
-          if (notice) post(notice);
-          greetDemo(u.mine);
-          refreshTray();
-        },
-        onState: (s) => {
-          if (s === "stopped") return;
-          if (s === "copying" || s === "auth-required" || s === "forbidden") needsReload = true;
-          if (s === "live" && win && (needsReload || loginError)) {
-            needsReload = false;
-            shownUrl = undefined;
-            void showEngine(origin);
-          }
-          watchState = s;
-          if (s !== "live") {
-            count = undefined;
-            mine = [];
-          }
-          refreshTray();
-        },
-      });
-    }
+    if (next.url !== watchedUrl) startWatcher(next.url);
     showEngine(next.url);
   } else if (next.state !== "running") {
     watch?.stop();
@@ -268,6 +377,8 @@ function writeStatus(title: string) {
           engine: status,
           mode: config.mode,
           connection: watchState,
+          hostedUser: config.mode === "hosted" ? (hostedSession?.user.email ?? null) : null,
+          hostedWorkspaceId: config.mode === "hosted" ? (hostedSession?.workspaceId ?? null) : null,
           menuBarTitle: title,
           needsYou: count ?? null,
           items: mine.map((i) => ({ id: i.id, kind: i.kind, runId: i.run.id, title: i.title })),
@@ -298,6 +409,39 @@ function refreshTray() {
       data: { runId: item.run.id },
     };
   });
+  const ws = activeHostedWorkspace();
+  const hostedMenuItems =
+    config.mode === "hosted"
+      ? [
+          ...(hostedSession && hostedSession.workspaces.length > 0
+            ? [
+                { type: "divider" as const },
+                { type: "normal" as const, label: "Hosted workspaces", enabled: false },
+                ...hostedSession.workspaces.map((entry) => ({
+                  type: "normal" as const,
+                  label: `${entry.name} (${entry.role})`,
+                  action: "select-workspace",
+                  data: { workspaceId: entry.id },
+                  checked: entry.id === hostedSession?.workspaceId,
+                })),
+              ]
+            : []),
+          { type: "divider" as const },
+          ...(!hostedSession || watchState === "auth-required"
+            ? [{ type: "normal" as const, label: "Sign in to Hosted…", action: "hosted-signin" }]
+            : [
+                {
+                  type: "normal" as const,
+                  label: `Signed in as ${hostedSession.user.email}`,
+                  enabled: false,
+                },
+                { type: "normal" as const, label: "Sign out of Hosted", action: "hosted-signout" },
+              ]),
+          { type: "normal" as const, label: "Change Hosted server…", action: "connect-hosted" },
+          { type: "normal" as const, label: "Switch to Local Engine", action: "switch-local" },
+        ]
+      : [{ type: "normal" as const, label: "Connect to Hosted…", action: "connect-hosted" }];
+
   tray.setMenu([
     {
       type: "normal",
@@ -312,7 +456,14 @@ function refreshTray() {
     ...items,
     { type: "divider" },
     { type: "normal", label: "Open Factory", action: "open" },
-    { type: "normal", label: connectionLine(config.mode, watchState, healthNode), enabled: false },
+    ...(status.url
+      ? [{ type: "normal" as const, label: "Open in Browser", action: "open-browser" }]
+      : []),
+    {
+      type: "normal",
+      label: connectionLine(config.mode, watchState, healthNode, Date.now(), ws?.name),
+      enabled: false,
+    },
     ...(loginError
       ? [
           {
@@ -324,6 +475,8 @@ function refreshTray() {
         ]
       : []),
     { type: "normal", label: config.origin ?? engineLine(status), enabled: false },
+    ...hostedMenuItems,
+    { type: "divider" },
     {
       type: "normal",
       label: "Use demo data",
@@ -343,23 +496,47 @@ function refreshTray() {
 
 tray.on("tray-clicked", (event: unknown) => {
   const { action, data } = ((event as { data?: { action?: string; data?: unknown } }).data ??
-    {}) as { action?: string; data?: { runId?: string } };
+    {}) as { action?: string; data?: { runId?: string; workspaceId?: string } };
   switch (action) {
     case "open":
       if (socketFetch) shownUrl = undefined;
       openPath("/");
       break;
+    case "open-browser":
+      if (status.url) Utils.openExternal(status.url);
+      break;
     case "open-run":
-      if (data?.runId) openPath(`/runs/${data.runId}`);
+      if (data?.runId) {
+        const raw = `/runs/${data.runId}`;
+        openPath(
+          config.mode === "hosted" ? hostedWindowPath(raw, hostedSession?.workspaceId) : raw,
+        );
+      }
+      break;
+    case "connect-hosted":
+      void promptConnectHosted(true);
+      break;
+    case "hosted-signin":
+      void promptConnectHosted(false);
+      break;
+    case "hosted-signout":
+      void signOutHosted();
+      break;
+    case "select-workspace":
+      if (data?.workspaceId) void selectHostedWorkspace(data.workspaceId);
+      break;
+    case "switch-local":
+      void switchToLocal();
       break;
     case "toggle-demo":
       demo = !demo;
       demoGreeted = false;
-      writeFileSync(settingsPath, JSON.stringify({ ...readSettings(), demo }));
+      writeSettings({ ...readSettings(), demo });
       void switchEngine();
       break;
     case "restart":
-      void supervisor.restart();
+      if (config.mode === "hosted" && status.url) startWatcher(status.url);
+      else void supervisor.restart();
       break;
     case "logs":
       Utils.openPath(log.path);
@@ -377,11 +554,151 @@ async function switchEngine() {
   watch?.stop();
   watch = undefined;
   watchedUrl = undefined;
+  shownUrl = undefined;
   mine = [];
   count = undefined;
   await supervisor.stop();
   supervisor = makeSupervisor();
   supervisor.start();
+}
+
+// ---- native dialogs for hosted sign-in --------------------------------------------------
+
+const exec = promisify(execFile);
+
+async function askText(
+  prompt: string,
+  defaultAnswer: string,
+  hidden = false,
+): Promise<string | null> {
+  try {
+    const script = hidden
+      ? 'on run argv\ndisplay dialog (item 1 of argv) default answer (item 2 of argv) with title "Agentrail Factory" with hidden answer\nreturn text returned of result\nend run'
+      : 'on run argv\ndisplay dialog (item 1 of argv) default answer (item 2 of argv) with title "Agentrail Factory"\nreturn text returned of result\nend run';
+    const { stdout } = await exec(
+      "/usr/bin/osascript",
+      ["-e", script, "--", prompt, defaultAnswer],
+      {
+        shell: false,
+      },
+    );
+    return stdout.replace(/\r?\n$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function showAlert(message: string): Promise<void> {
+  try {
+    await exec(
+      "/usr/bin/osascript",
+      [
+        "-e",
+        "on run argv",
+        "-e",
+        'display alert "Agentrail Factory" message (item 1 of argv) as warning',
+        "-e",
+        "end run",
+        "--",
+        message,
+      ],
+      { shell: false },
+    );
+  } catch {}
+}
+
+let promptingHosted = false;
+async function promptConnectHosted(askUrl: boolean): Promise<void> {
+  if (promptingHosted) return;
+  promptingHosted = true;
+  try {
+    const defaultUrl =
+      config.mode === "hosted" && config.origin ? config.origin : "https://app.agentrail.co";
+    const rawUrl = askUrl
+      ? await askText("Hosted Software Factory server URL:", defaultUrl)
+      : defaultUrl;
+    if (!rawUrl) return;
+    const probe = await probeHostedServer(rawUrl);
+    if (!probe.ok) {
+      await showAlert(probe.error);
+      return;
+    }
+    const email = await askText(
+      `Sign in to ${probe.origin}\n\nEmail:`,
+      hostedSession?.user.email ?? "",
+    );
+    if (!email) return;
+    const password = await askText(`Password for ${email}:`, "", true);
+    if (!password) return;
+    const result = await hostedLogin({
+      origin: probe.origin,
+      email,
+      password,
+      deviceId: ensureDeviceId(),
+      deviceName: hostname() || "Agentrail Mac",
+      ...(config.workspaceId ? { workspaceId: config.workspaceId } : {}),
+    });
+    if (!result.ok) {
+      await showAlert(result.error);
+      return;
+    }
+    hostedSession = result.session;
+    writeHostedSession(hostedSessionPath, hostedSession);
+    const prev = readSettings();
+    const { connectionArgs: _c, demo: _d, ...rest } = prev;
+    writeSettings({
+      ...rest,
+      hostedUrl: probe.origin,
+      ...(hostedSession.workspaceId ? { hostedWorkspaceId: hostedSession.workspaceId } : {}),
+    });
+    config = connectionConfig(
+      [
+        "--hosted-url",
+        probe.origin,
+        ...(hostedSession.workspaceId ? ["--workspace", hostedSession.workspaceId] : []),
+      ],
+      join(support, "state"),
+    );
+    socketFetch = undefined;
+    demo = false;
+    log.write(`[app] connected to hosted server ${probe.origin}`);
+    await switchEngine();
+    openPath("/");
+  } finally {
+    promptingHosted = false;
+  }
+}
+
+async function signOutHosted(): Promise<void> {
+  if (hostedSession) {
+    const current = hostedSession;
+    hostedSession = null;
+    clearHostedSession(hostedSessionPath);
+    await hostedLogout(current);
+  }
+  if (config.mode === "hosted" && status.url) startWatcher(status.url);
+  refreshTray();
+}
+
+async function selectHostedWorkspace(workspaceId: string): Promise<void> {
+  if (!hostedSession || !hostedSession.workspaces.some((w) => w.id === workspaceId)) return;
+  hostedSession = { ...hostedSession, workspaceId };
+  writeHostedSession(hostedSessionPath, hostedSession);
+  writeSettings({ ...readSettings(), hostedWorkspaceId: workspaceId });
+  if (status.url) startWatcher(status.url);
+  refreshTray();
+}
+
+async function switchToLocal(): Promise<void> {
+  const prev = readSettings();
+  const { hostedUrl: _u, hostedWorkspaceId: _w, connectionArgs: _c, ...rest } = prev;
+  writeSettings(rest);
+  config = connectionConfig([], join(support, "state"));
+  socketFetch = config.ownerSocket ? ownerTransport(config.ownerSocket) : undefined;
+  hostedSession = null;
+  demo = rest.demo === true;
+  await switchEngine();
+  openPath("/");
 }
 
 // ---- notifications ----------------------------------------------------------------------
@@ -505,7 +822,7 @@ async function showEngine(url: string) {
   const attempt = ++opening;
   awaitingLanding = false;
   loginError = false;
-  w.webview.setNavigationRules(["^*", `${url}/*`, "about:*"]);
+  w.webview.setNavigationRules(["^*", `${url}/*`, "about:*", `${SCHEME}:*`]);
   let target = url + pendingPath;
   if (socketFetch) {
     try {
@@ -525,12 +842,14 @@ async function showEngine(url: string) {
 }
 
 function openPath(path: string) {
-  pendingPath = path;
-  lastOpened = path;
+  const resolved =
+    config.mode === "hosted" ? hostedWindowPath(path, hostedSession?.workspaceId) : path;
+  pendingPath = resolved;
+  lastOpened = resolved;
   const w = ensureWindow();
   if (status.state === "running" && status.url) {
     if (shownUrl !== status.url) showEngine(status.url);
-    else if (!awaitingLanding) w.webview.loadURL(`${status.url}${path}`);
+    else if (!awaitingLanding) w.webview.loadURL(`${status.url}${resolved}`);
   }
   w.show();
   w.focus();
@@ -538,7 +857,6 @@ function openPath(path: string) {
 
 // ---- deep links, app menu, quit ---------------------------------------------------------
 
-const exec = promisify(execFile);
 const enrollRunner = runnerEnrollment(engine.command, async (file, args) => {
   await exec(file, args, { shell: false });
 });

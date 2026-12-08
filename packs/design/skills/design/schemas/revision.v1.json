@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/packs/design/revision.v1.json",
+  "$id": "https://schemas.agentrail.co/packs/design/revision.v1.json",
   "title": "design/revision_v1",
   "type": "object",
   "additionalProperties": false,

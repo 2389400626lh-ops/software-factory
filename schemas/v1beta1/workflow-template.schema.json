@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/workflow-template.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/workflow-template.schema.json",
   "title": "WorkflowTemplate",
   "description": "A versioned, declarative stage graph for one kind of work item. A document with 'extends' is an overlay on another template; one without is a complete definition.",
   "type": "object",

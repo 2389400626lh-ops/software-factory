@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/factory.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/factory.schema.json",
   "title": "Factory",
   "description": "factory.yaml: intake, pools, routing, defaults and budgets for one repository.",
   "type": "object",

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/evidence-card.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/evidence-card.schema.json",
   "title": "EvidenceCard",
   "description": "Read model: what a person sees before deciding. It names the exact artifact hashes under decision, puts the gates' verified evidence first, and keeps the agent's own claims apart, marked unverified.",
   "type": "object",

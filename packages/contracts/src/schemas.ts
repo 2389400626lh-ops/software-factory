@@ -87,7 +87,7 @@ export const API_VERSION = "factory/v1beta1";
 export const SCHEMA_VERSION = "v1beta1";
 
 /** Every schema `$id` is this base plus `<name>.schema.json`. */
-export const SCHEMA_BASE_URL = "https://schemas.agentrail.dev/factory/v1beta1/";
+export const SCHEMA_BASE_URL = "https://schemas.agentrail.co/factory/v1beta1/";
 
 /** String formats the schemas use to mark expressions. Neither is evaluated here. */
 export const EXPRESSION_FORMATS = ["cel", "cel-template"] as const;

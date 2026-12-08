@@ -9,19 +9,19 @@ spec:
     revision:
       type: design/revision_v1
       sensitivity: restricted
-      schema_digest: sha256:0b276b4ef30d4d8c6b571ec3a659d4dee6d7d902130d4ff1ce4df7eb5c828dbf
+      schema_digest: sha256:594722720d34414cee778c544ddbea2fe5a2ab886ef523fcba9ece5abb07e0df
     visual_evidence:
       type: design/visual_evidence_v1
       sensitivity: restricted
-      schema_digest: sha256:f788aaec59a4571154ec4de6a57180a16554b9823a5b1077cd5e9b5f0dd91b8e
+      schema_digest: sha256:427eb6e6b23bccde669731b81464a3fc503c3bc46f52a78165de14965fc18e2d
     axe_report:
       type: design/axe_report_v1
       sensitivity: restricted
-      schema_digest: sha256:f0c078dff9c0cfa5c5ef44516a838429743882400726e36c0038aae683ee2459
+      schema_digest: sha256:b63589b647f49ccb5b07b608f9c932151e43278394f56c9d27584b515549761b
     token_report:
       type: design/token_report_v1
       sensitivity: restricted
-      schema_digest: sha256:712edd1b98c27ffbbe353733723f95fa4749342586f2061c8c32e5e912138bb0
+      schema_digest: sha256:ee20f977cc0ee44c0a6c33b1f3ea48338d6e39d5b883f3fb86ffbba8fc12aa05
   stages:
     - id: prepare
       kind: agent

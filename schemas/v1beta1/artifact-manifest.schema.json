@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/artifact-manifest.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/artifact-manifest.schema.json",
   "title": "ArtifactManifest",
   "description": "The record of one immutable artifact. The bytes live in the blob store under 'hash'; a git/* artifact points at a commit instead. A change makes a new artifact with a new hash.",
   "type": "object",

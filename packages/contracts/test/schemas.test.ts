@@ -68,7 +68,7 @@ describe("schema files", () => {
   });
 
   it("use JSON Schema 2020-12 and the stable $id scheme", () => {
-    expect(SCHEMA_BASE_URL).toBe(`https://schemas.agentrail.dev/factory/${SCHEMA_VERSION}/`);
+    expect(SCHEMA_BASE_URL).toBe(`https://schemas.agentrail.co/factory/${SCHEMA_VERSION}/`);
     for (const entry of schemas) {
       expect(entry.schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
       expect(entry.schema.$id).toBe(`${SCHEMA_BASE_URL}${entry.name}.schema.json`);

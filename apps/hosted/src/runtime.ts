@@ -120,6 +120,9 @@ export async function runtime(
             blobs,
             coordinator: worker.api,
             workflows: () => workflows,
+            configStudio: { writable: false },
+            benchmarks: {},
+            resources: {},
           });
           clients.set(key, app);
         }

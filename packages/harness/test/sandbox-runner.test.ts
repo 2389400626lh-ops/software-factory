@@ -50,9 +50,21 @@ it("exchanges multiple stdin frames inside a sandbox and can still signal the co
       throw new Error("Missing duplex sandbox transport");
     const proc = spawned.process;
     const output = proc.stdout[Symbol.asyncIterator]();
+    let buffered = "";
+    async function nextLine(): Promise<string> {
+      while (!buffered.includes("\n")) {
+        const next = await output.next();
+        if (next.done) break;
+        buffered += Buffer.from(next.value).toString("utf8");
+      }
+      const nl = buffered.indexOf("\n");
+      const out = nl === -1 ? buffered : buffered.slice(0, nl + 1);
+      buffered = nl === -1 ? "" : buffered.slice(nl + 1);
+      return out;
+    }
     for (const line of ["first", "second ☃"]) {
-      await spawned.process.writeStdin(line + "\n");
-      expect(Buffer.from((await output.next()).value).toString()).toBe(line + "\n");
+      await spawned.process.writeStdin(`${line}\n`);
+      expect(await nextLine()).toBe(`${line}\n`);
     }
     proc.kill("SIGTERM");
     expect((await proc.exit).code).toBeNull();

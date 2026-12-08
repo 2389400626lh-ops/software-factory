@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json",
+  "$id": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json",
   "title": "Common",
   "description": "Definitions shared by the factory/v1beta1 schemas. Config documents (YAML under .factory/) use snake_case keys. Runtime records (events, manifests, read models) use camelCase, following the event envelope. Enum values are snake_case everywhere.",
   "$defs": {

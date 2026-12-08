@@ -406,7 +406,7 @@ export function validRestrictedArtifact(value: unknown): value is RestrictedArti
     typeof v.runId === "string" &&
     /^r_[A-Za-z0-9]{1,40}$/.test(v.runId) &&
     validateRef(
-      "https://schemas.agentrail.dev/factory/v1beta1/artifact-manifest.schema.json#/$defs/StageInstance",
+      "https://schemas.agentrail.co/factory/v1beta1/artifact-manifest.schema.json#/$defs/StageInstance",
       v.stage,
     ).ok &&
     typeof v.kind === "string" &&

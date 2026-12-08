@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.agentrail.dev/packs/perf/v1/bench-evidence.schema.json",
+  "$id": "https://schemas.agentrail.co/packs/perf/v1/bench-evidence.schema.json",
   "title": "Perf paired benchmark evidence v1",
   "type": "object",
   "additionalProperties": false,
@@ -34,22 +34,22 @@
           "minLength": 1
         },
         "artifactHash": {
-          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
         },
         "baselineHash": {
-          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
         },
         "candidateHash": {
-          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
         },
         "datasetHash": {
-          "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+          "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
         },
         "inputs": {
           "type": "array",
           "minItems": 2,
           "items": {
-            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+            "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
           }
         },
         "reps": {
@@ -82,13 +82,13 @@
               "minLength": 1
             },
             "selectionDatasetHash": {
-              "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+              "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
             },
             "selectionInputs": {
               "type": "array",
               "minItems": 1,
               "items": {
-                "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+                "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
               }
             }
           }
@@ -111,7 +111,7 @@
       }
     },
     "proof": {
-      "$ref": "https://schemas.agentrail.dev/factory/v1beta1/domain.schema.json#/$defs/SignedBenchProof"
+      "$ref": "https://schemas.agentrail.co/factory/v1beta1/domain.schema.json#/$defs/SignedBenchProof"
     },
     "pairs": {
       "type": "array",
@@ -131,13 +131,13 @@
             "minLength": 1
           },
           "inputHash": {
-            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+            "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
           },
           "baseOutput": {
-            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+            "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
           },
           "headOutput": {
-            "$ref": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json#/$defs/Sha256"
+            "$ref": "https://schemas.agentrail.co/factory/v1beta1/common.schema.json#/$defs/Sha256"
           },
           "ticks": {
             "type": "object",

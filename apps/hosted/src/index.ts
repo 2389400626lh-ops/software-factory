@@ -121,7 +121,7 @@ export interface HostedOptions {
   verifyCredential?: Verifier;
 }
 export async function createHostedApp(options: HostedOptions = {}) {
-  const version = "0.1.0",
+  const version = "0.2.0",
     dir = resolve(options.dataDir ?? process.env.HOSTED_DATA_DIR ?? ".factory-local/hosted"),
     webDir =
       options.webDir ??
@@ -514,7 +514,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
         !(
           req.method === "POST" &&
           role !== "viewer" &&
-          ((role !== "reviewer" && ["/api/v0/work-items", "/api/v0/estimate"].includes(path)) ||
+          ((role !== "reviewer" &&
+            [
+              "/api/v0/work-items",
+              "/api/v0/estimate",
+              "/api/v0/config/validate",
+              "/api/v0/config/test-filter",
+            ].includes(path)) ||
             /^\/api\/v0\/runs\/r_\w+\/actions$/.test(path))
         )
       )

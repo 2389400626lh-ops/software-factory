@@ -57,7 +57,7 @@ Nothing in Wave 2+ starts until the live-service assumptions from Phases 0–2 a
 ### 0C. Public/OSS release blockers & owner decisions
 
 1. **affectUI Pro source (40 files in `apps/web/src/components/ui/`):** replace with MIT components or isolate outside the public OSS tree before opening the repo.
-2. **Schema `$id` domain & `v1beta1` freeze (ADR-0009):** confirm `https://schemas.agentrail.dev/factory/v1beta1/` (or alternative), clean unused exports/fields (P2-R3 L5), freeze & tag `v1beta1`.
+2. **Schema `$id` domain & `v1beta1` freeze (ADR-0009):** confirm `https://schemas.agentrail.co/factory/v1beta1/` (or alternative), clean unused exports/fields (P2-R3 L5), freeze & tag `v1beta1`.
 3. **Product/CLI/config naming:** decide whether `factory` and `.factory/` stay or rename (to avoid Factory.ai collision) before external release.
 4. **Git history & provenance:** decide whether to rewrite/squash history to strip personal Gmail before going public; activate `scripts/release/github-release.yml` once repo is public (or Enterprise Cloud) so `actions/attest-build-provenance` works.
 5. **Mac app signing & licensing (ADR-0010):** obtain Apple Developer ID, test Developer ID signing, notarization, Gatekeeper on quarantined DMG, auto-update feed, real notification click & `launchAtLogin`, and verify Electrobun/Hutch shipped binary licenses in `THIRD_PARTY.md`.
