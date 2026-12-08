@@ -14,11 +14,12 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type {
   PruneResourcesResponse,
@@ -205,6 +206,22 @@ export interface ParsedWorktree {
   bare: boolean;
 }
 
+/**
+ * The absolute path with symlinks resolved, so that two spellings of one directory compare equal.
+ * Git reports worktrees by their real path: on macOS `/var/folders/...` and `/tmp/...` come back
+ * as `/private/var/...` and `/private/tmp/...`. A path that no longer exists keeps its last
+ * component under its nearest existing ancestor's real path.
+ */
+function canonicalPath(path: string): string {
+  const abs = resolve(path);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const parent = dirname(abs);
+    return parent === abs ? abs : join(canonicalPath(parent), basename(abs));
+  }
+}
+
 /** Parses `git worktree list --porcelain` output into structured entries. */
 export function parseWorktreePorcelain(output: string): ParsedWorktree[] {
   const blocks = output
@@ -252,7 +269,11 @@ export async function scanWorktreesAndDisk(input: {
   const repoRoot = resolve(input.repoRoot);
   const now = input.now ?? Date.now();
   const staleAfterMs = input.staleAfterMs ?? 24 * 60 * 60 * 1000;
-  const activeRunPaths = input.activeRunPaths ?? new Map<string, string>();
+  // Callers name active worktrees however they created them; git names them by real path.
+  const activeRunIds = new Map<string, string>();
+  for (const [path, runId] of input.activeRunPaths ?? [])
+    activeRunIds.set(canonicalPath(path), runId);
+  const realRoot = canonicalPath(repoRoot);
 
   let parsed: ParsedWorktree[] = [];
   try {
@@ -267,9 +288,10 @@ export async function scanWorktreesAndDisk(input: {
 
   const worktrees: WorktreeResourceView[] = parsed.map((wt, idx) => {
     const abs = resolve(wt.path);
-    const main = idx === 0 || abs === repoRoot;
+    const real = canonicalPath(abs);
+    const main = idx === 0 || real === realRoot;
     const exists = existsSync(abs);
-    const activeRunId = activeRunPaths.get(abs);
+    const activeRunId = activeRunIds.get(real);
     let mtimeMs: number | undefined;
     if (exists) {
       try {
@@ -346,14 +368,14 @@ export async function pruneStaleWorktrees(input: {
     ...(input.staleAfterMs !== undefined ? { staleAfterMs: input.staleAfterMs } : {}),
     ...(input.now !== undefined ? { now: input.now } : {}),
   });
-  const requested = input.targetPaths ? new Set(input.targetPaths.map((p) => resolve(p))) : null;
+  const requested = input.targetPaths ? new Set(input.targetPaths.map(canonicalPath)) : null;
   const dryRun = input.dryRun === true;
   const pruned: string[] = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   let reclaimedBytes = 0;
 
   for (const wt of scan.worktrees) {
-    if (requested && !requested.has(wt.path)) continue;
+    if (requested && !requested.has(canonicalPath(wt.path))) continue;
     if (wt.main) {
       if (requested) skipped.push({ path: wt.path, reason: "main worktree cannot be pruned" });
       continue;
