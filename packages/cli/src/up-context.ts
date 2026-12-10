@@ -25,8 +25,10 @@ import {
   contextReader,
   contextService,
   defaultMayWrite,
+  PACK_LIMITS,
   prepareRestricted,
   type RestrictedRevision,
+  validId,
   type Write,
 } from "@agentrail/context";
 import type { Command, Domain, Handled } from "@agentrail/core";
@@ -36,9 +38,25 @@ import {
   directoryView,
 } from "@agentrail/directory";
 import type { EventStore } from "@agentrail/store";
-import type { DirectoryView } from "@agentrail/workflow";
+import type { AgentStageRequest, DirectoryView } from "@agentrail/workflow";
 
 type MayWrite = NonNullable<ContextDomainOptions["mayWrite"]>;
+
+/** Context record links in the submitted body, in the order the requester linked them. */
+export function workItemContextSeeds({ workItem }: Pick<AgentStageRequest, "workItem">): string[] {
+  const seeds = new Set<string>();
+  const links = /(?:^|[\s(<])(?:https?:\/\/[^/\s<>()]+)?\/context\/([^/?#\s<>()]+)(?=$|[\s)>?#])/g;
+  for (const [, encoded = ""] of (workItem.body ?? "").matchAll(links)) {
+    try {
+      const id = decodeURIComponent(encoded);
+      if (validId(id)) seeds.add(id);
+    } catch {
+      // A malformed URL escape does not name a record.
+    }
+    if (seeds.size === PACK_LIMITS.seeds) break;
+  }
+  return [...seeds];
+}
 
 /**
  * Who may write context in team mode (the context README's "Who may write"). The directory's row

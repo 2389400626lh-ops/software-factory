@@ -6,6 +6,7 @@
  * as before. The older demo runs show a span waterfall (affectUI TraceWaterfall and
  * CostWaterfall).
  */
+import { Link } from "@tanstack/react-router";
 import { useMemo } from "react";
 import { StageTranscripts } from "@/components/agent/StageTranscripts";
 import { TranscriptView } from "@/components/agent/TranscriptView";
@@ -13,10 +14,10 @@ import { Hash, Section } from "@/components/bits";
 import { type CostStep, CostWaterfall } from "@/components/ui/cost-waterfall";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TraceWaterfall } from "@/components/ui/trace-waterfall";
-import { useBlob } from "@/data/react";
+import { useBlob, useViewer } from "@/data/react";
 import { minutes, money } from "@/lib/format";
 import { attemptKey, attemptTranscripts, parseTranscript } from "@/model/transcript";
-import type { EvidenceLink, RunDetail, TraceNode } from "@/model/types";
+import type { AttemptContextProvenance, EvidenceLink, RunDetail, TraceNode } from "@/model/types";
 
 export function toCostSteps(node: TraceNode): CostStep {
   const step: CostStep = {
@@ -119,12 +120,58 @@ function StageAttempts({ run }: { run: RunDetail }) {
   );
 }
 
+function ContextProvenance({ attempts }: { attempts: AttemptContextProvenance[] }) {
+  const viewer = useViewer();
+  return (
+    <Section title="Context provenance">
+      <table className="sf-table">
+        <thead>
+          <tr>
+            <th scope="col">Stage attempt</th>
+            <th scope="col">Records in the context pack</th>
+          </tr>
+        </thead>
+        <tbody>
+          {attempts.map(({ stage, leaseId, records }) => (
+            <tr key={leaseId}>
+              <th scope="row">
+                <code>{stage.id}</code> attempt {stage.attempt}
+                {stage.iteration !== undefined && <span> · iteration {stage.iteration}</span>}
+                {stage.branch && <span> · branch {stage.branch}</span>}
+                <div className="sf-muted sf-mono">{leaseId}</div>
+              </th>
+              <td>
+                <ul>
+                  {records.map(({ id, revision }) => (
+                    <li key={`${id}:${revision}`}>
+                      {viewer.mode === "team" ? (
+                        <Link to="/context/$recordId" params={{ recordId: id }}>
+                          <code>{id}</code>
+                        </Link>
+                      ) : (
+                        <code>{id}</code>
+                      )}{" "}
+                      · revision {revision}
+                    </li>
+                  ))}
+                </ul>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Section>
+  );
+}
+
 export function TraceTab({ run }: { run: RunDetail }) {
   const linked = run.transcripts ?? [];
   const perAttempt = run.stageTranscripts;
+  const provenance = run.contextProvenance ?? [];
   if (
     !run.trace &&
     linked.length === 0 &&
+    provenance.length === 0 &&
     (perAttempt?.length ?? 0) === 0 &&
     (run.stageRuns?.length ?? 0) === 0
   )
@@ -133,6 +180,7 @@ export function TraceTab({ run }: { run: RunDetail }) {
   return (
     <div className="sf-stack">
       <StageAttempts run={run} />
+      {provenance.length > 0 && <ContextProvenance attempts={provenance} />}
       {perAttempt ? (
         <Section title="Transcripts, one per stage attempt">
           <StageTranscripts

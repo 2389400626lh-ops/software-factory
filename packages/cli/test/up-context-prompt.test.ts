@@ -23,7 +23,7 @@ import {
 import { describe, expect, it } from "vitest";
 import type { PromptContext } from "../../agent-stage/src/prompt.ts";
 import { setup as workflowFixture } from "../../workflow/test/fixture.ts";
-import { wireContext } from "../src/up-context.ts";
+import { wireContext, workItemContextSeeds } from "../src/up-context.ts";
 import { wireContextPrompt, wireCoordinatorCredentials } from "../src/up-context-prompt.ts";
 import { memorySecretStore } from "../src/up-secrets.ts";
 
@@ -639,7 +639,7 @@ describe("wireContextPrompt (P2-42)", () => {
     );
   });
 
-  it("includes linked seeds and their superseding relations from seedsFor", async () => {
+  it("packs records linked in the work-item body, resolving superseding records", async () => {
     const f = setup();
     await f.addRecord("dec_old", "decision", {
       scope: { level: "repository", repository: WEB },
@@ -652,14 +652,29 @@ describe("wireContextPrompt (P2-42)", () => {
       body: "Use v2.",
       relations: [{ type: "supersedes", target: "dec_old" }],
     });
+    await f.addRecord("note_linked", "note", {
+      scope: { level: "team" },
+      title: "Migration note",
+      body: "Linked explicitly.",
+    });
 
     const load = wireContextPrompt({
       service: f.service,
       clock: f.clock,
-      seedsFor: () => ["dec_old"],
+      seedsFor: workItemContextSeeds,
     });
-    const loaded = await load?.(stageRequest());
-    expect(loaded?.pack?.items.map((item) => item.id)).toEqual(["dec_new"]);
+    const request = stageRequest({
+      workItem: {
+        ...stageRequest().workItem,
+        body: "See the [decision](/context/dec_old) and <http://localhost:7347/context/note_linked> or [the same note](/context/note_linked). Ignore [bad](/context/%ZZ).",
+      },
+    });
+    expect(workItemContextSeeds(request)).toEqual(["dec_old", "note_linked"]);
+    const loaded = await load?.(request);
+    expect(loaded?.pack?.items.map((item) => ({ id: item.id, tier: item.tier }))).toEqual([
+      { id: "dec_new", tier: 1 },
+      { id: "note_linked", tier: 1 },
+    ]);
   });
 
   it("keeps a seed or related record only when its scope applies to the run's repository (P2-R2 L6)", async () => {
@@ -757,6 +772,7 @@ describe("wireContextPrompt (P2-42)", () => {
       service: f.service,
       clock: f.clock,
       pathsFor: () => ["docs/**"],
+      seedsFor: workItemContextSeeds,
     });
     const request = stageRequest({
       workItem: {

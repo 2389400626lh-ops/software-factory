@@ -9,11 +9,13 @@ import {
   type FactoryEvent,
   type FindingsReportedPayload,
   type InboxItem,
+  type LeaseGrantedPayload,
   type LedgerEntry,
   type Principal,
   parseEventId,
   type RunDetailResponse,
   type RunSummary,
+  type StageInstance,
   validate,
   type WorkItemsResponse,
 } from "@agentrail/contracts";
@@ -37,6 +39,12 @@ export interface LedgerQuery {
   to?: string;
 }
 
+export type AttemptContextProvenance = {
+  stage: StageInstance;
+  leaseId: string;
+  records: { id: string; revision: number }[];
+};
+
 export interface ReadModelSource {
   restrictedRun?(id: string): boolean | Promise<boolean>;
   restrictedEvent?(event: FactoryEvent): boolean;
@@ -52,6 +60,8 @@ export interface ReadModelSource {
   listRuns(): Promise<RunSummary[]>;
   /** Undefined when the run is unknown. */
   getRun(id: string, viewer?: Principal): Promise<RunDetailResponse | undefined>;
+  /** The context IDs and revisions in the stored requests for the visible run's grants. */
+  contextProvenance?(grants: readonly LeaseGrantedPayload[]): Promise<AttemptContextProvenance[]>;
   inbox(viewer?: Principal): Promise<InboxItem[]>;
   /**
    * The run ledger (`@agentrail/ledger`'s projection over the same events), sorted by id, kept to

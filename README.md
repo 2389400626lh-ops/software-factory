@@ -88,7 +88,7 @@ factory simulate --title "Fix typo in README"
 factory up --demo
 ```
 
-Open **http://127.0.0.1:7347** to inspect the Approval Inbox, Gate Evidence Cards, Runs, Insights, and read-only Config Studio. Press `Ctrl+C` to stop (demo data is in-memory and discarded on exit). Pass `--port <n>` if `7347` is busy.
+Open **http://127.0.0.1:7347** to inspect the Approval Inbox, Gate Evidence Cards, Runs, and Insights. The demo also includes sample Context records, Team Policy, and Budgets, plus a read-only Config Studio. Press `Ctrl+C` to stop and discard the in-memory demo data. Pass `--port <n>` if `7347` is busy.
 
 ### Option B: Run gates locally on your own repo (no GitHub App needed)
 

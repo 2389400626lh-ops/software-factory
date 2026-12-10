@@ -17,6 +17,7 @@ import {
   type InboxResponse,
   type RunDetailResponse,
   type RunsResponse,
+  TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
@@ -214,6 +215,13 @@ describe("factory up: in process", () => {
     try {
       expect(r.started.storePath).toBe(":memory:");
       expect(existsSync(join(dir, ".factory-local"))).toBe(false);
+      for (const route of [
+        TEAM_API_ROUTES.context,
+        TEAM_API_ROUTES.teamPolicy,
+        TEAM_API_ROUTES.budgets,
+      ]) {
+        expect((await fetch(`${r.started.url}${route}`)).status).toBe(200);
+      }
       const runs = (await (
         await fetch(`${r.started.url}${API_ROUTES.runs}`)
       ).json()) as RunsResponse;

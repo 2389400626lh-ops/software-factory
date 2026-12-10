@@ -57,7 +57,9 @@ For each agent attempt, the coordinator builds the pack when it builds the attem
 5. **Redaction.** Titles and bodies pass through the coordinator's secret guard before budgeting, so a credential cannot be cut in half and leak.
 6. **Determinism.** The same log position and request always produce the same pack and digest, and the pack names the position it was read at.
 
-Tokens are estimated as a third of the UTF-8 bytes, which overestimates on purpose. `factory up` does not pass seed records today (no contract names a work item's seeds), so packs are built from scope and relevance.
+Tokens are estimated as a third of the UTF-8 bytes, which overestimates on purpose. Link a record from the submitted work item's body, for example `[Tenant isolation decision](/context/dec_tenant_rls)`, to seed its pack. The coordinator resolves the ID locally and checks the record's repository and the profile's included kinds.
+
+On the coordinator, open **Trace → Context provenance** in Run Detail to see the IDs and revisions saved in each recorded dispatch request. A retry has its own pack, so it can show a newer revision of the same record.
 
 ### Intent briefing
 

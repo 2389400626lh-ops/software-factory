@@ -97,7 +97,7 @@ import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
 import { inputGate } from "./up-agents-input.ts";
 import { startAgentsRuntime } from "./up-agents-runtime.ts";
 import type { AgentsInput, AgentsStarted } from "./up-agents-types.ts";
-import { wireContext } from "./up-context.ts";
+import { wireContext, workItemContextSeeds } from "./up-context.ts";
 import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
@@ -364,12 +364,13 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   // P2-42, P2-46 (ADR-0019 §8): each attempt's context pack and intent briefing, built when the
   // coordinator builds its request, so a remote worker's prompt has them too. Another run's title
   // isn't passed (`runTitle`): its requester may not be allowed to see it. A fanout branch's
-  // paths are its partition's (P2-F74, P2-49); no contract names a work item's seeds, so none.
+  // paths are its partition's (P2-F74, P2-49). The work item can link records from its body.
   const contextPrompt = wireContextPrompt({
     service: contextService,
     credentials: textCredentials.credentials,
     clock: now,
     pathsFor: partitionPaths(engine),
+    seedsFor: workItemContextSeeds,
     onWarning: warn,
   });
 

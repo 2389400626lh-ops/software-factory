@@ -1,5 +1,6 @@
 /** The server's incremental read models over the durable core event log. */
 import { gunzipSync, gzipSync } from "node:zlib";
+import { validId } from "@agentrail/context";
 import {
   type Actor,
   type EventEnvelope,
@@ -11,8 +12,14 @@ import {
 } from "@agentrail/contracts";
 import { type Domain, type EngineOptions, engine, type Handled } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
+import { accessIn, sameStageInstance } from "@agentrail/workflow";
 import type { PolicyBook } from "./projection.ts";
-import { projectionSource, type ReadModelSource, type SourceSnapshot } from "./source.ts";
+import {
+  type AttemptContextProvenance,
+  projectionSource,
+  type ReadModelSource,
+  type SourceSnapshot,
+} from "./source.ts";
 
 /** A catalog event before the engine gives it an id, clock and stream position. */
 export interface CatalogFact {
@@ -234,7 +241,27 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     options.pollMs && options.pollMs > 0 ? setInterval(wake, options.pollMs) : undefined;
   timer?.unref?.();
 
-  const source: ReadModelSource = inner.source;
+  const source: ReadModelSource = {
+    ...inner.source,
+    async contextProvenance(grants) {
+      if (grants.length === 0) return [];
+      return store.transaction(async (tx) => {
+        const attempts: AttemptContextProvenance[] = [];
+        for (const { leaseId, runId, stage } of grants) {
+          const record = await accessIn(tx, leaseId);
+          if (!record || record.runId !== runId || !sameStageInstance(record.stage, stage))
+            continue;
+          const records = (record.request.context?.pack?.items ?? []).flatMap((item) =>
+            item.source === "record" && validId(item.id) && item.revision !== undefined
+              ? [{ id: item.id, revision: item.revision }]
+              : [],
+          );
+          if (records.length) attempts.push({ stage, leaseId, records });
+        }
+        return attempts;
+      });
+    },
+  };
   return {
     ...source,
     snapshot: () =>

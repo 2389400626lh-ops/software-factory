@@ -31,12 +31,36 @@
  */
 
 import { createHash } from "node:crypto";
-import type { Actor, EventEnvelope, FactoryEvent, Principal } from "@agentrail/contracts";
-import { formatEventId } from "@agentrail/contracts";
+import {
+  contextReader,
+  contextService,
+  normalizeContent,
+  recordStream,
+  revisionDigest,
+} from "@agentrail/context";
+import {
+  type Actor,
+  type ContextRecordContent,
+  type ContextRecordKind,
+  type EventEnvelope,
+  type FactoryEvent,
+  formatEventId,
+  type Group,
+  type Principal,
+  type TeamBudgets,
+  type TeamPolicy,
+} from "@agentrail/contracts";
 import { tick } from "@agentrail/core";
-import type { CatalogFact } from "./core-source.ts";
+import type { DirectorySnapshot } from "@agentrail/directory";
+import type { EventStore } from "@agentrail/store";
+import { digestOf } from "@agentrail/workflow";
+import type { BudgetSnapshot } from "./budget-windows.ts";
+import type { ContextRoutesOptions } from "./context-routes.ts";
+import type { CatalogFact, CoreSource } from "./core-source.ts";
 import { demoAgent } from "./demo-agent.ts";
 import { demoAgentRuns } from "./demo-agent-runs.ts";
+import type { PolicyRoutesOptions } from "./policy-routes.ts";
+import type { TeamOptions } from "./team.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -358,6 +382,202 @@ export interface DemoData {
   /** Events to append live a few seconds apart. */
   live: Omit<CatalogFact, "at">[];
   blobs: ReturnType<typeof demoAgent>["blobs"];
+}
+
+export type DemoTeam = {
+  team: TeamOptions;
+  context: ContextRoutesOptions;
+  wave4: PolicyRoutesOptions;
+};
+
+const BILLING_GROUP: Group = {
+  id: "billing",
+  displayName: "Billing",
+  members: ["maya.chen"],
+  repos: [REPO],
+  budgets: { daily: { maxCostUsd: 60 }, monthly: { maxCostUsd: 900 } },
+};
+
+const DEMO_TEAM_BUDGETS: TeamBudgets = {
+  daily: { max_cost_usd: 120 },
+  monthly: { max_cost_usd: 1_800 },
+};
+
+const DEMO_TEAM_POLICY: TeamPolicy = {
+  apiVersion: "factory/v1beta1",
+  kind: "TeamPolicy",
+  description: "Keep billing changes reviewed and model spend predictable.",
+  spec: {
+    floors: {
+      approvals: { min_count: 1, exclude: ["agent", "requester"] },
+      never_auto: { tiers: ["high"], paths: ["src/payments/**"] },
+    },
+    budgets: DEMO_TEAM_BUDGETS,
+  },
+};
+
+/** The sample team's configuration and context. The CLI supplies its throwaway demo store. */
+export async function demoTeam(
+  now: number,
+  owner: Principal,
+  store: EventStore,
+  source: Pick<CoreSource, "append">,
+): Promise<DemoTeam> {
+  const maintainer = { kind: "user", id: "maya.chen", displayName: "Maya Chen" } as const;
+  const directory: DirectorySnapshot = {
+    owner: owner.id,
+    users: [
+      {
+        id: owner.id,
+        displayName: owner.displayName ?? owner.id,
+        roles: ["viewer"],
+        identities: [],
+        status: "active",
+      },
+      {
+        id: maintainer.id,
+        displayName: maintainer.displayName,
+        roles: ["maintainer"],
+        identities: [],
+        status: "active",
+      },
+    ],
+    groups: [BILLING_GROUP],
+    bindings: [],
+  };
+  const facts: (CatalogFact & { key: string })[] = [];
+  function add(
+    recordId: string,
+    kind: ContextRecordKind,
+    content: ContextRecordContent,
+    at: number,
+    previousDigest?: string,
+  ) {
+    const revision = previousDigest ? 2 : 1;
+    const digest = revisionDigest(recordId, kind, content);
+    facts.push({
+      type: previousDigest ? "context.record_revised" : "context.record_created",
+      typeVersion: 1,
+      stream: recordStream(recordId),
+      actor: { kind: "user", id: maintainer.id },
+      at,
+      key: `demo:context:${recordId}:${revision}`,
+      payload: {
+        recordId,
+        kind,
+        content: normalizeContent(content),
+        revision,
+        digest,
+        ...(previousDigest && { previousDigest }),
+      },
+    });
+    return digest;
+  }
+  const coding: ContextRecordContent = {
+    scope: { level: "team" },
+    title: "Team coding conventions",
+    body: "Use strict TypeScript and keep changes testable through their public entry points.",
+    tags: ["typescript", "testing"],
+  };
+  const previous = add("ctx_coding", "convention", coding, now - 7 * DAY);
+  add(
+    "ctx_ledger",
+    "decision",
+    {
+      scope: { level: "repository", repository: REPO },
+      title: "Store money in integer minor units",
+      body: "Persist amounts in integer minor units together with their currency. Convert to display amounts at the edge.",
+      tags: ["billing", "currency"],
+    },
+    now - 5 * DAY,
+  );
+  add(
+    "ctx_payment_security",
+    "note",
+    {
+      scope: { level: "paths", repository: REPO, paths: ["src/payments/**"] },
+      title: "Payment webhook safety",
+      body: "Verify the signature on the raw body before parsing a webhook. Deduplicate delivery IDs before posting to the ledger.",
+      tags: ["security", "payments"],
+      relations: [{ type: "depends_on", target: "ctx_ledger" }],
+    },
+    now - 2 * DAY,
+  );
+  add(
+    "ctx_coding",
+    "convention",
+    {
+      ...coding,
+      body: `${coding.body} Add a regression test for each change to payment behavior.`,
+    },
+    now - DAY,
+    previous,
+  );
+  await source.append(facts);
+
+  const budgets: BudgetSnapshot = {
+    team: DEMO_TEAM_BUDGETS,
+    groups: directory.groups,
+    repositories: [
+      {
+        repo: REPO,
+        budgets: {
+          daily: { max_cost_usd: 45 },
+          workflows: { "dev.issue-to-pr": { daily: { max_cost_usd: 30 } } },
+        },
+      },
+    ],
+    book: {
+      spend: ({ start, end }) =>
+        now >= start && now < end
+          ? [
+              {
+                id: "demo-spend",
+                runId: "r_demoagent",
+                workflow: "dev.issue-to-pr",
+                repo: REPO,
+                groups: [BILLING_GROUP.id],
+                usd: 18.5,
+                at: now,
+              },
+            ]
+          : [],
+      reservations: () => [
+        {
+          runId: "r_demomine",
+          workflow: "dev.issue-to-pr",
+          repo: REPO,
+          groups: [BILLING_GROUP.id],
+          usd: 6,
+          spentUsd: 0,
+          at: now,
+        },
+      ],
+    },
+  };
+  return {
+    team: { node: "demo", directory: () => directory },
+    context: {
+      service: contextService({
+        reader: contextReader(store),
+        handle: async () => ({ ok: false, error: "not-authority" }),
+      }),
+    },
+    wave4: {
+      now: () => now,
+      budgets: async () => budgets,
+      policy: {
+        read: async () => ({
+          version: 1,
+          digest: digestOf(DEMO_TEAM_POLICY),
+          policy: DEMO_TEAM_POLICY,
+          setAt: new Date(now - 7 * DAY).toISOString(),
+          setBy: maintainer,
+        }),
+        set: async () => ({ ok: false, error: "not-authority" }),
+      },
+    },
+  };
 }
 
 type Version = {

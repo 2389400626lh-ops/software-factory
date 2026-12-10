@@ -30,6 +30,7 @@ import type {
   InboxAction,
   IsolationTier,
   RunStatus,
+  StageInstance,
   StageRailItem,
   WorkItem,
 } from "@agentrail/contracts";
@@ -490,7 +491,14 @@ export type ChangeResolution = {
 };
 
 /** Everything the run detail screen shows. */
+export type AttemptContextProvenance = {
+  stage: StageInstance;
+  leaseId: string;
+  records: { id: string; revision: number }[];
+};
+
 export type RunDetail = RunSummary & {
+  contextProvenance?: AttemptContextProvenance[];
   artifact?: ArtifactRef;
   /** Results for the current and earlier artifact versions; the UI shows the current ones */
   evidence: GateEvidence[];

@@ -263,8 +263,33 @@ const isRunSummaryLike = (v: unknown): boolean =>
 
 const isRunsResponse = (v: unknown): v is RunsResponse =>
   Array.isArray(v) && v.every(isRunSummaryLike);
-const isRunDetailResponse = (v: unknown): v is RunDetailResponse =>
-  isObject(v) && isRunSummaryLike(v.run) && Array.isArray(v.evidence) && Array.isArray(v.events);
+const isRunDetailResponse = (
+  v: unknown,
+): v is RunDetailResponse & Pick<RunDetail, "contextProvenance"> =>
+  isObject(v) &&
+  isRunSummaryLike(v.run) &&
+  Array.isArray(v.evidence) &&
+  Array.isArray(v.events) &&
+  (v.contextProvenance === undefined ||
+    (Array.isArray(v.contextProvenance) &&
+      v.contextProvenance.every(
+        (dispatch) =>
+          isObject(dispatch) &&
+          typeof dispatch.leaseId === "string" &&
+          isObject(dispatch.stage) &&
+          typeof dispatch.stage.id === "string" &&
+          Number.isSafeInteger(dispatch.stage.attempt) &&
+          (dispatch.stage.iteration === undefined ||
+            Number.isSafeInteger(dispatch.stage.iteration)) &&
+          (dispatch.stage.branch === undefined || typeof dispatch.stage.branch === "string") &&
+          Array.isArray(dispatch.records) &&
+          dispatch.records.every(
+            (record) =>
+              isObject(record) &&
+              typeof record.id === "string" &&
+              Number.isSafeInteger(record.revision),
+          ),
+      )));
 const isInboxResponse = (v: unknown): v is InboxResponse =>
   Array.isArray(v) && v.every((i) => isObject(i) && typeof i.id === "string" && isObject(i.run));
 const isLedgerResponse = (v: unknown): v is LedgerResponse =>

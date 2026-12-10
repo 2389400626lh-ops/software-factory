@@ -15,6 +15,7 @@ import {
   type DirectoryAuthentication,
   EVENT_HEAD_HEADER,
   type EventId,
+  type FactoryEvent,
   type HealthResponse,
   type InboxResponse,
   type LedgerResponse,
@@ -54,6 +55,7 @@ import { type ConfigStudioOptions, configStudioRoutes } from "./config-routes.ts
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
+import type { DemoTeam } from "./demo.ts";
 import { directoryCommand, nodeGrant } from "./directory-request.ts";
 import { mountPhase4Views, type Phase4ViewsOptions, phase4Viewer } from "./phase4-views/index.ts";
 import { blobPolicies } from "./policies.ts";
@@ -97,6 +99,8 @@ export type ActionHandler = (
 export interface AppOptions {
   actionChannel?: ApprovalChannel;
   team?: TeamOptions;
+  /** Sample team data for the local, read-only demo. */
+  demo?: DemoTeam;
   sso?: SsoOptions;
   audit?: AuditExportHost;
   status?: StatusRoutesOptions;
@@ -246,12 +250,22 @@ export function error(
 export function createApp(options: AppOptions) {
   const { source } = options;
   // Approval policies come from the pinned configurations the engine stored as blobs.
-  const team = options.team;
+  const demo = options.team ? undefined : options.demo;
+  const team = options.team ?? demo?.team;
+  const context = options.context ?? demo?.context;
   const blobs = team?.replica?.blobs ?? options.blobs;
   if (blobs) source.usePolicies?.(blobPolicies(blobs));
   const hub = sseHub(source, options.sse);
   const app = new Hono<ServerEnv>();
   const sessions = loginSessions(team?.now);
+
+  async function contextProvenance(events: readonly FactoryEvent[]) {
+    const grants = events.flatMap((event) =>
+      event.type === "lease.granted" ? [event.payload] : [],
+    );
+    const attempts = await source.contextProvenance?.(grants);
+    return attempts?.length ? { contextProvenance: attempts } : {};
+  }
 
   /** `disclosed` false: what the node is, and nothing about its log (ADR-0015's `GET health`). */
   async function health(c: Context<ServerEnv>, disclosed = true) {
@@ -481,7 +495,11 @@ export function createApp(options: AppOptions) {
       }
       // On a coordinator, health needs nothing (ADR-0015): it says only what the node is.
       const openHealth = !team.replica && read && (c.req.path === API_ROUTES.health || isHealthz);
-      const auth = await authenticate(c, team, session);
+      // The demo's only listener is loopback and its directory grants the local viewer read access.
+      const auth =
+        demo && listener === "loopback"
+          ? ({ via: "owner_socket", proof: { kind: "owner_socket" } } as const)
+          : await authenticate(c, team, session);
       if (auth instanceof Response) return openHealth ? health(c, false) : auth;
       if (team.replica && (c.req.path === API_ROUTES.health || isHealthz)) {
         const node = await team.replica.reads.node();
@@ -707,19 +725,27 @@ export function createApp(options: AppOptions) {
       }
       const classified =
         body.run.workflow.name.startsWith("sre.") || ((await source.restrictedRun?.(id)) ?? true);
+      if (classified && !rights.restricted) return error(c, 404, `unknown run: ${id}`);
+      const provenance = await contextProvenance(events);
+      if (!(await access.mayRead())) return denied(c, "unauthenticated");
       const finalRights = team && (await viewerRights(team, who));
       if (!finalRights) return denied(c, "unauthenticated");
       if (!finalRights.restricted && (classified || rights.restricted))
         return error(c, 404, `unknown run: ${id}`);
       return c.json({
         ...body,
+        ...provenance,
         events,
         ...(body.artifacts || artifacts.length ? { artifacts } : {}),
         ...(body.transcripts || transcripts.length ? { transcripts } : {}),
         ...(sandbox && { sandbox }),
       });
     }
-    return c.json({ ...body, events: body.events.map(approverRunEvent) });
+    return c.json({
+      ...body,
+      ...(await contextProvenance(body.events)),
+      events: body.events.map(approverRunEvent),
+    });
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
@@ -1121,7 +1147,7 @@ export function createApp(options: AppOptions) {
       });
     }
   }
-  const closeSessions = policyRoutes(app, options.wave4, source, {
+  const closeSessions = policyRoutes(app, options.wave4 ?? demo?.wave4, source, {
     error,
     jsonBody,
     replica: !!team?.replica,
@@ -1131,16 +1157,16 @@ export function createApp(options: AppOptions) {
   });
   contextRoutes(
     app,
-    options.context && {
-      ...options.context,
+    context && {
+      ...context,
       restrictedAccess:
-        options.context.restrictedAccess ??
+        context.restrictedAccess ??
         ((c) => async (h, event) =>
           !!(await accessFor(c)?.mayRead()) &&
           !!(team && (await viewerRights(team, c.get("caller")))?.restricted) &&
           (await source.blobAvailability?.(h.blob.sha256, true, event))?.state === "live"),
       expired:
-        options.context.expired ??
+        context.expired ??
         (async (c, h, event) => {
           if (
             !team ||

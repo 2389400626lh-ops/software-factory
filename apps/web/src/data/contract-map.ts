@@ -1555,7 +1555,7 @@ export function blockedEffectOf(events: readonly FactoryEvent[]): string | undef
 }
 
 export function toRunDetail(
-  res: RunDetailResponse,
+  res: RunDetailResponse & Pick<RunDetail, "contextProvenance">,
   people?: ReadonlyMap<string, Principal>,
 ): RunDetail {
   const summary = toRunSummary(res.run);
@@ -1569,6 +1569,7 @@ export function toRunDetail(
     card?.approving[0];
   const detail: RunDetail = {
     ...summary,
+    ...(res.contextProvenance && { contextProvenance: res.contextProvenance }),
     evidence: flattenEvidence(res.evidence, notRunGates(res.events)),
     claims: (card?.claims ?? []).map((c) => ({ text: c.text })),
     files: card?.files ?? [],

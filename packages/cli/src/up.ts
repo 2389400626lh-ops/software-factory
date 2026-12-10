@@ -8,7 +8,9 @@ import type { Principal } from "@agentrail/contracts";
 import {
   type CoreSource,
   coreSource,
+  type DemoTeam,
   demoData,
+  demoTeam,
   PortInUseError,
   type RunningServer,
   type Serve,
@@ -342,9 +344,12 @@ export async function startUp(
         (message) => rt.err(`factory up: ${message}\n`),
       );
     let demoDone = Promise.resolve();
+    let demo: DemoTeam | undefined;
     if (args.demo) {
-      const data = demoData(now(), owner);
+      const demoNow = now();
+      const data = demoData(demoNow, owner);
       await source.append(data.seed.map((fact, i) => ({ ...fact, key: `demo:seed:${i}` })));
+      demo = await demoTeam(demoNow, owner, store, source);
       const src = source;
       const gap = rt.demoLiveMs ?? 4000;
       demoDone = new Promise<void>((done) => {
@@ -389,6 +394,7 @@ export async function startUp(
           : {}),
         serve: rt.serve,
         source,
+        ...(demo && { demo }),
         // A team's coordinator: the owner's socket, and the directory, its changes and the nodes.
         ...(agents?.team
           ? { ownerSocket: ownerSocketPath(dirname(storePath)), team: agents.team }

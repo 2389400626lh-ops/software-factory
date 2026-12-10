@@ -9,9 +9,6 @@
  *   its globs exactly, with no parsing of agent-facing text.
  * - `previewRange`: the `--preview-ports` range as the dispatcher takes it (`previewsOn`), or
  *   undefined for the default (`PREVIEW_PORTS`), which the dispatcher already has.
- *
- * Seeds (`seedsFor`): no contract names a work item's seed context records today (P2-R2 L6
- * dropped the work item parameters), so `factory up` passes none.
  */
 import {
   type AgentStageRequest,
