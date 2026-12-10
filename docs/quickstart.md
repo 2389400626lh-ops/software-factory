@@ -152,7 +152,7 @@ Both the agents and the gates run in this image. The sandbox has no network, so 
 A minimal Dockerfile for a Node project with npm. Save it as `.factory/runner.Dockerfile`:
 
 ```dockerfile
-FROM node:24-trixie-slim
+FROM node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4
 # git for the checkout; Python 3.12+ for the sandbox (Debian trixie ships 3.13).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git python3 ca-certificates \
@@ -192,7 +192,9 @@ factory baseline
 
 Success: every command gate passes, for example `✓ tests  pass: Command exited with code 0`, and the last line says a failure on a change will be the change's own. `factory baseline` runs the command gates (tests, lint, type-check, build) once on your current commit, in the same sandbox and image the verifier uses. A gate that already fails here would fail on every change too, so fix it, or its command in the runner file, first. Exit code 3 means a gate couldn't run at all: usually Docker isn't running or the image is missing something. The commit is checked out fresh, so uncommitted changes aren't included. Gates that need a change (fail-to-pass, diff limits, protected paths) are listed, not run.
 
-For Python or Go, start from an image with Python 3.12+ and your toolchain, and install your dependencies the same way. For a fuller example, see [`action/runner/Dockerfile.agent`](../action/runner/Dockerfile.agent) in this repository: it pins its base images by digest. When `package-lock.json` (or your lockfile) changes, rebuild the image.
+The base image is pinned by digest, so a rebuild uses the same Node image; update the digest deliberately when you upgrade. For Python or Go, start from an image with Python 3.12+ and your toolchain, and install your dependencies the same way. For a fuller example, see [`action/runner/Dockerfile.agent`](../action/runner/Dockerfile.agent) in this repository: it pins its base images by digest. When `package-lock.json` (or your lockfile) changes, rebuild the image.
+
+If you only need gates (`factory baseline`, `factory gate run`) and not live agent runs, start from a gates-only verifier Dockerfile instead: [Node/TypeScript](../action/runner/Dockerfile.node), [Python](../action/runner/Dockerfile.python) or [Go](../action/runner/Dockerfile.go). Coming from Symphony, Attractor or a custom agent loop? [Moving from Symphony](from-symphony.md) maps those concepts to `.factory/` and shows the quickest path to gates on an existing repository.
 
 Commit `.factory/` and `.vscode/settings.json`, and push them to your default branch. `factory up` reads `.factory/` from your clone when it starts. After you edit it, restart `factory up`.
 

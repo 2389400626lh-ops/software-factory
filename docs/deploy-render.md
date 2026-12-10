@@ -1,5 +1,11 @@
 # Deploy Software Factory on Render
 
+`apps/hosted` is the multi-tenant hosted server: accounts, workspaces, the web app, and approvals. It boots with the **simulated executor**, which produces a placeholder change so you can walk through runs, review and approval without running an agent. The hosted binary (`apps/hosted/src/bin.ts`) does not wire a `poolDriver`, so selecting `HOSTED_EXECUTOR=e2b` or `vercel` (or setting `E2B_API_KEY` or `VERCEL_TOKEN`, which select those modes when `HOSTED_EXECUTOR` is unset) leaves the workspace without an executor until a pool driver is wired in code: runs then stop with "Missing executor adapter". See [Enable live execution and storage](#enable-live-execution-and-storage).
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/agentrail-co/software-factory)
+
+The button creates the services in [`render.yaml`](../render.yaml) from the repository's default branch. To deploy another branch, append `/tree/<branch>` to the `repo` parameter.
+
 ## Try it locally first
 
 Use Bun 1.4.5 or later. From the repository root on a branch with the hosted app and web UI, run:

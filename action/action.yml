@@ -8,6 +8,9 @@
 # Pinned action SHAs: update them together, and record the tag in the comment.
 name: Factory gates
 description: Verify a pull request with the software factory's gates and publish the evidence card as a check run.
+branding:
+  icon: shield
+  color: blue
 
 inputs:
   pr:

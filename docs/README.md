@@ -11,6 +11,15 @@ Software Factory is an open-source, local-first orchestration and verification p
 | [Team Quickstart](team-quickstart.md) | Team coordinator + peer workers over Tailscale/Headscale, directory, policies, Slack/Linear/Sentry/PagerDuty intake, and read-only replicas |
 | [GitHub Action & Verify-Only Mode](../action/README.md) | Run offline deterministic gates and `.factory/` config diffs on pull requests from any agent or developer |
 | [Moving from Symphony, Attractor, or Custom Loops](from-symphony.md) | Concept mapping (`WORKFLOW.md` → `.factory/`), example workflows, and local gate setup |
+| [Verify-Only Mode](verify-only.md) | Offline PR gates with `factory gate run --pr` or local `--base/--head`, the GitHub Action, exit codes, and verifier images |
+
+## Features
+
+| Guide | What it covers |
+| --- | --- |
+| [Approvals](approvals.md) | Exact-artifact binding (plan hash, commit SHA), invalidation on a new version, CODEOWNERS, separation of duties, and the approval channels with their verification status |
+| [Team Context](team-context.md) | Context record kinds and scopes, the revision digest guard, prompt context packs and intent briefings, and read-only replicas |
+| [Config Studio](config-studio.md) | Browser editor for `.factory/`: schema validation, model router form, filter and router simulator, atomic apply, and when it is read-only |
 
 ## Architecture & Security
 
