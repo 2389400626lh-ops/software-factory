@@ -9,7 +9,7 @@
 - **Peer sync & coordinator authority (§5.9):** Phase 2 has **one coordinator per team**, its only writer, with restart recovery and read-only trusted replicas for maintainers/admins; workers report through a fenced RPC (`WorkerService`) rather than writing their own event streams (ADR-0013, ADR-0014, ADR-0018). `factory coordinator promote`, standby handoff/recovery, safe backup restores and the HTTPS worker data plane move to **Phase 3**. The webhook relay reads deliveries in plaintext in Phase 2 (ADR-0017); encrypted / customer-ingress relay moves to **Phase 3**.
 - **Previews & joining (§5.10, §8):** Phase 2 delivers live previews during an attempt's lease and joining via live event streaming + guidance turns. **Take control / release** and **on-demand review previews** move to **Phase 3** (ADR-0020).
 - **Omitted Phase 1/2 items carried into Phase 3:** `factory relay serve` CLI wiring (library exists in `packages/relay`, not exposed in `packages/cli`), Mac app team-mode/auth support and Apple signing/notarization/license audit (Milestone 1c), GitHub issue/PR comment commands (§8), Gemini CLI harness, TypeScript SDK, remaining Factory MCP tools (`ask`, `propose_action`, `resources.request`, off-host route), restricted artifacts/context & tombstoning (`artifact.tombstoned`), `factory apply` / `factory pack` / `factory.lock` / `factory gate resolve`, and the first cloud microVM provider (E2B or Vercel Sandbox).
-- **Technical debt & scaling carry-over into Phase 3 Wave 1:** 102 cross-package relative (`../../`) imports bypassing workspace `package.json` dependencies (including 5 undeclared CLI dependencies), monolith decomposition (`decide.ts` 5.9k lines, `dispatch.ts` 4.3k lines, `executor.ts` 2.0k lines, `up-agents.ts` 1.8k lines), splitting the single-row ledger projection (`packages/ledger/src/projection.ts`) and populating `humanReviewMs`, moving `packages/server/src/projection.ts` into core projections (removing full-log startup validation & polling), unifying `TEAM_API_ROUTES` into `API_ROUTES`, freezing `v1beta1`, and cleaning up unused contract exports/schema fields.
+- **Technical debt & scaling carry-over into Phase 3 Wave 1:** cross-package relative (`../../`) imports (subsequently cleaned up and enforced by `bun run workspace-imports:check`), monolith decomposition (`decide.ts`, `dispatch.ts`, `executor.ts`, `up-agents.ts`), splitting the single-row ledger projection (`packages/ledger/src/projection.ts`) and populating `humanReviewMs`, moving `packages/server/src/projection.ts` into core projections (removing full-log startup validation & polling), unifying `TEAM_API_ROUTES` into `API_ROUTES`, freezing `v1beta1`, and cleaning up unused contract exports/schema fields.
 
 **Revision 3** records what Phase 0 decided and corrected. The decisions live in [`docs/decisions/`](decisions/) and the summary in the [Phase 0 report](phase-0/report.md). Where an older sketch below disagrees, these win:
 
@@ -35,7 +35,7 @@
 - §5.12 the self-improvement loop
 - expanded sections on when gates run and what happens when they fail (§5.5), agents working on the same task (§5.8), and how our storage relates to native's (§5.9)
 
-**Builds on:** last round's market research, [Software factories for small startups](../reports/Software%20factories%20for%20small%20startups.md), and six new research notes in [`research_notes/Software factory architecture plan/`](../research_notes/Software%20factory%20architecture%20plan/):
+**Builds on:** last round's market research, Software factories for small startups, and six new research notes in `research_notes/Software factory architecture plan/`:
 
 - `native_evaluation.md`
 - `t3code_review.md`
@@ -154,7 +154,7 @@ Inside Phase 1, the first thing to ship is **verify-only mode**: the gate engine
 
 ### 2.2 Gates
 
-Every gate has three properties: a **kind**, an **enforcement level** and a **result**. The model is distilled from GitHub required checks, Spacelift policies and Kubernetes admission ([workflow_gates_and_ui.md](../research_notes/Software%20factory%20architecture%20plan/workflow_gates_and_ui.md)).
+Every gate has three properties: a **kind**, an **enforcement level** and a **result**. The model is distilled from GitHub required checks, Spacelift policies and Kubernetes admission (workflow_gates_and_ui.md).
 
 **Kinds**
 
@@ -443,7 +443,7 @@ spec:
 
 `factory explain <run>` shows which layer set each effective value for that run.
 
-**Factory as code, compared with Warp** (Revision 4). Warp Factories define a factory as a file tree rooted at `factory.yaml`, with agents and automations as Markdown files (front matter plus a prompt body), atomic apply with a last-valid fallback, a config check on PRs, published schemas for editor completion, and a skill so a coding agent can edit the definition ([warp_parity_baseline.md](../research_notes/Software%20factory%20architecture%20plan/warp_parity_baseline.md)). We match each, offline:
+**Factory as code, compared with Warp** (Revision 4). Warp Factories define a factory as a file tree rooted at `factory.yaml`, with agents and automations as Markdown files (front matter plus a prompt body), atomic apply with a last-valid fallback, a config check on PRs, published schemas for editor completion, and a skill so a coding agent can edit the definition (warp_parity_baseline.md). We match each, offline:
 
 - **Agents as Markdown:** `.factory/agents/<name>.md`, with the harness, model, profile and permissions in front matter and the instructions in the body. Agent stages refer to one by name. Validated like every other document (Milestone 1b, with the workflow interpreter).
 - **Editor completion:** `factory init` writes the JSON Schemas into the repo and the editor mapping, so completion and validation work in VS Code and JetBrains with no network.
@@ -464,7 +464,7 @@ The core understands WorkItems, stages, artifacts, gates, approvals and effector
 - **intake sources**
 - **starter templates**
 
-Coding is the first pack. The others reuse the same workflow model with gates and approvals that fit their kind of work. The table below is distilled from current products ([workflow_gates_and_ui.md](../research_notes/Software%20factory%20architecture%20plan/workflow_gates_and_ui.md)).
+Coding is the first pack. The others reuse the same workflow model with gates and approvals that fit their kind of work. The table below is distilled from current products (workflow_gates_and_ui.md).
 
 | Pack | Work items → artifacts | Deterministic gates | LLM-judged (advisory by default) | Approvals and effectors |
 |---|---|---|---|---|
@@ -760,7 +760,7 @@ Large payloads (transcripts, logs) go to the blob store by hash. **We keep the f
 3. enqueues outbox effects
 4. sets timers
 
-This is the pattern T3 Code uses (commands, events, projections, receipts and outbox committed in one SQLite transaction; [t3code_review.md](../research_notes/Software%20factory%20architecture%20plan/t3code_review.md)). Here it is applied to declarative workflows rather than chat threads.
+This is the pattern T3 Code uses (commands, events, projections, receipts and outbox committed in one SQLite transaction; t3code_review.md). Here it is applied to declarative workflows rather than chat threads.
 
 **Outbox workers.** They carry out side effects: provision a sandbox, post a comment, call an effector. Each has an idempotency key, `run:stage:attempt:effect`, and records its result as an event.
 
@@ -775,7 +775,7 @@ This is the pattern T3 Code uses (commands, events, projections, receipts and ou
 
 **Projections.** Runs, Inbox, ledger, gate statistics and the context index. All can be rebuilt (`factory replay`).
 
-**Why not Temporal, DBOS, Restate or the Vercel Workflow SDK** ([infra_sandbox_sync_workflow.md](../research_notes/Software%20factory%20architecture%20plan/infra_sandbox_sync_workflow.md)):
+**Why not Temporal, DBOS, Restate or the Vercel Workflow SDK** (infra_sandbox_sync_workflow.md):
 
 - Our workflows are data, interpreted by one generic loop. Durable-execution engines are built for workflows written as code.
 - An engine adds a second state store that would need syncing between peers, or pinning to one node.
@@ -886,7 +886,7 @@ Workflows and profiles don't change.
 
 **Default:** Rivet if it passes a conformance suite built on T3's approach of replaying recorded sessions. Otherwise the thin exec driver for Claude Code and Codex in Phase 1. Either way, T3's capability matrix becomes our contract.
 
-**Harness isolation.** The repo is an untrusted source of agent config ([mcp_auth_skills_arr.md](../research_notes/Software%20factory%20architecture%20plan/mcp_auth_skills_arr.md)).
+**Harness isolation.** The repo is an untrusted source of agent config (mcp_auth_skills_arr.md).
 
 - **Claude Code:**
   - Run with a run-owned `CLAUDE_CONFIG_DIR`, `--setting-sources user`, `--strict-mcp-config --mcp-config <generated>`, and `--plugin-dir <rendered>`.
@@ -1031,7 +1031,7 @@ Renovate's automerge settings are the closest working precedent ([Renovate autom
 - **Git proxy:** holds a one-hour GitHub App installation token scoped to the target repo. It refuses pushes outside `factory/<run>/*`.
 - **Package registries** get read-only credentials.
 
-**Why we build the broker.** Claude Code `-p` and Agent SDK sessions can't run OAuth; they report `needs-auth`. Codex and OpenCode document only interactive logins. Unattended runs therefore need tokens obtained by something else and injected outside the box ([mcp_auth_skills_arr.md](../research_notes/Software%20factory%20architecture%20plan/mcp_auth_skills_arr.md)).
+**Why we build the broker.** Claude Code `-p` and Agent SDK sessions can't run OAuth; they report `needs-auth`. Codex and OpenCode document only interactive logins. Unattended runs therefore need tokens obtained by something else and injected outside the box (mcp_auth_skills_arr.md).
 
 **Auth flows.** These follow MCP spec 2026-07-28: OAuth 2.1, Protected Resource Metadata (RFC 9728), `resource` (RFC 8707) on every request, `iss` validation (RFC 9207), and no token passthrough. DCR is deprecated in favor of Client ID Metadata Documents ([MCP changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)).
 
@@ -1081,7 +1081,7 @@ spec:
 4. Check artifact digests, then copy only the rendered files into the run-owned config directory in the sandbox.
 5. Record the bundle, digests and initial context size in the run ledger.
 
-This avoids the ARR flaw that would otherwise leak credentials: secrets passed with `--env/--header` are "sent to the ARR server" and written as literal values into harness config ([mcp_auth_skills_arr.md](../research_notes/Software%20factory%20architecture%20plan/mcp_auth_skills_arr.md)).
+This avoids the ARR flaw that would otherwise leak credentials: secrets passed with `--env/--header` are "sent to the ARR server" and written as literal values into harness config (mcp_auth_skills_arr.md).
 
 **Asking for more mid-run.** The agent calls `resources.request(kind, query)`.
 
@@ -1224,7 +1224,7 @@ Each SQLite file still has a single writer, as SQLite requires. That's fine, bec
 
 ### 5.10 UI
 
-**Information architecture.** Distilled from Devin, Graphite, Linear, Conductor, Spacelift, Temporal and Warp ([workflow_gates_and_ui.md](../research_notes/Software%20factory%20architecture%20plan/workflow_gates_and_ui.md)).
+**Information architecture.** Distilled from Devin, Graphite, Linear, Conductor, Spacelift, Temporal and Warp (workflow_gates_and_ui.md).
 
 1. **Inbox ("Needs you")**, the landing page.
    - Sections are saved queries: Approvals for you, Questions, Override requests, Inconclusive, Blocked, Returned to you.
@@ -1397,7 +1397,7 @@ triage ✓ ─ plan (skipped: low) ─ implement ✓ (2 attempts) ─ verify ✓
 
 ### 7.1 withnative/native: borrow the ideas, don't adopt it
 
-The notes record what native verifiably does today, read from code at commit `c4edccf` (2026-11-18) without running it ([native_evaluation.md](../research_notes/Software%20factory%20architecture%20plan/native_evaluation.md)).
+The notes record what native verifiably does today, read from code at commit `c4edccf` (2026-11-18) without running it (native_evaluation.md).
 
 **What it is**
 
@@ -1484,7 +1484,7 @@ The notes record what native verifiably does today, read from code at commit `c4
 
 ### 7.2 pingdotgg/t3code: mine it, don't build on its server
 
-Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1.11, 1,000–1,800 commits a week ([t3code_review.md](../research_notes/Software%20factory%20architecture%20plan/t3code_review.md)).
+Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1.11, 1,000–1,800 commits a week (t3code_review.md).
 
 **Architecture**
 
@@ -1536,7 +1536,7 @@ Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1
 
 ### 7.3 AgenticResourceRegistry: how we use it
 
-**What it gives us** ([agent_registries_standards.md](../research_notes/Software%20factories%20for%20small%20startups/agent_registries_standards.md); [mcp_auth_skills_arr.md](../research_notes/Software%20factory%20architecture%20plan/mcp_auth_skills_arr.md)):
+**What it gives us** (agent_registries_standards.md; mcp_auth_skills_arr.md):
 
 - **Versioned agent bundles** of five component kinds: MCP server, skill, hook, prompt and sandbox.
 - **Locks pinned by digest**, plus `--strict` installs that refuse mismatches.
@@ -1589,7 +1589,7 @@ Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1
 
 ## 8. Warp Factories parity map
 
-The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([warp_parity_baseline.md](../research_notes/Software%20factory%20architecture%20plan/warp_parity_baseline.md)). Factories is still Early Access, and the Blueprint layer still carries unresolved "VERIFY" markers in Warp's docs source.
+The baseline is the Warp Factories feature inventory compiled on 2026-11-21 (warp_parity_baseline.md). Factories is still Early Access, and the Blueprint layer still carries unresolved "VERIFY" markers in Warp's docs source.
 
 | Area | Warp today | We ship (phase) | Meaningfully better |
 |---|---|---|---|
@@ -1889,8 +1889,8 @@ Full task board and audit backlog: [docs/phase-3/plan.md](phase-3/plan.md).
 
 **Research notes** (full citations, dated 2026-11-21):
 
-- [`research_notes/Software factory architecture plan/`](../research_notes/Software%20factory%20architecture%20plan/): `native_evaluation.md`, `t3code_review.md`, `warp_parity_baseline.md`, `infra_sandbox_sync_workflow.md`, `mcp_auth_skills_arr.md`, `workflow_gates_and_ui.md`
-- [`research_notes/Software factories for small startups/`](../research_notes/Software%20factories%20for%20small%20startups/) and the [prior report](../reports/Software%20factories%20for%20small%20startups.md)
+- `research_notes/Software factory architecture plan/`: `native_evaluation.md`, `t3code_review.md`, `warp_parity_baseline.md`, `infra_sandbox_sync_workflow.md`, `mcp_auth_skills_arr.md`, `workflow_gates_and_ui.md`
+- `research_notes/Software factories for small startups/` and the prior report
 
 **Primary sources this plan leans on most:**
 

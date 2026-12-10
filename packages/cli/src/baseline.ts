@@ -317,7 +317,19 @@ export async function runBaseline(
             settings: { isolation: args.isolation, containerPrefix: "agentrail-baseline" },
             evidence,
             runner: plan.runner,
-            runners: config.runners,
+            runners:
+              args.isolation === "local" && plan.runner && config.runners[plan.runner]
+                ? {
+                    ...config.runners,
+                    [plan.runner]: {
+                      ...config.runners[plan.runner],
+                      isolation: [
+                        ...(config.runners[plan.runner]?.isolation ?? []),
+                        "direct" as const,
+                      ],
+                    },
+                  }
+                : config.runners,
           }),
         reader: {
           patch: async () => "",

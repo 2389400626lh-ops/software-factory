@@ -4,7 +4,7 @@ Rules for every agent (and human) working in this repo. Claude Code reads this t
 
 ## What this is
 
-An open-source, local-first software factory: agents do work, verification gates check it, and humans approve exactly the artifact that gets applied. The design is in [docs/architecture-plan.md](docs/architecture-plan.md). The current phase's task board is [docs/phase-3/plan.md](docs/phase-3/plan.md) (Phase 2's is [docs/phase-2/plan.md](docs/phase-2/plan.md), Phase 1's [docs/phase-1/plan.md](docs/phase-1/plan.md), Phase 0's [docs/phase-0/plan.md](docs/phase-0/plan.md)).
+An open-source, local-first software factory: agents do work, verification gates check it, and humans approve exactly the artifact that gets applied. The design is in [docs/architecture-plan.md](docs/architecture-plan.md). The phase task boards are [docs/phase-5/plan.md](docs/phase-5/plan.md), [docs/phase-4/plan.md](docs/phase-4/plan.md), [docs/phase-3/plan.md](docs/phase-3/plan.md), [docs/phase-2/plan.md](docs/phase-2/plan.md), [docs/phase-1/plan.md](docs/phase-1/plan.md), and [docs/phase-0/plan.md](docs/phase-0/plan.md).
 
 ## Toolchain
 

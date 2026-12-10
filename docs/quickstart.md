@@ -18,7 +18,7 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 - [ ] **A GitHub account that can create a GitHub App** where your repository lives: your personal account, or an organization you own (or are an App manager of).
 - [ ] **A small repository** in Node, Python or Go, with an issue that is easy to fix. Choose something like a typo, a missing check or a small bug.
 - [ ] **An Anthropic API key.** You pass it to `factory up` in its environment. The factory keeps it in memory and never writes it to a file or gives it to a sandbox.
-- [ ] **A spending cap you're comfortable with.** `factory init` writes a per-run cap into `.factory/workflows/dev.issue-to-pr.yaml`, and a daily cap into `.factory/factory.yaml` that release 0.1 records but doesn't enforce yet. Lower the per-run cap before your first run if you like:
+- [ ] **A spending cap you're comfortable with.** `factory init` writes a per-run cap into `.factory/workflows/dev.issue-to-pr.yaml`, and a daily cap into `.factory/factory.yaml` (enforced at run admission). Lower the per-run cap before your first run if you like:
   ```yaml
   # .factory/workflows/dev.issue-to-pr.yaml
   defaults:
@@ -27,7 +27,7 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
   budgets:
     daily: { max_cost_usd: 50 }                                         # per day, all runs
   ```
-  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap, it stops and is marked blocked (`budget_exceeded`). The daily cap isn't enforced in 0.1, so watch the day's spend in the web app. The model proxy enforces the dollar cap only for models it has a price for, so pass a price table with `--prices <file>` (step 7); without one, a run keeps only its 50-million-token cap, and `factory up` warns you at startup.
+  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap (or admission exceeds the daily cap), it stops and is marked blocked (`budget_exceeded`). The model proxy enforces the dollar cap only for models it has a price for, so pass a price table with `--prices <file>` (step 7); without one, a run keeps only its 50-million-token cap, and `factory up` warns you at startup.
 
 ## 2. Install (about 2 minutes, est.)
 
@@ -37,20 +37,20 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 2. Check the download, then extract it:
    ```sh
    shasum -a 256 --ignore-missing -c SHA256SUMS   # on Linux: sha256sum --ignore-missing -c SHA256SUMS
-   tar -xzf factory-0.1.0-darwin-arm64.tar.gz
+   tar -xzf factory-0.2.0-darwin-arm64.tar.gz
    ```
-   Success: `factory-0.1.0-darwin-arm64.tar.gz: OK`.
+   Success: `factory-0.2.0-darwin-arm64.tar.gz: OK`.
 3. **macOS only:** the binaries are signed ad hoc but not notarized, so Gatekeeper blocks a downloaded copy. Clear the quarantine flag:
    ```sh
-   xattr -d com.apple.quarantine factory-0.1.0-darwin-arm64/bin/*
+   xattr -d com.apple.quarantine factory-0.2.0-darwin-arm64/bin/*
    ```
 4. Put `bin/` on your PATH, then check it works:
    ```sh
-   export FACTORY_HOME="$PWD/factory-0.1.0-darwin-arm64"
+   export FACTORY_HOME="$PWD/factory-0.2.0-darwin-arm64"
    export PATH="$FACTORY_HOME/bin:$PATH"
    factory --version
    ```
-   Success: it prints `0.1.0`. Add both `export` lines to your shell profile to keep them. A symlink to `bin/factory` from a directory already on PATH also works.
+   Success: it prints `0.2.0`. Add both `export` lines to your shell profile to keep them. A symlink to `bin/factory` from a directory already on PATH also works.
 
 The archive also holds `bin/factory-net` (the git proxy), `share/factory/web/` (the web app) and `share/factory/gateway/` (the egress gateway's Docker build context). `factory` finds them by following its own path, so keep them together.
 
@@ -79,7 +79,7 @@ alias factory="bun $PWD/packages/cli/src/bin.ts"
 docker build -f "$FACTORY_CHECKOUT_DIR/go/factory-net/Dockerfile.gateway" -t agentrail-egress-gateway:local "$FACTORY_CHECKOUT_DIR/go/factory-net"
 ```
 
-A checkout prints the version it was built from (`0.1.0` for this release).
+A checkout prints the version it was built from (`0.2.0` for this release).
 
 </details>
 
@@ -304,7 +304,7 @@ Replace `<your-login>` with your GitHub login. `--owner` makes your labels and r
 factory up: serving http://127.0.0.1:7347
   store:   /path/to/your-repo/.factory-local/factory.sqlite
   agents:  dev.issue-to-pr@2, verify.pull-request@1; model proxy http://127.0.0.1:<port> (anthropic)
-  web app: /path/to/factory-0.1.0-darwin-arm64/share/factory/web
+  web app: /path/to/factory-0.2.0-darwin-arm64/share/factory/web
 Press Ctrl+C to stop.
 ```
 

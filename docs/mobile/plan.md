@@ -28,17 +28,15 @@ Grounded in [docs/architecture-plan.md](../architecture-plan.md), [apps/hosted/s
 
 ## 2. Subagent assignment & vendor split
 
-Follows the owner-confirmed Phase 3 vendor split ([docs/phase-3/plan.md](../phase-3/plan.md)): **Codex (OpenAI)** implements architecture ADRs, code, and tests; **Claude** performs cross-vendor security/design/code reviews; **Lead (`gemini-4-neon`)** coordinates waves, owns shared root config / `bun.lock` integration, runs full `bun run check`, and merges PRs.
+Follows the repository's independent build-and-review workflow ([docs/phase-3/plan.md](../phase-3/plan.md)): dedicated builders implement architecture ADRs, code, and tests in isolated branches; independent reviewers perform security, design, and UX reviews; maintainers coordinate waves, own shared root config / `bun.lock` integration, run full `bun run check`, and merge PRs.
 
-Every implementation PR runs via `delegate_task` with `isolation: "worktree"` so parallel subagents never collide in the working tree.
-
-| Role | Provider | Model | Settings | Owns |
-| --- | --- | --- | --- | --- |
-| **Lead / Coordinator** | `antigravity` | `gemini-4-neon` | `thought_level: "high"` | Task board, wave orchestration, root config & `bun.lock` regeneration, full `bun run check`, PR merges |
-| **Staff Architect / Security & Systems Builder** | `codex` | `gpt-6.2-astra` | `reasoningEffort: "high"` | `PR-M0`, `PR-M1`, `PR-M2`, `PR-M5`, `PR-M8`, `PR-M10` |
-| **Product / Mobile UI & SDK Builder** | `codex` | `gpt-6.2-sol` | `reasoningEffort: "medium"`–`"high"` | `PR-M3`, `PR-M4`, `PR-M6`, `PR-M7`, `PR-M9` |
-| **Cross-Vendor Security, Design & Release Reviewer** | `claudeAgent` | `claude-opus-5-5` | `effort: "high"` | `PR-M0-R` (ADR review), `PR-W1-R` (Wave 1 review), `PR-W2-R` (push/backend security), `PR-W3-R` (final pre-submission release audit) |
-| **Cross-Vendor Mobile UI Reviewer** | `claudeAgent` | `claude-sonnet-5-5` | `effort: "high"` | `PR-W2-R` (mobile UX, state safety, stale-hash handling) |
+| Role | Owns |
+| --- | --- |
+| **Lead / Maintainer** | Task board, wave orchestration, root config & `bun.lock` regeneration, full `bun run check`, PR merges |
+| **Systems & Security Builder** | `PR-M0`, `PR-M1`, `PR-M2`, `PR-M5`, `PR-M8`, `PR-M10` |
+| **Mobile UI & SDK Builder** | `PR-M3`, `PR-M4`, `PR-M6`, `PR-M7`, `PR-M9` |
+| **Independent Security, Design & Release Reviewer** | `PR-M0-R` (ADR review), `PR-W1-R` (Wave 1 review), `PR-W2-R` (push/backend security), `PR-W3-R` (final pre-submission release audit) |
+| **Independent Mobile UI Reviewer** | `PR-W2-R` (mobile UX, state safety, stale-hash handling) |
 
 ---
 
@@ -46,24 +44,24 @@ Every implementation PR runs via `delegate_task` with `isolation: "worktree"` so
 
 ```mermaid
 flowchart TD
-    M0["PR-M0: ADR-0025 & Contracts<br/>(gpt-6.2-astra)"]
-    M0R["PR-M0-R: Design Review<br/>(claude-opus-5-5)"]
+    M0["PR-M0: ADR-0025 & Contracts"]
+    M0R["PR-M0-R: Design Review"]
 
-    M1["PR-M1: Hosted Mobile Auth<br/>& Channel Enforcement<br/>(gpt-6.2-astra)"]
-    M2["PR-M2: APNs & FCM Drivers<br/>in @agentrail/notify<br/>(gpt-6.2-astra)"]
-    M3["PR-M3: @agentrail/sdk<br/>Mobile Extensions<br/>(gpt-6.2-sol)"]
-    M4["PR-M4: apps/mobile Expo<br/>Scaffold & Pure Models<br/>(gpt-6.2-sol)"]
-    W1R["PR-W1-R: Wave 1 Review<br/>(claude-opus-5-5)"]
+    M1["PR-M1: Hosted Mobile Auth<br/>& Channel Enforcement"]
+    M2["PR-M2: APNs & FCM Drivers<br/>in @agentrail/notify"]
+    M3["PR-M3: @agentrail/sdk<br/>Mobile Extensions"]
+    M4["PR-M4: apps/mobile Expo<br/>Scaffold & Pure Models"]
+    W1R["PR-W1-R: Wave 1 Review"]
 
-    M5["PR-M5: Hosted Push Wiring<br/>& Well-Known Deep Links<br/>(gpt-6.2-astra)"]
-    M6["PR-M6: Mobile Auth,<br/>Workspaces & Live Inbox<br/>(gpt-6.2-sol)"]
-    M7["PR-M7: Mobile Run Detail,<br/>Diff Viewer & Approvals<br/>(gpt-6.2-sol)"]
-    W2R["PR-W2-R: Wave 2 Review<br/>(claude-opus-5-5 + sonnet-5-5)"]
+    M5["PR-M5: Hosted Push Wiring<br/>& Well-Known Deep Links"]
+    M6["PR-M6: Mobile Auth,<br/>Workspaces & Live Inbox"]
+    M7["PR-M7: Mobile Run Detail,<br/>Diff Viewer & Approvals"]
+    W2R["PR-W2-R: Wave 2 Review"]
 
-    M8["PR-M8: Native Push Client<br/>& Deep-Link Routing<br/>(gpt-6.2-astra)"]
-    M9["PR-M9: EAS CI/CD &<br/>Store Release Runbook<br/>(gpt-6.2-sol)"]
-    M10["PR-M10: E2E Integration,<br/>Maestro & QA Audit<br/>(gpt-6.2-astra)"]
-    W3R["PR-W3-R: Release Audit<br/>(claude-opus-5-5)"]
+    M8["PR-M8: Native Push Client<br/>& Deep-Link Routing"]
+    M9["PR-M9: EAS CI/CD &<br/>Store Release Runbook"]
+    M10["PR-M10: E2E Integration,<br/>Maestro & QA Audit"]
+    W3R["PR-W3-R: Release Audit"]
 
     M0 --> M0R
     M0R --> M1 & M2 & M3 & M4
@@ -85,8 +83,8 @@ flowchart TD
 
 | PR | Branch | Subagent (Provider / Model / Role) | Lane (owned paths) | Depends on |
 | --- | --- | --- | --- | --- |
-| **PR-M0** | `mobile/pr-00-adr-and-contracts` | `codex` / `gpt-6.2-astra` (`high`, `design`, `worktree`) | `docs/decisions/0025-mobile-apps.md`, `docs/decisions/README.md`, `packages/contracts/src/mobile.ts`, `packages/contracts/src/index.ts` | None |
-| **PR-M0-R** | *(review only)* | `claudeAgent` / `claude-opus-5-5` (`high`, `review`) | Read-only review -> `docs/reviews/mobile-r0-design.md` | PR-M0 |
+| **PR-M0** | `mobile/pr-00-adr-and-contracts` | Systems builder (`high`, `design`, `worktree`) | `docs/decisions/0025-mobile-apps.md`, `docs/decisions/README.md`, `packages/contracts/src/mobile.ts`, `packages/contracts/src/index.ts` | None |
+| **PR-M0-R** | *(review only)* | Security/design reviewer (`high`, `review`) | Read-only review -> *(archived review record)* | PR-M0 |
 
 **PR-M0 deliverables:**
 - Draft **ADR-0025** (`docs/decisions/0025-mobile-apps.md`, template `0000-template.md`) covering: Expo architecture, Bearer + rotating refresh token schema & threat model, server-enforced `mobile_push` channel attribution, direct APNs + FCM opaque push design, Universal Links / App Links security, and monorepo CI boundaries.
@@ -105,11 +103,11 @@ flowchart TD
 
 | PR | Branch | Subagent (Provider / Model / Role) | Lane (owned paths) | Depends on |
 | --- | --- | --- | --- | --- |
-| **PR-M1** | `mobile/pr-01-hosted-mobile-auth` | `codex` / `gpt-6.2-astra` (`high`, `implementation`, `worktree`) | `apps/hosted/src/{mobile-auth,security,accounts,index,runtime,events,model}.ts`, `packages/server/src/app.ts` (minimal trusted channel option), `apps/hosted/test/mobile-auth.test.ts` | PR-M0 |
-| **PR-M2** | `mobile/pr-02-native-push-notify` | `codex` / `gpt-6.2-astra` (`medium`, `implementation`, `worktree`) | `packages/notify/src/{contract,apns,fcm,mobile-push,device-tokens,index}.ts`, `packages/notify/test/{apns,fcm,mobile-push}.test.ts` | PR-M0 |
-| **PR-M3** | `mobile/pr-03-sdk-mobile-support` | `codex` / `gpt-6.2-sol` (`medium`, `implementation`, `worktree`) | `packages/sdk/src/{index,sse,hosted}.ts`, `packages/sdk/test/{hosted,sse-reconnect}.test.ts` | PR-M0 |
-| **PR-M4** | `mobile/pr-04-expo-app-scaffold` | `codex` / `gpt-6.2-sol` (`high`, `implementation`, `worktree`) | `apps/mobile/**`, `tsconfig.json`, `biome.json`, `package.json` (`typecheck` script) | PR-M0 |
-| **PR-W1-R** | *(review only)* | `claudeAgent` / `claude-opus-5-5` (`high`, `review`) | Read-only review -> `docs/reviews/mobile-r1-wave-1.md` | PR-M1..M4 |
+| **PR-M1** | `mobile/pr-01-hosted-mobile-auth` | Systems builder (`high`, `implementation`, `worktree`) | `apps/hosted/src/{mobile-auth,security,accounts,index,runtime,events,model}.ts`, `packages/server/src/app.ts` (minimal trusted channel option), `apps/hosted/test/mobile-auth.test.ts` | PR-M0 |
+| **PR-M2** | `mobile/pr-02-native-push-notify` | Systems builder (`medium`, `implementation`, `worktree`) | `packages/notify/src/{contract,apns,fcm,mobile-push,device-tokens,index}.ts`, `packages/notify/test/{apns,fcm,mobile-push}.test.ts` | PR-M0 |
+| **PR-M3** | `mobile/pr-03-sdk-mobile-support` | Product builder (`medium`, `implementation`, `worktree`) | `packages/sdk/src/{index,sse,hosted}.ts`, `packages/sdk/test/{hosted,sse-reconnect}.test.ts` | PR-M0 |
+| **PR-M4** | `mobile/pr-04-expo-app-scaffold` | Product builder (`high`, `implementation`, `worktree`) | `apps/mobile/**`, `tsconfig.json`, `biome.json`, `package.json` (`typecheck` script) | PR-M0 |
+| **PR-W1-R** | *(review only)* | Security/design reviewer (`high`, `review`) | Read-only review -> *(archived review record)* | PR-M1..M4 |
 
 **PR-M1 deliverables (Hosted Mobile Auth & Channel Attribution):**
 - Endpoints:
@@ -152,10 +150,10 @@ flowchart TD
 
 | PR | Branch | Subagent (Provider / Model / Role) | Lane (owned paths) | Depends on |
 | --- | --- | --- | --- | --- |
-| **PR-M5** | `mobile/pr-05-hosted-push-and-links` | `codex` / `gpt-6.2-astra` (`high`, `implementation`, `worktree`) | `apps/hosted/src/{push,well-known,coordinator,index}.ts`, `apps/hosted/test/mobile-push.test.ts` | PR-M1, PR-M2 |
-| **PR-M6** | `mobile/pr-06-mobile-auth-and-inbox` | `codex` / `gpt-6.2-sol` (`high`, `implementation`, `worktree`) | `apps/mobile/app/(auth)/**`, `apps/mobile/app/(tabs)/**`, `apps/mobile/src/{auth,inbox,platform}/**`, `apps/mobile/test/{auth-flow,inbox-state}.test.ts` | PR-M1, PR-M3, PR-M4 |
-| **PR-M7** | `mobile/pr-07-mobile-run-review-and-diff` | `codex` / `gpt-6.2-sol` (`high`, `implementation`, `worktree`) | `apps/mobile/app/runs/**`, `apps/mobile/src/review/**`, `apps/mobile/test/review-flow.test.ts` | PR-M3, PR-M4 |
-| **PR-W2-R** | *(review only)* | `claudeAgent` / `claude-opus-5-5` (PR-M5) + `claude-sonnet-5-5` (PR-M6, PR-M7) | Read-only review -> `docs/reviews/mobile-r2-wave-2.md` | PR-M5..M7 |
+| **PR-M5** | `mobile/pr-05-hosted-push-and-links` | Systems builder (`high`, `implementation`, `worktree`) | `apps/hosted/src/{push,well-known,coordinator,index}.ts`, `apps/hosted/test/mobile-push.test.ts` | PR-M1, PR-M2 |
+| **PR-M6** | `mobile/pr-06-mobile-auth-and-inbox` | Product builder (`high`, `implementation`, `worktree`) | `apps/mobile/app/(auth)/**`, `apps/mobile/app/(tabs)/**`, `apps/mobile/src/{auth,inbox,platform}/**`, `apps/mobile/test/{auth-flow,inbox-state}.test.ts` | PR-M1, PR-M3, PR-M4 |
+| **PR-M7** | `mobile/pr-07-mobile-run-review-and-diff` | Product builder (`high`, `implementation`, `worktree`) | `apps/mobile/app/runs/**`, `apps/mobile/src/review/**`, `apps/mobile/test/review-flow.test.ts` | PR-M3, PR-M4 |
+| **PR-W2-R** | *(review only)* | Security/design reviewer (PR-M5) + `claude-sonnet-5-5` (PR-M6, PR-M7) | Read-only review -> *(archived review record)* | PR-M5..M7 |
 
 **PR-M5 deliverables (Hosted Push Wiring & Deep-Link Well-Known Endpoints):**
 - Add `POST /api/hosted/mobile/push/devices` and `DELETE /api/hosted/mobile/push/devices/:deviceId` (scoped to caller + workspace, revoked automatically on mobile logout / session delete).
@@ -187,10 +185,10 @@ flowchart TD
 
 | PR | Branch | Subagent (Provider / Model / Role) | Lane (owned paths) | Depends on |
 | --- | --- | --- | --- | --- |
-| **PR-M8** | `mobile/pr-08-mobile-push-and-deeplinks` | `codex` / `gpt-6.2-astra` (`high`, `implementation`, `worktree`) | `apps/mobile/src/notifications/**`, `apps/mobile/app/_layout.tsx`, `apps/mobile/test/notification-routing.test.ts` | PR-M5, PR-M6, PR-M7 |
-| **PR-M9** | `mobile/pr-09-eas-ci-and-release-pipeline` | `codex` / `gpt-6.2-sol` (`medium`, `implementation`, `worktree`) | `apps/mobile/eas.json`, `.github/workflows/mobile-{ci,release}.yml`, `docs/mobile/{release-runbook,store-metadata}.md` | PR-M4, PR-M8 |
-| **PR-M10** | `mobile/pr-10-e2e-integration-and-hardening` | `codex` / `gpt-6.2-astra` (`high`, `test`, `worktree`) | `apps/hosted/test/mobile-e2e.test.ts`, `apps/mobile/e2e/**`, `docs/mobile/qa-checklist.md` | PR-M5, PR-M8, PR-M9 |
-| **PR-W3-R** | *(review only)* | `claudeAgent` / `claude-opus-5-5` (`high`, `review`) | Read-only full release audit -> `docs/reviews/mobile-r3-release-audit.md` | PR-M10 |
+| **PR-M8** | `mobile/pr-08-mobile-push-and-deeplinks` | Systems builder (`high`, `implementation`, `worktree`) | `apps/mobile/src/notifications/**`, `apps/mobile/app/_layout.tsx`, `apps/mobile/test/notification-routing.test.ts` | PR-M5, PR-M6, PR-M7 |
+| **PR-M9** | `mobile/pr-09-eas-ci-and-release-pipeline` | Product builder (`medium`, `implementation`, `worktree`) | `apps/mobile/eas.json`, `.github/workflows/mobile-{ci,release}.yml`, `docs/mobile/{release-runbook,store-metadata}.md` | PR-M4, PR-M8 |
+| **PR-M10** | `mobile/pr-10-e2e-integration-and-hardening` | Systems builder (`high`, `test`, `worktree`) | `apps/hosted/test/mobile-e2e.test.ts`, `apps/mobile/e2e/**`, `docs/mobile/qa-checklist.md` | PR-M5, PR-M8, PR-M9 |
+| **PR-W3-R** | *(review only)* | Security/design reviewer (`high`, `review`) | Read-only full release audit -> *(archived review record)* | PR-M10 |
 
 **PR-M8 deliverables (Native Push Client & Cold-Start Deep Links):**
 - Contextual post-login push permission flow using `expo-notifications` `getDevicePushTokenAsync()` (raw APNs / FCM device token, no Expo push relay required), synced to `POST /api/hosted/mobile/push/devices` and re-synced on token refresh.

@@ -347,9 +347,13 @@ export async function createSandbox(
       "io.agentrail.attempt": String(request.stage.attempt),
     },
   });
+  const caps = entry.provider.capabilities();
+  if (provider.type === "local") {
+    delete spec.image;
+    delete spec.resources;
+  }
   const preview = request.runner.spec.preview;
-  if (preview && this.hooks.session?.preview && entry.provider.capabilities().exposedPorts)
-    spec.ports = [preview.port];
+  if (preview && this.hooks.session?.preview && caps.exposedPorts) spec.ports = [preview.port];
   try {
     const box = await this.wait("sandbox_timeout", "create sandbox", () =>
       this.provision(

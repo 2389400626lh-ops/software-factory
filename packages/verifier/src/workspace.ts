@@ -215,6 +215,18 @@ except OSError:
     sys.exit(1)
 `;
 
+function sanitizeVerifierError(error: unknown): string {
+  if (!(error instanceof Error) || !error.message.trim()) return "Verifier operation failed";
+  const cleaned = error.message
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@")
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "[redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16})\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+  return cleaned ? `Verifier operation failed: ${cleaned}` : "Verifier operation failed";
+}
+
 function sandboxSpec(runner: VerifierRunnerSpec, local: boolean): DockerSandboxSpec {
   if (runner.isolation && !runner.isolation.includes(local ? "direct" : "container")) {
     throw new VerifierError("The runner does not permit this verifier isolation tier");
@@ -235,18 +247,14 @@ function sandboxSpec(runner: VerifierRunnerSpec, local: boolean): DockerSandboxS
   const resources = runner.resources;
   return {
     ttlMs,
-    ...(!local || image ? { image: image ?? DEFAULT_VERIFIER_IMAGE } : {}),
-    ...(!local || allowed.length
+    ...(!local
       ? {
+          image: image ?? DEFAULT_VERIFIER_IMAGE,
           network: allowed.length ? { mode: "allowlist", allow: allowed } : { mode: "deny-all" },
-        }
-      : {}),
-    ...(resources || !local
-      ? {
           resources: {
             cpus: resources?.cpu ?? 2,
             memoryMiB: Math.ceil((resources?.memory_gb ?? 2) * 1024),
-            ...(!local ? { pids: resources?.pids ?? 512 } : {}),
+            pids: resources?.pids ?? 512,
             ...(resources?.disk_gb !== undefined ? { diskGiB: resources.disk_gb } : {}),
             ...(resources?.gpu !== undefined
               ? { gpu: { type: "runner", count: resources.gpu } }
@@ -512,7 +520,7 @@ export async function inExecution(
             ? "Verification was cancelled"
             : error instanceof VerifierError
               ? error.message
-              : "Verifier operation failed",
+              : sanitizeVerifierError(error),
         };
   }
   if (owned) {

@@ -2,9 +2,15 @@
 
 export interface GateRunArgs {
   pr: number;
+  /** Local git mode: verify the diff from `base` to `headRef` (default HEAD) without a GitHub PR. */
+  base: string | undefined;
+  /** Local git head revision (used with `base`; defaults to HEAD). */
+  headRef: string | undefined;
+  /** Optional workflow name override for local `--base` runs. */
+  workflow: string | undefined;
   /** "owner/name"; undefined means "from the git remote". */
   repo: string | undefined;
-  /** Verify only if the head is still this commit. */
+  /** Verify only if the head is still this commit (PR mode). */
   headSha: string | undefined;
   ledgerOut: string | undefined;
   stateDir: string | undefined;
@@ -36,6 +42,9 @@ export function parseGateArgs(argv: readonly string[]): GateParsed {
   if (sub !== "run") return { ok: false, message: `unknown gate command: ${sub} (try: gate run)` };
   const args: GateRunArgs = {
     pr: 0,
+    base: undefined,
+    headRef: undefined,
+    workflow: undefined,
     repo: undefined,
     headSha: undefined,
     ledgerOut: undefined,
@@ -69,11 +78,25 @@ export function parseGateArgs(argv: readonly string[]): GateParsed {
         args.repo = v;
         break;
       }
+      case "--base": {
+        const v = value();
+        if (!v || v.startsWith("--")) return { ok: false, message: "--base needs a git revision" };
+        args.base = v;
+        break;
+      }
+      case "--workflow": {
+        const v = value();
+        if (!v || v.startsWith("--"))
+          return { ok: false, message: "--workflow needs a workflow name" };
+        args.workflow = v;
+        break;
+      }
       case "--head": {
         const v = value();
-        if (!v || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v))
-          return { ok: false, message: "--head needs a full commit id" };
-        args.headSha = v;
+        if (!v || v.startsWith("--"))
+          return { ok: false, message: "--head needs a commit id or git revision" };
+        args.headRef = v;
+        if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v)) args.headSha = v;
         break;
       }
       case "--ledger-out": {
@@ -120,28 +143,37 @@ export function parseGateArgs(argv: readonly string[]): GateParsed {
         };
     }
   }
-  if (args.pr === 0) return { ok: false, message: "gate run needs --pr <number>" };
+  if (args.pr !== 0 && args.base !== undefined)
+    return { ok: false, message: "--pr and --base are mutually exclusive" };
+  if (args.pr === 0 && args.base === undefined)
+    return { ok: false, message: "gate run needs --pr <number> or --base <rev>" };
+  if (args.pr !== 0 && args.headRef !== undefined && args.headSha === undefined)
+    return { ok: false, message: "--head needs a full commit id" };
   return { ok: true, args };
 }
 
 export const GATE_USAGE_LINE =
-  "factory gate run --pr <n> [--repo owner/name] [--ledger-out <file.jsonl>] [--state-dir <dir>]\n                   [--isolation docker|local] [--head <sha>] [--rerun] [--app <slug>] [--json]";
+  "factory gate run (--pr <n> | --base <rev> [--head <rev>] [--workflow <name>]) [--repo owner/name]\n                   [--ledger-out <file.jsonl>] [--state-dir <dir>] [--isolation docker|local]\n                   [--head <sha>] [--rerun] [--app <slug>] [--json]";
 
-export const GATE_USAGE = `gate run  Verify one pull request: read .factory/ at its base revision, match it against the
-          github.pull_request intake sources, run the matched workflow's gates in a verifier
-          sandbox, and publish the evidence card as the "Factory gates" check run.
-          Auth: GITHUB_TOKEN (GITHUB_API_URL for GitHub Enterprise), else a GitHub App stored
-          by \`factory github-app create\`.
+export const GATE_USAGE = `gate run  Verify a pull request (--pr) or a local git diff (--base).
+          In --pr mode: reads .factory/ at the PR's base revision, runs the matched workflow's
+          gates in a verifier sandbox, and publishes the evidence card as a GitHub check run.
+          In --base mode: runs all local deterministic and command gates (protected_paths,
+          diff_limits, secret_scan, tests, lint, typecheck, fail_to_pass) on base..head without
+          needing a GitHub App or pull request.
 
 gate run options:
-  --pr <n>              The pull request number.
+  --pr <n>              The pull request number (GitHub mode).
+  --base <rev>          Base git revision for local verification (no GitHub credentials needed).
+  --head <rev>          PR mode: verify only if the PR's head matches this full commit id.
+                        Local --base mode: head git revision to verify (default: HEAD).
+  --workflow <name>     Workflow name for local --base mode (default: verify.pull-request).
   --repo owner/name     Default: the origin remote of the repository you are in.
   --ledger-out <file>   Write the run's ledger entry as JSONL (for \`factory ledger import\`).
   --state-dir <dir>     Record the run in this event store (the \`factory up\` state directory).
                         Default: an in-memory store, gone when the command ends.
   --isolation <kind>    docker (default) or local. local runs gate commands on this machine
                         with no isolation: only for trusted code or a throwaway CI machine.
-  --head <sha>          Verify only if the PR's head is still this commit.
   --rerun               Verify a head that was already verified, ignoring cached results.
   --app <slug>          Which stored GitHub App to use when several are stored.
   --json                Print the result as JSON.

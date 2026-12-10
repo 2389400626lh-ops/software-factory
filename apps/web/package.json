@@ -1,8 +1,13 @@
 {
   "name": "@agentrail/web",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN ../../NOTICE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agentrail-co/software-factory.git",
+    "directory": "apps/web"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

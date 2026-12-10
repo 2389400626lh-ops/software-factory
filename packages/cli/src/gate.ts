@@ -12,11 +12,18 @@
  * - Exit codes: `GATE_EXIT` in gate-args.ts.
  */
 import { execFile } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { EvidenceCard, LedgerProvenance } from "@agentrail/contracts";
-import type { GatePassOutcome } from "@agentrail/gates";
+import {
+  createMemoryGateCache,
+  createStaticBuiltins,
+  type GatePassOutcome,
+  type GateRunResult,
+  runGatePass,
+} from "@agentrail/gates";
 import {
   appTokenProvider,
   createGitHubClient,
@@ -29,17 +36,29 @@ import { type CatalogEntry, createProxyJudgeModel } from "@agentrail/judge";
 import { exportJsonl, projectLedger } from "@agentrail/ledger";
 import { loopbackHttpOrigin } from "@agentrail/net";
 import {
+  createCommandEvaluator,
+  createFailToPassEvaluator,
+  secretScanEvaluator,
+} from "@agentrail/verifier";
+import {
   actionLedgerEntry,
   baseConfigLoader,
+  buildVerifier,
   createPullRequestVerifier,
   directoryEvidenceSink,
   type GitAuth,
+  gitChangeSource,
   type JudgeAccess,
+  memoryEvidenceSink,
+  ONE_RUN_PER_PULL_REQUEST,
+  resolveVerifyPlan,
   sourceVerifyLog,
   type VerifyOutcome,
   type VerifyResult,
   verifyRunIdFor,
 } from "@agentrail/verify";
+import { defaultWorkflow } from "./baseline.ts";
+import { defaultSeams } from "./defaults.ts";
 import { GATE_EXIT, type GateRunArgs } from "./gate-args.ts";
 import { loadFactoryConfig } from "./gate-config.ts";
 import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
@@ -214,8 +233,175 @@ function gateLines(card: EvidenceCard): string {
     .join("");
 }
 
+const FORGE_ONLY_GATES = new Set(["builtin.required_checks", "external_check", "llm_judge"]);
+
+async function runLocalGatePass(
+  args: GateRunArgs,
+  rt: GateRuntime,
+  signal: AbortSignal,
+): Promise<number> {
+  const root = await gitOutput(rt.cwd, ["rev-parse", "--show-toplevel"]);
+  if (!root) {
+    rt.err(`factory: ${rt.cwd} is not in a git repository\n`);
+    return GATE_EXIT.usage;
+  }
+  const baseRef = args.base as string;
+  const headRef = args.headRef ?? "HEAD";
+  const baseSha = await gitOutput(root, ["rev-parse", "--verify", `${baseRef}^{commit}`]);
+  if (!baseSha) {
+    rt.err(`factory: unknown --base revision: ${baseRef}\n`);
+    return GATE_EXIT.usage;
+  }
+  const headSha = await gitOutput(root, ["rev-parse", "--verify", `${headRef}^{commit}`]);
+  if (!headSha) {
+    rt.err(`factory: unknown --head revision: ${headRef}\n`);
+    return GATE_EXIT.usage;
+  }
+  const factoryDir = join(root, ".factory");
+  if (!existsSync(factoryDir)) {
+    rt.err(`factory: ${root} has no .factory/ directory: run \`factory init\` first\n`);
+    return GATE_EXIT.usage;
+  }
+  const loaded = loadFactoryConfig(factoryDir, defaultSeams());
+  if (!loaded.ok || !loaded.config) {
+    rt.err(
+      `factory: .factory/ does not validate: ${loaded.ok ? "missing config" : loaded.error}\n`,
+    );
+    return GATE_EXIT.usage;
+  }
+  const config = loaded.config;
+  const workflowName = args.workflow ?? defaultWorkflow(config);
+  const resolved = await resolveVerifyPlan(config, workflowName);
+  if (!resolved.ok) {
+    rt.err(`factory: ${resolved.error}\n`);
+    return GATE_EXIT.usage;
+  }
+  const plan = resolved.plan;
+  const runnable = plan.gates.filter((g) => !FORGE_ONLY_GATES.has(g.spec.kind));
+  const skipped = plan.gates.filter((g) => FORGE_ONLY_GATES.has(g.spec.kind));
+  const repoSlug =
+    args.repo ??
+    repoFromRemote((await gitOutput(root, ["remote", "get-url", "origin"])) ?? "") ??
+    `local/${basename(root) || "repository"}`;
+  const source = gitChangeSource({
+    cloneUrl: () => root,
+    author: { login: "local-dev", kind: "user" },
+  });
+  const artifactHash = `sha256:${createHash("sha256").update(`local:${baseSha}..${headSha}`).digest("hex")}`;
+  const read = await source.read(
+    {
+      git: { repo: repoSlug, ref: headRef, baseRef, baseSha, headSha },
+      hash: artifactHash,
+    },
+    signal,
+  );
+  if (!read.ok) {
+    rt.err(`factory: could not read local diff ${baseRef}..${headRef}: ${read.error}\n`);
+    return GATE_EXIT.error;
+  }
+  const evidence = memoryEvidenceSink();
+  const runners =
+    args.isolation === "local" && plan.runner && config.runners[plan.runner]
+      ? {
+          ...config.runners,
+          [plan.runner]: {
+            ...config.runners[plan.runner],
+            isolation: [...(config.runners[plan.runner]?.isolation ?? []), "direct" as const],
+          },
+        }
+      : config.runners;
+  const passResult = await runGatePass(
+    {
+      runId: "local",
+      stage: { id: plan.stageId, attempt: 1 },
+      passId: `local-${randomUUID()}`,
+      trigger: "verify_only",
+      change: read.value.change,
+      gates: runnable,
+    },
+    {
+      evaluators: [
+        ...createStaticBuiltins({ dedupe: ONE_RUN_PER_PULL_REQUEST }),
+        createCommandEvaluator(),
+        createFailToPassEvaluator(),
+        secretScanEvaluator,
+      ],
+      verifier: buildVerifier({
+        settings: {
+          isolation: args.isolation,
+          containerPrefix: rt.containerPrefix ?? "agentrail-verifier",
+        },
+        evidence,
+        runner: plan.runner,
+        runners,
+      }),
+      reader: read.value.reader,
+      evidence,
+      cache: createMemoryGateCache(),
+      clock: { now: () => Date.now() },
+      emit: () => {},
+      signal,
+    },
+  );
+  if (!passResult.ok) {
+    rt.err(`factory gate run: error: ${passResult.error.message}\n`);
+    return GATE_EXIT.error;
+  }
+  const outcome = passResult.summary.outcome;
+  const results = passResult.summary.results as GateRunResult[];
+  const rows = new Map(passResult.summary.rows.map((row) => [row.name, row]));
+  if (args.json) {
+    rt.out(
+      `${JSON.stringify({
+        ok: true,
+        mode: "local",
+        repo: repoSlug,
+        workflow: `${plan.workflow.name}@${plan.workflow.version}`,
+        isolation: args.isolation,
+        baseSha,
+        headSha,
+        outcome,
+        gates: [
+          ...results.map((r) => ({
+            gate: r.gate,
+            kind: r.kind,
+            enforcement: r.enforcement,
+            result: r.status === "done" ? r.result : "not_run",
+            summary: r.status === "done" ? rows.get(r.gate)?.summary : r.reason.message,
+          })),
+          ...skipped.map((g) => ({
+            gate: g.name,
+            kind: g.spec.kind,
+            enforcement: g.spec.enforcement ?? "hard_mandatory",
+            result: "skipped",
+            summary: "requires a GitHub PR or judge model",
+          })),
+        ],
+      })}\n`,
+    );
+  } else {
+    rt.out(
+      `factory gate run: ${baseSha.slice(0, 7)}..${headSha.slice(0, 7)} ${outcome} (${plan.workflow.name}@${plan.workflow.version}, ${args.isolation})\n`,
+    );
+    for (const r of results) {
+      const label = r.status === "done" ? r.result : "not_run";
+      const summary = r.status === "done" ? rows.get(r.gate)?.summary : r.reason.message;
+      rt.out(
+        `  ${label.padEnd(12)} ${r.gate} (${r.enforcement})${summary ? `: ${summary}` : ""}\n`,
+      );
+    }
+    for (const g of skipped) {
+      rt.out(
+        `  ${"skipped".padEnd(12)} ${g.name} (${g.spec.enforcement ?? "hard_mandatory"}): requires a GitHub PR or judge model\n`,
+      );
+    }
+  }
+  return exitCodeOf(outcome);
+}
+
 export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<number> {
   const signal = rt.signal ?? new AbortController().signal;
+  if (args.base !== undefined) return runLocalGatePass(args, rt, signal);
   const repo =
     args.repo ?? repoFromRemote((await gitOutput(rt.cwd, ["remote", "get-url", "origin"])) ?? "");
   if (!repo) {

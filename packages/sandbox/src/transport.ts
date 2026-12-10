@@ -139,7 +139,15 @@ export async function* exchange(
 ): AsyncGenerator<Uint8Array> {
   const child = launch(invocation);
   const { exited } = child;
-  child.stderr.resume();
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  child.stderr.on("data", (chunk: Buffer | string) => {
+    if (stderrBytes >= 512) return;
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    const slice = buf.subarray(0, 512 - stderrBytes);
+    stderrChunks.push(slice);
+    stderrBytes += slice.length;
+  });
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<false>((resolve) => {
@@ -171,7 +179,23 @@ export async function* exchange(
     ]);
     if (timedOut) throw new SandboxError("timeout", "Sandbox transport operation timed out");
     if (!success) {
-      throw new SandboxError("unavailable", "Sandbox transport operation failed");
+      const detail = Buffer.concat(stderrChunks)
+        .toString("utf8")
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@")
+        .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "[redacted]")
+        .replace(
+          /\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16})\b/g,
+          "[redacted]",
+        )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+      throw new SandboxError(
+        "unavailable",
+        detail
+          ? `Sandbox transport operation failed: ${detail}`
+          : "Sandbox transport operation failed",
+      );
     }
   } finally {
     child.stdin.destroy();

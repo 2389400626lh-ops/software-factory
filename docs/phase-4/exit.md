@@ -1,6 +1,8 @@
 # Phase 4 exit evidence
 
-**Engineering decision — hold.** The five domain packs ran on SQLite with recorded adapters. All six packs installed and compiled together. The installed `meta.improve` workflow blocked before mining, even with its evaluator registered. A separate isolated CLI startup check also failed. The release and operator reviews (P4-R3 and P4-R3C) are open on this revision. The suite revision is `2d1c5fb346c3fb3c4a1abc60c5214aa334d535f3`, based on `23403d8a834374442de03445031f3585e54597ef`.
+> **Historical checkpoint.** This document records the Phase 4 engineering gate snapshot at revision `2d1c5fb346c3fb3c4a1abc60c5214aa334d535f3`. Non-code domain packs and earned autonomy remain opt-in and experimental until live pilot qualification completes.
+
+**Engineering decision at snapshot — hold.** The five domain packs ran on SQLite with recorded adapters. All six packs installed and compiled together. The installed `meta.improve` workflow blocked before mining, even with its evaluator registered. The isolated CLI startup blocker (item #2 below) has since been closed on `main`. The release and operator reviews (P4-R3 and P4-R3C) remain tracked for Phase 4 GA.
 
 **Production pilot decision — open.** These runs used local fixtures. They establish no live benchmark result, delivered page, cloud mutation or partner promotion. The release criteria and owner decisions are in [the Phase 4 plan, §§5–6](plan.md) and [ADR-0026](../decisions/0026-phase-4-domains-and-autonomy.md).
 

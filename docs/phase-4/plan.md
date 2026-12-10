@@ -16,18 +16,18 @@
 | Ledger already stores humanReviewMs. Judge dispositions and human approvals exist. | Match independent outcomes to the reviewed hash. Offline reports include missing data, review time and cohort coverage. | 06, 11, 14 |
 | Examples for Perf, SRE, DevOps and meta are specifications. | Install packs through the config installer and dispatch via the coordinator. Exercise a normal failure, restart and authorized outcome in integration. | 07–09, 12–16 |
 
-## 2. Subagent assignment & vendor split
+## 2. Workstream roles & review structure
 
-Each numbered builder PR runs in its own worktree from the latest accepted dependency. Table keys below denote the **exact** assignments. Each reviewer receives the combined wave diff plus unresolved findings. The lead coordinates, registers shared integrations, regenerates the lock, runs serial integration, and controls merges. Task agents sign off commits and report SHAs without pushing or merging.
+Each numbered builder PR runs in its own isolated branch from the latest accepted dependency. Each reviewer receives the combined wave diff plus unresolved findings. Maintainers coordinate waves, register shared integrations, regenerate the lockfile, run serial integration, and control merges. All commits carry DCO sign-off.
 
-| Key | Provider / model | Effort | PRs |
-| --- | --- | --- | --- |
-| A | `codex` / `gpt-6.2-astra` | high | D26, 01–06, 08–10, 14, 16 |
-| S | `codex` / `gpt-6.2-sol` | high | 07, 11–13, 15 |
-| O | `claudeAgent` / `claude-opus-5-5` | high | R0 design, R1 primitives/security, R2 authority, R3 release |
-| C | `claudeAgent` / `claude-sonnet-5-5` | high | R2C domain evidence/calibration, R3C operator UX |
+| Key | Role | Scope |
+| --- | --- | --- |
+| A | Core & systems builder | D26, 01–06, 08–10, 14, 16 |
+| S | Domain & UI builder | 07, 11–13, 15 |
+| O | Independent security & design reviewer | R0 design, R1 primitives/security, R2 authority, R3 release |
+| C | Independent domain & UX reviewer | R2C domain evidence/calibration, R3C operator UX |
 
-Use only the assigned models. If unavailable, report the affected gate to the lead. Builders resolve findings in their own lane. A fresh reviewer from the assigned vendor rechecks the corrected diff. Release a wave only after blocking findings close and its integrated verification passes.
+Builders resolve findings in their own lane, and an independent reviewer rechecks the corrected diff. Release a wave only after blocking findings close and its integrated verification passes.
 
 ## 3. PR dependency graph & wave schedule
 
@@ -81,7 +81,7 @@ The lead owns `packages/workflow/src/compile.ts` wiring for the serial 02a–02c
 | PR / branch | Owner and exclusive files | Deliverable and gate | Verify |
 | --- | --- | --- | --- |
 | P4-D26 · `phase-4/pr-00-adr-and-plan-r1` | A · this board and `docs/decisions/0026-phase-4-domains-and-autonomy.md` | Decide execution semantics, pack trust boundaries, authority revocation and rollout. | `bun run lint && bun run workspace-imports:check` |
-| P4-R0 · `phase-4/review-00-design` | O · `docs/reviews/p4-r0-design.md` | Check schema inventory, legacy auto behavior, kill-after-queue race, evidence eligibility and disjoint lanes. Record finding, owner, resolution and go/no-go. | `test -s docs/reviews/p4-r0-design.md && bun run lint && bun run workspace-imports:check` |
+| P4-R0 · `phase-4/review-00-design` | O · *(archived review record)* | Check schema inventory, legacy auto behavior, kill-after-queue race, evidence eligibility and disjoint lanes. Record finding, owner, resolution and go/no-go. | `bun run lint && bun run workspace-imports:check` |
 
 ### Wave 1 — Contracts, engine primitives & evidence (weeks 2–4)
 
@@ -95,7 +95,7 @@ The lead owns `packages/workflow/src/compile.ts` wiring for the serial 02a–02c
 | P4-04 · `phase-4/pr-04-perf-gates` | A · `packages/verifier/src/perf/`, `packages/gates/src/` except shared contract | Implement differential oracle, A/A, paired bootstrap comparison and guard metrics against PR 01 interface. Fake provider suffices pre-integration. Compare golden PRNG vectors, interval endpoints and threshold decisions under both Node 24 and Bun using the ADR’s fixed-order rational statistics. Check reproducible intervals, oracle mismatch, noisy A/A, missing reps, holdout isolation and fresh-measurement override of cache reads/writes. | `pair packages/verifier/test/phase4-perf-gates.test.ts packages/gates/test/phase4-fresh.test.ts` |
 | P4-05 · `phase-4/pr-05-autonomy-state` | A · `packages/ledger/src/` (Wave 1) | Build transactional scope/epoch projection and pure eligibility reducer. Recheck all team floors and use the full behavioral config digest. Test weak overlays, always-approve false positives, overdue and excess audit backlog, model/profile changes, agreement threshold boundaries, 14-day maturity, revert, audit, tightening, incident and high findings. Mixed-history replay and incremental fold must agree. Unknown or duplicated outcomes cannot earn credit. | `pair packages/ledger/test/phase4-autonomy.test.ts` |
 | P4-06 · `phase-4/pr-06-replay` | A · `packages/evals/` | Implement pinned case manifests, exact-key candidate cassettes, replay and paired scores. Exercise missing candidate cassette, leakage, absent review duration and deterministic digest on a second runtime. | `pair packages/evals/test/phase4-replay.test.ts` |
-| P4-R1 · `phase-4/review-01-foundations` | O · `docs/reviews/p4-r1-foundations.md` | On integrated head invoke installed gates with bench provider and compile/replay legacy and Phase 4 workflows. Close budget, timer, custody and unsupported-reader findings. | `test -s docs/reviews/p4-r1-foundations.md && bun run check` |
+| P4-R1 · `phase-4/review-01-foundations` | O · *(archived review record)* | On integrated head invoke installed gates with bench provider and compile/replay legacy and Phase 4 workflows. Close budget, timer, custody and unsupported-reader findings. | `bun run check` |
 
 ### Wave 2 — Operational packs, enforcement & judge calibration (weeks 5–7)
 
@@ -107,8 +107,8 @@ The lead owns `packages/workflow/src/compile.ts` wiring for the serial 02a–02c
 | P4-10a · `phase-4/pr-10a-autonomy-decisions` | A · `packages/workflow/src/` except shared contract (Wave 2), `packages/approvals/src/` | Supply the P4-01 decision snapshot, journal it on both approval events and replay without live projection reads. Persist the coordinator HMAC draw per lineage and enqueue sampled actions. Test hidden shadow predictions, legacy high risk and a revoked auto decision reopening one same-hash human request after restart. | `pair packages/workflow/test/phase4-autonomy-dispatch.test.ts` |
 | P4-10b · `phase-4/pr-10b-autonomy-fence` | A · `packages/server/src/autonomy/`, `packages/broker/src/autonomy/` | Implement authenticated switches and compare the live fence to the recorded snapshot at serialized submission. Return a durable fenced outcome for 10a. Exercise kill after approval/lease, stale worker, policy change and failover. Lead tests same-hash fallback end to end with both PRs integrated. | `pair packages/server/test/phase4-autonomy-controls.test.ts packages/broker/test/phase4-autonomy-fence.test.ts` |
 | P4-11 · `phase-4/pr-11-calibration` | S · `packages/judge/src/calibration/` | Join scoped judge scores to independent labels by artifact/rubric version. Queue ordinary samples and disputed cases, publish confusion counts, precision, recall, kappa and coverage. Exercise abstentions, single-class labels and missing denominator. | `pair packages/judge/test/phase4-calibration.test.ts` |
-| P4-R2 · `phase-4/review-02-authority` | O · `docs/reviews/p4-r2-authority.md` | Trace credential mint to actual submission, in-flight switch/approval revocation and restricted evidence through all pack adapters. | `test -s docs/reviews/p4-r2-authority.md && bun run check` |
-| P4-R2C · `phase-4/review-02-evidence` | C · `docs/reviews/p4-r2c-evidence.md` | Reproduce one Perf interval, one incident citation and one judge matrix from stored evidence. Verify role redaction on escalation. | `test -s docs/reviews/p4-r2c-evidence.md && pair packages/verifier/test/phase4-perf-gates.test.ts packages/effectors/test/phase4-sre-pack.test.ts packages/judge/test/phase4-calibration.test.ts` |
+| P4-R2 · `phase-4/review-02-authority` | O · *(archived review record)* | Trace credential mint to actual submission, in-flight switch/approval revocation and restricted evidence through all pack adapters. | `bun run check` |
+| P4-R2C · `phase-4/review-02-evidence` | C · *(archived review record)* | Reproduce one Perf interval, one incident citation and one judge matrix from stored evidence. Verify role redaction on escalation. | `pair packages/verifier/test/phase4-perf-gates.test.ts packages/effectors/test/phase4-sre-pack.test.ts packages/judge/test/phase4-calibration.test.ts` |
 
 ### Wave 3 — PM, Design, self-improvement, operator UI & exit (weeks 8–10)
 
@@ -119,8 +119,8 @@ The lead owns `packages/workflow/src/compile.ts` wiring for the serial 02a–02c
 | P4-14 · `phase-4/pr-14-meta-improve` | A · `packs/meta/`, `packages/evals/src/meta/`, `examples/workflows/meta.improve.yaml` | Implement the `no_loosening` evaluator in `packages/evals/src/meta/` for lead registration. Test restricted-source exclusion, hard path allowlist, tool/egress widening and provider/residency changes. Ship all three proposal types, sealed fresh replay, mandatory factory CODEOWNERS decision, monitored rollout and revert proposal. Attempt to modify the eval set, skip a gate or self-merge with a promoted template. All must fail. | `pair packages/effectors/test/phase4-meta-improve.test.ts` |
 | P4-15 · `phase-4/pr-15-operator-ui` | S · `apps/web/src/`, `packages/cli/src/phase4/`, `packages/sdk/src/phase4/`, `packages/server/src/phase4-views/` | Web and CLI expose workflow evidence, shadow counts, audit inbox, judge calibration, replay comparison, promotion eligibility, demotion and both kill switches. Use server authorization, show active generation and applied receipt. Test stale policy, cross-team access, expired authority and missing data via normal commands/routes. | `pair apps/web/test/phase4-operator.test.ts packages/cli/test/phase4-commands.test.ts && bun run web:build` |
 | P4-16 · `phase-4/pr-16-cross-pack-e2e` | A · `packages/cli/test/phase4-e2e/`, `docs/phase-4/exit.md` | Start factory with recorded adapters, install all packs through CLI, submit through intake, drive approvals via API. Link PM/SRE to dev children, exercise DevOps JIT, Perf fresh confirm, Design publication, meta proposal and rejected auto-merge. Restart mid-wait and mid-effect, kill active auto runs, replay final journal and compare bindings, effects and audit queue. Record pilot evidence separately. | `pair packages/cli/test/phase4-e2e` |
-| P4-R3 · `phase-4/review-03-release` | O · `docs/reviews/p4-r3-release.md` | Review integrated cross-pack trust boundaries, mixed history, recovery, rollback and live exit evidence. Give separate engineering and pilot decisions. | `test -s docs/reviews/p4-r3-release.md && pair packages/cli/test/phase4-e2e && bun run check` |
-| P4-R3C · `phase-4/review-03-operator` | C · `docs/reviews/p4-r3c-operator.md` | Reproduce an operator stopping an active workflow, verify receipts and least-privilege evidence from CLI and web. | `test -s docs/reviews/p4-r3c-operator.md && pair apps/web/test/phase4-operator.test.ts packages/cli/test/phase4-commands.test.ts && bun run web:build` |
+| P4-R3 · `phase-4/review-03-release` | O · *(archived review record)* | Review integrated cross-pack trust boundaries, mixed history, recovery, rollback and live exit evidence. Give separate engineering and pilot decisions. | `pair packages/cli/test/phase4-e2e && bun run check` |
+| P4-R3C · `phase-4/review-03-operator` | C · *(archived review record)* | Reproduce an operator stopping an active workflow, verify receipts and least-privilege evidence from CLI and web. | `pair apps/web/test/phase4-operator.test.ts packages/cli/test/phase4-commands.test.ts && bun run web:build` |
 
 ## 5. Milestones & Phase 4 exit criteria
 

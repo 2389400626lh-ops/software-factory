@@ -29,7 +29,7 @@ Every channel installs the same archives, checked against the same `SHA256SUMS`.
 | --- | --- |
 | macOS and Linux installer | `curl -fsSL https://get.agentrail.co \| sh` |
 | Windows installer | `irm https://get.agentrail.co/install.ps1 \| iex` |
-| npm (Node 22 or later) | `npm install -g agentrail-cli` |
+| npm (Node 18 or later) | `npm install -g agentrail-cli` |
 | Homebrew (macOS, glibc Linux) | `brew install agentrail-co/tap/factory` |
 | Winget | `winget install Agentrail.Factory` |
 | Runner image | `docker pull ghcr.io/agentrail-co/factory-runner:<version>` |
@@ -89,14 +89,14 @@ The smoke test extracts the archive into a fresh directory outside the checkout.
 Download `SHA256SUMS` alongside the archives. From that directory, run `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. If you downloaded a single archive, check just its line.
 
 ```sh
-grep '  factory-0.1.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+grep '  factory-0.2.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
-On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA256 factory-0.1.0-windows-x64.zip).Hash`. The installers do this check for you.
+On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA256 factory-0.2.0-windows-x64.zip).Hash`. The installers do this check for you.
 
-Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.1.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
+Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.2.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
 
-Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.1.0-darwin-arm64.tar.gz`.
+Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.2.0-darwin-arm64.tar.gz`.
 
 ## Cut a release
 
@@ -104,7 +104,7 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 
 1. **Owner.** Confirm the version in `packages/cli/package.json`. Bump it if needed and regenerate `bun.lock` with Bun when the workspace version changes.
 2. **Owner.** Date the changelog entry and confirm it describes what actually ships.
-3. **Owner.** Approve redistribution of the bundled affectUI Pro components, npm dependencies, Bun runtime and Go dependencies. Check that the archive includes the attribution and materials their licenses require. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
+3. **Owner.** Verify `bun run ui:check` and `bun run license:check` pass, and confirm the archive includes `LICENSE`, `NOTICE`, and `THIRD_PARTY.md` attribution for bundled UI components, npm dependencies, Bun runtime and Go dependencies. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
 4. **Owner, once.** Protect `v*` tags with rulesets before the first tag. Restrict tag creation to release owners. Block updates and deletions in a separate ruleset with no bypass actors. The workflow is active as soon as it is on `main`.
 5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds all eight archives on `macos-15` (Darwin), `ubuntu-latest` (glibc and musl Linux) and `windows-latest` (Windows), runs the packaging and installer tests and the host smoke test on each, attests provenance for every `.tar.gz` and `.zip`, and creates a draft release. The draft carries the archives, one combined `SHA256SUMS`, the Homebrew formula `factory.rb` and the three Winget manifests (also kept as the `factory-package-manifests` workflow artifact). A manual run must target the same existing tag.
 6. **Owner.** Review the draft, verify all eight archives, their checksum file and attestations, then publish the draft.

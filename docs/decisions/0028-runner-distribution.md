@@ -20,7 +20,7 @@ How should Software Factory distribute the CLI and local/remote runners so users
 ## Evidence
 
 - [ADR-0007](0007-runtime.md) established `bun build --compile` as the primary binary distribution with Node 24 as the workspace/fallback runtime, and noted that published npm packages cannot rely on Node type stripping under `node_modules`.
-- [scripts/release/build.ts](../../scripts/release/build.ts) and [scripts/release/github-release.yml](../../scripts/release/github-release.yml) already build deterministic `factory` + `factory-net` release archives with `SHA256SUMS` and SLSA provenance attestations for 4 targets (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`).
+- [scripts/release/build.ts](../../scripts/release/build.ts) and [.github/workflows/release.yml](../../.github/workflows/release.yml) already build deterministic `factory` + `factory-net` release archives with `SHA256SUMS` and SLSA provenance attestations for 4 targets (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`).
 - [apps/hosted/src/runner-cli.ts](../../apps/hosted/src/runner-cli.ts) and [apps/hosted/src/runner-prepare.ts](../../apps/hosted/src/runner-prepare.ts) have zero third-party runtime dependencies (only `node:*` built-ins and Web `fetch`/`AbortSignal`), making them cleanly extractable into a runtime-neutral workspace package (`@agentrail/hosted-runner`) shared by `apps/hosted` and `packages/cli`.
 - [packages/runner-native/README.md](../../packages/runner-native/README.md) defines native macOS (`Virtualization.framework`) and Windows (`Hyper-V` / `WSL2`) isolation backends that the unified runner binary can bind on non-Docker hosts.
 

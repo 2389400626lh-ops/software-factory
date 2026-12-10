@@ -38,6 +38,20 @@ describe("GET routes", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
+  it("healthz: returns JSON health without event-head disclosure", async () => {
+    const { request } = demoApp();
+    const res = await request("/healthz");
+    expect(res.status).toBe(200);
+    expect(await json<HealthResponse>(res)).toEqual({
+      ok: true,
+      version: "0.0.0-test",
+      mode: "local",
+      capabilities: [],
+    });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get(HEAD_HEADER)).toBeNull();
+  });
+
   it("health: says which actions this server handles", async () => {
     const coordinator = {
       submitWorkItem: vi.fn(),

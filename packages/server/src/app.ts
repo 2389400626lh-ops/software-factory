@@ -304,7 +304,10 @@ export function createApp(options: AppOptions) {
     for (const [name, value] of Object.entries(SECURITY_HEADERS))
       if (name !== "content-security-policy" || !c.res.headers.has(name))
         c.res.headers.set(name, value);
-    if (c.req.path.startsWith(`${API_PREFIX}/`) && !c.res.headers.has("cache-control"))
+    if (
+      (c.req.path.startsWith(`${API_PREFIX}/`) || c.req.path === "/healthz") &&
+      !c.res.headers.has("cache-control")
+    )
       c.res.headers.set("cache-control", "no-store");
   });
 
@@ -454,6 +457,7 @@ export function createApp(options: AppOptions) {
         return next();
       }
       const read = c.req.method === "GET" || c.req.method === "HEAD";
+      const isHealthz = c.req.path === "/healthz";
       const api = c.req.path === "/api" || c.req.path.startsWith("/api/");
       const session = sessions.valid(c.req.header("cookie") ?? "");
       // The Slack link page is a person's own, on the tailnet: authenticated like the API.
@@ -464,7 +468,7 @@ export function createApp(options: AppOptions) {
         c.req.path === LINK_ROUTE;
       // The web app's files hold no factory data. Each is answered here, never routed onward
       // without a caller.
-      if (read && !api && !link) {
+      if (read && !api && !link && !isHealthz) {
         // On a coordinator they need nothing, so a browser without a session loads the app, asks
         // health and is told to run `factory login`.
         if (!team.replica) return webApp(c);
@@ -476,10 +480,10 @@ export function createApp(options: AppOptions) {
           : webApp(c);
       }
       // On a coordinator, health needs nothing (ADR-0015): it says only what the node is.
-      const openHealth = !team.replica && read && c.req.path === API_ROUTES.health;
+      const openHealth = !team.replica && read && (c.req.path === API_ROUTES.health || isHealthz);
       const auth = await authenticate(c, team, session);
       if (auth instanceof Response) return openHealth ? health(c, false) : auth;
-      if (team.replica && c.req.path === API_ROUTES.health) {
+      if (team.replica && (c.req.path === API_ROUTES.health || isHealthz)) {
         const node = await team.replica.reads.node();
         c.set("node", node);
         // The directory itself may still be missing while the baseline copies.
@@ -603,6 +607,7 @@ export function createApp(options: AppOptions) {
       });
     }
   }
+  app.get("/healthz", (c) => health(c, false));
   app.get(API_ROUTES.health, (c) => health(c));
 
   app.get(API_ROUTES.me, async (c) => {
@@ -1193,6 +1198,7 @@ export function createApp(options: AppOptions) {
     [TEAM_API_ROUTES.runPreviews, "GET, HEAD"],
     [TEAM_API_ROUTES.runSession, "GET, HEAD"],
     [TEAM_API_ROUTES.findingsReports, "GET, HEAD"],
+    ["/healthz", "GET, HEAD"],
     [API_ROUTES.health, "GET, HEAD"],
     [API_ROUTES.me, "GET, HEAD"],
     [API_ROUTES.runs, "GET, HEAD"],

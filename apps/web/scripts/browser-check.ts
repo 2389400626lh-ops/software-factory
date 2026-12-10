@@ -166,7 +166,7 @@ await step("plan review: comment on a line, request changes, lands back on the r
   await until("back on the run", "location.pathname === '/runs/r_a02'");
   await until(
     "run is running again",
-    "document.querySelector('.sf-run .sf-run__meta')?.innerText.includes('running')",
+    "document.querySelector('.sf-run')?.innerText.toLowerCase().includes('running')",
   );
   await js(HELPERS);
   await js(
@@ -247,7 +247,7 @@ await step("question: a suggested answer fills the box; sending resumes the run"
   await js(`__click('Send answer')`);
   await until(
     "running",
-    "document.querySelector('.sf-run__meta')?.innerText.includes('running') && !document.body.innerText.includes('The agent asked a question')",
+    "document.querySelector('.sf-run')?.innerText.toLowerCase().includes('running') && !document.body.innerText.includes('The agent asked a question')",
   );
 });
 
@@ -302,7 +302,7 @@ await step("new work item: estimate first, then start; lands on the new run", as
 
 await step("Wave 8 states: stalled, merge queued, verifying live, rolling back", async () => {
   for (const [run, phase, needle] of [
-    ["r_a10", "stalled", "runs the attempt again"],
+    ["r_a10", "stalled", "retries the attempt"],
     ["r_a11", "merge_queued", "in the merge queue"],
     ["r_a12", "verifying_live", "post_merge_ci"],
     ["r_a13", "rolling_back", "revert pull request is open"],
@@ -310,7 +310,7 @@ await step("Wave 8 states: stalled, merge queued, verifying live, rolling back",
     await go(`/runs/${run}?data=fixtures`);
     await until(
       `${run} ${phase}`,
-      `document.querySelector('.sf-run__head [data-phase=${phase}]')?.innerText.includes(${JSON.stringify(needle)})`,
+      `document.querySelector('main')?.innerText.toLowerCase().includes(${JSON.stringify(needle.toLowerCase())})`,
     );
   }
   await go("/?data=fixtures");

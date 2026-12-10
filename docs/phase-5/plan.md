@@ -18,17 +18,17 @@ The [architecture plan](../architecture-plan.md) (§§5.3, 5.6, 5.9, 6 and 9) de
 4. Run fixture tests under Node 24 and Bun. Native and live qualification is additional evidence. Use only synthetic credentials, recorded payloads and local dependencies in task branches.
 5. Preserve existing public contracts until the lead lands a reviewed additive change. Preserve stable event bytes and replay of older histories.
 
-## 2. Subagent assignment & vendor split
+## 2. Workstream roles & review structure
 
-One worktree per build. Each review examines the integrated candidate at a recorded SHA. Reviewers record findings, the assigned Codex builder fixes them, and the reviewer rechecks the revised SHA before the next wave starts.
+Each builder PR runs in its own isolated branch. Each review examines the integrated candidate at a recorded SHA. Reviewers record findings, the assigned builder fixes them, and an independent reviewer rechecks the revised SHA before the next wave starts.
 
-| Assignment key | Provider / model | Settings and ownership |
-| --- | --- | --- |
-| Astra | `codex` / `gpt-6.2-astra` | High reasoning. Design, isolation, authority, coordination and conformance builds below |
-| Sol | `codex` / `gpt-6.2-sol` | High reasoning. Forge, collaboration and native adapter builds below |
-| Opus | `claudeAgent` / `claude-opus-5-5` | High effort. Independent design, security and final release review |
-| Sonnet | `claudeAgent` / `claude-sonnet-5-5` | High effort. Independent protocol/adapter and failure-path review |
-| Lead | Coordinator | Serial integration, shared interfaces, registration, generated contracts, dependency resolution, live qualification and merge decisions |
+| Role key | Ownership |
+| --- | --- |
+| Astra | Design, isolation, authority, coordination and conformance builds below |
+| Sol | Forge, collaboration and native adapter builds below |
+| Opus | Independent design, security and final release review |
+| Sonnet | Independent protocol/adapter and failure-path review |
+| Lead | Serial integration, shared interfaces, registration, generated contracts, dependency resolution, live qualification and merge decisions |
 
 ## 3. PR dependency graph & wave schedule
 
@@ -62,7 +62,7 @@ Run from the repo root. In each new shell use `source ~/.nvm/nvm.sh && nvm use &
 | PR | Branch | Subagent | Lane (owned paths) | Depends on | Verification command |
 | --- | --- | --- | --- | --- | --- |
 | P5-D27 | `phase-5/pr-00-adr-and-plan-r1` | Astra, design | `docs/decisions/0027-phase-5-scale-and-enterprise.md`, `docs/phase-5/plan.md` | Phase 3 hosted seams | `bun run lint && bun run workspace-imports:check` |
-| P5-R0 | Review only | Opus | `docs/reviews/p5-r0-design.md` | D27 | `git diff --check && bun run workspace-imports:check` |
+| P5-R0 | Review only | Opus | *(review record archived)* | D27 | `git diff --check && bun run workspace-imports:check` |
 | P5-P1 | `phase-5/prerequisites-1` | Lead | Shared forge, intake and directory types, `packages/residency/src/contract.ts`, new workspace manifests, `action/runner/Dockerfile.agent.dockerignore`, `bun.lock` | R0 recheck, P4-01 for shared contracts | `bun install --frozen-lockfile && bun run check` |
 
 P5-P1 extends `ForgeKind` and intake source kinds for `azure_devops` and `forgejo`, adds SCIM directory fact types (including tombstone and revocation generation), and stubs the residency contract with `CellId`, `CellPlacement`, `PlacementGeneration` and `PlacementFence`. The workflow pool type is already named `Placement`. Scaffold new workspace package manifests, update the agent Docker build context for those manifests and regenerate the lockfile before builders branch.
@@ -80,7 +80,7 @@ P5-P1 extends `ForgeKind` and intake source kinds for `azure_devops` and `forgej
 | P5-04 | `phase-5/pr-04-scim` | Astra | `packages/directory/{src,test}/scim/**` | P5-P1 | `bun test packages/directory/test/scim` |
 | P5-05 | `phase-5/pr-05-residency` | Astra | `packages/residency/**` except Lead-owned `src/contract.ts` | P5-P1 | `bun test packages/residency/test` |
 | P5-I1 | `phase-5/integrate-1` | Lead | Shared integration lane, `apps/hosted/test/phase5-foundations.test.ts` | 01, 02, 03a, 03b, 04, 05 | `bun test apps/hosted/test/phase5-foundations.test.ts && bun run check` |
-| P5-R1 | Review only | Sonnet | `docs/reviews/p5-r1-foundations.md` | I1 | `bun test apps/hosted/test/phase5-foundations.test.ts` |
+| P5-R1 | Review only | Sonnet | *(review record archived)* | I1 | `bun test apps/hosted/test/phase5-foundations.test.ts` |
 
 - **01** adds the optional JetStream notifier behind the existing outbox and scoped notice consumers. Duplicate and drop wake-ups, lose an ACK, and exhaust a `discard: new` stream. Verify `Nats-Msg-Id` dedup and rejection of cross-cell sources/mirrors for tenant accounts. Stop the broker, commit work and prove a healthy worker discovers and claims it by HTTPS polling within one configured polling interval plus the fixture’s bounded HTTPS request budget. Reject bus commands, including approval, decision and withdrawal.
 - **02** implements KubernetesSandboxProvider with template claims and CoW forks. Run the shared sandbox kit, then test deny-by-default egress, direct ClusterIP access only to the out-of-pod relay, TCP/UDP port 53 denial, RuntimeClass admission rejection, exclusive allocation and orphan reaping. Require per-cell tenant-neutral stock and test stale claim rejection. Seed a mandatory synthetic canary credential in the external relay and prove it is unreachable from workload files, environment, `/proc` and loopback ports, including with a credential-free same-pod forwarder.
@@ -117,7 +117,7 @@ I1 adds an import-graph check from `packages/cli` and `packages/core`. Fail on a
 | P5-09 | `phase-5/pr-09-native-runners` | Sol | `packages/runner-native/**`, `go/runner-native/**` (Go helpers) | R1, Phase 4 Wave 2 merged | `bun test packages/runner-native/test` |
 | P5-10 | `phase-5/pr-10-model-withdrawal` | Astra | `packages/workflow/{src,test}/withdrawal/**`, `packages/model-proxy/{src,test}/withdrawal/**` | R1, Phase 4 Wave 2 merged | `bun test packages/{workflow,model-proxy}/test/withdrawal` |
 | P5-I2 | `phase-5/integrate-2` | Lead | Shared integration lane, `apps/hosted/test/phase5-governance.test.ts` | 06–10 | `bun test apps/hosted/test/phase5-governance.test.ts && bun run check` |
-| P5-R2 | Review only | Opus | `docs/reviews/p5-r2-governance.md` | I2 | `bun test apps/hosted/test/phase5-governance.test.ts` |
+| P5-R2 | Review only | Opus | *(review record archived)* | I2 | `bun test apps/hosted/test/phase5-governance.test.ts` |
 
 - **06/07** trace Jira intake through a retryable status transition and Teams card delivery through authenticated, single-use approval. Keep only Adaptive Card delivery in `packages/notify/src/teams/**`. The new `packages/teams/**` owns callback verification, principal resolution and the atomic nonce-plus-decision transaction. `ApprovalChannel` already includes `"teams"`. Test Jira HMAC and Connect JWT request binding, Teams JWT audience and issuer, service URL substitution and same-email actors in different tenants. Test status loops, ambiguous replies, stale cards, forged channel fields and self-approval.
 - **08** implements the two exchanges behind the MCP broker. Test audience/resource substitution, reduced scope, replay and user disable between exchanges.
@@ -134,7 +134,7 @@ I1 adds an import-graph check from `packages/cli` and `packages/core`. Fail on a
 | P5-12 | `phase-5/pr-12-change-groups` | Astra | `packages/change-groups/**` | R2 | `bun test packages/change-groups/test` |
 | P5-I3 | `phase-5/integrate-3` | Lead | Shared integration lane, `apps/hosted/test/phase5-coordination.test.ts` | 11–12 | `bun test apps/hosted/test/phase5-coordination.test.ts && bun run check` |
 | P5-13 | `phase-5/pr-13-conformance-chaos` | Astra | `spikes/enterprise/**` | I3 | `bunx vitest run spikes/enterprise/test && bun test spikes/enterprise/test` |
-| P5-R3 | Review only | Opus | `docs/reviews/p5-r3-release.md` | 13 | `bun run check && bun test spikes/enterprise/test` |
+| P5-R3 | Review only | Opus | *(review record archived)* | 13 | `bun run check && bun test spikes/enterprise/test` |
 
 - **11** compares interpreter and Temporal histories through the same port. Keep client and port neutral on Bun and Node 24. Exercise the supervised worker behind typed RPC in Node-only live tests. Race redelivery of a coordinator-owned deadline and reject activities carrying a stale coordinator epoch. Replay old workflow versions, duplicate signals and a crash after an external effect commits. The default CLI must start with the Temporal service absent.
 - **12** binds multi-repo approval to a versioned manifest, dependency order and exact revisions. Exercise atomic-mode refusal, a human stop-or-compensate decision, rejection of bot or stale-head revert approvals, second-member conflict, lost reply, restart and independently approved reverse-order compensation.

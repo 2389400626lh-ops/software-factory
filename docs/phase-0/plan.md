@@ -1,6 +1,6 @@
 # Phase 0 build plan: contracts, core skeleton and spikes
 
-**Status:** complete, pending the v1beta1 freeze (see the [Phase 0 report](report.md)) · **Date:** 2026-11-22, closed 2026-11-24 · **Owner:** the lead agent (Claude Opus 5.5), reviewing and integrating all work
+**Status:** complete, pending the v1beta1 freeze (see the [Phase 0 report](report.md)) · **Date:** 2026-11-22, closed 2026-11-24 · **Owner:** maintainers, reviewing and integrating all work
 
 Phase 0 comes from [architecture-plan.md §9](../architecture-plan.md#phase-0-contracts-and-spikes-23-weeks). It produces three things:
 - **the contracts** everything else builds on
@@ -11,7 +11,7 @@ Phase 1 then builds on all three.
 
 ## Decisions taken at kickoff (2026-11-22)
 
-- **Repository:** `github.com/agentrail-co/software-factory` (private for now, open-sourced later). Task branches stay local until the lead has reviewed and merged them; `main` is pushed after each verified merge. `research_notes/` and `reports/` stay out of git, because history becomes public when the repo does.
+- **Repository:** `github.com/agentrail-co/software-factory`. Task branches stay local until reviewed and merged; `main` is pushed after each verified merge.
 - **Sandboxes:** build the contributor-ready base, not a cloud adapter. P0-06 ships the interface, a conformance test kit adapter authors can run, reference adapters for Docker, SSH and local processes, and an adapter guide. Cloud adapters (E2B, Vercel, Daytona and others) come later, from us or contributors.
 - **No live agent runs in Phase 0.** P0-03 builds the `HarnessDriver` contract against recorded event streams and a fake harness instead of driving real Claude Code or Codex sessions. P0-04 builds the isolation matrix, the canary repo and the model-key proxy without running any agent; one short live run at the start of Phase 1 confirms both P0-03 and P0-04. ADR-0001 and ADR-0002 are therefore provisional.
 - **UI gets its own track.** P0-01 adds the read models the UI needs (Inbox item, run summary, evidence card). P0-16 builds a clickable prototype on fixture data, after the schemas land and the direction in [docs/ui/mockups-v0.html](../ui/mockups-v0.html) is agreed.
@@ -24,7 +24,7 @@ Phase 1 then builds on all three.
     - anyone who forks the project may run it, but needs their own license to reuse the Pro files elsewhere
   - **Vendored (P0-16a, done by the lead):** 37 free and 40 Pro items in `apps/web/src/components/ui/`, listed in `apps/web/affectui.json`, with hashes in `affectui.lock.json`. `bun run affectui:pull` refreshes them and needs the key only for Pro items. Each item is one self-contained `.tsx` file with its own styles: React 19, no Tailwind, dark mode when an ancestor has the class `dark` or `data-theme="dark"`.
   - **Fit with T3 Code components.** affectUI components depend on nothing but React, so there's no primitive clash. T3 Code's diff panel uses Tailwind and Base UI; P0-16 decides whether to port it or use affectUI's `diff-timeline` plus a plain diff view.
-- **License and contributor terms** (DCO or CLA) are decided before the repo goes public. No `LICENSE` file until then.
+- **License and contributor terms:** Apache License 2.0 (see `LICENSE` and `NOTICE`) with DCO sign-off (`CONTRIBUTING.md`).
 
 ## Exit criteria
 

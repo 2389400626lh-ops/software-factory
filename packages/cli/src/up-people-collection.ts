@@ -38,6 +38,7 @@ type Options = {
   opaqueKey: Uint8Array | string;
   /** Persist opaque reference -> run/item mapping for role-checked lookup (H3). */
   recordRef?: (ref: string, target: OpaqueRefRecord) => void;
+  now?: () => number;
 };
 
 function groupBy<T, K>(rows: T[], keyOf: (row: T) => K) {
@@ -57,6 +58,7 @@ export function notificationCollection(options: Options) {
       owner: options.owner,
       slackEnabled: options.slackEnabled,
       ...(options.policies && { policies: options.policies }),
+      ...(options.now && { now: options.now }),
     });
   let projection = makeProjection();
   const channels = new Set(options.routes.flatMap((route) => route.channels));
