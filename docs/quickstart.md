@@ -66,7 +66,7 @@ You need [Bun](https://bun.sh) 1.4.5 or later, and Go 1.24 or later. Go download
 ```sh
 git clone https://github.com/agentrail-co/software-factory.git
 cd software-factory
-bun install
+bun install --frozen-lockfile
 bun run web:build
 (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
 export FACTORY_CHECKOUT_DIR="$PWD"

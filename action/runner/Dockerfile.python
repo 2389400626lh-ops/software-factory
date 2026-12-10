@@ -1,0 +1,18 @@
+# Starter verifier (gates-only) runner image for Python repositories.
+# Includes Python 3.13 (required by the verifier process wrapper) and git.
+# Note: this image is for offline verification gates (`factory baseline`, `factory gate run`),
+# not live agent runs (which also need the agent CLI; see `action/runner/Dockerfile.agent`).
+#
+# Build from your repository root using the image tag written into `.factory/runners/default.yaml`
+# (typically `<repo>-factory-runner:latest`). Add a `.dockerignore` excluding `.git` and `.venv`:
+#   docker build -f action/runner/Dockerfile.python -t <repo>-factory-runner:latest .
+#
+# Install ONLY third-party dependencies into the image — never `pip install -e .`, which points
+# imports at a stale copy of your package instead of the checkout the verifier is testing.
+FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/*
+# Pre-install dependencies outside the offline sandbox (uncomment for your dependency file):
+# COPY requirements.txt requirements-dev.txt ./
+# RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+ENV HOME=/tmp

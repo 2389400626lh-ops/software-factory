@@ -395,7 +395,10 @@ export async function startUp(
           : {}),
         ...(isDir(join(dirname(defaultStateDir(rt.cwd)), ".factory"))
           ? {
-              configStudio: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
+              configStudio: {
+                factoryDir: dirname(defaultStateDir(rt.cwd)),
+                ...(args.demo ? { writable: false } : {}),
+              },
               benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
               resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }

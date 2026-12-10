@@ -513,7 +513,7 @@ export function configStudioRoutes(
   const supportedModes: ConfigSaveMode[] = writable
     ? opts.proposePr
       ? ["atomic", "pr"]
-      : ["atomic", "pr"]
+      : ["atomic"]
     : [];
   const defaultMode: ConfigSaveMode = opts.defaultMode ?? "atomic";
 

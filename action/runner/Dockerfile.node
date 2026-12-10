@@ -1,0 +1,27 @@
+# Starter verifier (gates-only) runner image for Node.js / TypeScript repositories.
+# Includes Node 24, Python 3.13 (required by the verifier process wrapper), and git.
+# Note: this image is for offline verification gates (`factory baseline`, `factory gate run`),
+# not live agent runs (which also need the agent CLI; see `action/runner/Dockerfile.agent`).
+#
+# Build from your repository root using the image tag written into `.factory/runners/default.yaml`
+# (typically `<repo>-factory-runner:latest`). Add a `.dockerignore` excluding `.git` and `node_modules`
+# so Docker does not upload them in the build context:
+#   docker build -f action/runner/Dockerfile.node -t <repo>-factory-runner:latest .
+#
+# Then add a runner `setup` step in `.factory/runners/default.yaml` to link pre-installed deps:
+#   setup: ["cp -R /opt/deps/node_modules ./node_modules"]
+FROM node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS node
+
+FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /opt/deps
+WORKDIR /opt/deps
+# Pre-install dependencies outside the offline sandbox (uncomment for your lockfile):
+# COPY package.json package-lock.json ./
+# RUN npm ci --ignore-scripts && chmod -R a+rX /opt/deps
+ENV HOME=/tmp

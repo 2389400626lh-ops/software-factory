@@ -1,6 +1,6 @@
-# Factory gates (GitHub Action)
+# GitHub Action: verify AI-generated pull requests with offline gates
 
-`action.yml` runs `factory gate run --pr <the triggering PR>` in a workflow: the factory's gates on the pull request, in a Docker verifier sandbox, with the evidence card published as the "Factory gates" check run and the run's ledger entry uploaded as a workflow artifact (`factory-ledger-<pr>-<run id>-<attempt>`) for `factory ledger import`.
+`action.yml` runs `factory gate run --pr <the triggering PR>` in a workflow: the factory's gates on the pull request, in a Docker verifier sandbox, with the gate summary published as the "Factory gates" check run and the run's ledger entry uploaded as a workflow artifact (`factory-ledger-<pr>-<run id>-<attempt>`) for `factory ledger import`.
 
 - `examples/factory-gates.yml`: the workflow to copy into `.github/workflows/`. It runs on `pull_request_target`, so the workflow and the checkout come from the base branch, and asks for `checks: write` plus reads.
 - `runner/Dockerfile`: the `factory-ci` runner image (Bun 1.4.5, Node 24, the workspace's packages), both base images pinned by digest.
