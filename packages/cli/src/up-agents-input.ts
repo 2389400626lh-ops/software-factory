@@ -1,5 +1,5 @@
 import type { TeamOptions } from "@agentrail/server";
-import type { Coordinator, Result, workflowEngine } from "@agentrail/workflow";
+import type { Coordinator, Result, WorkItemRequest, workflowEngine } from "@agentrail/workflow";
 import type { RoutedCoordinator } from "./up-agents-types.ts";
 
 /**
@@ -10,16 +10,28 @@ export function routed(
   coordinator: Coordinator,
   engine: ReturnType<typeof workflowEngine>,
   gate: InputGate,
+  localRepo?: string,
 ): RoutedCoordinator {
   const refused = () =>
     Promise.resolve({
       ok: false as const,
       error: { code: "unavailable", message: "factory up is starting or stopping: try again" },
     });
+  function forRepo<T>(request: WorkItemRequest, work: (r: WorkItemRequest) => Promise<Result<T>>) {
+    return gate.run(async (): Promise<Result<T>> => {
+      if (!localRepo) return work(request);
+      if (request.repo !== undefined && request.repo !== localRepo)
+        return {
+          ok: false,
+          error: { code: "invalid_repo", message: `this factory serves only ${localRepo}` },
+        };
+      return work({ ...request, repo: localRepo });
+    }, refused);
+  }
   const out: RoutedCoordinator = {
-    submitWorkItem: (r) => gate.run(() => coordinator.submitWorkItem(r), refused),
+    submitWorkItem: (r) => forRepo(r, (request) => coordinator.submitWorkItem(request)),
     recordIntake: (p) => gate.run(() => coordinator.recordIntake(p), refused),
-    estimate: (r) => gate.run(() => coordinator.estimate(r), refused),
+    estimate: (r) => forRepo(r, (request) => coordinator.estimate(request)),
     act: (runId, action, actor, key, ...rest: unknown[]) =>
       gate.run(async () => {
         if (out.fallback && (await engine.view(runId)) === null) return out.fallback(runId, action);

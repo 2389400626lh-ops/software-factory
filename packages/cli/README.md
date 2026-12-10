@@ -307,6 +307,38 @@ bun packages/cli/src/bin.ts up --agents --owner <your-github-login> --dev-unsafe
 
 Gates run in the 1a verifier (`@agentrail/verify`'s `createGatePassRunner`): the pushed change is read with local git, each `gate.*` event is recorded through the engine, waivers and resolutions in the run's log count, and a failed pass goes back to the agent as structured feedback. The pass is published as the "Factory gates" check run once the draft pull request exists. Blobs (plans, triage results, transcripts, gate evidence) live in `<state-dir>/evidence/`.
 
+### `factory up --agents --local`
+
+Run real agents against the Git checkout containing `.factory/`. Run `factory init` if you need
+that configuration. The checkout needs a commit at `HEAD`. Use the usual agent sandbox, verifier,
+`factory-net` and model credentials for your workflow. A GitHub remote, App and token are optional.
+
+```sh
+factory up --agents --local
+```
+
+In a second terminal, or from **New work item** in the web app, submit a task.
+
+```sh
+factory run "Fix bug" --follow
+```
+
+The coordinator uses the committed `HEAD` as the base and agents push their work to run refs in
+a private bare repository under the state directory (default `.factory-local/local/`). The
+configured offline gates still run on the pushed commit. Local mode skips GitHub intake, check
+gates backed by the forge, and post-merge verification. The standard review policies ask the
+local factory owner to approve the exact change, including on a checkout with GitHub CODEOWNERS.
+
+When `--follow` prints an approval URL, open its **Decision** tab to review and approve. If the
+workflow asks for plan approval first, run the same command again after that decision to follow
+the existing run to change review. To inspect the patch before approving, use the base and head
+SHAs from the run with `git --git-dir=.factory-local/local/local-checkout.git diff <base-sha> <head-sha>`.
+
+After change approval, the coordinator creates `factory/approved/<run-id>` in your checkout's Git
+repository at the approved SHA. The checkout stays on its current branch and keeps any staged or
+unstaged edits. Inspect the result with `git show factory/approved/<run-id>` and apply it with
+`git merge factory/approved/<run-id>` when ready.
+
 ## `factory github-app`
 
 - `factory github-app create [--org <org>] [--preset 1a|1b] [--webhook-url <url>] [--ghes <host>] [--name <name>] [--no-wait]` opens GitHub's App registration page, saves the credentials locally (`@agentrail/github-app`), and prints the install link. By default it then waits for the installation and saves its id; `--no-wait` returns after printing the link.

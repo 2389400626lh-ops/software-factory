@@ -104,6 +104,8 @@ import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
 import { coordinatorFilteredDomain } from "./up-filtered.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import { repoResolver, resolverInputs } from "./up-github.ts";
+import { wireLocalEffectors } from "./up-local-agents.ts";
+import { openLocalGit } from "./up-local-git.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import { spendOf, startModelProxy } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain } from "./up-people.ts";
@@ -201,14 +203,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   const blobs = directoryBlobStore(
     join(input.stateDir, existsSync(join(input.stateDir, "replica.sqlite")) ? "blobs" : "evidence"),
   );
-  const gitAuth = rt.gitAuth ?? gitAuthFor(connection.tokenProvider, web);
-  const cloneUrl = rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`);
-  const changes = gitChangeSource({
-    cloneUrl,
-    gitAuth,
-    cacheDir: join(input.stateDir, "changes"),
-    author: { login: bot.login, kind: "bot" },
-  });
+  const gitAuth = connection && (rt.gitAuth ?? gitAuthFor(connection.tokenProvider, web));
 
   // 5. The proxies. factory-net first: without it no agent can clone.
   let gitProxy = rt.gitProxy;
@@ -230,6 +225,28 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     if (!supervised.ok) fail(`the git proxy didn't start: ${supervised.error.message}`);
     gitProxy = (supervised as Extract<typeof supervised, { ok: true }>).value.proxy;
   }
+  let local: Awaited<ReturnType<typeof openLocalGit>> | undefined;
+  const stopGit = async () => {
+    if (supervised?.ok) await supervised.value.close();
+    await local?.close();
+  };
+  if (args.local) {
+    try {
+      local = await openLocalGit(input.root, input.stateDir, now);
+    } catch (error) {
+      await stopGit();
+      throw error;
+    }
+  }
+  const cloneUrl = local
+    ? () => local.bare
+    : (rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`));
+  const changes = gitChangeSource({
+    cloneUrl,
+    ...(gitAuth && { gitAuth }),
+    cacheDir: join(input.stateDir, "changes"),
+    author: { login: bot.login, kind: "bot" },
+  });
   const modelProxy = await startModelProxy({
     env,
     log: warn,
@@ -249,29 +266,34 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
         }
       : {}),
     now,
+  }).catch(async (error: unknown) => {
+    await stopGit();
+    throw error;
   });
   const stopProxies = async () => {
     await mcp?.close().catch((error: unknown) => warn(`MCP: ${String(error)}`));
     await modelProxy.close();
-    if (supervised?.ok) await supervised.value.close();
+    await stopGit();
   };
   if (modelProxy.providers.length === 0)
     warn(
       "no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call",
     );
 
-  const wiredEffectors = wireAgentEffectors({
-    stateDir: input.stateDir,
-    rt,
-    github,
-    repoOwner,
-    bot,
-    source,
-    now,
-    warn,
-    changes,
-    pushWiring,
-  });
+  const wiredEffectors = local
+    ? wireLocalEffectors(local)
+    : wireAgentEffectors({
+        stateDir: input.stateDir,
+        rt,
+        github,
+        repoOwner,
+        bot,
+        source,
+        now,
+        warn,
+        changes,
+        pushWiring,
+      });
   const { effectors, checks } = wiredEffectors;
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
@@ -519,8 +541,8 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
       github,
       ...(judge && typeof judge !== "string" ? { judge } : {}),
     }),
-    verifier: rt.verifier ?? { isolation: "docker", gitAuth },
-    checks,
+    verifier: rt.verifier ?? { isolation: "docker", ...(gitAuth && { gitAuth }) },
+    ...(checks && { checks }),
     now,
     onWarning: warn,
   });
@@ -535,13 +557,14 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     return { limits: view.limits ?? limitsOf(workflow), workflow };
   }
   const resolveGitCredential: AgentStageDeps["gitCredential"] =
+    local?.credential ??
     rt.gitCredential ??
     (async (_repo, signal) => {
-      const provider = connection.tokenProvider;
-      if (provider.getTokenWithExpiry) {
+      const provider = connection?.tokenProvider;
+      if (provider?.getTokenWithExpiry) {
         const result = await provider.getTokenWithExpiry(signal);
         if (result.ok) return result;
-      } else {
+      } else if (provider) {
         // Static and legacy providers have no expiry metadata. Re-read them periodically.
         const result = await provider.getToken(signal);
         if (result.ok)
@@ -594,13 +617,16 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   // One reader for everything read back from GitHub (reviews, the merge queue, checks after the
   // merge, reverts), so they share its rate-limit backoff.
   const intakeStop = new AbortController();
-  const readBack = reader(connection, { until: 0, failures: 0 }, now, intakeStop.signal, warn);
-  const observer = createForgeObserver({
-    get: readBack.get,
-    runs: engine,
-    now,
-    ...(rt.liveGraceMs === undefined ? {} : { graceMs: rt.liveGraceMs }),
-  });
+  const readBack =
+    connection && reader(connection, { until: 0, failures: 0 }, now, intakeStop.signal, warn);
+  const observer =
+    readBack &&
+    createForgeObserver({
+      get: readBack.get,
+      runs: engine,
+      now,
+      ...(rt.liveGraceMs === undefined ? {} : { graceMs: rt.liveGraceMs }),
+    });
   // The integrator's bare caches and scratch clones live under the state directory; a crash's
   // leftover scratch goes before anything integrates (P2-R3b L14).
   // Factory MCP holds (P2-F58, F60, F69; R3e N1), read from the engine's store, so they apply from
@@ -621,9 +647,9 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     executor,
     gates,
     effectors,
-    observer,
+    ...(observer && { observer }),
     ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
-    resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
+    resolveRepo: local?.resolveRepo ?? rt.resolveRepo ?? repoResolver(github, host),
     ...(contextPrompt || profiles ? { requestOptions } : {}),
     ...(previews ? { previews: previews.publish } : {}),
     // The one live-session ring (ADR-0020 §5): the dispatcher's `sessionEvents` writes it, and
@@ -672,7 +698,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     // that may push only the stage's integration ref (P2-37b).
     integrator: createGitBranchIntegrator({
       proxy: gitProxy as GitProxy,
-      cloneUrl,
+      cloneUrl: local ? () => local.url : cloneUrl,
       gitCredential: plan ? gitCredential : soloCredential,
       cacheDir: integrateDir,
     }),
@@ -692,7 +718,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
     // submit after the first `team_policy.set` would be refused `stale_policy`.
     // A built-in the team policy refuses is left out with a warning, not a failed compile (P2-F82).
-    ...wireAdmission({ ...admission, warn }),
+    ...(local ? {} : wireAdmission({ ...admission, warn })),
   });
 
   return startAgentsRuntime(input, config, {

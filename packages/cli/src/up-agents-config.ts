@@ -21,6 +21,8 @@ import type { wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { type BotIdentity, botIdentity, repositoryOwner } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
 import { loadIntegrations } from "./up-integrations.ts";
+import { LOCAL_BOT, localFactory } from "./up-local-agents.ts";
+import { LOCAL_REPO } from "./up-local-git.ts";
 import type { wireMcp } from "./up-mcp.ts";
 import { agentStagesOf, loadPricesFile, warnUnpricedModels } from "./up-model-proxy.ts";
 import { agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
@@ -159,7 +161,7 @@ export async function loadAgentsConfig(
     return fail(
       `.factory/ doesn't compile:\n${compiled.error.map((e) => `  ${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`).join("\n")}`,
     );
-  const factory = compiled.value;
+  const factory = args.local ? localFactory(compiled.value, input.owner) : compiled.value;
 
   // Prices: `--prices <file>` lets the model proxy enforce each run's dollar cap. Without a
   // price a model keeps only the token cap, and the warning says which workflows that affects.
@@ -181,7 +183,7 @@ export async function loadAgentsConfig(
         workflow: w.pin.name,
       })),
     ),
-  ];
+  ].filter((source) => !args.local || !source.type.startsWith("github."));
 
   // The integrations' settings and secrets (P2-39), all checked before anything starts. Nothing
   // is read from the credential store unless something is configured.
@@ -245,33 +247,42 @@ export async function loadAgentsConfig(
     );
 
   // 3. GitHub: the connection, the bot, the repositories.
-  const connection =
-    rt.connection ??
-    (await upConnection(args.app, rt.credentials, env.GITHUB_TOKEN, args.githubToken));
+  const connection = args.local
+    ? undefined
+    : (rt.connection ??
+      (await upConnection(args.app, rt.credentials, env.GITHUB_TOKEN, args.githubToken)));
   const github: GitHubClient = createGitHubClient({
-    baseUrl: connection.baseUrl,
-    tokenProvider: connection.tokenProvider,
-    ...(connection.fetch ? { fetch: connection.fetch } : {}),
+    baseUrl: connection?.baseUrl ?? "https://github.invalid",
+    tokenProvider: connection?.tokenProvider ?? {
+      readOnly: true,
+      getToken: async () => ({
+        ok: false,
+        error: { status: 0, message: "--local has no GitHub connection" },
+      }),
+    },
+    ...(connection?.fetch ? { fetch: connection.fetch } : {}),
   });
-  const host = connection.host;
+  const host = connection?.host ?? "local";
   const web = host === "github.com" ? "https://github.com" : `https://${host}`;
-  const bot = rt.bot ?? (await defaultBot(github, args, rt));
-  const repos = [
-    ...new Set(
-      [
-        ...(args.repos ?? []),
-        // An issue source's repositories, and the one a push source (Sentry, Linear) works on.
-        ...intakeSources.flatMap((s) => {
-          const listed = s.filter?.repos;
-          const one = s.filter?.repo;
-          return [
-            ...(Array.isArray(listed) ? listed : []),
-            ...(typeof one === "string" ? [one] : []),
-          ];
-        }),
-      ].map(repository),
-    ),
-  ];
+  const bot = args.local ? LOCAL_BOT : (rt.bot ?? (await defaultBot(github, args, rt)));
+  const repos = args.local
+    ? [LOCAL_REPO]
+    : [
+        ...new Set(
+          [
+            ...(args.repos ?? []),
+            // An issue source's repositories, and the one a push source (Sentry, Linear) works on.
+            ...intakeSources.flatMap((s) => {
+              const listed = s.filter?.repos;
+              const one = s.filter?.repo;
+              return [
+                ...(Array.isArray(listed) ? listed : []),
+                ...(typeof one === "string" ? [one] : []),
+              ];
+            }),
+          ].map(repository),
+        ),
+      ];
   const owned = repositoryOwner(repos);
   if (!owned.ok) fail(owned.error.message);
   const repoOwner = (owned as { value: string }).value;
@@ -280,48 +291,49 @@ export async function loadAgentsConfig(
   // join the engine's and the scheduler's.
   const pushSettings = integrations.push;
   const linearSettings = pushSettings?.linear;
-  const pushWiring = pushSettings
-    ? wireIntake({
-        stateDir: input.stateDir,
-        sources: pushSettings.sources,
-        github: { ...connection, repos, botLogin: bot.login },
-        sourceSecrets: pushSettings.sourceSecrets,
-        ...(factoryDoc?.spec?.intake?.admission
-          ? { admission: factoryDoc.spec.intake.admission }
-          : {}),
-        cel: intakeCel,
-        ...(args.hooksPort !== undefined && input.serve
-          ? { hooks: { serve: input.serve, port: args.hooksPort } }
-          : {}),
-        relays: pushSettings.relays.map((r) => ({
-          connection: { origin: r.origin, ...(rt.relayFetch ? { fetch: rt.relayFetch } : {}) },
-          endpoint: { sourceId: r.sourceId, endpointId: r.endpointId, privateKey: r.privateKey },
-        })),
-        ...(linearSettings
-          ? {
-              linear: {
-                sourceId: linearSettings.sourceId,
-                organizationId: linearSettings.organizationId,
-                appUserId: linearSettings.appUserId,
-                poll: linearSettings.poll,
-                client: createLinearClient({
-                  token: () => linearSettings.token(),
-                  fetch: transportFetch,
-                  now,
-                  ...(rt.linearEndpoint
-                    ? {
-                        endpoint: rt.linearEndpoint,
-                        loopbackTest: rt.linearEndpoint.startsWith("http://127.0.0.1"),
-                      }
-                    : {}),
-                }),
-              },
-            }
-          : {}),
-        now,
-        onWarning: warn,
-      })
-    : undefined;
+  const pushWiring =
+    pushSettings && connection
+      ? wireIntake({
+          stateDir: input.stateDir,
+          sources: pushSettings.sources,
+          github: { ...connection, repos, botLogin: bot.login },
+          sourceSecrets: pushSettings.sourceSecrets,
+          ...(factoryDoc?.spec?.intake?.admission
+            ? { admission: factoryDoc.spec.intake.admission }
+            : {}),
+          cel: intakeCel,
+          ...(args.hooksPort !== undefined && input.serve
+            ? { hooks: { serve: input.serve, port: args.hooksPort } }
+            : {}),
+          relays: pushSettings.relays.map((r) => ({
+            connection: { origin: r.origin, ...(rt.relayFetch ? { fetch: rt.relayFetch } : {}) },
+            endpoint: { sourceId: r.sourceId, endpointId: r.endpointId, privateKey: r.privateKey },
+          })),
+          ...(linearSettings
+            ? {
+                linear: {
+                  sourceId: linearSettings.sourceId,
+                  organizationId: linearSettings.organizationId,
+                  appUserId: linearSettings.appUserId,
+                  poll: linearSettings.poll,
+                  client: createLinearClient({
+                    token: () => linearSettings.token(),
+                    fetch: transportFetch,
+                    now,
+                    ...(rt.linearEndpoint
+                      ? {
+                          endpoint: rt.linearEndpoint,
+                          loopbackTest: rt.linearEndpoint.startsWith("http://127.0.0.1"),
+                        }
+                      : {}),
+                  }),
+                },
+              }
+            : {}),
+          now,
+          onWarning: warn,
+        })
+      : undefined;
 
   return {
     documents,

@@ -6,6 +6,8 @@ export interface UpArgs {
   verify?: boolean;
   /** Run agent work (issues, schedules, the New work item form) through the workflow engine. */
   agents?: boolean;
+  /** Use the local Git checkout as the repository and publish approved changes to local branches. */
+  local?: boolean;
   maxAgents?: number;
   /** Allow the local sandbox provider: agents run on this machine without isolation. */
   devUnsafeLocalSandbox?: boolean;
@@ -117,6 +119,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       case "--agents":
         if (inline !== undefined) return { ok: false, message: "--agents takes no value" };
         args.agents = true;
+        break;
+      case "--local":
+        if (inline !== undefined) return { ok: false, message: "--local takes no value" };
+        args.local = true;
         break;
       case "--max-agents": {
         const v = value();
@@ -292,6 +298,8 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         };
     }
   }
+  const localError = localModeError(args);
+  if (localError) return { ok: false, message: localError };
   if (args.githubToken && args.app) return { ok: false, message: "Choose --app or --github-token" };
   if ((args.repos || args.app || args.githubToken) && !args.verify && !args.agents)
     return { ok: false, message: "--repo, --app and --github-token require --verify or --agents" };
@@ -389,7 +397,15 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--local] [--max-agents <n>] [--owner <login>] [--prices <file>] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token]]";
+
+export function localModeError(args: UpArgs): string | undefined {
+  if (!args.local) return undefined;
+  if (!args.agents) return "--local requires --agents";
+  if (args.verify) return "--local runs offline gates and cannot be combined with --verify";
+  if (args.serveWorkers) return "--local runs on this coordinator and cannot serve remote workers";
+  if (args.repos?.length) return "--local uses the current checkout. Omit --repo";
+}
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -405,6 +421,9 @@ up options:
                      runs of the factory's workflows (dev.issue-to-pr). Starts the workflow engine,
                      the model proxy (keys from ANTHROPIC_API_KEY / OPENAI_API_KEY) and the git
                      proxy (factory-net). Combines with --verify.
+  --local            With --agents, use the local Git checkout and offline gates, without GitHub.
+                     Submit from the web app or with factory run. Human-approved commits are
+                     published to factory/approved/<run-id>.
   --max-agents <n>   Maximum concurrent agent runs across pools (default 2).
   --prices <file>    JSON price table mapping model ids or vendor/prefix* to USD per million
                      tokens (enables max_cost_usd caps in the model proxy and list-price

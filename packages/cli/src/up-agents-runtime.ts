@@ -34,6 +34,8 @@ import type { CoordinatorTools } from "./up-factory-mcp-tools.ts";
 import { wireFindings } from "./up-findings.ts";
 import { githubCommentCoordinator } from "./up-intake-github.ts";
 import { intakeWithReplies } from "./up-intake-replies.ts";
+import type { wireLocalEffectors } from "./up-local-agents.ts";
+import { LOCAL_REPO } from "./up-local-git.ts";
 import type { wireMcp } from "./up-mcp.ts";
 import type { ModelProxy } from "./up-model-proxy.ts";
 import { wirePeople } from "./up-people.ts";
@@ -84,7 +86,7 @@ export async function startAgentsRuntime(
     coordinator: WorkflowCoordinator;
     scheduler: ReturnType<typeof createScheduler>;
     intakeStop: AbortController;
-    readBack: ReturnType<typeof reader>;
+    readBack: ReturnType<typeof reader> | undefined;
     gate: InputGate;
     blobs: BlobStore;
     modelProxy: ModelProxy;
@@ -97,7 +99,7 @@ export async function startAgentsRuntime(
     policyImpact: NonNullable<NonNullable<AgentsStarted["server"]["wave4"]>["policyImpact"]>;
     contextPrompt: ReturnType<typeof wireContextPrompt>;
     sessions: LiveSessions;
-    effectors: ReturnType<typeof wireAgentEffectors>;
+    effectors: ReturnType<typeof wireAgentEffectors> | ReturnType<typeof wireLocalEffectors>;
   },
 ): Promise<AgentsStarted> {
   let factoryMcp: ReturnType<typeof wireFactoryMcp> | undefined;
@@ -144,56 +146,57 @@ export async function startAgentsRuntime(
 
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
-  let intake: ReturnType<typeof intakeWithReplies>;
+  let intake: ReturnType<typeof intakeWithReplies> | undefined;
   try {
-    intake = intakeWithReplies({
-      ...connection,
-      repliesPath: join(input.stateDir, `intake-replies-${encodeURIComponent(host)}.json`),
-      monotonic: rt.coreMonotonic ?? (() => performance.now()),
-      cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
-      now,
-      onError: warn,
-      coordinator,
-      // A team's issue requester is the directory user their GitHub id is bound to (P2-F64,
-      // R3d H1), so their own MCP grants and Slack's separation of duties find them.
-      ...(plan ? { requesterDirectory: directory } : {}),
-      sources: intakeSources,
-      ...(factoryDoc?.spec?.intake?.admission
-        ? { admission: factoryDoc.spec.intake.admission }
-        : {}),
-      repos,
-      botLogin: bot.login,
-      cel: intakeCel,
-      async notifyRejected(notice: RejectionNotice) {
-        const result = await comment.apply(
-          {
-            runId: "intake",
-            stage: { id: "intake", attempt: 1 },
-            idempotencyKey: `intake:${notice.deliveryId}`
-              .replace(/[\s<>]/g, "_")
-              .replace(/-{2,}/g, "-"),
-            effect: "github.comment",
-            workItem: {
-              id: "w_intake",
-              title: `Issue #${notice.number}`,
-              source: { type: "github.issue", externalId: `#${notice.number}`, url: notice.url },
-              requester: { kind: "user", id: notice.requester ?? "unknown" },
-              domain: "software",
-              repo: notice.repo,
-              createdAt: new Date(now()).toISOString(),
+    if (connection)
+      intake = intakeWithReplies({
+        ...connection,
+        repliesPath: join(input.stateDir, `intake-replies-${encodeURIComponent(host)}.json`),
+        monotonic: rt.coreMonotonic ?? (() => performance.now()),
+        cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
+        now,
+        onError: warn,
+        coordinator,
+        // A team's issue requester is the directory user their GitHub id is bound to (P2-F64,
+        // R3d H1), so their own MCP grants and Slack's separation of duties find them.
+        ...(plan ? { requesterDirectory: directory } : {}),
+        sources: intakeSources,
+        ...(factoryDoc?.spec?.intake?.admission
+          ? { admission: factoryDoc.spec.intake.admission }
+          : {}),
+        repos,
+        botLogin: bot.login,
+        cel: intakeCel,
+        async notifyRejected(notice: RejectionNotice) {
+          const result = await comment.apply(
+            {
+              runId: "intake",
+              stage: { id: "intake", attempt: 1 },
+              idempotencyKey: `intake:${notice.deliveryId}`
+                .replace(/[\s<>]/g, "_")
+                .replace(/-{2,}/g, "-"),
+              effect: "github.comment",
+              workItem: {
+                id: "w_intake",
+                title: `Issue #${notice.number}`,
+                source: { type: "github.issue", externalId: `#${notice.number}`, url: notice.url },
+                requester: { kind: "user", id: notice.requester ?? "unknown" },
+                domain: "software",
+                repo: notice.repo,
+                createdAt: new Date(now()).toISOString(),
+              },
+              params: {
+                number: notice.number,
+                body:
+                  REJECTION[notice.reason] ??
+                  `The factory didn't start work on this issue (${notice.reason}).`,
+              },
             },
-            params: {
-              number: notice.number,
-              body:
-                REJECTION[notice.reason] ??
-                `The factory didn't start work on this issue (${notice.reason}).`,
-            },
-          },
-          intakeStop.signal,
-        );
-        if (!result.ok) throw new Error(result.error.message);
-      },
-    });
+            intakeStop.signal,
+          );
+          if (!result.ok) throw new Error(result.error.message);
+        },
+      });
   } catch (error) {
     // An intake source the poller can't use: stop what already started, then report it.
     await stopProxies();
@@ -201,15 +204,17 @@ export async function startAgentsRuntime(
   }
 
   // 10. GitHub reviews into approvals: a team's through its directory, the lookup Slack uses too.
-  const reviews = createReviewBridge({
-    get: readBack.get,
-    runs: engine,
-    coordinator,
-    identities: { [owner.id.toLowerCase()]: owner },
-    ...(plan ? { directory } : {}),
-    now,
-    onWarning: warn,
-  });
+  const reviews =
+    readBack &&
+    createReviewBridge({
+      get: readBack.get,
+      runs: engine,
+      coordinator,
+      identities: { [owner.id.toLowerCase()]: owner },
+      ...(plan ? { directory } : {}),
+      now,
+      onWarning: warn,
+    });
 
   const telemetry = runTelemetry({
     env,
@@ -259,7 +264,7 @@ export async function startAgentsRuntime(
       });
     } catch (error) {
       intakeStop.abort();
-      await intake.close().catch(() => undefined);
+      await intake?.close().catch(() => undefined);
       await stopProxies();
       await telemetry.close();
       return fail(`can't serve workers: ${error instanceof Error ? error.message : String(error)}`);
@@ -273,7 +278,7 @@ export async function startAgentsRuntime(
       await (rt.startupSweep ? rt.startupSweep(sweep) : sweep());
     } catch (error) {
       intakeStop.abort();
-      await intake.close().catch(() => undefined);
+      await intake?.close().catch(() => undefined);
       await stopProxies();
       await telemetry.close();
       return fail(
@@ -301,7 +306,7 @@ export async function startAgentsRuntime(
     } catch (error) {
       await serving?.close();
       intakeStop.abort();
-      await intake.close().catch(() => undefined);
+      await intake?.close().catch(() => undefined);
       await stopProxies();
       await telemetry.close();
       return fail(error instanceof Error ? error.message : String(error));
@@ -392,7 +397,7 @@ export async function startAgentsRuntime(
     await people?.stop().catch(() => undefined);
     await serving?.close();
     intakeStop.abort();
-    await intake.close().catch(() => undefined);
+    await intake?.close().catch(() => undefined);
     await stopProxies();
     await telemetry.close();
     return fail(`can't start: ${error instanceof Error ? error.message : String(error)}`);
@@ -432,13 +437,13 @@ export async function startAgentsRuntime(
     void loop();
   }
   async function pollAll() {
-    await intake.poll();
-    await reviews.poll();
+    await intake?.poll();
+    await reviews?.poll();
     await pushIntake?.poll();
   }
   /** A scan that starts now: one already in flight is waited for first. */
   async function pollOnce() {
-    await intake.poll();
+    await intake?.poll();
     await pushIntake?.poll();
     await pollAll();
   }
@@ -462,7 +467,7 @@ export async function startAgentsRuntime(
   const link = people?.link;
 
   return {
-    coordinator: routed(coordinator, engine, gate),
+    coordinator: routed(coordinator, engine, gate, args.local ? LOCAL_REPO : undefined),
     blobs,
     workflows: () => workflowsResponse(factory),
     factory,
@@ -598,7 +603,7 @@ export async function startAgentsRuntime(
         dispatcher: scheduler.workers,
       });
       schedulerRun = scheduler.run(stop.signal);
-      every(rt.intervalMs ?? 30_000, pollAll);
+      if (intake || reviews || pushIntake) every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
       if (args.factoryMcpOrigin && plan?.httpsData && plan.https) {
         await factoryMcp.invalidateRemote();
@@ -633,7 +638,7 @@ export async function startAgentsRuntime(
           owner: plan.tailnet.owner,
         });
       }
-      checks.start(rt.pollMs ?? 1000);
+      checks?.start(rt.pollMs ?? 1000);
       // Its failures are warnings, and the next tick retries the window.
       void findings.start();
       // Slack's Socket Mode connection and the notification outbox, now the server listens.
@@ -660,8 +665,8 @@ export async function startAgentsRuntime(
         stop.abort();
         intakeStop.abort();
         for (const t of timers) clearTimeout(t);
-        await intake.close().catch(() => undefined);
-        await checks.close();
+        await intake?.close().catch(() => undefined);
+        await checks?.close();
         await schedulerRun;
         await findings.close();
         await watchRuns().catch(() => undefined);
