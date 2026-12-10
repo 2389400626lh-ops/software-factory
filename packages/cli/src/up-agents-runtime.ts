@@ -533,6 +533,11 @@ export async function startAgentsRuntime(
               teamSubject: mcp.teamSubject,
               // wireMcp tells the engine itself once a grant is stored (connectionsChanged).
             },
+            // The Connections screen's live test; up.ts adds the .factory/ directory.
+            mcpSetup: {
+              deployed: mcp.deployedServers,
+              probe: gated(gate, { probe: mcp.probe }).probe,
+            },
           }
         : {}),
       ...(people?.push

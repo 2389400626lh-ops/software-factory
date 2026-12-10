@@ -27,6 +27,7 @@ import type { Fence } from "@agentrail/core";
 import {
   type GatewayDeployment,
   type GatewayHostPin,
+  listGatewayTools,
   RetryableGatewayStartError,
   superviseGateway,
 } from "@agentrail/mcp-gateway";
@@ -34,6 +35,7 @@ import { allowedOutboundUrl } from "@agentrail/net/outbound";
 import { type OutboundTransport, outboundTransport } from "@agentrail/net/outbound-transport";
 import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
 import type { ResolveSandboxSecret } from "@agentrail/sandbox/gateway";
+import type { McpProbeInput, McpProbeResult } from "@agentrail/server";
 import type { LeaseMcpAccess } from "@agentrail/sync";
 import {
   type AccessRecord,
@@ -58,6 +60,8 @@ const BROKER_ISSUER = "https://broker.factory.internal";
 const AUDIENCE = "https://gateway.factory.internal";
 const CLIENT_ID = "factory-mcp-gateway";
 const RUN_JWKS = "/run-jwks.json";
+/** How long a connection test's run token and broker lease live. */
+const PROBE_TTL_SECONDS = 60;
 
 type Binding = NonNullable<SandboxSpec["secretBindings"]>[number];
 
@@ -609,7 +613,121 @@ export async function wireMcp(options: McpWireOptions) {
       };
     }
 
+    /**
+     * The Connections screen's live test: a run-like identity scoped to exactly `input.tools` on
+     * `input.server` lists what it can see through the running gateway. The token is minted for
+     * this call only (60 seconds), registered with the broker as its own run so the gateway's
+     * token exchange works as it does for an attempt, sent only to the gateway on loopback, and
+     * the run is ended (its upstream tokens revoked) before this returns. Nothing returned
+     * carries the token.
+     */
+    async function probe(input: McpProbeInput, signal: AbortSignal): Promise<McpProbeResult> {
+      const upstream = upstreams.get(input.server);
+      const deployed = selected.get(input.server);
+      if (!upstream || !deployed)
+        return { ok: false, code: "not_deployed", message: "not in the gateway deployment" };
+      const outside = input.tools.filter((tool) => !deployed.has(tool));
+      if (outside.length)
+        return {
+          ok: false,
+          code: "not_deployed",
+          message: `tools the running deployment doesn't include: ${outside.join(", ")}`,
+        };
+      if (!input.tools.length || !input.profile)
+        return { ok: false, code: "not_deployed", message: "no tools to test" };
+      try {
+        checkGateway(signal);
+      } catch {
+        return { ok: false, code: "unavailable", message: "the MCP gateway isn't running" };
+      }
+      const subject = typeof actor === "string" ? actor : `bot:${options.team}`;
+      const runId = `connection-test-${randomUUID()}`;
+      const at = now();
+      const lease = {
+        id: `connection-test-${randomUUID()}`,
+        startedAt: at,
+        expiresAt: at + PROBE_TTL_SECONDS,
+        timeLimitSeconds: PROBE_TTL_SECONDS,
+      };
+      // As openAttempt: a `requester` server uses the person's own grant when there is one.
+      const personal =
+        upstream.grant === "requester" && input.requester?.startsWith("user:")
+          ? input.requester
+          : undefined;
+      const allowed: Record<string, AllowedServer> = Object.create(null);
+      allowed[input.server] = {
+        resource: upstream.resource,
+        scopes: upstream.scopes,
+        tools: [...input.tools],
+        ...(personal ? { subject: personal } : {}),
+      };
+      // Whose grant the test used, as the screen shows it.
+      const shown = personal ?? subject;
+      let registered = false;
+      try {
+        const { token, claims } = await mintRunToken(runKeys.current(), {
+          issuer: RUN_ISSUER,
+          audience: AUDIENCE,
+          runId,
+          lease,
+          team: options.team,
+          profile: input.profile,
+          actor: subject,
+          allowed,
+          now: at,
+          ttlSeconds: PROBE_TTL_SECONDS,
+        });
+        const started = await broker.startRun({
+          id: runId,
+          actor: subject,
+          jti: claims.jti,
+          exp: claims.exp,
+          lease,
+          resources: requiredConnections(allowed),
+        });
+        if (started.status === "needs_connection")
+          return { ok: false, code: "needs_connection", message: "", subject: shown };
+        if (started.status !== "registered")
+          return {
+            ok: false,
+            code: "unavailable",
+            message: "the broker refused the test",
+            subject: shown,
+          };
+        registered = true;
+        checkGateway(signal);
+        const listed = await listGatewayTools({
+          url: `http://127.0.0.1:${hostPort}/mcp`,
+          token,
+          fetch: (url, init) => fetch(url, init),
+          signal,
+          prefix: input.server,
+        });
+        if (!listed.ok)
+          return {
+            ok: false,
+            code: listed.error.code === "aborted" ? "timeout" : listed.error.code,
+            message: listed.error.status === undefined ? "" : `HTTP ${listed.error.status}`,
+            subject: shown,
+          };
+        return { ok: true, tools: listed.tools, subject: shown, ttlSeconds: PROBE_TTL_SECONDS };
+      } catch {
+        return {
+          ok: false,
+          code: "unavailable",
+          message: "the test couldn't start",
+          subject: shown,
+        };
+      } finally {
+        if (registered) await broker.endRun(runId).catch(() => undefined);
+      }
+    }
+
     return {
+      /** The connection test (`McpSetupOptions.probe`). */
+      probe,
+      /** The servers the running gateway serves (`McpSetupOptions.deployed`). */
+      deployedServers: () => [...selected.keys()],
       useCredentialLane(enter: EnterCredentialLane) {
         enterLane = enter;
       },

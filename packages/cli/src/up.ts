@@ -430,6 +430,13 @@ export async function startUp(
                 factoryDir: dirname(defaultStateDir(rt.cwd)),
                 ...(args.demo ? { writable: false } : {}),
               },
+              // MCP server setup writes .factory/ like Config Studio; the live test comes from
+              // the MCP deployment (agents.server.mcpSetup), when one is running.
+              mcpSetup: {
+                ...agents?.server.mcpSetup,
+                factoryDir: dirname(defaultStateDir(rt.cwd)),
+                ...(args.demo ? { writable: false } : {}),
+              },
               benchmarks: {
                 factoryDir: dirname(defaultStateDir(rt.cwd)),
                 ...(agents ? { prices: agents.modelProxy.prices } : {}),
@@ -439,6 +446,7 @@ export async function startUp(
             }
           : {
               configStudio: { writable: false },
+              mcpSetup: { ...agents?.server.mcpSetup },
               benchmarks: {},
               resources: {},
             }),

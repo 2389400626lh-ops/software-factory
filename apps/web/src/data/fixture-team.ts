@@ -17,6 +17,7 @@ import type { ContextWrite, PolicyWrite, Result } from "./client.ts";
 import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND, NOT_SERVED } from "./client.ts";
 import { createDemoConnections } from "./demo/connections.ts";
 import { createDemoContext, type DemoWrite } from "./demo/context.ts";
+import { createDemoMcpSetup } from "./demo/mcp-setup.ts";
 import { DEMO_DIRECTORY } from "./demo/team.ts";
 import { createDemoPolicy, demoBudgets, demoFindings } from "./demo/wave4-team.ts";
 import type { Scheduler } from "./fixture-client.ts";
@@ -76,6 +77,12 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
     o.connectFlows ? { flows: o.connectFlows } : {},
   );
   const context = createDemoContext(o.scheduler.now);
+  const mcpSetup = createDemoMcpSetup();
+  /** As the server's rule: Config Studio's write permission and the team's connections */
+  const mayWriteMcp = () => {
+    const v = o.viewer();
+    return (may(v, "team_policy.manage") || may(v, "nodes.manage")) && may(v, "connections.manage");
+  };
   const policy = createDemoPolicy(o.scheduler.now);
   /** Maintainers and admins are the findings report's audience (ADR-0015's roles, expanded) */
   const reportFor = () => {
@@ -144,6 +151,51 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
         };
         cancel = o.scheduler.after(0, () => play(0));
       });
+    },
+
+    getMcpSetup() {
+      if (!o.team) return wait(noTeam);
+      const replica = isReplica(o.node());
+      return wait({
+        ok: true as const,
+        value: {
+          ...mcpSetup.get(
+            !replica && mayWriteMcp(),
+            !replica && may(o.viewer(), "work_items.create"),
+          ),
+          ...(replica
+            ? {
+                readOnly: {
+                  code: "replica",
+                  reason: "This is a read-only replica: add MCP servers on the coordinator.",
+                },
+              }
+            : {}),
+        },
+      });
+    },
+
+    saveMcpServer(server, body) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      if (!mayWriteMcp())
+        return wait({ ok: false as const, error: "Your role can't add MCP servers here." });
+      return wait({ ok: true as const, value: mcpSetup.save(server, body) });
+    },
+
+    testMcpConnection(server, request) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      if (!may(o.viewer(), "work_items.create"))
+        return wait({ ok: false as const, error: "Your role can't run a connection test." });
+      const result = mcpSetup.test(server, request, o.scheduler.now());
+      return wait(
+        result
+          ? { ok: true as const, value: result }
+          : { ok: false as const, error: "This factory has no server by that name" },
+      );
     },
 
     pushKey: () =>

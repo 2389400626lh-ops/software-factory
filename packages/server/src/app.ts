@@ -58,6 +58,7 @@ import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
 import type { DemoTeam } from "./demo.ts";
 import { directoryCommand, nodeGrant } from "./directory-request.ts";
+import { MCP_SETUP_ROUTES, type McpSetupOptions, mcpSetupRoutes } from "./mcp-setup-routes.ts";
 import { mountPhase4Views, type Phase4ViewsOptions, phase4Viewer } from "./phase4-views/index.ts";
 import { blobPolicies } from "./policies.ts";
 import { type PolicyRoutesOptions, policyRoutes } from "./policy-routes.ts";
@@ -128,6 +129,11 @@ export interface AppOptions {
   wave4?: PolicyRoutesOptions;
   /** P2-38: `TEAM_API_ROUTES.connect` and `connections`, over the running broker (P2-30). */
   connections?: ConnectionsOptions;
+  /**
+   * MCP server setup (add or update a server and its per-profile tool allowlists in `.factory/`)
+   * and the live scoped tool test (`MCP_SETUP_ROUTES`).
+   */
+  mcpSetup?: McpSetupOptions;
   /** P2-38: web push registrations (`pushKey`, `pushSubscriptions`, `pushSubscription`; P2-31). */
   push?: PushOptions;
   /**
@@ -1215,6 +1221,14 @@ export function createApp(options: AppOptions) {
     solo: (c) => !team?.replica && !c.get("caller") && c.env?.listener !== "tailnet",
     stillMay,
   });
+  mcpSetupRoutes(app, options.mcpSetup, {
+    error,
+    jsonBody,
+    caller: coordinatorCaller,
+    solo: (c) => !team?.replica && !c.get("caller") && c.env?.listener !== "tailnet",
+    replica: Boolean(team?.replica),
+    me: options.me,
+  });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
   configStudioRoutes(app, options.configStudio, {
     error,
@@ -1289,6 +1303,12 @@ export function createApp(options: AppOptions) {
       [API_ROUTES.configValidate, "POST"],
       [API_ROUTES.configTestFilter, "POST"],
       [API_ROUTES.configApply, "POST"],
+    );
+  if (options.mcpSetup)
+    allowed.push(
+      [MCP_SETUP_ROUTES.servers, "GET, HEAD"],
+      [MCP_SETUP_ROUTES.server, "PUT"],
+      [MCP_SETUP_ROUTES.test, "POST"],
     );
   if (options.benchmarks)
     allowed.push(

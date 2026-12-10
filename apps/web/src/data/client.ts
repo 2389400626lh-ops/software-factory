@@ -6,6 +6,7 @@
  * Screens only ever talk to this interface, and ask `capabilities` before offering a control the
  * current client can't carry out.
  */
+
 import type {
   ActionRefusal,
   AddBenchmarkCaseRequest,
@@ -60,6 +61,14 @@ import type {
 import type { Viewer } from "../model/access.ts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
+import type {
+  McpSaveFailure,
+  McpSaveResult,
+  McpServerPut,
+  McpSetup,
+  McpTestRequest,
+  McpTestResult,
+} from "../model/mcp-setup.ts";
 import type { SessionState } from "../model/session.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
 import type {
@@ -298,6 +307,18 @@ export interface FactoryClient {
     onPrompt: (prompt: ConnectPrompt) => void,
     signal?: AbortSignal,
   ): Promise<Result>;
+  /**
+   * MCP server setup: the servers factory.yaml declares, each profile's tool allowlists, and
+   * whether this viewer may add servers or test here. Absent: this client has no setup.
+   */
+  getMcpSetup?(): Promise<Result<McpSetup>>;
+  /** Adds or replaces one MCP server and its per-profile tools; a failure may name fields */
+  saveMcpServer?(
+    server: string,
+    body: McpServerPut,
+  ): Promise<{ ok: true; value: McpSaveResult } | ({ ok: false } & McpSaveFailure)>;
+  /** The live scoped tool listing through the running gateway */
+  testMcpConnection?(server: string, request: McpTestRequest): Promise<Result<McpTestResult>>;
   /** The coordinator's VAPID public key; fails with `PUSH_OFF` when web push is off */
   pushKey(): Promise<Result<PushKeyResponse>>;
   /** Registers this browser's push subscription for the viewer */

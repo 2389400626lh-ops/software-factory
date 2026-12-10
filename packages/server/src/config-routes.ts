@@ -106,7 +106,7 @@ function sha256(text: string): Sha256 {
   return `sha256:${createHash("sha256").update(text).digest("hex")}` as Sha256;
 }
 
-function resolveFactoryRoot(dir: string): string {
+export function resolveFactoryRoot(dir: string): string {
   const abs = resolve(dir);
   if (abs.endsWith(`${sep}.factory`) || existsSync(join(abs, "factory.yaml"))) return abs;
   const child = join(abs, ".factory");
@@ -152,7 +152,7 @@ export function normalizeConfigRelPath(raw: string): string | null {
   return clean;
 }
 
-function confinedPath(factoryRoot: string, relPath: string): string | null {
+export function confinedPath(factoryRoot: string, relPath: string): string | null {
   const norm = normalizeConfigRelPath(relPath);
   if (!norm) return null;
   const target = resolve(factoryRoot, norm);
@@ -186,7 +186,7 @@ function parseAgentFrontmatter(
   }
 }
 
-function listTree(factoryRoot: string): ConfigTreeEntry[] {
+export function listTree(factoryRoot: string): ConfigTreeEntry[] {
   if (!existsSync(factoryRoot)) return [];
   const entries: ConfigTreeEntry[] = [];
   const walk = (dir: string) => {
@@ -272,7 +272,7 @@ const SAMPLE_WORK: WorkItem = {
   createdAt: "2026-12-06T00:00:00.000Z",
 };
 
-function validateOverlay(
+export function validateOverlay(
   factoryRoot: string | undefined,
   edits: readonly { path: string; content: string }[],
 ): {
@@ -503,7 +503,42 @@ function matchFilterObject(
   return { matched, reasons };
 }
 
-function mayWriteConfig(c: Context<ServerEnv>, replica: boolean): Response | undefined {
+/**
+ * Stages already-validated YAML/JSON documents and applies them atomically to `.factory/` with
+ * `@agentrail/config`'s `applyConfig`, which keeps each document at the path it already has.
+ */
+export async function applyYamlEdits(
+  factoryRoot: string,
+  edits: readonly { path: string; content: string }[],
+): Promise<{ ok: true } | { ok: false; status: 400 | 422; error: string }> {
+  const stageDir = join(
+    tmpdir(),
+    `sf-config-studio-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  try {
+    mkdirSync(stageDir, { recursive: true });
+    for (const f of edits) {
+      const norm = normalizeConfigRelPath(f.path);
+      if (!norm) return { ok: false, status: 400, error: `invalid config path: ${f.path}` };
+      const dst = join(stageDir, norm);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, f.content, "utf8");
+    }
+    const applied = await applyConfig(
+      repoRootFor(factoryRoot),
+      stageDir,
+      async () => {
+        // The caller validated the merged tree (schemas + router CEL) with validateOverlay.
+      },
+      false,
+    );
+    return applied.ok ? { ok: true } : { ok: false, status: 422, error: applied.error };
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+
+export function mayWriteConfig(c: Context<ServerEnv>, replica: boolean): Response | undefined {
   if (replica) return denied(c, "read_only_replica");
   const who = c.get("caller");
   if (!who) return undefined; // Solo local owner
@@ -838,31 +873,8 @@ export function configStudioRoutes(
     const mdEdits = files.filter((f) => /\.md$/i.test(f.path));
 
     if (yamlEdits.length > 0) {
-      const stageDir = join(
-        tmpdir(),
-        `sf-config-studio-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      );
-      try {
-        mkdirSync(stageDir, { recursive: true });
-        for (const f of yamlEdits) {
-          const norm = normalizeConfigRelPath(f.path);
-          if (!norm) return error(c, 400, `invalid config path: ${f.path}`);
-          const dst = join(stageDir, norm);
-          mkdirSync(dirname(dst), { recursive: true });
-          writeFileSync(dst, f.content, "utf8");
-        }
-        const applied = await applyConfig(
-          repoRootFor(factoryRoot),
-          stageDir,
-          async () => {
-            // Validated against v1beta1 schemas + router CEL above.
-          },
-          false,
-        );
-        if (!applied.ok) return error(c, 422, applied.error);
-      } finally {
-        rmSync(stageDir, { recursive: true, force: true });
-      }
+      const applied = await applyYamlEdits(factoryRoot, yamlEdits);
+      if (!applied.ok) return error(c, applied.status, applied.error);
     }
 
     for (const f of mdEdits) {

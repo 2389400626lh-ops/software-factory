@@ -30,6 +30,7 @@ import {
 } from "react";
 import { narrow, type Viewer } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
+import type { McpSetup } from "../model/mcp-setup.ts";
 import type { InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
 import type {
   BlobText,
@@ -40,6 +41,7 @@ import type {
   Unsubscribe,
   WorkItemRow,
 } from "./client.ts";
+import { NOT_SERVED } from "./client.ts";
 import type { FixtureControls } from "./fixture-client.ts";
 
 type Ctx = {
@@ -372,6 +374,24 @@ export function useConnections(): Live<ConnectionsResponse> {
     unwrap(() => client.listConnections()),
     sub,
     "connections",
+  );
+}
+
+/**
+ * MCP server setup (servers, profile allowlists, whether this viewer may add or test). Fails with
+ * `NOT_SERVED` when the client or the server has none.
+ */
+export function useMcpSetup(): Live<McpSetup> {
+  const { client } = useFactory();
+  const sub = useCallback(() => NEVER, []);
+  return useLive(
+    unwrap(() =>
+      client.getMcpSetup
+        ? client.getMcpSetup()
+        : Promise.resolve({ ok: false as const, error: NOT_SERVED }),
+    ),
+    sub,
+    "mcp-setup",
   );
 }
 

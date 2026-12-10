@@ -8,6 +8,14 @@ export {
   lintGatewayConfig,
 } from "./config.ts";
 export {
+  type GatewayProbeCode,
+  type GatewayProbeInput,
+  type GatewayProbeResult,
+  type GatewayTool,
+  listGatewayTools,
+  PROBE_PROTOCOL_VERSION,
+} from "./probe.ts";
+export {
   type DockerGatewayLaunch,
   type GatewayDockerRunner,
   type GatewayHostPin,

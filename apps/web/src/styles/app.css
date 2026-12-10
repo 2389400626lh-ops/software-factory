@@ -1929,6 +1929,83 @@ h3 {
   justify-content: flex-end;
 }
 
+/* MCP setup: the Add MCP server form, allowlists and the live test */
+.sf-mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sf-mcp-form__allow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+}
+.sf-mcp-form__allow legend {
+  padding: 0 4px;
+  font-weight: 600;
+}
+.sf-mcp-form__allow p {
+  margin: 0;
+}
+.sf-mcp-form__actions,
+.sf-mcp-actions,
+.sf-mcp-test__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sf-mcp-allow {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+}
+.sf-mcp-allow__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.sf-mcp-allow__row dt {
+  min-width: 8rem;
+}
+.sf-mcp-allow__row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sf-mcp-test {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.sf-mcp-test__result {
+  padding: 10px 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+}
+.sf-mcp-test__result p {
+  margin: 0 0 6px;
+}
+.sf-mcp-test__checks,
+.sf-mcp-test__tools {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.sf-mcp-pending h2 {
+  margin: 16px 0 4px;
+  font-size: 1rem;
+}
+
 .sf-ctx__search {
   display: flex;
   flex-direction: column;

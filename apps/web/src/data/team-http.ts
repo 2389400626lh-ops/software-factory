@@ -35,6 +35,15 @@ import { TEAM_POLICY_DRY_RUN_HEADER } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, type Viewer } from "../model/access.ts";
 import { readConnectStream, SERVER_NAME } from "../model/connections.ts";
 import { contextQueryString, staleText } from "../model/context.ts";
+import {
+  isMcpSaveResult,
+  isMcpSetup,
+  isMcpTestResult,
+  MCP_SERVER_NAME,
+  MCP_SETUP_ROUTES,
+  type McpServerPut,
+  type McpTestRequest,
+} from "../model/mcp-setup.ts";
 import { safePreviewUrl } from "../model/session.ts";
 import type {
   ConnectPrompt,
@@ -84,6 +93,9 @@ export type TeamHttp = Pick<
   FactoryClient,
   | "listConnections"
   | "connect"
+  | "getMcpSetup"
+  | "saveMcpServer"
+  | "testMcpConnection"
   | "pushKey"
   | "registerPush"
   | "unregisterPush"
@@ -415,6 +427,53 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
 
     forgetNode: (id: string) =>
       accepted(o.routes.nodeForget.replace(":id", encodeURIComponent(id))),
+    getMcpSetup: async () => {
+      // Solo and team mode alike; 404 when this server doesn't serve MCP setup
+      const r = await get(MCP_SETUP_ROUTES.servers, isMcpSetup);
+      return r.ok || r.error !== NOT_FOUND ? r : { ok: false, error: NOT_SERVED };
+    },
+
+    async saveMcpServer(server: string, body: McpServerPut) {
+      if (!MCP_SERVER_NAME.test(server))
+        return { ok: false as const, error: `"${server}" isn't a server name this factory takes` };
+      const path = MCP_SETUP_ROUTES.server.replace(":server", encodeURIComponent(server));
+      try {
+        const res = await send("PUT", path, body);
+        if (res.ok && isMcpSaveResult(res.body)) return { ok: true as const, value: res.body };
+        if (res.ok) return { ok: false as const, error: `Unexpected response from ${path}` };
+        const b = res.body;
+        const problems =
+          isObject(b) && Array.isArray(b.problems)
+            ? b.problems.filter(
+                (p): p is { field: string; message: string } =>
+                  isObject(p) && typeof p.field === "string" && typeof p.message === "string",
+              )
+            : undefined;
+        return {
+          ok: false as const,
+          error: errorOf(res.status, b),
+          ...(problems?.length ? { problems } : {}),
+        };
+      } catch (e) {
+        return failed(e);
+      }
+    },
+
+    async testMcpConnection(server: string, request: McpTestRequest) {
+      if (!MCP_SERVER_NAME.test(server))
+        return { ok: false, error: `"${server}" isn't a server name this factory takes` };
+      const path = MCP_SETUP_ROUTES.test.replace(":server", encodeURIComponent(server));
+      try {
+        const res = await send("POST", path, request);
+        if (!res.ok) return { ok: false, error: errorOf(res.status, res.body) };
+        if (!isMcpTestResult(res.body))
+          return { ok: false, error: `Unexpected response from ${path}` };
+        return { ok: true, value: res.body };
+      } catch (e) {
+        return failed(e);
+      }
+    },
+
     listConnections: async () => {
       // Solo mode too: the owner on loopback (P2-F47). 404: no MCP servers configured
       const r = await get(o.routes.connections, isConnections);

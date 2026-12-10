@@ -68,6 +68,22 @@ export {
 } from "./demo.ts";
 export { serveHooks } from "./hooks.ts";
 export type { TailnetListenerOptions } from "./listeners.ts";
+export {
+  MCP_SETUP_ROUTES,
+  type McpProbeFailureCode,
+  type McpProbeInput,
+  type McpProbeResult,
+  type McpServerPut,
+  type McpServerPutResponse,
+  type McpSetupOptions,
+  type McpSetupResponse,
+  type McpTestCheck,
+  type McpTestRequest,
+  type McpTestResponse,
+  type McpTool,
+  mcpSetupRoutes,
+  redactMessage,
+} from "./mcp-setup-routes.ts";
 export * from "./phase4-views/index.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
 export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
