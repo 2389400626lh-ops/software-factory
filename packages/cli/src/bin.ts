@@ -7,6 +7,7 @@ import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
 import { baselineCommand } from "./baseline.ts";
 import { renderHelpHeader, renderWelcome, styleValidateOutput } from "./brand.ts";
+import { changeGroupCommand } from "./change-group.ts";
 import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
@@ -111,6 +112,13 @@ if (isPhase4Command(argv)) {
     // Only a run id needs the store, so the driver loads when it is asked for.
     openStore: async (path, options) => openSqlite(await sqlite(), path, options),
     cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
+} else if (parsed.command === "change-group") {
+  process.exitCode = await changeGroupCommand(parsed.args, {
+    cwd: process.cwd(),
+    env: process.env,
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });

@@ -4,6 +4,7 @@ import cliPackage from "../package.json" with { type: "json" };
 import { applyCommand } from "./apply.ts";
 import { parseArgs, USAGE } from "./args.ts";
 import { baselineCommand } from "./baseline.ts";
+import { CHANGE_GROUP_USAGE } from "./change-group.ts";
 import { defaultSeams } from "./defaults.ts";
 import { findingsCommand } from "./findings.ts";
 import { formatHuman, formatJson } from "./format.ts";
@@ -49,6 +50,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
       return { code: 0, stdout: USAGE, stderr: "" };
     case "relay-help":
       return { code: 0, stdout: RELAY_USAGE, stderr: "" };
+    case "change-group-help":
+      return { code: 0, stdout: CHANGE_GROUP_USAGE, stderr: "" };
     case "run-help":
       return { code: 0, stdout: RUN_USAGE, stderr: "" };
     case "runner-help":
@@ -68,6 +71,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: "factory: github-app runs only from the factory binary\n",
       };
     case "up":
+    case "change-group":
     case "run":
     case "relay":
     case "worker":

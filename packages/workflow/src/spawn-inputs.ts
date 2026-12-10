@@ -99,7 +99,11 @@ export type HandoffScope = {
   childRunId: string;
   workflow: string;
   caller: Principal;
+  /** The destination already fixed on the child, when admitting or reading it. */
+  targetRepo?: string;
 };
+
+export type HandoffDestination = { teamId: string; repo: string };
 
 /** Facts from a trusted publication catalog and current directory, never task/body metadata.
  * inspect must bind both grants to the supplied principals, tenant/team, retained object and roles.
@@ -117,6 +121,16 @@ export interface HandoffAuthority {
         callerCanRead: boolean;
         childCanRead: boolean;
         sameTenantAndTeam: boolean;
+        /**
+         * A live policy/grant for this exact scope and publication, resolved by the authority.
+         * The pinned target repo and directory team are immutable for this child and binding.
+         * Rechecking policy can revoke the grant, but cannot retarget an existing publication.
+         */
+        crossTeam?: {
+          source: { tenantId: string; teamId: string };
+          target: { tenantId: string; teamId: string; repo: string };
+          authorized: boolean;
+        };
         retained: boolean;
         restrictedOutputsEnforced: boolean;
         /** Verified publication attestations for canonical, redacted JSON. */
@@ -139,7 +153,22 @@ export interface HandoffAuthority {
   ): Promise<Uint8Array | undefined>;
 }
 
-export function authorizeSpawnInputs(
+function allowedTeamScope(facts: NonNullable<ReturnType<HandoffAuthority["inspect"]>>) {
+  const grant = facts.crossTeam;
+  if (!grant) return facts.sameTenantAndTeam === true;
+  const { source, target } = grant;
+  return (
+    grant.authorized === true &&
+    !!source.tenantId &&
+    source.tenantId === target.tenantId &&
+    !!source.teamId &&
+    !!target.teamId &&
+    !!target.repo &&
+    source.teamId !== target.teamId
+  );
+}
+
+export function authorizeSpawnHandoff(
   authority: HandoffAuthority | undefined,
   scope: HandoffScope,
   inputs: readonly SpawnInput[],
@@ -147,9 +176,10 @@ export function authorizeSpawnInputs(
     input: SpawnInput,
     index: number,
   ) => { hash: string; type: string; sizeBytes: number } | undefined,
-): Result<HandoffBinding[]> {
+): Result<{ bindings: HandoffBinding[]; destination?: HandoffDestination }> {
   if (inputs.length > 16) return refused("Too many planned handoff inputs.");
   const bindings: HandoffBinding[] = [];
+  let destination: HandoffDestination | undefined;
   for (const [i, input] of inputs.entries()) {
     const record = artifact(input, i);
     if (!record || record.type !== input.type || record.sizeBytes > 16384)
@@ -160,7 +190,7 @@ export function authorizeSpawnInputs(
       !facts ||
       !binding ||
       !facts.retained ||
-      !facts.sameTenantAndTeam ||
+      !allowedTeamScope(facts) ||
       (facts.sourceClassification !== "normal" && facts.sourceClassification !== "restricted") ||
       !facts.callerCanRead ||
       !facts.childCanRead ||
@@ -195,11 +225,26 @@ export function authorizeSpawnInputs(
       )
         return refused("Missing source-authorized approval for the exact derivative.");
     }
+    const target = facts.crossTeam?.target;
+    const routed = target && { teamId: target.teamId, repo: target.repo };
+    if (
+      (routed && scope.targetRepo !== undefined && routed.repo !== scope.targetRepo) ||
+      (i > 0 && (destination?.repo !== routed?.repo || destination?.teamId !== routed?.teamId))
+    )
+      return refused("Handoff inputs disagree on the destination team or repository.");
+    destination = routed;
     bindings.push(structuredClone(binding));
   }
   return validHandoffBindings(bindings)
-    ? { ok: true, value: bindings }
+    ? { ok: true, value: { bindings, ...(destination && { destination }) } }
     : refused("Invalid handoff bindings or byte limit exceeded.");
+}
+
+export function authorizeSpawnInputs(
+  ...args: Parameters<typeof authorizeSpawnHandoff>
+): Result<HandoffBinding[]> {
+  const checked = authorizeSpawnHandoff(...args);
+  return checked.ok ? { ok: true, value: checked.value.bindings } : checked;
 }
 
 /** Reads only after whole-list metadata admission. Verify the bytes used by the child. */
@@ -239,7 +284,7 @@ export function admitSpawnInputs(
   scope: HandoffScope,
   accepted: WorkflowSpec["inputs"],
   bindings: readonly HandoffBinding[],
-): Result<HandoffBinding[]> {
+): ReturnType<typeof authorizeSpawnHandoff> {
   const declarations: SpawnInput[] = [];
   for (const b of bindings) {
     const target = accepted && Object.hasOwn(accepted, b.name) && accepted[b.name];
@@ -253,13 +298,13 @@ export function admitSpawnInputs(
       sensitivity: b.classification,
     });
   }
-  const checked = authorizeSpawnInputs(
+  const checked = authorizeSpawnHandoff(
     authority,
     scope,
     declarations,
     (_, index) => bindings[index],
   );
-  return checked.ok && canonical(checked.value) === canonical(bindings)
+  return checked.ok && canonical(checked.value.bindings) === canonical(bindings)
     ? checked
     : refused("Spawn input authorization changed before child creation.");
 }

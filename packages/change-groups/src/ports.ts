@@ -1,8 +1,8 @@
 import type { AuthorityFence } from "@agentrail/contracts";
 import type { TeamDirectoryView } from "@agentrail/directory";
 import type { PlacementChecker } from "@agentrail/residency";
-import type { createAutonomyControlDomain } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
+import type { GitChange } from "@agentrail/workflow";
 import type { Actor, GroupApproval, RevertApproval, RevertRun } from "./approvals.ts";
 import type {
   AtomicCapability,
@@ -46,16 +46,27 @@ export interface CoordinatorOptions {
   store: Pick<EventStore, "transaction">;
   placement: PlacementChecker;
   directory(tx: StoreTransaction, member?: ChangeGroupMember): Promise<TeamDirectoryView>;
+  /** Read and verify the active git/change proposed by a run on this coordinator. */
+  readRunChange?(
+    tx: StoreTransaction,
+    runId: string,
+  ): Promise<{ git: GitChange; hash: string } | undefined>;
   /** Resolve the repository policy and revision provenance from authoritative records. */
   readMemberPolicy(
     tx: StoreTransaction,
     revision: Pick<
       ChangeGroupMember,
-      "forgeId" | "repoId" | "targetRef" | "headSha" | "artifactHash"
+      "forgeId" | "repoId" | "targetRef" | "headSha" | "artifactHash" | "runId"
     >,
   ): Promise<MemberPolicy | undefined>;
   scopeKey(member: ChangeGroupMember): string;
-  readScope: ReturnType<typeof createAutonomyControlDomain>["readScope"];
+  readScope(
+    tx: StoreTransaction,
+    key: string,
+    now: number,
+  ): Promise<
+    { fence: AuthorityFence; globalSwitchActive: boolean; teamSwitchActive: boolean } | undefined
+  >;
   /** Shared across workers and groups. A worker crash must relinquish ownership. */
   acquire(repoId: string): Promise<() => Promise<void>>;
   forge: GroupForge;

@@ -27,6 +27,7 @@ export function submitRun(
         },
       };
   }
+  let handoffGroup: string | undefined;
   if (body.spawn?.inputs) {
     const admission = admitSpawnInputs(
       m.deps.handoffs,
@@ -35,11 +36,26 @@ export function submitRun(
         parentRunId: body.spawn.parentRunId,
         childRunId: body.runId,
         workflow: `${config.pin.name}@${config.pin.version}`,
+        ...(body.workItem.repo !== undefined && { targetRepo: body.workItem.repo }),
       },
       config.definition.spec.inputs,
       body.spawn.inputs,
     );
     if (!admission.ok) return { refusal: admission.error };
+    const destination = admission.value.destination;
+    if (destination) {
+      if (
+        destination.repo !== body.workItem.repo ||
+        !m.directory?.owners(destination.repo).some((group) => group.id === destination.teamId)
+      )
+        return {
+          refusal: {
+            code: "spawn_refused",
+            message: "The destination team does not own the handoff repository.",
+          },
+        };
+      handoffGroup = destination.teamId;
+    }
   }
   const workItem: WorkItem = { ...body.workItem, createdAt: m.iso };
   m.facts.push({
@@ -63,7 +79,7 @@ export function submitRun(
     ...(body.spawn?.inputs && { inputs: body.spawn.inputs }),
     ...(body.spawn?.riskFloor === undefined ? {} : { riskFloor: body.spawn.riskFloor }),
     // The groups owning the repository now: the same groups admission checks.
-    ...groupsField(m),
+    ...(handoffGroup === undefined ? groupsField(m) : { groups: [handoffGroup] }),
   });
   if (body.auditSample) emit(m, "autonomy.audit_sampled", body.auditSample);
   // The parent's tier is the child's from the start: its guards and reviews read it.

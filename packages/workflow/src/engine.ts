@@ -727,6 +727,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           childRunId: runId,
           caller,
           workflow: `${child.template.name}@${child.template.version}`,
+          ...(child.workItem.repo !== undefined && { targetRepo: child.workItem.repo }),
         },
         {
           ref: name,

@@ -8,6 +8,7 @@ export * from "./compile.ts";
 export type * from "./contract.ts";
 export * from "./coordinator.ts";
 export * from "./decide.ts";
+export { runIn } from "./dispatch/lease.ts";
 export * from "./dispatch.ts";
 export * from "./dispatch-records.ts";
 export * from "./dispatch-request.ts";

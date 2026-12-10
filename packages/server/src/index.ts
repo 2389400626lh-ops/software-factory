@@ -14,6 +14,7 @@ export * from "./audit-export.ts";
 export * from "./autonomy/index.ts";
 export { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
+export { CHANGE_GROUP_PATH, type ChangeGroupRoutesOptions } from "./change-group-routes.ts";
 export {
   CONFIG_REHEARSE_ROUTE,
   type ConfigRehearsal,

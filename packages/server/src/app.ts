@@ -51,6 +51,7 @@ import {
   type createAutonomyControls,
 } from "./autonomy/index.ts";
 import { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
+import { type ChangeGroupRoutesOptions, changeGroupRoutes } from "./change-group-routes.ts";
 import { type ConfigStudioOptions, configStudioRoutes } from "./config-routes.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
@@ -98,6 +99,7 @@ export type ActionHandler = (
 
 export interface AppOptions {
   actionChannel?: ApprovalChannel;
+  changeGroups?: ChangeGroupRoutesOptions;
   team?: TeamOptions;
   /** Sample team data for the local, read-only demo. */
   demo?: DemoTeam;
@@ -1093,6 +1095,32 @@ export function createApp(options: AppOptions) {
     );
   if (team && !team.replica && options.wave4?.control)
     controlRoutes(app, options.wave4.control, coordinatorCaller);
+  if (!team?.replica && options.changeGroups && !demo)
+    changeGroupRoutes(app, options.changeGroups, {
+      error,
+      jsonBody,
+      async authorize(c, action) {
+        const caller = coordinatorCaller(c);
+        if (caller) {
+          const org = caller.snapshot?.org;
+          const scope = options.changeGroups!.coordinator.scope;
+          if (
+            team?.hostedScope &&
+            (org?.tenantId !== scope.tenantId || org.teamId !== scope.teamId)
+          )
+            return;
+          return (await stillMay(c, caller, action))
+            ? { actor: caller.actor, proof: caller.proof }
+            : undefined;
+        }
+        const listener = c.env?.listener ?? "loopback";
+        if (
+          !team &&
+          (listener === "owner_socket" || (listener === "loopback" && action === "read"))
+        )
+          return { actor: options.me, proof: { kind: "owner_socket" } };
+      },
+    });
   if (!team?.replica && options.autonomy) {
     const autonomy = options.autonomy;
     const resolveOperator =

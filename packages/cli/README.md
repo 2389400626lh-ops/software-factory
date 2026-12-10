@@ -234,6 +234,49 @@ The exit code is 0 after submission, when following reaches approval, or when a 
 ends as `succeeded` or `no_op`. It is 1 for a request error or other terminal run outcome,
 2 for invalid usage, and 130 when interrupted. Use `factory run --help` for the option list.
 
+## `factory change-group`
+
+Use Change Groups to approve and apply exact revisions from several repositories in dependency
+order. The coordinator must have Change Groups enabled with a scoped directory, revision-policy
+reader, and forge adapter. A local host embedding `factory up` can supply these through
+`UpRuntime.changeGroups`. The packaged CLI does not supply a default forge adapter today.
+
+Save the group ID, run IDs, and dependency order in `release.json`. The coordinator reads the
+proposed Git changes from its own run store and resolves each repository's approval policy.
+
+```json
+{
+  "groupId": "acme-release",
+  "runs": [
+    { "runId": "r_Api1", "forgeId": "acme-forge", "dependsOn": [] },
+    { "runId": "r_Web1", "forgeId": "acme-forge", "dependsOn": ["r_Api1"] }
+  ]
+}
+```
+
+```sh
+factory change-group create release.json
+factory change-group list
+factory change-group show acme-release
+factory change-group approve acme-release acme/api medium <manifest-digest>
+factory change-group approve acme-release acme/web medium <manifest-digest>
+factory change-group apply acme-release
+```
+
+`show` displays the dependency order, target ref, expected base, proposed head, artifact hash,
+and risk tier for each repository. Review those pins before voting on the displayed digest.
+Each repository's required approvers must vote separately. The coordinator rechecks policy,
+the exact revisions, and authority before writes. Use `--json` for the stored group and
+receipts. The command uses the local owner socket when it finds one. Pass `--state-dir` if
+the coordinator uses a different state directory, or `--url` for an authenticated HTTP coordinator.
+
+If a group partially applies, `show` prints the partial digest. An administrator can record
+`apply acme-release stop <partial-digest>` or `apply acme-release compensate <partial-digest>`.
+For compensation, use the revert hash and live base printed by `show` to vote with
+`approve acme-release acme/api medium <revert-artifact-hash> --revert-base <live-base-sha>`.
+Then run `apply acme-release execute-reverts`. The coordinator applies independently approved
+reverts in reverse dependency order.
+
 ## `factory replay`
 
 `factory replay [dir] [--state-dir <dir>] [--json]` folds the event log of a state

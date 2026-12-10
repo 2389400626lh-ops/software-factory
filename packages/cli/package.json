@@ -20,6 +20,7 @@
     "@agentrail/broker": "workspace:*",
     "@agentrail/budgets": "workspace:*",
     "@agentrail/cel": "workspace:*",
+    "@agentrail/change-groups": "workspace:*",
     "@agentrail/config": "workspace:*",
     "@agentrail/context": "workspace:*",
     "@agentrail/contracts": "workspace:*",

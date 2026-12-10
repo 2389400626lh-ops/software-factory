@@ -343,6 +343,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     restrictedArtifacts: !!plan,
     node: WORKFLOW_NODE,
     blobs,
+    ...(rt.handoffs && { handoffs: rt.handoffs }),
     approvals: approvalPolicies(),
     budget: budgetPolicy(),
     effectors,

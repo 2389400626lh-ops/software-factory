@@ -17,6 +17,7 @@ import type {
   Coordinator,
   createScheduler,
   GitProxy,
+  HandoffAuthority,
   Result,
   SchedulerOptions,
   workflowEngine,
@@ -37,6 +38,8 @@ import type { LiveSessions } from "./up-wave4-sessions.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
 export interface AgentsRuntime {
+  /** Trusted publication and directory authority for typed spawn inputs. */
+  handoffs?: HandoffAuthority;
   /** The GitHub connection. Default: the stored App (or GITHUB_TOKEN with --github-token). */
   connection?: Connection;
   credentials?: CredentialStore;

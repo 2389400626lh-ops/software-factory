@@ -10,7 +10,6 @@
     "@agentrail/directory": "workspace:*",
     "@agentrail/forges": "workspace:*",
     "@agentrail/residency": "workspace:*",
-    "@agentrail/server": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/workflow": "workspace:*"
   },

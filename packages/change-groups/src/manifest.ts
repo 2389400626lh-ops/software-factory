@@ -7,6 +7,7 @@ import {
 import { canonical, digestOf } from "@agentrail/workflow";
 
 export interface ChangeGroupMember {
+  readonly runId?: string;
   readonly repoId: string;
   readonly forgeId: string;
   readonly targetRef: string;
@@ -80,6 +81,7 @@ export function validateChangeGroupManifest(m: ChangeGroupManifest, atomic?: Ato
     if (
       !r ||
       ![r.repoId, r.forgeId, r.targetRef].every(text) ||
+      (r.runId !== undefined && !text(r.runId)) ||
       !gitSha(r.expectedBaseSha) ||
       !gitSha(r.headSha) ||
       !artifactHash(r.artifactHash) ||

@@ -7,6 +7,7 @@ import {
   type BaselineArgs,
   parseBaselineArgs,
 } from "./baseline-args.ts";
+import { parseChangeGroupArgs } from "./change-group.ts";
 import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import { COORDINATOR_USAGE, type CoordinatorArgs, parseCoordinatorArgs } from "./coordinator.ts";
 import {
@@ -140,6 +141,7 @@ export type Parsed =
   | { command: "simulate"; args: SimulateArgs }
   | { command: "run"; args: RunArgs }
   | { command: "run-help" }
+  | ReturnType<typeof parseChangeGroupArgs>
   | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
   | { command: "relay"; args: RelayArgs }
@@ -213,6 +215,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
   if (command === "apply" || command === "pack") return configCommand(command, args);
   if (command === "mcp") return parseMcpSession(args);
   if (command === "connect") return parseConnect(args);
+  if (command === "change-group") return parseChangeGroupArgs(args);
   if (command === "coordinator") return parseCoordinatorArgs(args);
   if (command === "import") return parseImportArgs(args);
   if (command === "export") return parseExportArgs(args);
@@ -417,6 +420,7 @@ Usage:
   factory validate [dir] [--json] [--team-policy <file|->]
   factory validate <file.yaml> [--kind <Kind>] [--json]
   ${COORDINATOR_USAGE}
+  factory change-group <create|list|show|approve|apply> [--help]
   ${IMPORT_USAGE}
   ${EXPORT_USAGE}
   ${BACKUP_USAGE}

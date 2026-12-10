@@ -4,6 +4,7 @@
  */
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { type CoordinatorOptions, createChangeGroupCoordinator } from "@agentrail/change-groups";
 import type { Principal } from "@agentrail/contracts";
 import {
   type CoreSource,
@@ -17,6 +18,7 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import { gitChangeOf, runIn } from "@agentrail/workflow";
 import { renderUpCard } from "./brand.ts";
 import {
   admitCoordinator,
@@ -48,6 +50,8 @@ import { planServeWorkers, type ServeWorkersPlan, showAddress } from "./up-serve
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
+  /** Trusted scope, directory, policy and forge adapters for the coordinator store. */
+  changeGroups?: Omit<CoordinatorOptions, "store">;
   verification?: VerifyRuntime;
   /** Replaceable pieces of `--agents` (tests, the egress gateway). */
   agents?: AgentsRuntime;
@@ -388,7 +392,22 @@ export async function startUp(
             : { ok: false, error: { code: "not_applicable", message: result.error } };
         };
       }
+      const changeGroups = !args.demo && rt.changeGroups;
       server = await startServer({
+        ...(changeGroups && {
+          changeGroups: {
+            coordinator: createChangeGroupCoordinator({
+              async readRunChange(tx, runId) {
+                const run = await runIn(tx, runId);
+                const change = run && gitChangeOf(run);
+                if (change && change.git.repo === run?.workItem.repo && change.git.baseRef)
+                  return change;
+              },
+              ...changeGroups,
+              store,
+            }),
+          },
+        }),
         actions: verification?.actions,
         ...(agents
           ? {
@@ -403,9 +422,8 @@ export async function startUp(
         source,
         ...(demo && { demo }),
         // A team's coordinator: the owner's socket, and the directory, its changes and the nodes.
-        ...(agents?.team
-          ? { ownerSocket: ownerSocketPath(dirname(storePath)), team: agents.team }
-          : {}),
+        ...(agents?.team && { team: agents.team }),
+        ...((agents?.team || changeGroups) && { ownerSocket: ownerSocketPath(dirname(storePath)) }),
         ...(isDir(join(dirname(defaultStateDir(rt.cwd)), ".factory"))
           ? {
               configStudio: {

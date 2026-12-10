@@ -15,7 +15,11 @@ import {
   TASKS_TYPE,
   taskListOf,
 } from "../spawn.ts";
-import { authorizeSpawnInputs, scopedSpawnStage, spawnOutputSensitivity } from "../spawn-inputs.ts";
+import {
+  authorizeSpawnHandoff,
+  scopedSpawnStage,
+  spawnOutputSensitivity,
+} from "../spawn-inputs.ts";
 import { stageCompleted } from "./artifacts.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, emit } from "./context.ts";
@@ -158,7 +162,7 @@ export function startSpawn(
   const children = [];
   for (const task of tasks) {
     const ids = spawnedIds(spawnKey(m.s.runId, iterationPath(instance), task.id));
-    const bindings = authorizeSpawnInputs(
+    const bindings = authorizeSpawnHandoff(
       m.deps.handoffs,
       {
         parentRunId: m.s.runId,
@@ -170,12 +174,18 @@ export function startSpawn(
       (input) => outputOf(m.s, input.ref),
     );
     if (!bindings.ok) return refused(bindings.error.message);
+    const { bindings: approved, destination } = bindings.value;
+    if (
+      destination &&
+      !m.directory?.owners(destination.repo).some((group) => group.id === destination.teamId)
+    )
+      return refused("The destination team does not own the handoff repository.");
     children.push({
       ...ids,
       task: task.id,
-      title: bindings.value.length ? task.id : task.title.slice(0, 200) || task.id,
+      title: approved.length ? task.id : task.title.slice(0, 200) || task.id,
       dependsOn: [...(task.dependsOn ?? [])],
-      ...(bindings.value.length && { inputs: bindings.value }),
+      ...(approved.length && { inputs: approved }),
     });
   }
   emit(m, "spawn.planned", {

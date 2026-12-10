@@ -15,6 +15,7 @@
     "@agentrail/approvals": "workspace:*",
     "@agentrail/broker": "workspace:*",
     "@agentrail/budgets": "workspace:*",
+    "@agentrail/change-groups": "workspace:*",
     "@agentrail/config": "workspace:*",
     "@agentrail/context": "workspace:*",
     "@agentrail/contracts": "workspace:*",

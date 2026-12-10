@@ -46,8 +46,9 @@ import type {
 } from "./contract.ts";
 import { executionStages, iterationPath } from "./loop.ts";
 import {
-  authorizeSpawnInputs,
+  authorizeSpawnHandoff,
   type HandoffAuthority,
+  type HandoffDestination,
   readSpawnInput,
   scopedSpawnStage,
   taskSource,
@@ -508,9 +509,11 @@ export function childRequest(
   task: SpawnTask,
   depth: number,
   riskFloor: RiskTier | undefined,
+  destination?: HandoffDestination,
 ): WorkItemRequest {
   const key = spawnKey(parent.runId, iterationPath(plan.stage), child.task);
   const typed = !!child.inputs?.length;
+  const repo = destination?.repo ?? parent.workItem.repo;
   const params = { ...(stage.params ?? {}), ...(typed ? {} : (task.params ?? {})) };
   return {
     source: {
@@ -524,7 +527,7 @@ export function childRequest(
     title: typed ? child.task : task.title,
     ...(typed || task.body === undefined ? {} : { body: task.body }),
     requester: parent.workItem.requester,
-    ...(parent.workItem.repo === undefined ? {} : { repo: parent.workItem.repo }),
+    ...(repo === undefined ? {} : { repo }),
     ...(typed || task.labels === undefined ? {} : { labels: [...task.labels] }),
     ...(Object.keys(params).length === 0 ? {} : { params }),
     workflow: plan.template,
@@ -561,7 +564,12 @@ export async function plannedTasks(
   plan: SpawnPlan,
   selectedChild?: SpawnPlan["children"][number],
 ): Promise<
-  | { ok: true; stage: SpawnStage; tasks: SpawnTask[] }
+  | {
+      ok: true;
+      stage: SpawnStage;
+      tasks: SpawnTask[];
+      destinations: Map<string, HandoffDestination>;
+    }
   | { ok: false; error: { code: string; message: string }; retryable: boolean }
 > {
   const no = (code: string, message: string, retryable: boolean) => ({
@@ -575,6 +583,7 @@ export async function plannedTasks(
   const stage = found?.kind === "spawn" && scopedSpawnStage(found, top);
   if (!stage) return no("no_configuration", "the run's configuration isn't loaded", true);
   const target = config?.spawns?.[stage.id];
+  const destinations = new Map<string, HandoffDestination>();
   if (stage.inputs?.length || plan.children.some((c) => c.inputs !== undefined)) {
     if (
       !target?.inputs ||
@@ -598,14 +607,15 @@ export async function plannedTasks(
       const inputs = child.inputs;
       if (!inputs || inputs.length !== target.inputs.length)
         return no("spawn_refused", "Missing planned bindings.", false);
-      const checked = authorizeSpawnInputs(
+      const checked = authorizeSpawnHandoff(
         deps.handoffs,
         scope,
         target.inputs,
         (_, index) => inputs[index],
       );
-      if (!checked.ok || canonical(checked.value) !== canonical(inputs))
+      if (!checked.ok || canonical(checked.value.bindings) !== canonical(inputs))
         return no("spawn_refused", "The planned handoff lacks current authorization.", false);
+      if (checked.value.destination) destinations.set(child.runId, checked.value.destination);
       for (const [i, input] of target.inputs.entries()) {
         const binding = inputs[i];
         if (!binding) return no("spawn_refused", "Missing binding.", false);
@@ -614,7 +624,8 @@ export async function plannedTasks(
       }
     }
   }
-  if (plan.tasks === undefined) return { ok: true, stage, tasks: [singleTask(parent, stage)] };
+  if (plan.tasks === undefined)
+    return { ok: true, stage, tasks: [singleTask(parent, stage)], destinations };
   const blob = await deps.blobs.get(plan.tasks);
   if (!blob) return no("tasks_missing", `the task list ${plan.tasks} isn't stored`, true);
   if (blob.content.byteLength > TASKS_BYTES)
@@ -627,7 +638,7 @@ export async function plannedTasks(
   }
   const checked = checkTaskList(content, childCap(stage), target?.params);
   if (!checked.ok) return no("invalid_tasks", checked.problems.join("; "), false);
-  return { ok: true, stage, tasks: checked.tasks };
+  return { ok: true, stage, tasks: checked.tasks, destinations };
 }
 
 /**
@@ -669,7 +680,16 @@ export async function plannedRequest(
     );
   const task = made.tasks.find((t) => t.id === child.task);
   if (!task) return no("invalid_tasks", `The planned list has no task ${child.task}.`);
-  const planned = childRequest(parent, made.stage, plan, child, task, depth, riskFloor);
+  const planned = childRequest(
+    parent,
+    made.stage,
+    plan,
+    child,
+    task,
+    depth,
+    riskFloor,
+    made.destinations.get(child.runId),
+  );
   if (canonical(request.spawn?.inputs) !== canonical(planned.spawn?.inputs))
     return no("spawn_refused", "The submitted handoff bindings differ from the plan.");
   const differs = WORK.filter((key) => canonical(request[key]) !== canonical(planned[key]));
@@ -719,7 +739,16 @@ export async function createChildren(deps: SpawnerDeps, job: SpawnJob): Promise<
     if (!task) return failure("invalid_tasks", `the list has no task ${child.task}`, false);
     requests.push({
       child,
-      request: childRequest(parent, stage, plan, child, task, depth + 1, parent.risk?.tier),
+      request: childRequest(
+        parent,
+        stage,
+        plan,
+        child,
+        task,
+        depth + 1,
+        parent.risk?.tier,
+        made.destinations.get(child.runId),
+      ),
     });
   }
   for (const { child, request } of requests) {

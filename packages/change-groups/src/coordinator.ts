@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { StoreTransaction } from "@agentrail/store";
-import { digestOf } from "@agentrail/workflow";
+import { digestOf, type GitChange } from "@agentrail/workflow";
 import {
   type Actor,
   activeHuman,
@@ -31,6 +31,20 @@ import type {
   MemberJournal,
   Receipt,
 } from "./ports.ts";
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function runPins(change: { git: GitChange; hash: string }) {
+  const { repo, baseRef, baseSha, headSha } = change.git;
+  return {
+    repoId: repo,
+    targetRef: baseRef.startsWith("refs/heads/") ? baseRef : "refs/heads/" + baseRef,
+    expectedBaseSha: baseSha,
+    headSha,
+    artifactHash: change.hash,
+  };
+}
 
 const success = (value: ChangeGroup) => ({ ok: true as const, value });
 function journal(g: ChangeGroup, r: ChangeGroupMember) {
@@ -67,8 +81,20 @@ function invalidate(g: ChangeGroup, reason: string) {
 }
 type Result = ReturnType<typeof success | typeof denied>;
 export function createChangeGroupCoordinator(o: CoordinatorOptions) {
-  const key = (id: string) =>
-    JSON.stringify(["change-group/v1", o.tenantId, o.teamId, o.cellId, id]);
+  const scope = { tenantId: o.tenantId, teamId: o.teamId, cellId: o.cellId };
+  const namespace = ["change-group/v1", o.tenantId, o.teamId, o.cellId];
+  const key = (id: string) => JSON.stringify([...namespace, id]);
+  const indexKey = JSON.stringify(["change-group-index/v1", ...namespace.slice(1)]);
+  const groupKeyPrefix = JSON.stringify(namespace).slice(0, -1) + ",";
+  async function groupIds(tx: StoreTransaction): Promise<string[]> {
+    const index = await tx.get("authority", indexKey);
+    if (index !== undefined) return JSON.parse(index);
+    // Existing coordinators wrote the scoped group rows before there was a list index.
+    const entries = (await tx.entries?.("authority")) ?? [];
+    return entries
+      .filter(({ key }) => key.startsWith(groupKeyPrefix))
+      .map(({ key }) => JSON.parse(key)[4] as string);
+  }
   const placement = (expectedGeneration?: number) =>
     o.placement.verify({
       scope: { tenantId: o.tenantId, teamId: o.teamId },
@@ -96,6 +122,19 @@ export function createChangeGroupCoordinator(o: CoordinatorOptions) {
     });
   }
   const get = (id: string) => transact(id, async (g) => success(g), false);
+  async function list() {
+    return o.store.transaction(async (tx) => {
+      if (!(await placement()).ok) return denied("placement_denied");
+      const values: ChangeGroup[] = [];
+      for (const id of await groupIds(tx)) {
+        const value = await tx.get("authority", key(id));
+        if (!value) continue;
+        const group: ChangeGroup = JSON.parse(value);
+        if ((await placement(group.generation)).ok) values.push(group);
+      }
+      return { ok: true as const, value: values };
+    });
+  }
   async function releaseAll(releases: (() => Promise<void>)[]) {
     const results = await Promise.allSettled(releases.reverse().map(async (release) => release()));
     const failed = results.find((result) => result.status === "rejected");
@@ -124,13 +163,27 @@ export function createChangeGroupCoordinator(o: CoordinatorOptions) {
       : undefined;
   }
   async function currentPolicy(tx: StoreTransaction, r: ChangeGroupMember) {
-    const { forgeId, repoId, targetRef, headSha, artifactHash } = r;
+    const { forgeId, repoId, targetRef, headSha, artifactHash, runId } = r;
+    if (runId !== undefined) {
+      const change = await o.readRunChange?.(tx, runId);
+      if (!change) return false;
+      const pins = runPins(change);
+      if (
+        pins.repoId !== repoId ||
+        pins.targetRef !== targetRef ||
+        pins.headSha !== headSha ||
+        pins.artifactHash !== artifactHash ||
+        pins.expectedBaseSha !== r.expectedBaseSha
+      )
+        return false;
+    }
     const live = await o.readMemberPolicy(tx, {
       forgeId,
       repoId,
       targetRef,
       headSha,
       artifactHash,
+      ...(runId !== undefined && { runId }),
     });
     return live !== undefined && isDeepStrictEqual(canonicalPolicy(live), canonicalPolicy(r));
   }
@@ -154,33 +207,81 @@ export function createChangeGroupCoordinator(o: CoordinatorOptions) {
     )
       return "member_drifted";
   }
-  async function submit(input: ChangeGroupManifest): Promise<Result> {
-    const m = structuredClone(input);
+  async function submitIn(tx: StoreTransaction, m: ChangeGroupManifest): Promise<Result> {
     const valid = validateChangeGroupManifest(m, o.atomic);
     if (!valid.ok) return valid;
     if (m.tenantId !== o.tenantId || m.teamId !== o.teamId || m.cellId !== o.cellId)
       return denied("placement_denied");
+    const place = await placement();
+    if (!place.ok) return denied(place.code);
+    if (await tx.get("authority", key(m.groupId))) return denied("duplicate_group");
+    const members: MemberJournal[] = [];
+    for (const r of m.members) {
+      if (!(await currentPolicy(tx, r))) return denied("policy_changed");
+      const fence = await authority(tx, r);
+      if (!fence) return denied("authority_fenced");
+      members.push({ repoId: r.repoId, fence, status: "pending", receipts: [] });
+    }
+    const g: ChangeGroup = {
+      manifest: m,
+      digest: manifestDigest(m),
+      generation: place.fence.generation,
+      state: "awaiting_approval",
+      approvals: [],
+      members,
+    };
+    const ids = await groupIds(tx);
+    await save(tx, g);
+    await tx.put("authority", indexKey, JSON.stringify([...ids, m.groupId].sort()));
+    return success(g);
+  }
+  function submit(input: ChangeGroupManifest): Promise<Result> {
+    const m = structuredClone(input);
+    return o.store.transaction((tx) => submitIn(tx, m));
+  }
+  function submitRuns(input: unknown): Promise<Result> {
     return o.store.transaction(async (tx) => {
-      const place = await placement();
-      if (!place.ok) return denied(place.code);
-      if (await tx.get("authority", key(m.groupId))) return denied("duplicate_group");
-      const members: MemberJournal[] = [];
-      for (const r of m.members) {
-        if (!(await currentPolicy(tx, r))) return denied("policy_changed");
-        const fence = await authority(tx, r);
-        if (!fence) return denied("authority_fenced");
-        members.push({ repoId: r.repoId, fence, status: "pending", receipts: [] });
+      if (!(await placement()).ok) return denied("placement_denied");
+      if (!isRecord(input) || typeof input.groupId !== "string" || !Array.isArray(input.runs))
+        return denied("invalid_runs");
+      if (!o.readRunChange) return denied("run_lookup_unavailable");
+      const byRun = new Map<string, ChangeGroupMember>();
+      const deps = new Map<string, string[]>();
+      for (const entry of input.runs as unknown[]) {
+        if (
+          !isRecord(entry) ||
+          typeof entry.runId !== "string" ||
+          typeof entry.forgeId !== "string" ||
+          !Array.isArray(entry.dependsOn) ||
+          !entry.dependsOn.every((id) => typeof id === "string") ||
+          byRun.has(entry.runId)
+        )
+          return denied("invalid_runs");
+        const change = await o.readRunChange(tx, entry.runId);
+        if (!change) return denied("unknown_run_change");
+        const revision = { ...runPins(change), runId: entry.runId, forgeId: entry.forgeId };
+        const policy = await o.readMemberPolicy(tx, revision);
+        if (!policy) return denied("policy_changed");
+        byRun.set(entry.runId, { ...policy, ...revision, dependsOn: [] });
+        deps.set(entry.runId, entry.dependsOn);
       }
-      const g: ChangeGroup = {
-        manifest: m,
-        digest: manifestDigest(m),
-        generation: place.fence.generation,
-        state: "awaiting_approval",
-        approvals: [],
+      const members: ChangeGroupMember[] = [];
+      for (const [runId, member] of byRun) {
+        const dependsOn: string[] = [];
+        for (const dep of deps.get(runId) ?? []) {
+          const repo = byRun.get(dep)?.repoId;
+          if (!repo) return denied("unknown_dependency");
+          dependsOn.push(repo);
+        }
+        members.push({ ...member, dependsOn });
+      }
+      return submitIn(tx, {
+        ...scope,
+        schemaVersion: "change-group/v1",
+        groupId: input.groupId,
+        mode: "ordered",
         members,
-      };
-      await save(tx, g);
-      return success(g);
+      });
     });
   }
   function approveGroup(id: string, input: GroupApproval) {
@@ -470,8 +571,11 @@ export function createChangeGroupCoordinator(o: CoordinatorOptions) {
     });
   }
   return {
+    scope,
     submit,
+    submitRuns,
     get,
+    list,
     approveGroup,
     resume,
     recordPartialDecision,
