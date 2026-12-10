@@ -2,7 +2,8 @@
  * Web Config Studio HTTP routes (ADR-0028).
  *
  * Exposes safe, path-confined read/list, offline schema + cross-document validation with line
- * diffs, live intake/webhook/router filter simulation (zero silent drops), and RBAC-gated saving
+ * diffs, live intake/webhook/router filter simulation (zero silent drops), draft rehearsal of a
+ * sample work item through the real workflow simulator (config-rehearse.ts), and RBAC-gated saving
  * via atomic `.factory/` apply (`@agentrail/config`) or Git PR proposal (`mode: "pr"`).
  */
 import { createHash } from "node:crypto";
@@ -34,7 +35,6 @@ import {
   type ConfigTestFilterRequest,
   type ConfigTestFilterResponse,
   type ConfigTreeEntry,
-  type ConfigTreeResponse,
   type ConfigValidateRequest,
   type ConfigValidateResponse,
   documentKind,
@@ -55,6 +55,14 @@ import {
 import type { Context, Hono } from "hono";
 import { parse as parseYaml } from "yaml";
 import type { error as errorFn, jsonBody as jsonBodyFn } from "./app.ts";
+import {
+  CONFIG_REHEARSE_ROUTE,
+  type ConfigRehearseRequest,
+  type ConfigTreeWithRevision,
+  rehearseDraft,
+  revisionStatus,
+  snapshotOf,
+} from "./config-rehearse.ts";
 import { isRecord } from "./requests.ts";
 import { denied, type ServerEnv } from "./team.ts";
 
@@ -273,6 +281,8 @@ function validateOverlay(
   routers: Map<string, ModelRouterSpec>;
   factoryDoc?: Factory;
   workflowNames: Set<string>;
+  /** Every `.factory/` file by relative path, with the edits applied. */
+  merged: Map<string, string>;
 } {
   const diagnostics: ConfigDiagnostic[] = [];
   const changes: ConfigPlanChange[] = [];
@@ -448,7 +458,14 @@ function validateOverlay(
     }
   }
 
-  return { diagnostics, changes, routers, ...(factoryDoc ? { factoryDoc } : {}), workflowNames };
+  return {
+    diagnostics,
+    changes,
+    routers,
+    ...(factoryDoc ? { factoryDoc } : {}),
+    workflowNames,
+    merged,
+  };
 }
 
 function matchFilterObject(
@@ -516,14 +533,19 @@ export function configStudioRoutes(
       : ["atomic"]
     : [];
   const defaultMode: ConfigSaveMode = opts.defaultMode ?? "atomic";
+  // The coordinator compiles `.factory/` once, at startup, which is when these routes are
+  // mounted: this snapshot is the revision it runs. A save changes disk, not the running config.
+  const running = factoryRoot ? snapshotOf(listTree(factoryRoot), sha256) : undefined;
 
   app.get(API_ROUTES.configTree, (c) => {
-    const response: ConfigTreeResponse = {
+    const entries = factoryRoot ? listTree(factoryRoot) : [];
+    const response: ConfigTreeWithRevision = {
       root: ".factory",
       writable,
       supportedModes,
       defaultMode,
-      entries: factoryRoot ? listTree(factoryRoot) : [],
+      entries,
+      ...(running ? { revision: revisionStatus(running, snapshotOf(entries, sha256)) } : {}),
     };
     return c.json(response);
   });
@@ -699,6 +721,50 @@ export function configStudioRoutes(
     }
 
     const response: ConfigTestFilterResponse = { matches, routers };
+    return c.json(response);
+  });
+
+  app.post(CONFIG_REHEARSE_ROUTE, async (c) => {
+    const parsed = await jsonBody(c, MAX_CONFIG_BODY);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value as Partial<ConfigRehearseRequest>;
+    if (!isRecord(body) || typeof body.title !== "string" || body.title.trim() === "") {
+      return error(c, 400, "title is required");
+    }
+    if (body.files !== undefined && !Array.isArray(body.files)) {
+      return error(c, 400, "files must be an array");
+    }
+    if (
+      body.labels !== undefined &&
+      (!Array.isArray(body.labels) || body.labels.some((l) => typeof l !== "string"))
+    ) {
+      return error(c, 400, "labels must be an array of strings");
+    }
+    for (const key of ["body", "repo", "workflow", "scenario"] as const) {
+      if (body[key] !== undefined && typeof body[key] !== "string") {
+        return error(c, 400, `${key} must be a string`);
+      }
+    }
+    const files = (body.files ?? []).filter(
+      (f): f is { path: string; content: string } =>
+        isRecord(f) && typeof f.path === "string" && typeof f.content === "string",
+    );
+    const overlay = validateOverlay(factoryRoot, files);
+    const response = await rehearseDraft({
+      merged: overlay.merged,
+      diagnostics: overlay.diagnostics,
+      changes: overlay.changes,
+      request: {
+        title: body.title.trim(),
+        ...(body.body === undefined ? {} : { body: body.body }),
+        ...(body.labels === undefined
+          ? {}
+          : { labels: body.labels.map((l) => l.trim()).filter((l) => l !== "") }),
+        ...(body.repo === undefined ? {} : { repo: body.repo }),
+        ...(body.workflow === undefined ? {} : { workflow: body.workflow }),
+        ...(body.scenario === undefined ? {} : { scenario: body.scenario }),
+      },
+    });
     return c.json(response);
   });
 

@@ -366,3 +366,77 @@
   background: var(--sf-fail-bg);
   color: var(--sf-fail-fg);
 }
+
+.sf-bench__pill--wait {
+  background: var(--sf-waiting-bg);
+  color: var(--sf-waiting-fg);
+}
+
+/* ---------- Config Studio: running revision and draft rehearsal ---------- */
+
+.sf-studio__revision {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--sf-pass-fg);
+  background: var(--sf-pass-bg);
+  color: var(--sf-pass-fg);
+  white-space: nowrap;
+}
+
+.sf-studio__revision[data-in-sync="false"] {
+  border-color: var(--sf-waiting-border);
+  background: var(--sf-waiting-bg);
+  color: var(--sf-waiting-fg);
+}
+
+.sf-studio__section {
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--sf-border);
+}
+
+.sf-studio__section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.sf-studio__path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sf-studio__step {
+  display: grid;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid var(--sf-border);
+  background: var(--sf-surface);
+  font-size: 12px;
+}
+
+.sf-studio__step[data-entered="false"] {
+  border-style: dashed;
+  color: var(--sf-muted);
+  background: var(--sf-sunken);
+}
+
+.sf-studio__step[data-stop="true"] {
+  border-color: var(--sf-waiting-border);
+  background: var(--sf-waiting-bg);
+}
+
+.sf-studio__textarea {
+  min-height: 84px;
+  resize: vertical;
+}

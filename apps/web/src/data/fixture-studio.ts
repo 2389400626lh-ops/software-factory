@@ -15,7 +15,6 @@ import type {
   ConfigTestFilterRequest,
   ConfigTestFilterResponse,
   ConfigTreeEntry,
-  ConfigTreeResponse,
   ConfigValidateRequest,
   ConfigValidateResponse,
   PruneResourcesRequest,
@@ -28,8 +27,146 @@ import type {
   WorktreeResourceView,
 } from "@agentrail/contracts";
 import type { BenchmarksClient, ConfigStudioClient, ResourcesClient, Result } from "./client.ts";
+import type {
+  ConfigRehearsal,
+  ConfigRehearseRequest,
+  ConfigRehearseResponse,
+  ConfigTreeWithRevision,
+} from "./config-rehearse.ts";
 
 const FAKE_DIGEST = `sha256:${"c".repeat(64)}` as Sha256;
+
+/** A stable stand-in digest for demo mode (FNV-1a, repeated to 64 hex digits). */
+function demoDigest(text: string): Sha256 {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `sha256:${h.toString(16).padStart(8, "0").repeat(8)}` as Sha256;
+}
+
+/**
+ * Demo-mode rehearsal: the built-in issue-to-PR path without the engine. Risk is high when a
+ * label is `factory:high-risk`, or when the draft has a `tier: high` rule naming one of the
+ * labels; a scenario with a failed gate pass retries implement once.
+ */
+function demoRehearsal(
+  merged: ReadonlyMap<string, string>,
+  req: ConfigRehearseRequest,
+): ConfigRehearsal {
+  const labels = req.labels ?? [];
+  const config = [...merged.values()].join("\n");
+  const ruled = labels.some((l) => config.includes(`l == '${l}'`) && /tier:\s*high/.test(config));
+  const tier = labels.includes("factory:high-risk") || ruled ? "high" : "low";
+  const retry = /gates:\s*\[\s*failed/.test(req.scenario ?? "");
+  const stage = (id: string, kind: string, entered = true, attempt = 1) => ({
+    stage: id,
+    attempt,
+    kind,
+    entered,
+    skippedReason: entered ? null : "when_false",
+  });
+  const low = tier === "low";
+  return {
+    workflow: {
+      name: req.workflow ?? "dev.issue-to-pr",
+      version: 1,
+      file: "builtin:dev.issue-to-pr@1",
+      configDigest: demoDigest(config),
+    },
+    workItem: { title: req.title, labels, repo: req.repo ?? "acme/app" },
+    risk: [
+      {
+        tier,
+        previousTier: null,
+        setBy: tier === "high" ? "risk.classify[0]" : "risk.default",
+      },
+    ],
+    status: "succeeded",
+    reason: null,
+    blocked: null,
+    stages: [
+      stage("triage", "agent"),
+      stage("plan", "agent", !low),
+      stage("plan_review", "approval", !low),
+      stage("implement", "agent"),
+      ...(retry ? [stage("implement", "agent", true, 2)] : []),
+      stage("open_pr", "effect"),
+      stage("review", "approval"),
+      stage("mark_ready", "effect"),
+      stage("merge", "effect"),
+      stage("verify_live", "verify_live"),
+    ],
+    approvals: [
+      ...(low
+        ? []
+        : [
+            {
+              stage: "plan_review",
+              attempt: 1,
+              policy: "plan_review",
+              required: [{ group: "approvers", count: 1, eligible: ["user:requester"] }],
+              approvers: ["resolver requester"],
+              excludes: ["agent"],
+              excluded: ["bot:factory[bot]"],
+              decision: "approve",
+              decidedBy: "user:requester",
+              blocked: null,
+            },
+          ]),
+      {
+        stage: "review",
+        attempt: 1,
+        policy: low ? "review" : "review_high",
+        required: [
+          {
+            group: "approvers",
+            count: low ? 1 : 2,
+            eligible: low ? ["user:owner"] : ["user:owner", "user:reviewer"],
+          },
+        ],
+        approvers: ["resolver codeowners"],
+        excludes: ["requester", "run_initiator", "agent", "last_pusher"],
+        excluded: ["user:requester", "bot:factory[bot]"],
+        decision: "approve",
+        decidedBy: "user:owner",
+        blocked: null,
+      },
+    ],
+    gatePasses: [
+      ...(retry
+        ? [
+            {
+              stage: "implement",
+              attempt: 1,
+              outcome: "failed",
+              stoppedAt: "tests",
+              results: [{ gate: "tests", result: "fail" }],
+            },
+          ]
+        : []),
+      {
+        stage: "implement",
+        attempt: retry ? 2 : 1,
+        outcome: "satisfied",
+        stoppedAt: null,
+        results: [
+          { gate: "protected_paths", result: "pass" },
+          { gate: "secret_scan", result: "pass" },
+          { gate: "tests", result: "pass" },
+        ],
+      },
+    ],
+    retries: retry ? [{ stage: "implement", attempt: 2, cause: "gate_failed", gate: "tests" }] : [],
+    people: [
+      ...(low ? [] : [{ kind: "approve", stage: "plan_review" }]),
+      { kind: "approve", stage: "review" },
+    ],
+    eventCount: low ? 48 : 61,
+    replayMatches: true,
+  };
+}
 
 const INITIAL_FILES: Record<
   string,
@@ -515,6 +652,18 @@ export function createFixtureStudio(): {
   listQuickCommands: () => Promise<Result<QuickCommandsResponse>>;
 } {
   const files = new Map(Object.entries(INITIAL_FILES).map(([k, v]) => [k, { ...v }]));
+  /** What the demo "coordinator" loaded at startup: the initial files. */
+  const running = new Map(
+    Object.entries(INITIAL_FILES).map(([k, v]) => [k, demoDigest(v.content)]),
+  );
+  const loadedAt = new Date().toISOString();
+  const treeDigest = (digests: ReadonlyMap<string, Sha256>) =>
+    demoDigest(
+      [...digests.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([p, d]) => `${p} ${d}\n`)
+        .join(""),
+    );
   let report: BenchmarkReportView = seedBenchmarkReport();
   const cases: BenchmarkDetailResponse["cases"] = [
     {
@@ -562,7 +711,7 @@ export function createFixtureStudio(): {
     });
 
   const configStudio: ConfigStudioClient = {
-    async tree(): Promise<Result<ConfigTreeResponse>> {
+    async tree(): Promise<Result<ConfigTreeWithRevision>> {
       const entries: ConfigTreeEntry[] = [...files.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([path, f]) => ({
@@ -571,9 +720,14 @@ export function createFixtureStudio(): {
           ...(f.kind ? { kind: f.kind } : {}),
           ...(f.name ? { name: f.name } : {}),
           format: f.format,
-          digest: FAKE_DIGEST,
+          digest: demoDigest(f.content),
           sizeBytes: f.content.length,
         }));
+      const saved = new Map(entries.map((e) => [e.path, e.digest] as const));
+      const changedPaths = [
+        ...entries.filter((e) => running.get(e.path) !== e.digest).map((e) => e.path),
+        ...[...running.keys()].filter((p) => !saved.has(p)),
+      ].sort();
       return {
         ok: true,
         value: {
@@ -582,6 +736,13 @@ export function createFixtureStudio(): {
           supportedModes: ["atomic", "pr"],
           defaultMode: "atomic",
           entries,
+          revision: {
+            running: treeDigest(running),
+            saved: treeDigest(saved),
+            inSync: changedPaths.length === 0,
+            changedPaths,
+            loadedAt,
+          },
         },
       };
     },
@@ -724,6 +885,29 @@ export function createFixtureStudio(): {
         });
       }
       return { ok: true, value: { ok: true, mode: "atomic", changed, changes } };
+    },
+    async rehearse(req: ConfigRehearseRequest): Promise<Result<ConfigRehearseResponse>> {
+      const edits = req.files ?? [];
+      const changes = computeChanges(edits);
+      const diagnostics: ConfigRehearseResponse["diagnostics"] = edits
+        .filter((f) => !f.content.trim())
+        .map((f) => ({
+          severity: "error" as const,
+          path: f.path,
+          pointer: "",
+          code: "empty",
+          message: "Configuration file must not be empty.",
+        }));
+      const draft = changes.some((c) => c.action !== "unchanged");
+      if (diagnostics.length > 0) {
+        return { ok: true, value: { ok: false, diagnostics, changes, draft } };
+      }
+      const merged = new Map([...files.entries()].map(([k, v]) => [k, v.content] as const));
+      for (const f of edits) merged.set(f.path, f.content);
+      return {
+        ok: true,
+        value: { ok: true, diagnostics, changes, draft, rehearsal: demoRehearsal(merged, req) },
+      };
     },
   };
 

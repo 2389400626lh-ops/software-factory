@@ -11,6 +11,7 @@
     "./body": "./src/body.ts"
   },
   "dependencies": {
+    "@agentrail/agent-stage": "workspace:*",
     "@agentrail/approvals": "workspace:*",
     "@agentrail/broker": "workspace:*",
     "@agentrail/budgets": "workspace:*",

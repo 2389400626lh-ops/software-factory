@@ -25,7 +25,6 @@ import type {
   ConfigFileResponse,
   ConfigTestFilterRequest,
   ConfigTestFilterResponse,
-  ConfigTreeResponse,
   ConfigValidateRequest,
   ConfigValidateResponse,
   DirectoryResponse,
@@ -75,6 +74,12 @@ import type {
   Unsubscribe,
 } from "./client.ts";
 import { NO_TEAM, NOT_AVAILABLE } from "./client.ts";
+import {
+  CONFIG_REHEARSE_ROUTE,
+  type ConfigRehearseRequest,
+  type ConfigRehearseResponse,
+  type ConfigTreeWithRevision,
+} from "./config-rehearse.ts";
 import {
   principalsOf,
   principalsOfDetail,
@@ -874,7 +879,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
             headers: { accept: "application/json" },
           });
           if (!res.ok) return { ok: false, error: await readHttpErr(res) };
-          return { ok: true, value: (await res.json()) as ConfigTreeResponse };
+          return { ok: true, value: (await res.json()) as ConfigTreeWithRevision };
         } catch (e) {
           return failure(e);
         }
@@ -925,6 +930,19 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
           });
           if (!res.ok) return { ok: false, error: await readHttpErr(res) };
           return { ok: true, value: (await res.json()) as ConfigApplyResponse };
+        } catch (e) {
+          return failure(e);
+        }
+      },
+      async rehearse(req: ConfigRehearseRequest) {
+        try {
+          const res = await fetchFn(url(CONFIG_REHEARSE_ROUTE), {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/json" },
+            body: JSON.stringify(req),
+          });
+          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
+          return { ok: true, value: (await res.json()) as ConfigRehearseResponse };
         } catch (e) {
           return failure(e);
         }

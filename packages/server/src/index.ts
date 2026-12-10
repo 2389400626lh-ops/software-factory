@@ -15,6 +15,18 @@ export * from "./autonomy/index.ts";
 export { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
 export {
+  CONFIG_REHEARSE_ROUTE,
+  type ConfigRehearsal,
+  type ConfigRehearsalApproval,
+  type ConfigRehearsalGatePass,
+  type ConfigRehearsalRetry,
+  type ConfigRehearsalStage,
+  type ConfigRehearseRequest,
+  type ConfigRehearseResponse,
+  type ConfigRevisionStatus,
+  type ConfigTreeWithRevision,
+} from "./config-rehearse.ts";
+export {
   type ConfigStudioOptions,
   configStudioRoutes,
   normalizeConfigRelPath,

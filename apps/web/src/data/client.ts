@@ -62,6 +62,11 @@ import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { SessionState } from "../model/session.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
+import type {
+  ConfigRehearseRequest,
+  ConfigRehearseResponse,
+  ConfigTreeWithRevision,
+} from "./config-rehearse.ts";
 
 export type Result<T = undefined> =
   | { ok: true; value: T }
@@ -343,11 +348,14 @@ export interface ResourcesClient {
 }
 
 export interface ConfigStudioClient {
-  tree(): Promise<Result<ConfigTreeResponse>>;
+  /** The tree, with the running-versus-saved revision when the server has a `.factory/`. */
+  tree(): Promise<Result<ConfigTreeWithRevision>>;
   readFile(path: string): Promise<Result<ConfigFileResponse>>;
   validate(request: ConfigValidateRequest): Promise<Result<ConfigValidateResponse>>;
   testFilter(request: ConfigTestFilterRequest): Promise<Result<ConfigTestFilterResponse>>;
   apply(request: ConfigApplyRequest): Promise<Result<ConfigApplyResponse>>;
+  /** Walk a sample work item through the unsaved draft with the real workflow simulator. */
+  rehearse(request: ConfigRehearseRequest): Promise<Result<ConfigRehearseResponse>>;
 }
 
 export interface BenchmarksClient {

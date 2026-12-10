@@ -30,6 +30,7 @@ export * from "./reservations-context.ts";
 export { referenceLedger } from "./restricted-recorder.ts";
 export * from "./retention.ts";
 export * from "./router.ts";
+export * from "./scenario-file.ts";
 export * from "./scheduler.ts";
 export * from "./scripted.ts";
 export * from "./simple.ts";
