@@ -68,6 +68,7 @@ import {
   REPLICA_USAGE_LINE,
   type ReplicaArgs,
 } from "./replica-args.ts";
+import { parseRunArgs, RUN_USAGE, RUN_USAGE_LINE, type RunArgs } from "./run-args.ts";
 import {
   parseRunnerCommand,
   RUNNER_USAGE,
@@ -137,6 +138,8 @@ export type Parsed =
   | { command: "plan"; args: PlanArgs }
   | { command: "explain"; args: ExplainArgs }
   | { command: "simulate"; args: SimulateArgs }
+  | { command: "run"; args: RunArgs }
+  | { command: "run-help" }
   | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
   | { command: "relay"; args: RelayArgs }
@@ -355,6 +358,11 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "simulate", args: simulate.args }
       : { command: "error", message: simulate.message };
   }
+  if (command === "run") {
+    const run = parseRunArgs(args);
+    if (run === "help") return { command: "run-help" };
+    return run.ok ? { command, args: run.args } : { command: "error", message: run.message };
+  }
   if (command === "replay") {
     const replay = parseReplayArgs(args);
     if (replay === "help") return { command: "help" };
@@ -418,6 +426,7 @@ Usage:
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}
   ${SIMULATE_USAGE_LINE}
+  ${RUN_USAGE_LINE}
   ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
@@ -480,6 +489,7 @@ ${BASELINE_USAGE}
 ${PLAN_USAGE}
 ${EXPLAIN_USAGE}
 ${SIMULATE_USAGE}
+${RUN_USAGE}
 ${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}

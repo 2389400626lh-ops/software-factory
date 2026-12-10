@@ -940,16 +940,17 @@ export function createApp(options: AppOptions) {
     if (typeof form === "string") return error(c, 400, form);
     if (!options.coordinator)
       return error(c, 501, "work item handling is not available in this mode");
-    const dedupeKey = createHash("sha256")
-      .update(
-        JSON.stringify(["web", form.repo?.toLowerCase() ?? "", form.title.trim().toLowerCase()]),
-      )
-      .digest("hex");
+    const requester = caller?.actor ?? options.me;
+    const key = estimate ? undefined : c.req.header("idempotency-key");
+    const dedupeInput = key
+      ? ["web-key", requester.kind, requester.id, key]
+      : ["web", form.repo?.toLowerCase() ?? "", form.title.trim().toLowerCase()];
+    const dedupeKey = createHash("sha256").update(JSON.stringify(dedupeInput)).digest("hex");
     const request: WorkItemRequest = {
       ...form,
       source: { type: "factory.web", deliveryId: randomUUID() },
-      requester: caller?.actor ?? options.me,
-      dedupeKey: `web:${dedupeKey}`,
+      requester,
+      dedupeKey: `${dedupeInput[0]}:${dedupeKey}`,
     };
     if (estimate) {
       const result = await options.coordinator.estimate(request);

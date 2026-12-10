@@ -19,6 +19,7 @@ import { isPhase4Command, runPhase4OwnerCommand } from "./phase4/index.ts";
 import { plan } from "./plan.ts";
 import { relay } from "./relay.ts";
 import { replica, replicaServer } from "./replica.ts";
+import { runCommand } from "./run.ts";
 import { runner } from "./runner.ts";
 import { runnerService } from "./runner-service.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
@@ -113,6 +114,22 @@ if (isPhase4Command(argv)) {
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });
+} else if (parsed.command === "run") {
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    process.exitCode = await runCommand(parsed.args, {
+      env: process.env,
+      out: (text) => process.stdout.write(text),
+      err: (text) => process.stderr.write(text),
+      signal: abort.signal,
+    });
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
 } else if (parsed.command === "relay") {
   process.exitCode = await relay(parsed.args, {
     cwd: process.cwd(),

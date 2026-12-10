@@ -199,6 +199,41 @@ change: { paths: [src/cli.ts], lines_changed: 40, files_changed: 1 }  # what ris
 Exit codes: 0 simulated (whatever the run's outcome), 1 `.factory/` doesn't validate or
 compile or the workflow doesn't exist, 2 usage or an invalid scenario.
 
+## `factory run`
+
+Submit a work item from the terminal to a running coordinator with agent workflows enabled,
+such as `factory up --agents`.
+
+```sh
+factory run "Fix invoice export" --body "Keep the original column order" --label bug
+factory run --title "Add CSV export" --workflow dev.issue-to-pr --label feature --label billing -f
+factory run "Update the billing docs" --dedupe-key billing-docs-v2 --json
+```
+
+Pass the title as a single argument or with `--title`. `--body` adds a description and each
+`--label` adds a label. Omit `--workflow` to use the coordinator's default workflow for work
+item submissions.
+
+`--url` overrides `FACTORY_URL`, which defaults to `http://127.0.0.1:7347`. `--token` overrides
+`FACTORY_TOKEN` and sends a bearer token to endpoints that accept one. The coordinator's
+team-mode authentication still applies. Use `--dedupe-key` to find the same submission on a
+retry by the same requester. Without a key, the coordinator uses its normal title and
+repository deduplication. A duplicate returns the existing work item and run IDs.
+
+By default the command prints those IDs and exits. Add `--follow` (`-f`) to print stage
+transitions and status changes until the run ends or awaits approval. When approval is
+required it prints a link to the run's Decision tab. Ctrl+C stops the CLI and leaves the run
+with the coordinator.
+
+`--json` prints one object with `ok`, `workItemId`, `runId` and `duplicate`. With `--follow`,
+each line is a JSON object tagged with `type`. `submitted` has the submission fields, `stage`
+has `runId`, `stage` and `status`, and `status` has `runId`, `status` and `approvalUrl` when
+approval is required. Errors go to stderr.
+
+The exit code is 0 after submission, when following reaches approval, or when a followed run
+ends as `succeeded` or `no_op`. It is 1 for a request error or other terminal run outcome,
+2 for invalid usage, and 130 when interrupted. Use `factory run --help` for the option list.
+
 ## `factory replay`
 
 `factory replay [dir] [--state-dir <dir>] [--json]` folds the event log of a state
@@ -256,7 +291,7 @@ Starts the local server and polls pull requests every 30 seconds, verifying each
 
 ### `factory up --agents`
 
-Runs agent work in the same process: a labelled issue, a `schedule.cron` source or the web app's New work item form becomes a run of the factory's workflows (the built-in `dev.issue-to-pr`, or the repository's overlay of it). The wiring is `src/up-agents.ts`; its header lists every piece and where it comes from.
+Runs agent work in the same process: a labelled issue, a `schedule.cron` source, the web app's New work item form or `factory run` can start a run of the factory's workflows (the built-in `dev.issue-to-pr`, or the repository's overlay of it). The wiring is `src/up-agents.ts` and its header lists each piece.
 
 ```sh
 export ANTHROPIC_API_KEY=…        # read by the model proxy only; never written or passed to a sandbox

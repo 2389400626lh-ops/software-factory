@@ -15,6 +15,7 @@ import { nodeCommand } from "./node.ts";
 import { packCommand } from "./pack.ts";
 import { RELAY_USAGE } from "./relay-args.ts";
 import { replayCommand } from "./replay.ts";
+import { RUN_USAGE } from "./run-args.ts";
 import { RUNNER_USAGE } from "./runner-args.ts";
 import { RUNNER_SERVICE_USAGE } from "./runner-service-args.ts";
 import { schemas } from "./schemas-cmd.ts";
@@ -48,6 +49,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
       return { code: 0, stdout: USAGE, stderr: "" };
     case "relay-help":
       return { code: 0, stdout: RELAY_USAGE, stderr: "" };
+    case "run-help":
+      return { code: 0, stdout: RUN_USAGE, stderr: "" };
     case "runner-help":
       return { code: 0, stdout: `${RUNNER_USAGE}\n${RUNNER_SERVICE_USAGE}`, stderr: "" };
     case "runner-service-help":
@@ -65,6 +68,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: "factory: github-app runs only from the factory binary\n",
       };
     case "up":
+    case "run":
     case "relay":
     case "worker":
     case "runner":
