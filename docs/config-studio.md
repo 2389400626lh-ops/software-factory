@@ -83,6 +83,10 @@ The save menu also lists **Propose as Git PR** (`mode: "pr"`). The server opens 
 
 ## Promoting a benchmark winner
 
+Benchmark reports show **Simulated** for the built-in executor. It compiles the selected workflow for each variant and uses the recorded work item when a case names a source run. Gate results replay matching evidence from that run. Gates without matching evidence use the simulator's scripted outcome and are marked **assumed**. The expected gates score those outcomes.
+
+Latency measures the time spent in the simulator. Token estimates use the budget estimator's per-agent-stage assumptions, and cost estimates use the configured model price table. Variants with missing prices are left off the cost frontier. A server can inject an external executor and mark its reports **Live**.
+
 The Benchmarks screen links to Config Studio with a `promote` parameter. Config Studio then opens a `ModelRouter` draft under `routers/`, marked unsaved: for a winning model, a new `promoted-<variant>` router whose default model is the winner; for a winning router, a default router draft at that router's path, which replaces the existing file if you apply it unchanged. Review it, validate, and apply.
 
 ## API summary

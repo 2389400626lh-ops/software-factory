@@ -17,6 +17,7 @@ import { EmptyState } from "../components/ui/empty-state.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { useFactory } from "../data/react.tsx";
 import {
+  benchmarkCostAvailable,
   formatBenchmarkCost,
   formatBenchmarkLatency,
   formatQualityPct,
@@ -148,6 +149,10 @@ export function BenchmarksScreen() {
   }
 
   const report = detail?.report ?? null;
+  const executionMode = report && "executionMode" in report ? report.executionMode : undefined;
+  const workflowSimulation = report?.variants.some((variant) =>
+    variant.cases.some((outcome) => "simulation" in outcome),
+  );
   const baseline = report?.variants.find((v) => v.baseline);
   const selected = report?.variants.find((v) => v.id === selectedId) ?? report?.variants[0] ?? null;
   const byId = new Map((report?.variants ?? []).map((v) => [v.id, v]));
@@ -221,6 +226,17 @@ export function BenchmarksScreen() {
 
       {report ? (
         <>
+          <p className="sf-muted">
+            {executionMode === "live"
+              ? "Live · configured executor"
+              : executionMode === "simulated"
+                ? "Simulated"
+                : "Execution mode unknown"}
+            {workflowSimulation &&
+              " · Latency measures the in-process simulation. Token usage and cost are estimated. Gates marked assumed had no matching replay evidence."}
+            {report.variants.some((variant) => !benchmarkCostAvailable(variant)) &&
+              " Cost is unavailable where model prices are missing."}
+          </p>
           {/* Recommendations Strip */}
           <div className="sf-bench__recs">
             {(
@@ -239,7 +255,7 @@ export function BenchmarksScreen() {
                     <>
                       <span className="sf-muted sf-mono">
                         {formatQualityPct(v.qualityScore)} pass ·{" "}
-                        {formatBenchmarkCost(v.medianCostUsd)} ·{" "}
+                        {formatBenchmarkCost(benchmarkCostAvailable(v) ? v.medianCostUsd : null)} ·{" "}
                         {formatBenchmarkLatency(v.medianLatencyMs)}
                       </span>
                       <div>
@@ -271,12 +287,19 @@ export function BenchmarksScreen() {
                   {report.evaluatorsUsed.join(", ")}
                 </span>
               </div>
-              <ParetoChart
-                report={report}
-                objective={objective}
-                selectedId={selected?.id ?? null}
-                onSelect={setSelectedId}
-              />
+              {objective === "cost_vs_quality" && !report.variants.some(benchmarkCostAvailable) ? (
+                <EmptyState
+                  title="Cost estimates unavailable"
+                  text="No variant has a complete cost estimate."
+                />
+              ) : (
+                <ParetoChart
+                  report={report}
+                  objective={objective}
+                  selectedId={selected?.id ?? null}
+                  onSelect={setSelectedId}
+                />
+              )}
             </div>
 
             {selected && (
@@ -307,13 +330,22 @@ export function BenchmarksScreen() {
                   </div>
                   <div>
                     <div className="sf-bench__rec-eyebrow">Cost / accepted</div>
-                    <strong>{formatBenchmarkCost(selected.costPerAcceptedUsd)}</strong>
+                    <strong>
+                      {formatBenchmarkCost(
+                        benchmarkCostAvailable(selected) ? selected.costPerAcceptedUsd : null,
+                      )}
+                    </strong>
                   </div>
                   <div>
                     <div className="sf-bench__rec-eyebrow">Median / p95 cost</div>
                     <strong>
-                      {formatBenchmarkCost(selected.medianCostUsd)} /{" "}
-                      {formatBenchmarkCost(selected.p95CostUsd)}
+                      {formatBenchmarkCost(
+                        benchmarkCostAvailable(selected) ? selected.medianCostUsd : null,
+                      )}{" "}
+                      /{" "}
+                      {formatBenchmarkCost(
+                        benchmarkCostAvailable(selected) ? selected.p95CostUsd : null,
+                      )}
                     </strong>
                   </div>
                   <div>
@@ -377,11 +409,19 @@ export function BenchmarksScreen() {
                             ? "—"
                             : `${delta.qualityPts >= 0 ? "+" : ""}${delta.qualityPts} pts / ${delta.costPct !== null ? `${delta.costPct >= 0 ? "+" : ""}${delta.costPct}% cost` : "—"}`}
                         </td>
-                        <td className="sf-mono">{formatBenchmarkCost(v.medianCostUsd)}</td>
-                        <td className="sf-mono">{formatBenchmarkCost(v.costPerAcceptedUsd)}</td>
+                        <td className="sf-mono">
+                          {formatBenchmarkCost(benchmarkCostAvailable(v) ? v.medianCostUsd : null)}
+                        </td>
+                        <td className="sf-mono">
+                          {formatBenchmarkCost(
+                            benchmarkCostAvailable(v) ? v.costPerAcceptedUsd : null,
+                          )}
+                        </td>
                         <td className="sf-mono">{formatBenchmarkLatency(v.medianLatencyMs)}</td>
                         <td>
-                          {v.paretoCostQuality ? (
+                          {!benchmarkCostAvailable(v) ? (
+                            "—"
+                          ) : v.paretoCostQuality ? (
                             <span className="sf-bench__pill sf-bench__pill--pareto">frontier</span>
                           ) : (
                             <span className="sf-muted">dominated</span>
@@ -413,32 +453,46 @@ export function BenchmarksScreen() {
                     </tr>
                   </thead>
                   <tbody>
-                    {selected.cases.map((c) => (
-                      <tr key={c.caseId}>
-                        <td>
-                          <strong>{c.title}</strong>{" "}
-                          <span className="sf-mono sf-muted">{c.caseId}</span>
-                        </td>
-                        <td className="sf-mono">{c.split}</td>
-                        <td>
-                          <span
-                            className={`sf-bench__pill ${c.passed ? "sf-bench__pill--pass" : "sf-bench__pill--fail"}`}
-                          >
-                            {c.passed ? "pass" : "fail"}
-                          </span>
-                        </td>
-                        <td className="sf-mono">
-                          {c.score}/{c.possible}
-                        </td>
-                        <td className="sf-mono">{formatBenchmarkCost(c.costUsd)}</td>
-                        <td className="sf-mono">{formatBenchmarkLatency(c.latencyMs)}</td>
-                        <td className="sf-mono">
-                          {Object.entries(c.gateResults)
-                            .map(([k, v]) => `${k}:${v}`)
-                            .join(", ")}
-                        </td>
-                      </tr>
-                    ))}
+                    {selected.cases.map((c) => {
+                      const simulation = "simulation" in c ? c.simulation : null;
+                      const assumed =
+                        simulation &&
+                        typeof simulation === "object" &&
+                        "assumedGates" in simulation &&
+                        Array.isArray(simulation.assumedGates)
+                          ? simulation.assumedGates
+                          : [];
+                      return (
+                        <tr key={c.caseId}>
+                          <td>
+                            <strong>{c.title}</strong>{" "}
+                            <span className="sf-mono sf-muted">{c.caseId}</span>
+                          </td>
+                          <td className="sf-mono">{c.split}</td>
+                          <td>
+                            <span
+                              className={`sf-bench__pill ${c.passed ? "sf-bench__pill--pass" : "sf-bench__pill--fail"}`}
+                            >
+                              {c.passed ? "pass" : "fail"}
+                            </span>
+                          </td>
+                          <td className="sf-mono">
+                            {c.score}/{c.possible}
+                          </td>
+                          <td className="sf-mono">
+                            {formatBenchmarkCost(benchmarkCostAvailable(c) ? c.costUsd : null)}
+                          </td>
+                          <td className="sf-mono">{formatBenchmarkLatency(c.latencyMs)}</td>
+                          <td className="sf-mono">
+                            {Object.entries(c.gateResults)
+                              .map(
+                                ([k, v]) => `${k}:${v}${assumed.includes(k) ? " (assumed)" : ""}`,
+                              )
+                              .join(", ")}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

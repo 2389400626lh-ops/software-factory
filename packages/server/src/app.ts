@@ -1198,6 +1198,20 @@ export function createApp(options: AppOptions) {
     error,
     jsonBody,
     replica: Boolean(team?.replica),
+    loadRun: async (id) => {
+      if (!RUN_ID.test(id)) return undefined;
+      const detail = await source.getRun(id, options.me);
+      // Benchmark reports are shared. Keep restricted runs and their events out of replay inputs.
+      if (
+        team &&
+        detail &&
+        (detail.run.workflow.name.startsWith("sre.") ||
+          (await source.restrictedRun?.(id)) !== false ||
+          detail.events.some((event) => source.restrictedEvent?.(event) === true))
+      )
+        return undefined;
+      return detail;
+    },
   });
   resourceRoutes(app, options.resources, {
     error,

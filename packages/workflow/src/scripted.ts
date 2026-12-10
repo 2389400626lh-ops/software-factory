@@ -10,7 +10,14 @@
  * reads (`SpawnTaskList`, P2-49): the stage's `tasks` script, else one task named after the work
  * item, so `factory simulate` of a spawn workflow plans its children.
  */
-import type { GateSpec, Principal, SpawnTask, StageInstance } from "@agentrail/contracts";
+import type {
+  GateResultRecordedPayload,
+  GateSpec,
+  Principal,
+  SpawnTask,
+  StageInstance,
+  Usage,
+} from "@agentrail/contracts";
 import type { ResumeBundle } from "@agentrail/harness";
 import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
 import type {
@@ -66,6 +73,8 @@ export type ScriptedExecutorOptions = {
   tasks?: Record<string, SpawnTask[]>;
   /** Cost of each attempt. */
   costUsd?: number;
+  /** Override the stand-in usage with an estimate based on the resolved attempt. */
+  estimateUsage?: (request: AgentStageRequest) => Usage;
   /** A run whose bundle the executor exports with every outcome. Default true. */
   exportResume?: boolean;
   /** Store a transcript (JSON lines) for each attempt and return it with the outcome. */
@@ -104,12 +113,13 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
   const requests: AgentStageRequest[] = [];
   const counts = new Map<string, number>();
   const waiters = new Map<string, ((r: AgentStageRequest) => void)[]>();
-  const usage = () => ({
-    costUsd: options.costUsd ?? 0.25,
-    inputTokens: 1000,
-    outputTokens: 200,
-    activeMs: 60_000,
-  });
+  const usage = (req: AgentStageRequest) =>
+    options.estimateUsage?.(req) ?? {
+      costUsd: options.costUsd ?? 0.25,
+      inputTokens: 1000,
+      outputTokens: 200,
+      activeMs: 60_000,
+    };
 
   async function produce(req: AgentStageRequest): Promise<ProducedArtifact[]> {
     const out: ProducedArtifact[] = [];
@@ -221,34 +231,35 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
             });
           });
         }
-        return { kind: "canceled", usage: usage() };
+        return { kind: "canceled", usage: usage(req) };
       }
       if (step === "submit")
         return {
           kind: "submitted",
           artifacts: await produce(req),
-          usage: usage(),
+          usage: usage(req),
           summary: options.summaries?.[key] ?? "Done.",
           ...resume,
           ...transcript,
         };
-      if (step === "budget_exceeded") return { kind: "budget_exceeded", usage: usage(), ...resume };
+      if (step === "budget_exceeded")
+        return { kind: "budget_exceeded", usage: usage(req), ...resume };
       if ("question" in step)
         return {
           kind: "question",
           questionId: `q-${req.stage.id}-${req.stage.attempt}`,
           question: step.question,
           ...(step.options ? { options: step.options } : {}),
-          usage: usage(),
+          usage: usage(req),
           resume: bundle(req, n + 1),
           ...transcript,
         };
-      if ("no_op" in step) return { kind: "no_op", reason: step.no_op, usage: usage() };
+      if ("no_op" in step) return { kind: "no_op", reason: step.no_op, usage: usage(req) };
       return {
         kind: "failed",
         error: { code: "agent_failed", message: step.fail },
         retryable: step.retryable ?? false,
-        usage: usage(),
+        usage: usage(req),
         ...resume,
       };
     },
@@ -286,6 +297,13 @@ export type ScriptedGatesOptions = {
   byStage?: Record<string, GateScript[]>;
   /** The gate specs, for kind and enforcement. */
   specs?: Record<string, GateSpec>;
+  /** Replay evidence for a specific gate. Undefined uses the scripted result. */
+  replayGate?: (
+    stage: StageInstance,
+    pass: number,
+    gate: string,
+    definitionDigest: string,
+  ) => Pick<GateResultRecordedPayload, "result" | "fingerprint" | "metrics" | "judge"> | undefined;
   /** Where the runner records its gate.* events (the engine's `recordGateEvents`). */
   record?: (
     runId: string,
@@ -298,6 +316,7 @@ export function scriptedGates(
 ): GatePassRunner & { requests: GatePassRequest[] } {
   const requests: GatePassRequest[] = [];
   const perStage = new Map<string, number>();
+  const perAttempt = new Map<string, number>();
   let ordered = 0;
   async function run(
     req: GatePassRequest | ArtifactPassRequest,
@@ -317,6 +336,9 @@ export function scriptedGates(
     const step = typeof raw === "string" ? { outcome: raw } : raw;
     const spec = (g: string) => options.specs?.[g];
     const base = { runId: req.runId, stage: req.stage, passId: req.passId };
+    const attempt = `${key}:${req.stage.iteration ?? 0}:${req.stage.attempt}`;
+    const pass = perAttempt.get(attempt) ?? 0;
+    perAttempt.set(attempt, pass + 1);
     const facts: { key: string; type: string; payload: unknown }[] = [];
     const fact = (type: string, payload: Record<string, unknown>) =>
       facts.push({
@@ -337,19 +359,23 @@ export function scriptedGates(
       step.outcome === "satisfied" ? undefined : (step.gate ?? mandatoryGates[0] ?? req.gates[0]);
     let stoppedAt: string | undefined;
     let inconclusive: string | undefined;
+    let outcome = step.outcome;
     for (const gate of req.gates) {
-      if (stoppedAt !== undefined) break;
+      if (stoppedAt !== undefined || (options.replayGate && inconclusive !== undefined)) break;
+      const definitionDigest = digestOf(spec(gate) ?? { gate });
+      const recorded = options.replayGate?.(req.stage, pass, gate, definitionDigest);
       const advisory = "advisoryFail" in step ? step.advisoryFail : undefined;
       const judged = "judge" in step ? step.judge?.[gate] : undefined;
-      const measured = "metrics" in step ? step.metrics?.[gate] : undefined;
+      const measured = recorded?.metrics ?? ("metrics" in step ? step.metrics?.[gate] : undefined);
       const result =
-        gate === failing
+        recorded?.result ??
+        (gate === failing
           ? step.outcome === "failed"
             ? "fail"
             : step.outcome
           : gate === advisory
             ? "fail"
-            : (judged?.result ?? "pass");
+            : (judged?.result ?? "pass"));
       fact("gate.result_recorded", {
         gate,
         kind: spec(gate)?.kind ?? "command",
@@ -357,22 +383,25 @@ export function scriptedGates(
         result,
         artifactHash: artifact.hash,
         ...(req.change && { baseSha: req.change.git.baseSha }),
-        definitionDigest: digestOf(spec(gate) ?? { gate }),
+        definitionDigest,
         cached: false,
         execution: 1,
         evidence: [],
         ...(measured ? { metrics: measured } : {}),
-        ...(judged
-          ? {
-              judge: {
-                model: "scripted/judge",
-                ...(judged.confidence === undefined ? {} : { confidence: judged.confidence }),
-              },
-            }
-          : {}),
+        ...(recorded?.judge
+          ? { judge: recorded.judge }
+          : judged
+            ? {
+                judge: {
+                  model: "scripted/judge",
+                  ...(judged.confidence === undefined ? {} : { confidence: judged.confidence }),
+                },
+              }
+            : {}),
         ...(result === "fail"
           ? {
               fingerprint:
+                recorded?.fingerprint ??
                 ("fingerprint" in step ? step.fingerprint : undefined) ??
                 `${gate}:${req.stage.attempt}`,
             }
@@ -380,15 +409,23 @@ export function scriptedGates(
       });
       if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
       if (gate === failing && result === "inconclusive") inconclusive = gate;
+      if (recorded && mandatoryGates.includes(gate)) {
+        if (result === "fail" || result === "error") stoppedAt = gate;
+        if (result === "inconclusive") inconclusive = gate;
+        if (result !== "pass") outcome = result === "fail" ? "failed" : result;
+      }
     }
     fact("gate.pass_completed", {
       artifactHash: artifact.hash,
-      outcome: step.outcome,
+      outcome,
       ...((stoppedAt ?? inconclusive) ? { stoppedAt: stoppedAt ?? inconclusive } : {}),
     });
     await options.record?.(req.runId, facts);
-    if (step.outcome !== "failed") return { ok: true, value: { outcome: step.outcome } };
-    const text = `${failing} failed on ${(req.change?.git.headSha ?? artifact.hash).slice(0, 12)}: 1 test failed (test_parse_empty).`;
+    if (outcome !== "failed") return { ok: true, value: { outcome } };
+    const head = (req.change?.git.headSha ?? artifact.hash).slice(0, 12);
+    const text = options.replayGate
+      ? `${stoppedAt ?? failing} failed on ${head} in the replay.`
+      : `${failing} failed on ${head}: 1 test failed (test_parse_empty).`;
     const hash = await options.blobs.put(text, "text/markdown");
     return { ok: true, value: { outcome: "failed", feedback: { hash, text } } };
   }

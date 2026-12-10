@@ -185,6 +185,8 @@ export type LeftOutBuiltin = {
 
 export type CompileOptions = {
   loadAgent: LoadAgent;
+  /** Transform a resolved workflow before schema and policy checks (e.g. a benchmark variant). */
+  configureWorkflow?: (definition: WorkflowDefinition) => WorkflowDefinition;
   /** Effector names the factory has. When given, an effect stage naming another is an error. */
   effectors?: readonly string[];
   effectClass?: (effector: string) => string | undefined;
@@ -379,12 +381,13 @@ export async function compileFactory(
     const eff = effective.get(entry);
     if (!eff?.complete) continue;
     const data = entry.data as Rec & { metadata: WorkflowDefinition["metadata"] };
-    const definition = {
+    const resolved = {
       apiVersion: "factory/v1beta1",
       kind: "WorkflowTemplate",
       metadata: data.metadata,
       spec: eff.spec,
     } as WorkflowDefinition;
+    const definition = options.configureWorkflow?.(resolved) ?? resolved;
     const checked = validate("WorkflowTemplate", definition);
     if (!checked.ok) {
       for (const issue of checked.errors)

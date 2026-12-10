@@ -148,6 +148,7 @@ describe("Config Studio & Benchmark Pareto HTTP routes", () => {
       },
       benchmarks: {
         factoryDir: dir,
+        execute: () => ({ gateResults: { unit_tests: "pass" }, costUsd: 1, latencyMs: 10 }),
       },
     });
 

@@ -16,10 +16,39 @@ import type {
   BenchmarkVariant,
   BenchmarkVariantMetricsView,
   ParetoObjective,
+  RunStatus,
   Sha256,
   Timestamp,
 } from "@agentrail/contracts";
 import { requestDigest } from "@agentrail/core";
+import type { SimulationStep } from "@agentrail/workflow";
+
+export type BenchmarkExecutionMode = "simulated" | "live";
+
+export interface BenchmarkSimulation {
+  readonly configDigest: Sha256;
+  readonly status: RunStatus;
+  readonly reason?: string;
+  readonly path: readonly SimulationStep[];
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly unpricedAttempts: number;
+  readonly assumedGates: readonly string[];
+}
+
+type BenchmarkCaseOutcome = BenchmarkCaseOutcomeView & {
+  simulation?: BenchmarkSimulation;
+  costComplete?: boolean;
+};
+type BenchmarkVariantMetrics = BenchmarkVariantMetricsView & {
+  cases: BenchmarkCaseOutcome[];
+  costComplete?: boolean;
+};
+
+export type BenchmarkReport = BenchmarkReportView & {
+  executionMode: BenchmarkExecutionMode;
+  variants: BenchmarkVariantMetrics[];
+};
 
 export interface BenchmarkObservation {
   readonly gateResults: Readonly<Record<string, "pass" | "fail">>;
@@ -27,6 +56,7 @@ export interface BenchmarkObservation {
   readonly latencyMs: number;
   readonly humanReviewMs?: number;
   readonly externalScores?: Readonly<Record<string, number>>;
+  readonly simulation?: BenchmarkSimulation;
 }
 
 export interface BenchmarkExecuteInput {
@@ -117,7 +147,7 @@ export function computeParetoFrontier(
 
 /** Computes concrete variant recommendations from aggregated metrics and Pareto frontier. */
 export function recommendBenchmarkVariants(
-  variants: readonly BenchmarkVariantMetricsView[],
+  variants: readonly (BenchmarkVariantMetricsView & { costComplete?: boolean })[],
 ): BenchmarkRecommendationsView {
   if (variants.length === 0) {
     return { bestQuality: null, bestValue: null, fastestPassing: null };
@@ -125,6 +155,7 @@ export function recommendBenchmarkVariants(
   const byQuality = [...variants].sort(
     (a, b) =>
       b.qualityScore - a.qualityScore ||
+      Number(a.costComplete === false) - Number(b.costComplete === false) ||
       a.medianCostUsd - b.medianCostUsd ||
       a.medianLatencyMs - b.medianLatencyMs ||
       a.id.localeCompare(b.id),
@@ -174,7 +205,8 @@ export async function runBenchmarkSuite(input: {
   execute: BenchmarkExecutor;
   evaluators?: readonly ExternalBenchmarkEvaluator[];
   now?: string;
-}): Promise<BenchmarkReportView> {
+  executionMode?: BenchmarkExecutionMode;
+}): Promise<BenchmarkReport> {
   const { suite, execute } = input;
   const repetitions = suite.spec.repetitions ?? 1;
   const cases = suite.spec.cases ?? [];
@@ -186,7 +218,7 @@ export async function runBenchmarkSuite(input: {
   }
   const evaluatorsUsed = new Set<string>(["builtin_gates"]);
 
-  const rawVariants: BenchmarkVariantMetricsView[] = [];
+  const rawVariants: BenchmarkVariantMetrics[] = [];
 
   for (const variant of suite.spec.variants) {
     const allCosts: number[] = [];
@@ -194,6 +226,7 @@ export async function runBenchmarkSuite(input: {
     const allReviewMs: number[] = [];
     const gateFailures: Record<string, number> = {};
     const repPassRates: number[] = [];
+    let costComplete = true;
     const perCaseAgg = new Map<
       string,
       {
@@ -205,6 +238,8 @@ export async function runBenchmarkSuite(input: {
         latencies: number[];
         lastGates: Record<string, "pass" | "fail">;
         externalScores: Record<string, number[]>;
+        simulation?: BenchmarkSimulation;
+        costComplete: boolean;
       }
     >();
 
@@ -215,7 +250,7 @@ export async function runBenchmarkSuite(input: {
         const expectedEntries = Object.entries(benchCase.expected_gates);
         let matched = 0;
         for (const [gate, expected] of expectedEntries) {
-          const actual = obs.gateResults[gate] ?? "fail";
+          const actual = obs.gateResults[gate];
           if (actual === expected) {
             matched++;
           } else {
@@ -253,6 +288,7 @@ export async function runBenchmarkSuite(input: {
         if (gatePassedAll) repPassed++;
 
         allCosts.push(obs.costUsd);
+        if (obs.simulation?.unpricedAttempts) costComplete = false;
         allLatencies.push(obs.latencyMs);
         if (obs.humanReviewMs !== undefined) allReviewMs.push(obs.humanReviewMs);
 
@@ -267,6 +303,7 @@ export async function runBenchmarkSuite(input: {
             latencies: [],
             lastGates: {},
             externalScores: {},
+            costComplete: true,
           };
           perCaseAgg.set(benchCase.id, agg);
         }
@@ -275,6 +312,8 @@ export async function runBenchmarkSuite(input: {
         agg.costs.push(obs.costUsd);
         agg.latencies.push(obs.latencyMs);
         agg.lastGates = { ...obs.gateResults };
+        if (obs.simulation) agg.simulation = obs.simulation;
+        if (obs.simulation?.unpricedAttempts) agg.costComplete = false;
         for (const [k, v] of Object.entries(mergedExternal)) {
           const arr = agg.externalScores[k] ?? [];
           arr.push(v);
@@ -284,7 +323,7 @@ export async function runBenchmarkSuite(input: {
       repPassRates.push(cases.length > 0 ? repPassed / cases.length : 0);
     }
 
-    const caseOutcomes: BenchmarkCaseOutcomeView[] = [...perCaseAgg.values()].map((agg) => {
+    const caseOutcomes: BenchmarkCaseOutcome[] = [...perCaseAgg.values()].map((agg) => {
       const avgScore =
         agg.scores.length > 0 ? agg.scores.reduce((a, b) => a + b, 0) / agg.scores.length : 0;
       const extAvg: Record<string, number> = {};
@@ -301,6 +340,8 @@ export async function runBenchmarkSuite(input: {
         costUsd: round(median(agg.costs), 4),
         latencyMs: Math.round(median(agg.latencies)),
         gateResults: agg.lastGates,
+        ...(agg.simulation ? { simulation: agg.simulation } : {}),
+        ...(!agg.costComplete ? { costComplete: false } : {}),
         ...(Object.keys(extAvg).length > 0 ? { externalScores: extAvg } : {}),
       };
     });
@@ -333,6 +374,7 @@ export async function runBenchmarkSuite(input: {
       p95LatencyMs: Math.round(percentile(allLatencies, 0.95)),
       medianHumanReviewMs: allReviewMs.length > 0 ? Math.round(median(allReviewMs)) : null,
       costPerAcceptedUsd: totalAccepted > 0 ? round(totalCost / totalAccepted, 4) : null,
+      ...(!costComplete ? { costComplete } : {}),
       paretoCostQuality: false,
       paretoLatencyQuality: false,
       gateFailures,
@@ -340,7 +382,10 @@ export async function runBenchmarkSuite(input: {
     });
   }
 
-  const costFrontier = computeParetoFrontier(rawVariants, "cost_vs_quality");
+  const costFrontier = computeParetoFrontier(
+    rawVariants.filter((variant) => variant.costComplete !== false),
+    "cost_vs_quality",
+  );
   const latencyFrontier = computeParetoFrontier(rawVariants, "latency_vs_quality");
   const costSet = new Set(costFrontier);
   const latencySet = new Set(latencyFrontier);
@@ -355,6 +400,7 @@ export async function runBenchmarkSuite(input: {
   const generatedAt = (input.now ?? new Date().toISOString()) as Timestamp;
   const payload = {
     suite: suite.metadata.name,
+    executionMode: input.executionMode ?? "simulated",
     workflow: suite.spec.workflow,
     repetitions,
     totalCases: cases.length,

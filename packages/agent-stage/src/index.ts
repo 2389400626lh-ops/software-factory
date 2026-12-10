@@ -86,3 +86,4 @@ export {
   fromResolved,
   parseSkillRef,
 } from "./skills.ts";
+export { agentLoader } from "./workspace-agent.ts";

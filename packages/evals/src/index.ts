@@ -3,8 +3,10 @@ export { requestDigest as manifestDigest } from "@agentrail/core";
 export {
   appendCaseToBenchmarkSuite,
   type BenchmarkExecuteInput,
+  type BenchmarkExecutionMode,
   type BenchmarkExecutor,
   type BenchmarkObservation,
+  type BenchmarkReport,
   computeParetoFrontier,
   type ExternalBenchmarkEvaluator,
   recommendBenchmarkVariants,

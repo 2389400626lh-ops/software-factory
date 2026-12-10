@@ -412,7 +412,11 @@ export async function startUp(
                 factoryDir: dirname(defaultStateDir(rt.cwd)),
                 ...(args.demo ? { writable: false } : {}),
               },
-              benchmarks: { factoryDir: dirname(defaultStateDir(rt.cwd)) },
+              benchmarks: {
+                factoryDir: dirname(defaultStateDir(rt.cwd)),
+                ...(agents ? { prices: agents.modelProxy.prices } : {}),
+                ...(agents?.team ? { teamPolicy: agents.engine.teamPolicy } : {}),
+              },
               resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }
           : {

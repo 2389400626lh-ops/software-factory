@@ -41,6 +41,12 @@ export interface ParetoPlotLayout {
   frontierArea: string;
 }
 
+export function benchmarkCostAvailable(
+  value: BenchmarkVariantMetricsView | BenchmarkVariantMetricsView["cases"][number],
+): boolean {
+  return !("costComplete" in value) || value.costComplete !== false;
+}
+
 export function formatBenchmarkCost(usd: number | null): string {
   if (usd === null) return "—";
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
@@ -70,6 +76,8 @@ export function variantDeltaVsBaseline(
   }
   const qualityPts = Math.round((variant.qualityScore - baseline.qualityScore) * 100);
   const costPct =
+    benchmarkCostAvailable(variant) &&
+    benchmarkCostAvailable(baseline) &&
     baseline.medianCostUsd > 0
       ? Math.round(
           ((variant.medianCostUsd - baseline.medianCostUsd) / baseline.medianCostUsd) * 100,
@@ -102,7 +110,11 @@ export function buildParetoPlotLayout(
   const xOf = (v: BenchmarkVariantMetricsView) =>
     objective === "cost_vs_quality" ? v.medianCostUsd : v.medianLatencyMs / 1000;
 
-  const xs = report.variants.map(xOf);
+  const variants =
+    objective === "cost_vs_quality"
+      ? report.variants.filter(benchmarkCostAvailable)
+      : report.variants;
+  const xs = variants.map(xOf);
   const rawMaxX = xs.length > 0 ? Math.max(...xs) : 1;
   const xMin = 0;
   const xMax = Math.max(rawMaxX * 1.15, objective === "cost_vs_quality" ? 0.5 : 5);
@@ -139,7 +151,7 @@ export function buildParetoPlotLayout(
     return roles;
   };
 
-  const points: ParetoPlotPoint[] = report.variants.map((variant) => {
+  const points: ParetoPlotPoint[] = variants.map((variant) => {
     const xValue = xOf(variant);
     const yValue = variant.qualityScore;
     const cx = Math.round(mapX(xValue) * 10) / 10;

@@ -7,6 +7,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import type { PriceTable } from "@agentrail/budgets";
 import {
   type AddBenchmarkCaseRequest,
   API_ROUTES,
@@ -19,14 +20,18 @@ import {
 } from "@agentrail/contracts";
 import {
   appendCaseToBenchmarkSuite,
+  type BenchmarkExecutionMode,
   type BenchmarkExecutor,
   type ExternalBenchmarkEvaluator,
   runBenchmarkSuite,
 } from "@agentrail/evals";
+import type { TeamPolicyView } from "@agentrail/workflow";
 import type { Context, Hono } from "hono";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { error as errorFn, jsonBody as jsonBodyFn } from "./app.ts";
+import { prepareBenchmarkExecutor } from "./benchmark-executor.ts";
 import { isRecord } from "./requests.ts";
+import type { ReadModelSource } from "./source.ts";
 import { denied, type ServerEnv } from "./team.ts";
 
 export interface BenchmarkRoutesOptions {
@@ -36,8 +41,14 @@ export interface BenchmarkRoutesOptions {
   suites?: BenchmarkSuite[];
   /** Optional precomputed reports keyed by suite name. */
   initialReports?: Record<string, BenchmarkReportView>;
-  /** Executor that runs each (variant, case, repetition). Defaults to a deterministic replay stub if omitted. */
+  /** Executor for each variant, case and repetition. Defaults to in-process workflow simulation. */
   execute?: BenchmarkExecutor;
+  /** Mark a configured executor as live. Scripted executors default to simulated. */
+  executionMode?: BenchmarkExecutionMode;
+  /** Configured list prices for simulated token costs. */
+  prices?: PriceTable;
+  /** Current policy snapshot, when this factory is part of a team. */
+  teamPolicy?: () => Promise<TeamPolicyView | undefined>;
   /** Optional external evaluators (e.g. AgentRail Evaluations). */
   evaluators?: readonly ExternalBenchmarkEvaluator[];
   /** Clock override for deterministic tests. */
@@ -46,44 +57,14 @@ export interface BenchmarkRoutesOptions {
 
 const SUITE_NAME = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 
-function resolveBenchmarksDir(factoryDir: string | undefined): string | undefined {
+function resolveFactoryRoot(factoryDir: string | undefined): string | undefined {
   if (!factoryDir) return undefined;
   const abs = resolve(factoryDir);
-  const root =
-    abs.endsWith(`${sep}.factory`) || existsSync(join(abs, "factory.yaml"))
-      ? abs
-      : existsSync(join(abs, ".factory"))
-        ? join(abs, ".factory")
-        : abs;
-  return join(root, "benchmarks");
-}
-
-function deterministicFallbackExecute(): BenchmarkExecutor {
-  return ({ variant, benchCase, repetition }) => {
-    const seed = `${variant.id}:${benchCase.id}:${repetition}`;
-    let hash = 0;
-    for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-    const isRouter = Boolean(variant.router);
-    const isMini =
-      (variant.model ?? "").includes("mini") || (variant.model ?? "").includes("haiku");
-    const isOpus = (variant.model ?? "").includes("opus") || (variant.model ?? "").includes("pro");
-    const passProb = isRouter ? 0.92 : isOpus ? 0.95 : isMini ? 0.62 : 0.82;
-    const gateResults: Record<string, "pass" | "fail"> = {};
-    let idx = 0;
-    for (const [gate, expected] of Object.entries(benchCase.expected_gates)) {
-      const roll = ((hash + idx * 97) % 100) / 100;
-      gateResults[gate] = roll < passProb ? expected : expected === "pass" ? "fail" : "pass";
-      idx++;
-    }
-    const baseCost = isMini ? 0.35 : isRouter ? 1.15 : isOpus ? 4.2 : 2.1;
-    const baseLatency = isMini ? 9_000 : isRouter ? 15_000 : isOpus ? 34_000 : 21_000;
-    return {
-      gateResults,
-      costUsd: Math.round((baseCost + (hash % 25) * 0.01) * 1000) / 1000,
-      latencyMs: baseLatency + (hash % 4_000),
-      humanReviewMs: 90_000 + (hash % 30_000),
-    };
-  };
+  return abs.endsWith(`${sep}.factory`) || existsSync(join(abs, "factory.yaml"))
+    ? abs
+    : existsSync(join(abs, ".factory"))
+      ? join(abs, ".factory")
+      : abs;
 }
 
 function mayMutateBenchmarks(c: Context<ServerEnv>, replica: boolean): Response | undefined {
@@ -106,11 +87,13 @@ export function benchmarkRoutes(
     error: typeof errorFn;
     jsonBody: typeof jsonBodyFn;
     replica: boolean;
+    loadRun?: ReadModelSource["getRun"];
   },
 ) {
   if (!opts) return;
   const { error, jsonBody, replica } = helpers;
-  const benchDir = resolveBenchmarksDir(opts.factoryDir);
+  const factoryRoot = resolveFactoryRoot(opts.factoryDir);
+  const benchDir = factoryRoot && join(factoryRoot, "benchmarks");
   const reports = new Map<string, BenchmarkReportView>(Object.entries(opts.initialReports ?? {}));
   const memorySuites = new Map<string, BenchmarkSuite>(
     (opts.suites ?? []).map((s) => [s.metadata.name, s]),
@@ -210,9 +193,21 @@ export function benchmarkRoutes(
     if (!SUITE_NAME.test(name)) return error(c, 400, "invalid benchmark suite name");
     const entry = loadSuites().get(name);
     if (!entry) return error(c, 404, `benchmark suite not found: ${name}`);
+    const teamPolicy = opts.execute ? undefined : await opts.teamPolicy?.();
+    const prepared = opts.execute
+      ? { ok: true as const, value: opts.execute }
+      : await prepareBenchmarkExecutor({
+          suite: entry.suite,
+          ...(factoryRoot ? { factoryRoot } : {}),
+          ...(opts.prices ? { prices: opts.prices } : {}),
+          ...(teamPolicy ? { teamPolicy } : {}),
+          loadRun: helpers.loadRun ?? (async () => undefined),
+        });
+    if (!prepared.ok) return error(c, 422, prepared.error.message);
     const report = await runBenchmarkSuite({
       suite: entry.suite,
-      execute: opts.execute ?? deterministicFallbackExecute(),
+      execute: prepared.value,
+      executionMode: opts.execute ? (opts.executionMode ?? "simulated") : "simulated",
       ...(opts.evaluators ? { evaluators: opts.evaluators } : {}),
       ...(opts.now ? { now: opts.now() } : {}),
     });

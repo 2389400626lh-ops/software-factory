@@ -26,7 +26,13 @@ import type {
 } from "@agentrail/contracts";
 import { type ChangeStats, NO_CHANGE } from "./cel.ts";
 import type { CompiledFactory, CompiledWorkflow } from "./compile.ts";
-import type { BudgetPolicy, CostEstimator, TriageResult } from "./contract.ts";
+import type {
+  BudgetPolicy,
+  CostEstimator,
+  TeamPolicyView,
+  TriageResult,
+  WorkItemRequest,
+} from "./contract.ts";
 import { createCoordinator } from "./coordinator.ts";
 import type { EngineApprovalPolicies } from "./decide.ts";
 import { workflowEngine } from "./engine.ts";
@@ -39,6 +45,8 @@ import {
   type EffectScript,
   type GateScript,
   type IntegrateScript,
+  type ScriptedExecutorOptions,
+  type ScriptedGatesOptions,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
@@ -60,6 +68,8 @@ export type Scenario = {
   triage?: Partial<TriageResult>;
   /** Per agent stage id, one entry per attempt. Missing entries submit. */
   agents?: Record<string, AgentScript[]>;
+  estimateUsage?: ScriptedExecutorOptions["estimateUsage"];
+  replayGate?: ScriptedGatesOptions["replayGate"];
   /** Gate passes, in order. Missing entries are satisfied. */
   gates?: GateScript[];
   /**
@@ -86,6 +96,8 @@ export type Scenario = {
   policies?: EngineApprovalPolicies;
   /** The budget policy. Default: a stand-in; pass @agentrail/budgets' `budgetPolicy()`. */
   budget?: BudgetPolicy;
+  /** Policy snapshot used to compile this workflow, if any. */
+  teamPolicy?: TeamPolicyView;
   /**
    * What the forge shows after the merge: the merge queue, `verify_live`'s checks, the revert
    * pull request. Default: merged, checks pass, no revert.
@@ -117,9 +129,11 @@ export async function simulate(
     title: string;
     body?: string;
     repo?: string;
+    baseSha?: string;
     labels?: string[];
     params?: Record<string, unknown>;
     requester?: Principal;
+    source?: Omit<WorkItemRequest["source"], "deliveryId">;
   },
   scenario: Scenario = {},
 ): Promise<SimulationResult> {
@@ -135,6 +149,7 @@ export async function simulate(
       scenario.policies ??
       simpleApprovalPolicies({ approvers: [SIMULATED.reviewer, SIMULATED.secondReviewer] }),
     budget: scenario.budget ?? simpleBudgetPolicy(),
+    ...(scenario.teamPolicy ? { teamPolicy: { view: () => scenario.teamPolicy } } : {}),
     effectors,
     identity: { owner: SIMULATED.owner, agent: SIMULATED.agent, overrideActors: [SIMULATED.owner] },
     describeChange: async () => scenario.change ?? NO_CHANGE,
@@ -149,6 +164,7 @@ export async function simulate(
       ...(scenario.agents ? { script: scenario.agents } : {}),
       ...(scenario.triage ? { triage: scenario.triage } : {}),
       ...(scenario.summaries ? { summaries: scenario.summaries } : {}),
+      ...(scenario.estimateUsage ? { estimateUsage: scenario.estimateUsage } : {}),
     }),
     ...(scenario.benchPlacement && { benchPlacement: scenario.benchPlacement }),
     integrator: scriptedIntegrator(scenario.integrations),
@@ -156,6 +172,7 @@ export async function simulate(
       blobs,
       ...(scenario.gates ? { script: scenario.gates } : {}),
       ...(scenario.branchGates ? { byStage: scenario.branchGates } : {}),
+      ...(scenario.replayGate ? { replayGate: scenario.replayGate } : {}),
       specs: workflow.gates,
       record: (runId, facts) => engine.recordGateEvents(runId, facts),
     }),
@@ -166,7 +183,7 @@ export async function simulate(
       value: {
         cloneUrl: "https://github.example/acme/app.git",
         baseRef: "main",
-        baseSha: "0".repeat(40),
+        baseSha: input.baseSha ?? "0".repeat(40),
       },
     }),
     workerId: "simulate",
@@ -183,7 +200,7 @@ export async function simulate(
   const coordinator = createCoordinator({ engine, factory, estimator, scheduler });
   const requester = input.requester ?? SIMULATED.requester;
   const submitted = await coordinator.submitWorkItem({
-    source: { type: "web", deliveryId: "simulate-1" },
+    source: { ...(input.source ?? { type: "web" }), deliveryId: "simulate-1" },
     title: input.title,
     ...(input.body === undefined ? {} : { body: input.body }),
     requester,
