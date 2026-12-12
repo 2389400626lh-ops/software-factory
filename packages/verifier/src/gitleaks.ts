@@ -6,7 +6,7 @@ import { dockerOwnerLabels } from "@agentrail/sandbox/docker";
 import { VerifierError } from "./checkout.ts";
 
 export const GITLEAKS_VERSION = "8.30.1";
-const dockerImage =
+export const GITLEAKS_DOCKER_IMAGE =
   "zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f";
 const executableDigests = new Set([
   "db4d43dd4ab54f047a2d18d210a8d2294e2e5cc26d1e26a299a9675916f5647d", // OCI Linux arm64
@@ -44,7 +44,7 @@ export async function scannerBinary(
           ]),
           "--entrypoint",
           "cat",
-          dockerImage,
+          GITLEAKS_DOCKER_IMAGE,
           "/usr/bin/gitleaks",
         ],
         { signal, env, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },

@@ -90,6 +90,19 @@ async function* bytes(data: Uint8Array): AsyncGenerator<Uint8Array> {
   yield data;
 }
 
+async function* framed(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  for await (const chunk of chunks) {
+    for (let offset = 0; offset < chunk.length; offset += 65536) {
+      const slice = chunk.subarray(offset, offset + 65536);
+      const header = Buffer.allocUnsafe(4);
+      header.writeUInt32BE(slice.length, 0);
+      yield header;
+      yield slice;
+    }
+  }
+  yield Buffer.alloc(4);
+}
+
 function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: () => void): Sandbox {
   const live = new Set<SandboxProcess>();
   let stopping: Promise<void> | undefined;
@@ -132,17 +145,12 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
     return process;
   }
 
-  function fileInvocation(op: string, path: string, ...args: string[]): Invocation {
+  function fileInvocation(op: string, path: string, stdin: boolean, ...args: string[]): Invocation {
     assertRunning();
-    return backend.invoke([
-      "python3",
-      "-c",
-      fileTool,
-      backend.root,
-      op,
-      workspacePath(path),
-      ...args,
-    ]);
+    return backend.invoke(
+      ["python3", "-c", fileTool, backend.root, op, workspacePath(path), ...args],
+      { stdin },
+    );
   }
 
   async function stop() {
@@ -209,15 +217,19 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
         if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0))
           throw new SandboxError("invalid", "maxBytes must be a nonnegative integer");
         const args = maxBytes === undefined ? [] : [String(maxBytes)];
-        return capture(fileInvocation("read", path, ...args), undefined, maxBytes);
+        return capture(fileInvocation("read", path, false, ...args), undefined, maxBytes);
       },
       async write(path, data) {
-        await capture(fileInvocation("write", path, String(data.length)), bytes(data));
+        if (data.length === 0) {
+          await capture(fileInvocation("write", path, false, "0"));
+          return;
+        }
+        await capture(fileInvocation("write", path, true, String(data.length)), bytes(data));
       },
       async list(path = ".", maxBytes) {
         if (maxBytes !== undefined) positiveNumber(maxBytes, "maxBytes");
         const result = await capture(
-          fileInvocation("list", path),
+          fileInvocation("list", path, false),
           undefined,
           maxBytes === undefined ? undefined : maxBytes + 1,
         );
@@ -227,10 +239,10 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
         return names.sort();
       },
       async putTar(path, chunks) {
-        await capture(fileInvocation("put-tar", path), chunks);
+        await capture(fileInvocation("put-tar", path, true), framed(chunks));
       },
       async *getTar(path) {
-        yield* exchange(fileInvocation("get-tar", path));
+        yield* exchange(fileInvocation("get-tar", path, false));
       },
     },
     stop,

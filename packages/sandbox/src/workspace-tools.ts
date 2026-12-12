@@ -106,13 +106,50 @@ finally:
 `;
 
 export const fileTool = `
-import json, os, pathlib, shutil, stat, sys, tarfile, tempfile
+import io, json, os, pathlib, shutil, stat, sys, tarfile, tempfile
 
 root, op, name, *args = sys.argv[1:]
 root = pathlib.Path(root).resolve(strict=True)
 target = (root / name).resolve()
 if not target.is_relative_to(root):
     sys.exit("File path escapes sandbox workspace")
+
+def read_exact(count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = os.read(0, min(count - len(data), 65536))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+class FramedStdin(io.RawIOBase):
+    def __init__(self):
+        self._left = 0
+        self._eof = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        if self._eof or len(buf) == 0:
+            return 0
+        while self._left == 0:
+            header = read_exact(4)
+            if header is None:
+                raise EOFError("Incomplete archive stream")
+            size = int.from_bytes(header, "big")
+            if size == 0:
+                self._eof = True
+                return 0
+            self._left = size
+        chunk = os.read(0, min(self._left, len(buf), 65536))
+        if not chunk:
+            raise EOFError("Incomplete archive stream")
+        n = len(chunk)
+        buf[:n] = chunk
+        self._left -= n
+        return n
 
 if op == "read":
     with open(target, "rb", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as src:
@@ -130,12 +167,18 @@ if op == "read":
                 remaining -= len(chunk)
 elif op == "write":
     target.parent.mkdir(parents=True, exist_ok=True)
+    remaining = int(args[0])
+    if remaining < 0:
+        sys.exit("Invalid file transfer size")
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as dest:
         draft = pathlib.Path(dest.name)
         try:
-            shutil.copyfileobj(sys.stdin.buffer, dest)
-            if dest.tell() != int(args[0]):
-                sys.exit("Incomplete file transfer")
+            while remaining:
+                chunk = os.read(0, min(remaining, 65536))
+                if not chunk:
+                    sys.exit("Incomplete file transfer")
+                dest.write(chunk)
+                remaining -= len(chunk)
             dest.close()
             os.replace(draft, target)
         finally:
@@ -148,8 +191,14 @@ elif op == "list":
         sys.stdout.write("]")
 elif op == "put-tar":
     target.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
-        archive.extractall(target, filter="data")
+    stream = io.BufferedReader(FramedStdin())
+    try:
+        with tarfile.open(fileobj=stream, mode="r|*") as archive:
+            archive.extractall(target, filter="data")
+        while stream.read(65536):
+            pass
+    except EOFError as err:
+        sys.exit(str(err))
 elif op == "get-tar":
     if not target.is_dir():
         sys.exit("Tar source must be a directory")

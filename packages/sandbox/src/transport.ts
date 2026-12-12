@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { Readable, type Writable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import type { Readable, Writable } from "node:stream";
 import {
   type ProcessExit,
   SandboxError,
@@ -24,11 +23,17 @@ export type Invocation =
       env?: NodeJS.ProcessEnv;
     };
 
-export type Transport = (argv: readonly string[]) => Invocation;
+export type TransportOptions = {
+  stdin?: boolean;
+};
+
+export type Transport = (argv: readonly string[], options?: TransportOptions) => Invocation;
 
 export const TRANSPORT_TIMEOUT_MS = 90_000;
 
 const hostEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+
+type ExchangeProcess = Omit<TransportProcess, "stdin"> & { stdin: Writable | null };
 
 function launch(invocation: Invocation): TransportProcess {
   if (typeof invocation === "function") return invocation();
@@ -49,6 +54,93 @@ function launch(invocation: Invocation): TransportProcess {
     exited,
     kill: () => child.kill("SIGKILL"),
   };
+}
+
+function launchExchange(invocation: Invocation, hasInput: boolean): ExchangeProcess {
+  if (typeof invocation === "function") return invocation();
+  if (hasInput) return launch(invocation);
+  const { command, args, env = hostEnv } = invocation;
+  const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  // If a consumer leaves early, the reader used here can be destroyed.
+  child.stdout.on("error", () => {});
+  child.stderr.on("error", () => {});
+  const exited = new Promise<number | null>((resolve) => {
+    child.once("error", () => resolve(null));
+    child.once("exit", resolve);
+  });
+  return {
+    stdin: null,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited,
+    kill: () => child.kill("SIGKILL"),
+  };
+}
+
+async function writeInput(
+  source: AsyncIterable<Uint8Array>,
+  stdin: Writable,
+  killChild: () => void,
+): Promise<{ ok: boolean; allWritten: boolean }> {
+  let allWritten = false;
+  try {
+    for await (const chunk of source) {
+      if (chunk.length === 0) continue;
+      if (stdin.destroyed || stdin.writableEnded) throw new Error("stdin closed");
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          stdin.off("error", onError);
+          stdin.off("close", onClose);
+        };
+        const onError = (err: unknown) => {
+          cleanup();
+          reject(err);
+        };
+        const onClose = () => {
+          cleanup();
+          reject(new Error("stdin closed"));
+        };
+        stdin.once("error", onError);
+        stdin.once("close", onClose);
+        stdin.write(chunk, (err) => {
+          cleanup();
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
+    allWritten = true;
+    if (!stdin.destroyed && !stdin.writableEnded) {
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          stdin.off("finish", onFinish);
+          stdin.off("error", onError);
+          stdin.off("close", onClose);
+        };
+        const onFinish = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = (err: unknown) => {
+          cleanup();
+          reject(err);
+        };
+        const onClose = () => {
+          cleanup();
+          resolve();
+        };
+        stdin.once("finish", onFinish);
+        stdin.once("error", onError);
+        stdin.once("close", onClose);
+        stdin.end();
+      });
+    }
+    return { ok: true, allWritten: true };
+  } catch {
+    stdin.destroy();
+    if (!allWritten) killChild();
+    return { ok: false, allWritten };
+  }
 }
 
 // After the input frame, transport stdin carries signal requests until exit.
@@ -92,6 +184,7 @@ export function supervised(
     finished = true;
     clearTimeout(timer);
     clearTimeout(watchdog);
+    child.stdin.destroy();
     if (timedOut) return { code: null, reason: "timeout" };
     if (code === null) return { code: null, reason: "error" };
     // 252 is the in-box supervisor's own deadline. Under load the host timer can fire after the
@@ -137,7 +230,7 @@ export async function* exchange(
   input?: AsyncIterable<Uint8Array>,
   timeoutMs = TRANSPORT_TIMEOUT_MS,
 ): AsyncGenerator<Uint8Array> {
-  const child = launch(invocation);
+  const child = launchExchange(invocation, input !== undefined);
   const { exited } = child;
   const stderrChunks: Buffer[] = [];
   let stderrBytes = 0;
@@ -154,18 +247,17 @@ export async function* exchange(
     timer = setTimeout(() => {
       timedOut = true;
       child.kill();
-      child.stdin.destroy();
+      child.stdin?.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
       resolve(false);
     }, timeoutMs);
   });
   const sending = input
-    ? pipeline(Readable.from(input), child.stdin).then(
-        () => true,
-        () => false,
-      )
-    : Promise.resolve(child.stdin.end()).then(() => true);
+    ? child.stdin
+      ? writeInput(input, child.stdin, () => child.kill())
+      : Promise.resolve({ ok: false, allWritten: false })
+    : Promise.resolve(child.stdin?.end()).then(() => ({ ok: true, allWritten: true }));
   try {
     // A CLI can leave its stdio open or stall while reading input. The same deadline covers both.
     try {
@@ -175,7 +267,9 @@ export async function* exchange(
     }
     const success = await Promise.race([
       deadline,
-      Promise.all([exited, sending]).then(([code, sent]) => code === 0 && sent),
+      Promise.all([exited, sending]).then(
+        ([code, sent]) => code === 0 && (sent.ok || sent.allWritten),
+      ),
     ]);
     if (timedOut) throw new SandboxError("timeout", "Sandbox transport operation timed out");
     if (!success) {
@@ -198,7 +292,7 @@ export async function* exchange(
       );
     }
   } finally {
-    child.stdin.destroy();
+    child.stdin?.destroy();
     child.kill();
     await Promise.race([exited, deadline]);
     clearTimeout(timer);

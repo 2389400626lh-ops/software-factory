@@ -428,11 +428,15 @@ jobs:
         working-directory: go/factory-net
         run: go build -p 2 -o /dev/null ./cmd/factory-net
 
-      - name: Pull the pinned MCP gateway image
+      - name: Pull pinned sandbox and verifier images
         shell: bash
         run: |
-          image="$(node --input-type=module -e 'import { PINNED_GATEWAY_IMAGE } from "./packages/mcp-gateway/src/supervisor.ts"; console.log(PINNED_GATEWAY_IMAGE)')"
-          docker pull "$image"
+          for image in \
+            "$(node --input-type=module -e 'import { PINNED_GATEWAY_IMAGE } from "./packages/mcp-gateway/src/supervisor.ts"; console.log(PINNED_GATEWAY_IMAGE)')" \
+            "$(node --input-type=module -e 'import { DEFAULT_VERIFIER_IMAGE } from "./packages/verifier/src/workspace.ts"; console.log(DEFAULT_VERIFIER_IMAGE)')" \
+            "$(node --input-type=module -e 'import { GITLEAKS_DOCKER_IMAGE } from "./packages/verifier/src/gitleaks.ts"; console.log(GITLEAKS_DOCKER_IMAGE)')"; do
+            docker pull "$image"
+          done
 
       # Runs the Docker and SSH test files on both runners with the SSH fixture up.
       - name: Run the Docker and SSH conformance suite

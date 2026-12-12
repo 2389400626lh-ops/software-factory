@@ -239,7 +239,8 @@ export function createDockerProvider(options: {
       }
 
       await start();
-      const invoke = (argv: readonly string[]) => docker(["exec", "-i", name, ...argv]);
+      const invoke = (argv: readonly string[], opts?: { stdin?: boolean }) =>
+        docker(opts?.stdin === false ? ["exec", name, ...argv] : ["exec", "-i", name, ...argv]);
       const policy = await gatewayRoutes(spec, options.resolveSecret, options.mcpGateway);
       const { routes, connect } = policy;
       const hasGateway = routes.length > 0 || !!connect;
@@ -332,12 +333,15 @@ export function createDockerProvider(options: {
             );
             await startContainer(workloadArgs, spec.resources);
             await capture(
-              invoke([
-                "python3",
-                "-c",
-                "import os,sys,time\ndeadline=time.monotonic()+30\nwhile not os.path.exists(sys.argv[1]):\n if time.monotonic() >= deadline: sys.exit(1)\n time.sleep(0.05)",
-                ready,
-              ]),
+              invoke(
+                [
+                  "python3",
+                  "-c",
+                  "import os,sys,time\ndeadline=time.monotonic()+30\nwhile not os.path.exists(sys.argv[1]):\n if time.monotonic() >= deadline: sys.exit(1)\n time.sleep(0.05)",
+                  ready,
+                ],
+                { stdin: false },
+              ),
             );
           } else {
             await startContainer(
@@ -356,8 +360,12 @@ export function createDockerProvider(options: {
           preview = undefined;
           await startWorkload(undefined);
         }
-        await capture(invoke(["python3", "-c", "import sys; assert sys.version_info >= (3, 12)"]));
-        await capture(invoke(["mkdir", "-m", "700", root]));
+        await capture(
+          invoke(["python3", "-c", "import sys; assert sys.version_info >= (3, 12)"], {
+            stdin: false,
+          }),
+        );
+        await capture(invoke(["mkdir", "-m", "700", root], { stdin: false }));
         // The gateway lease begins after a potentially slow sandbox image pull.
         await activate?.();
       } catch (error) {

@@ -352,7 +352,11 @@ runSuite(
         );
         if (!result.ok) throw new Error(result.error.message);
         const [tests, scan] = result.summary.results;
-        expect(tests).toMatchObject({ result: "pass" });
+        expect(tests).toMatchObject({
+          result: "pass",
+          timedOut: false,
+          outcome: { summary: "1 baseline test failure passed on head" },
+        });
         expect(scan).toMatchObject({
           result: "fail",
           outcome: { findings: [{ path: "new.txt", line: 2 }] },
