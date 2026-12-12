@@ -186,6 +186,7 @@ export type RunCommand =
         | { ok: false; error: ErrorInfo; retryable: boolean }
         | null;
     }
+  | { type: "dismiss_review"; approvalId: string; reviewId: number }
   | { type: "finish_reviews"; approvalId: string }
   | { type: "effect_started"; key: string }
   | {

@@ -34,7 +34,7 @@ const workItem: EffectRequest["workItem"] = {
 };
 
 /** GitHub, as far as these effectors go. `mergeRefusal` is the 405 the next merge gets. */
-function forge(options: { mergeRefusal?: string } = {}) {
+function forge(options: { mergeRefusal?: string; moveBaseOnReady?: boolean } = {}) {
   let pull: { draft: boolean; merged: boolean; body: string } | undefined;
   let refusal = options.mergeRefusal;
   const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -79,7 +79,7 @@ function forge(options: { mergeRefusal?: string } = {}) {
           url,
           headRefOid: headSha,
           baseRefName: "main",
-          baseRefOid: change.git.baseSha,
+          baseRefOid: options.moveBaseOnReady && !pull.draft ? "e".repeat(40) : change.git.baseSha,
           isDraft: pull.draft,
           merged: pull.merged,
           mergeCommit: pull.merged ? { oid: mergeSha } : null,
@@ -136,6 +136,15 @@ describe("P1-R2b effectors", () => {
     expect(opened.ok).toBe(true);
     const merged = await apply("github.merge_pull_request", "merge", { approval });
     expect(merged).toMatchObject({ ok: true, result: { status: "merged", mergeSha } });
+  });
+
+  it("refuses a base change during the draft transition", async () => {
+    const apply = forge({ moveBaseOnReady: true });
+    await apply("github.open_pull_request", "open_pr", { params: { draft: true } });
+    expect(await apply("github.merge_pull_request", "merge", { approval })).toMatchObject({
+      ok: false,
+      error: { code: "base_moved" },
+    });
   });
 
   it("EFF-02: a merge GitHub refuses because the base branch just moved is retried", async () => {

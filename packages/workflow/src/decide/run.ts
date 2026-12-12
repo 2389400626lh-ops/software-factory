@@ -61,7 +61,7 @@ import { act, cancelRun } from "./actions.ts";
 import { onPreflight, recheckConnections, retryAgent } from "./agent-attempt.ts";
 import { onOutcome } from "./agent-outcome.ts";
 import { bundleOf, resolveAgent } from "./agent-profile.ts";
-import { closeApproval, openApproval } from "./approvals.ts";
+import { closeApproval, dismissReview, openApproval } from "./approvals.ts";
 import { stageCompleted } from "./artifacts.ts";
 import { appendNote } from "./blackboard.ts";
 import {
@@ -396,6 +396,15 @@ export function decideRun(
         break;
       case "revert_watch_result":
         if (m.s) onRevertWatch(m, body);
+        break;
+      case "dismiss_review":
+        if (
+          actor.kind === "system" &&
+          actor.component === "coordinator" &&
+          m.s &&
+          !TERMINAL.has(m.s.status)
+        )
+          dismissReview(m, body.approvalId, body.reviewId);
         break;
       case "finish_reviews": {
         const cur = m.s.current;

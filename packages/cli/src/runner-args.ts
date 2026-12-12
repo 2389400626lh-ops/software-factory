@@ -203,10 +203,12 @@ code. enroll spends a one-time sfe_ token from the workspace's runner page
 overrides the directory). run uses the saved credential when no token is given.
 logout revokes the runner and forgets the credential.
 
-Run in the foreground. With no --repo-dir, use the workspace cache and preview
-jobs whose repository is unavailable. The cache defaults to ~/.agentrail/workspaces
+Run in the foreground. With no --repo-dir, use the workspace cache. Jobs fail when
+the repository is unavailable. The cache defaults to ~/.agentrail/workspaces
 on POSIX and %LOCALAPPDATA%\\Agentrail\\workspaces on Windows.
---dry-run always previews. --once polls once.
+--dry-run checks the connection without claiming work. --once polls once.
+Host scripts require --isolation preisolated in a disposable environment.
+Skipped checks cannot satisfy mandatory gates.
 Run options fall back to FACTORY_URL, FACTORY_RUNNER_TOKEN, FACTORY_REPO_DIR,
 FACTORY_WORKSPACE_DIR, and FACTORY_ISOLATION. FACTORY_PREISOLATED=1 selects
 preisolated when no isolation is set. The default is docker.

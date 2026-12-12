@@ -136,6 +136,8 @@ function jsonType(v: unknown) {
 export type ReviewDelivery = {
   channel: ApprovalChannel;
   reviewApprovalId?: string;
+  /** Forge review that cast this vote, retained on the event through restarts. */
+  githubReviewId?: number;
   /**
    * What the server proved about the caller (ADR-0015), attached by trusted code only. In team
    * mode the decider refuses an action without it, or with one that no longer names the actor.
@@ -144,6 +146,7 @@ export type ReviewDelivery = {
 };
 export type WorkflowCoordinator = Coordinator & {
   finishReviews(runId: string, approvalId: string): Promise<void>;
+  dismissReview(runId: string, approvalId: string, reviewId: number): Promise<void>;
 };
 
 export function createCoordinator(options: CoordinatorOptions): WorkflowCoordinator {
@@ -424,6 +427,10 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
         if (!before) return fail("not_applicable", `There is no run ${runId}.`);
         const command = {
           key: `act:${runId}:${key}`,
+          ...(via?.channel === "github_review" &&
+            via.githubReviewId !== undefined && {
+              correlationId: `github-review:${via.githubReviewId}`,
+            }),
           stream: runStream(runId),
           actor: envelope,
           body: body as unknown as Json,
@@ -463,6 +470,18 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
       } catch (error) {
         return fail("act_failed", errorText(error));
       }
+    },
+
+    async dismissReview(runId, approvalId, reviewId) {
+      const result = await engine.handle({
+        key: `dismiss-review:${approvalId}:${reviewId}`,
+        stream: runStream(runId),
+        actor: SYSTEM.coordinator,
+        correlationId: `github-review:${reviewId}`,
+        body: { type: "dismiss_review", approvalId, reviewId },
+      });
+      if (!result.ok) throw Error(result.error);
+      options.scheduler?.kick();
     },
 
     async finishReviews(runId, approvalId) {

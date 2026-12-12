@@ -253,8 +253,21 @@ export async function merge(context: Context) {
         ? fail("auto_merge_active", "GitHub still reports auto-merge enabled.", true)
         : disabled;
   }
-  const { pull, needsQueue, entry } = status.value;
   const { headSha } = change.git;
+  if (status.value.draft && !status.value.entry && !status.value.merged) {
+    const stale = reconcileMerge(status.value, change.git);
+    if (stale) return stale;
+    const number = status.value.pull.number;
+    const ready = await markReadyPull(context, status.value.id, number);
+    if (!ready.ok) return ready;
+    if (ready.value.headSha !== headSha) return headMoved();
+    // The draft transition can trigger automation. Re-read the base and queue before dispatch.
+    status = await read(number);
+    if (!status.ok) return status;
+    if (!status.value.merged && (status.value.draft || status.value.autoMerge))
+      return fail("merge_state_changed", "The pull request changed while marking it ready.", true);
+  }
+  const { pull, needsQueue, entry } = status.value;
   // A queue entry is already pinned to its head; its base may move while queued.
   const resolved = reconcileMerge(status.value, change.git, entry !== undefined);
   if (resolved) return resolved;
@@ -263,12 +276,6 @@ export async function merge(context: Context) {
       return fail("queue_head_pending", "GitHub has not returned the queued head", true);
     if (entry.headSha !== headSha) return headMoved();
     return applied({ ...pull, status: "queued", queueEntryId: entry.id });
-  }
-
-  if (status.value.draft) {
-    const ready = await markReadyPull(context, status.value.id, pull.number);
-    if (!ready.ok) return ready;
-    if (ready.value.headSha !== headSha) return headMoved();
   }
 
   if (needsQueue) {

@@ -8,7 +8,7 @@ import type {
 } from "@agentrail/contracts";
 import type { CatalogFact } from "@agentrail/server";
 import type { BlobStore, WorkItemRequest } from "@agentrail/workflow";
-import { type Change, gates, type Task } from "./executor.ts";
+import { type Change, type Gate, type GateResult, gates, type Task } from "./executor.ts";
 import { type ModelKey, now } from "./model.ts";
 import { digest } from "./storage.ts";
 
@@ -32,16 +32,14 @@ const stages = [
   { id: "review", kind: "approval", approval: "review" },
   { id: "apply", kind: "effect" },
 ];
-export const workflows: WorkflowsResponse = ["dev.issue-to-pr", "verify.pull-request"].map(
-  (name) => ({
-    name,
-    version: 1,
-    digest: digest(config),
-    source: { path: `workflows/${name}.yaml` },
-    stages,
-    intake: [{ source: "web" }],
-  }),
-);
+export const workflows: WorkflowsResponse = ["dev.issue-to-pr"].map((name) => ({
+  name,
+  version: 1,
+  digest: digest(config),
+  source: { path: `workflows/${name}.yaml` },
+  stages,
+  intake: [{ source: "web" }],
+}));
 export const stage = (id: string, attempt = 1) => ({ id, attempt });
 export function estimate(key: Pick<ModelKey, "authKind" | "provider" | "label">): CostEstimate {
   const usd = key.authKind === "subscription" ? 0 : 0.16;
@@ -106,9 +104,9 @@ export async function gatePass(
   task: Task,
   blobs: BlobStore,
   hash: string,
-  evidence: Change["evidence"],
   passId: string,
-  change: Pick<Change, "baselineFailures" | "baseSha"> = {},
+  checks: readonly { gate: Gate; result: GateResult; evidence: string }[],
+  baseSha?: string,
 ) {
   const base = {
     runId: task.runId,
@@ -116,17 +114,22 @@ export async function gatePass(
     artifactHash: hash,
     passId,
   };
-  const inconclusive = new Set<string>(change.baselineFailures ?? []);
-  const plan = gates.map((gate) => ({
+  const plan = checks.map(({ gate }) => ({
     gate,
     kind: "command" as const,
     enforcement: "hard_mandatory" as const,
     tier: "execution" as const,
   }));
-  b.add("gate.pass_started", { ...base, trigger: "submit", gates: [...gates], plan });
-  for (const gate of gates) {
-    const log = evidence[gate];
-    if (!log) throw Error("Missing gate evidence");
+  b.add("gate.pass_started", {
+    ...base,
+    trigger: "submit",
+    gates: plan.map((p) => p.gate),
+    plan,
+    ...(baseSha && { baseSha }),
+  });
+  for (const { gate, result, evidence: log } of checks) {
+    if (!log?.trim() || !["pass", "fail", "error", "inconclusive", "skipped"].includes(result))
+      throw Error("Missing gate evidence");
     const hash = await blobs.put(log, "text/plain");
     b.add(
       "gate.result_recorded",
@@ -135,9 +138,8 @@ export async function gatePass(
         gate,
         kind: "command",
         enforcement: "hard_mandatory",
-        // A check that fails on the base too did not pass: a person has to decide.
-        result: inconclusive.has(gate) ? "inconclusive" : "pass",
-        ...(change.baseSha && { baseSha: change.baseSha }),
+        result: result === "skipped" ? "inconclusive" : result,
+        ...(baseSha && { baseSha }),
         definitionDigest: digest(gate),
         cached: false,
         execution: 1,
@@ -147,10 +149,24 @@ export async function gatePass(
       { kind: "system", component: "verifier" },
     );
   }
-  const stoppedAt = gates.find((gate) => inconclusive.has(gate));
+  const stopped =
+    checks.find((c) => c.result === "fail") ??
+    checks.find((c) => c.result === "error") ??
+    checks.find((c) => c.result !== "pass");
   b.add(
     "gate.pass_completed",
-    stoppedAt ? { ...base, outcome: "inconclusive", stoppedAt } : { ...base, outcome: "satisfied" },
+    stopped
+      ? {
+          ...base,
+          outcome:
+            stopped.result === "fail"
+              ? "failed"
+              : stopped.result === "error"
+                ? "error"
+                : "inconclusive",
+          stoppedAt: stopped.gate,
+        }
+      : { ...base, outcome: "satisfied" },
   );
 }
 export type ReviewChange = Change & { riskTier?: RiskTier };
@@ -214,10 +230,24 @@ export async function review(
     });
   await recordTranscript(b, blobs, runId, revision, change.transcript);
   const bindsTo = [];
-  for (const [name, type, text, mediaType] of [
+  const artifacts = [
     ["change", "text/diff", change.diff, "text/plain"],
     ["spec", "text/spec", change.summary, "text/markdown"],
-  ] as const) {
+  ] as [string, string, string, string][];
+  if (change.baseSha && change.treeSha) {
+    artifacts.push([
+      "verification",
+      "application/json",
+      JSON.stringify({
+        repoId: task.repoId,
+        hash: digest(change.diff),
+        baseSha: change.baseSha,
+        treeSha: change.treeSha,
+      }),
+      "application/json",
+    ]);
+  }
+  for (const [name, type, text, mediaType] of artifacts) {
     const hash = await blobs.put(text, mediaType);
     b.add("artifact.recorded", {
       manifest: {
@@ -250,9 +280,9 @@ export async function review(
     task,
     blobs,
     bindsTo[0]!.hash,
-    change.evidence,
     `${runId}-pass-${revision}`,
-    change,
+    gates.map((gate) => ({ gate, result: change.results[gate], evidence: change.evidence[gate] })),
+    change.baseSha,
   );
   b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
   const barred = independent && requester?.kind === "user" ? requester : undefined;
@@ -290,6 +320,8 @@ export async function review(
   b.add("run.status_changed", {
     ...pending,
     waiting: { owner: eligible[0] ?? requester ?? { kind: "system", id: "coordinator" }, deadline },
-    detail: "Review the plan and verified diff.",
+    detail: gates.every((g) => change.results[g] === "pass")
+      ? "Review the plan and verified diff."
+      : "Mandatory checks are unresolved. Request changes or rerun verification.",
   });
 }

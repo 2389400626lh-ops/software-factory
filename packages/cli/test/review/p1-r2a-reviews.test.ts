@@ -24,6 +24,7 @@ it("uses the reviewer's latest substantive position on the current head", async 
         { ...review, id: 11, state: "CHANGES_REQUESTED", body: "Please add a test." },
       ]),
     coordinator: {
+      dismissReview: async () => {},
       finishReviews: async () => {},
       async act(_id, action) {
         if (action.kind === "decide") decisions.push(action.decision);
@@ -44,6 +45,7 @@ it("rechecks the last review page after a 304 on the first page", async () => {
     runs: t.engine,
     onWarning: () => {},
     coordinator: {
+      dismissReview: async () => {},
       finishReviews: async () => {},
       act: async () => ({ ok: true, value: undefined }),
     },
@@ -78,6 +80,7 @@ it("keeps a position through a later comment, and forwards changes requests firs
         { ...other, id: 23, state: "CHANGES_REQUESTED", body: "Rename it." },
       ]),
     coordinator: {
+      dismissReview: async () => {},
       finishReviews: async () => {},
       async act(_id, action) {
         if (action.kind === "decide") decisions.push(action.decision);
@@ -89,9 +92,9 @@ it("keeps a position through a later comment, and forwards changes requests firs
   expect(decisions).toEqual(["request_changes", "approve"]);
 });
 
-it("delivers a later changes request from a reviewer whose GitHub vote was already counted", async () => {
+async function waitingForQuorum(count = 2) {
   const t = await setup({
-    approvers: [reviewer, second],
+    approvers: [reviewer, second, { kind: "user", id: "third" }],
     docs: [
       {
         file: ".factory/workflows/two.yaml",
@@ -100,7 +103,7 @@ it("delivers a later changes request from a reviewer whose GitHub vote was alrea
           kind: "WorkflowTemplate",
           metadata: { name: "two", version: 1 },
           extends: "dev.issue-to-pr@1",
-          spec: { approvals: { review: { count: 2 } } },
+          spec: { approvals: { review: { count } } },
         },
       },
     ],
@@ -116,16 +119,57 @@ it("delivers a later changes request from a reviewer whose GitHub vote was alrea
     body: "Looks good.",
   };
   const reviews = [first];
-  const bridge = createReviewBridge({
-    runs: t.engine,
-    coordinator: t.coordinator,
-    onWarning: (msg) => {
-      throw Error(msg);
-    },
-    get: async (path) => Response.json(path.includes("/comments?") ? [] : reviews),
-  });
+  const connect = () =>
+    createReviewBridge({
+      runs: t.engine,
+      coordinator: t.coordinator,
+      onWarning: (msg) => {
+        throw Error(msg);
+      },
+      get: async (path) => Response.json(path.includes("/comments?") ? [] : reviews),
+    });
+  const bridge = connect();
   expect(await bridge.poll()).toBe(1);
   expect((await t.view(id)).status).toBe("awaiting_approval");
+  expect(Object.values((await t.view(id)).approvals)[0]?.decisions[0]?.githubReviewId).toBe(1);
+  return { t, id, reviews, first, bridge, connect };
+}
+
+it("invalidates a counted vote dismissed between polls, even after a bridge restart", async () => {
+  const { t, id, reviews, first, connect } = await waitingForQuorum();
+  const bridge = connect();
+  first.state = "DISMISSED";
+  reviews.push({ ...first, id: 2, user: { login: second.id, type: "User" }, state: "APPROVED" });
+  expect(await bridge.poll()).toBe(0);
+  await t.drain();
+  const reopened = await t.view(id);
+  expect(reopened.status).toBe("awaiting_approval");
+  expect(Object.values(reopened.approvals).map((a) => a.status)).toEqual(["invalidated", "open"]);
+  expect(await bridge.poll()).toBe(1);
+  await t.drain();
+  expect((await t.view(id)).status).toBe("awaiting_approval");
+  expect(await bridge.poll()).toBe(0);
+  reviews.push({ ...first, id: 3, state: "APPROVED" });
+  expect(await bridge.poll()).toBe(1);
+  expect(Object.values((await t.view(id)).approvals).at(-1)?.status).toBe("satisfied");
+});
+
+it("replays a still-valid GitHub vote after a dismissal, once per round", async () => {
+  const { t, id, reviews, first, bridge } = await waitingForQuorum(3);
+  reviews.push({ ...first, id: 2, user: { login: second.id, type: "User" } });
+  expect(await bridge.poll()).toBe(1);
+  first.state = "DISMISSED";
+  expect(await bridge.poll()).toBe(0);
+  await t.drain();
+  expect(await bridge.poll()).toBe(1);
+  expect(await bridge.poll()).toBe(0);
+  const current = Object.values((await t.view(id)).approvals).at(-1);
+  expect(current?.decisions.map((d) => d.githubReviewId)).toEqual([2]);
+  expect((await t.checkLog()).matches).toBe(true);
+});
+
+it("delivers a later changes request from a reviewer whose GitHub vote was already counted", async () => {
+  const { t, reviews, first, bridge } = await waitingForQuorum();
   reviews.push({
     ...first,
     id: 2,

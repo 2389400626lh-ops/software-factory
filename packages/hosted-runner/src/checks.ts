@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { cp, lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunnerPrepareError } from "./failures.ts";
 import { toDockerHostPath } from "./platform.ts";
 import { resolveHostNodeEnv } from "./runtime-env.ts";
 import type {
+  Change,
   CheckScriptRunner,
   Exec,
   IsolationMode,
@@ -187,6 +188,12 @@ function gatesFor(script: string): RunnerGate[] {
   return [];
 }
 
+// Direct checks are only permitted inside an explicitly pre-isolated environment.
+// Give each checkout its own writable dependencies, including the baseline comparison.
+async function copyDependencies(modules: string, cwd: string) {
+  await cp(modules, join(cwd, "node_modules"), { recursive: true, verbatimSymlinks: true });
+}
+
 async function baseAlsoFails(
   exec: Exec,
   cwd: string,
@@ -222,7 +229,7 @@ async function baseAlsoFails(
     await exec("git", ["fetch", "--no-tags", "--", cwd, headSha], baseDir, signal);
     await exec("git", ["checkout", "--detach", "FETCH_HEAD"], baseDir, signal);
     if (hasModules && !(await lstatIfPresent(join(baseDir, "node_modules")))) {
-      await symlink(modules, join(baseDir, "node_modules"), "dir");
+      await copyDependencies(modules, baseDir);
     }
     try {
       await exec(manager, ["run", script], baseDir, signal, undefined, undefined, checkEnv);
@@ -265,6 +272,7 @@ async function runHostScript(
 }
 
 export interface CheckResults {
+  results: NonNullable<Change["results"]>;
   evidence: Record<RunnerGate, string>;
   /** Gates whose script failed on both the change and the unmodified base commit. */
   baselineFailures: RunnerGate[];
@@ -301,10 +309,18 @@ export async function runChecks(
     lint: "No lint script declared.",
   };
   const baselineFailures: RunnerGate[] = [];
-  const done = () => ({ evidence, baselineFailures });
+  const results: CheckResults["results"] = {
+    protected_paths: "pass",
+    secret_scan: "pass",
+    tests: "skipped",
+    typecheck: "skipped",
+    lint: "skipped",
+  };
+  const done = () => ({ evidence, results, baselineFailures });
   const record = (script: string, note: string, baselineFailure = false) => {
     for (const gate of gatesFor(script)) {
       evidence[gate] = note;
+      results[gate] = baselineFailure ? "inconclusive" : "pass";
       if (baselineFailure && !baselineFailures.includes(gate)) baselineFailures.push(gate);
     }
   };
@@ -326,6 +342,15 @@ export async function runChecks(
   const platform = options.platform ?? process.platform;
   const os = caps.os ?? platform;
   const isolation = options.isolation ?? "docker";
+  if (checks === "host" && isolation !== "preisolated") {
+    throw new RunnerPrepareError(
+      "checks_failed",
+      "Direct host checks require --isolation preisolated in a disposable environment.",
+    );
+  }
+  if (checks === "docker" && isolation !== "docker") {
+    throw new RunnerPrepareError("checks_failed", "Docker checks require --isolation docker.");
+  }
   const manifestChanged = options.baseManifestChanged === true || changed.some(isManifestPath);
   const commands = scripts.check
     ? ["check"]
@@ -342,9 +367,16 @@ export async function runChecks(
       platform,
       ...(options.env ? { env: options.env } : {}),
     });
+    // Repository scripts have no use for enrollment credentials, runner tokens or model keys.
+    const source = nodeRuntime?.env ?? options.env ?? process.env;
+    const checkEnv = Object.fromEntries(
+      Object.entries(source).filter(([key]) =>
+        /^(path|pathext|systemroot|windir|comspec|tmp|temp|tmpdir|lang|lc_all|tz|ci)$/i.test(key),
+      ),
+    );
     for (const script of commands) {
       if (hasModules && !(await lstatIfPresent(join(cwd, "node_modules")))) {
-        await symlink(modules, join(cwd, "node_modules"), "dir");
+        await copyDependencies(modules, cwd);
       }
       const { baselineFailure } = await runHostScript(
         exec,
@@ -354,7 +386,7 @@ export async function runChecks(
         manager,
         script,
         signal,
-        nodeRuntime?.env,
+        checkEnv,
         allowBaseline,
         "preisolated",
       );
@@ -396,60 +428,23 @@ export async function runChecks(
     return done();
   }
 
-  const host =
-    checks === "host" ||
-    ((checks ?? "auto") === "auto" && os === "darwin" && hasModules && !manifestChanged);
-  let image = "";
-  let checkEnv: NodeJS.ProcessEnv | undefined;
-  if (host) {
-    const nodeRuntime = await resolveHostNodeEnv(cwd, pkg, {
-      platform,
-      ...(options.env ? { env: options.env } : {}),
-    });
-    checkEnv = nodeRuntime?.env;
-  } else {
-    if (!caps.docker) throw new RunnerPrepareError("docker_required");
-    image = await checkImage(exec, cwd, signal, manager, pkg.packageManager);
-  }
+  if (!caps.docker) throw new RunnerPrepareError("docker_required");
+  const image = await checkImage(exec, cwd, signal, manager, pkg.packageManager);
   for (const script of commands) {
-    let baselineFailure = false;
-    if (host) {
-      if (hasModules && !(await lstatIfPresent(join(cwd, "node_modules"))))
-        await symlink(modules, join(cwd, "node_modules"), "dir");
-      ({ baselineFailure } = await runHostScript(
-        exec,
-        cwd,
-        modules,
-        hasModules,
-        manager,
-        script,
-        signal,
-        checkEnv,
-        allowBaseline,
-        "host",
-      ));
-    } else {
-      await dockerCheck(
-        exec,
-        repo,
-        cwd,
-        script,
-        signal,
-        manager,
-        image,
-        os === "linux" && hasModules,
-        platform,
-      ).catch((error: unknown) => {
-        throw asCheckFailure(error, script, "docker");
-      });
-    }
-    record(
+    await dockerCheck(
+      exec,
+      repo,
+      cwd,
       script,
-      baselineFailure
-        ? baselineNote(script, "host check")
-        : `${manager} run ${script} exited successfully${host ? " (host check)" : ""}.`,
-      baselineFailure,
-    );
+      signal,
+      manager,
+      image,
+      os === "linux" && hasModules && !manifestChanged,
+      platform,
+    ).catch((error: unknown) => {
+      throw asCheckFailure(error, script, "docker");
+    });
+    record(script, `${manager} run ${script} exited successfully.`);
   }
   return done();
 }

@@ -4,7 +4,7 @@ import type { JiraWorkItem } from "@agentrail/intake";
 import type { Notifier } from "@agentrail/notify";
 import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
-import { type BlobStore, TERMINAL, type WorkItemRequest } from "@agentrail/workflow";
+import { type BlobStore, digestOf, TERMINAL, type WorkItemRequest } from "@agentrail/workflow";
 import {
   batch,
   config,
@@ -24,6 +24,7 @@ import {
   gates,
   type HostedExecutor,
   type Mode,
+  simulatedApply,
   type Task,
 } from "./executor.ts";
 import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
@@ -41,6 +42,7 @@ import {
 } from "./runner-jobs.ts";
 import { runnerEligible } from "./runners.ts";
 import { digest } from "./storage.ts";
+import { reviewedTask, verified } from "./verification.ts";
 
 const ok = <T>(value: T) => ({ ok: true as const, value });
 const refuse = (code: string, message: string) => ({
@@ -70,6 +72,9 @@ export function coordinator(
     !nativeProviderId &&
     (mode === "byo_worker" ||
       w.runners?.some((r) => runnerStatus(r) === "online" && runnerEligible(r, directory)));
+  // An injected adapter can write to a forge even if the environment default is simulated.
+  const previewOnly = mode === "simulated" && executor?.apply === simulatedApply;
+  const canVerifyRunner = previewOnly || !!executor?.verify;
   const queueKey = (runId: string) => `local-runner/${runId}`;
   const jobs = new Set<Promise<void>>();
   let closing = false;
@@ -117,7 +122,9 @@ export function coordinator(
   function taskOf(w: Workspace, r: RunDetailResponse): Task {
     const wi = r.workItem;
     if (!wi?.repo) throw Error("Missing work item");
-    const pinned = r.events.find((e) => e.type === "run.created")?.payload.params;
+    const created = r.events.find((e) => e.type === "run.created")?.payload;
+    if (created?.template.name !== "dev.issue-to-pr") throw Error("Unsupported hosted workflow");
+    const pinned = created.params;
     const repo = w.repos.find((row) => row.id === pinned?.repoId),
       key = w.keys.find((k) => k.id === pinned?.modelKeyId);
     if (
@@ -320,7 +327,8 @@ export function coordinator(
       r?.run.status !== "running" ||
       !runOwnerEligible(directory, r, await tx.get("checkpoint", "owner/" + runId)) ||
       lease.owner !== runnerId ||
-      (input.leaseId !== undefined && lease.leaseId !== input.leaseId) ||
+      !lease.leaseId ||
+      lease.leaseId !== input.leaseId ||
       lease.until <= Date.now() ||
       lease.revision !== input.revision
     )
@@ -391,7 +399,9 @@ export function coordinator(
         } else {
           const a = r.approvals?.at(-1),
             binding = a?.bindsTo.find((v) => v.name === "change");
-          if (!binding || a?.status !== "satisfied") throw Error("Missing approval");
+          if (!binding || a?.status !== "satisfied" || !verified(r))
+            throw Error("Missing verification or approval");
+          const approvedTask = await reviewedTask(task, r, blobs);
           const blob = await blobs.get(binding.hash);
           if (!blob || digest(blob.content) !== binding.hash)
             throw Error("Artifact integrity error");
@@ -428,7 +438,7 @@ export function coordinator(
           await append(writer, b, tx);
           return {
             dispatch: {
-              task: { ...task, revision: task.revision - 1 },
+              task: approvedTask,
               binding,
               blob,
               approval: a,
@@ -693,8 +703,8 @@ export function coordinator(
       const raw = await tx.get("checkpoint", "applied/" + runId);
       const applied: Applied | undefined = receipts.get(runId) ?? (raw && JSON.parse(raw));
       if (applied) return { hash, applied };
-      const task = taskOf(w, r);
-      task.revision--;
+      if (!verified(r)) throw Error("Missing verification");
+      const task = await reviewedTask(taskOf(w, r), r, blobs);
       if (executor?.reconcile) return { task, hash };
       if (
         !executor ||
@@ -791,27 +801,43 @@ export function coordinator(
         "needs_connection",
         "Add a model key and connect the selected repository in /setup.",
       );
-    if (!executor && !queueLocal(w))
+    if (!executor || (queueLocal(w) && !canVerifyRunner))
       return refuse(
         "no_capacity",
-        "The configured executor requires a connected runner and forge adapter.",
+        "Hosted execution requires a forge adapter and independent verification for runner changes.",
       );
     if (req.workflow && !workflows.some((v) => v.name === req.workflow))
       return refuse("invalid_workflow", "Unknown workflow.");
-    const dedupe = digest(
-      JSON.stringify(
-        jira
-          ? ["jira", jira.connectionId, jira.issueId]
-          : [repo.fullName, req.title.trim().toLowerCase()],
-      ),
-    );
+    // The server scopes explicit web keys to the authenticated requester. Preserve the
+    // existing Jira and implicit title checkpoints, including when the repo was omitted.
+    const keyed = !jira && req.dedupeKey.startsWith("web-key:");
+    const dedupe = jira
+      ? digestOf(["jira", jira.connectionId, jira.issueId])
+      : keyed
+        ? req.dedupeKey
+        : digestOf([repo.fullName, req.title.trim().toLowerCase()]);
+    const fingerprint = keyed
+      ? digestOf({
+          repo: repo.fullName,
+          title: req.title,
+          body: req.body,
+          labels: req.labels,
+          params: req.params,
+          workflow: req.workflow,
+        })
+      : undefined;
     const result = await command(async (writer, tx) => {
       const seen = await tx.get("checkpoint", `hosted-submit/${dedupe}`);
-      if (seen)
-        return {
-          ...(JSON.parse(seen) as { runId: string; workItemId: string }),
-          duplicate: true,
+      if (seen) {
+        const prior = JSON.parse(seen) as {
+          runId: string;
+          workItemId: string;
+          fingerprint?: string;
         };
+        if (keyed && prior.fingerprint !== fingerprint)
+          return refuse("idempotency_conflict", "Idempotency key already used for different work.");
+        return { runId: prior.runId, workItemId: prior.workItemId, duplicate: true };
+      }
       const suffix = id().replaceAll("-", ""),
         runId = `r_${suffix}`,
         workItemId = `w_${suffix}`,
@@ -864,7 +890,11 @@ export function coordinator(
       created.configDigest = configDigest;
       created.template.digest = configDigest;
       await append(writer, b, tx);
-      await tx.put("checkpoint", `hosted-submit/${dedupe}`, JSON.stringify({ runId, workItemId }));
+      await tx.put(
+        "checkpoint",
+        `hosted-submit/${dedupe}`,
+        JSON.stringify({ runId, workItemId, fingerprint }),
+      );
       return { runId, workItemId, duplicate: false };
     });
     if ("error" in result) return result;
@@ -938,8 +968,12 @@ export function coordinator(
             a.viewer.refusal ?? "already_decided",
             "This approval is no longer available.",
           );
+        if (action.decision === "approve" && !verified(r))
+          return refuse("not_applicable", "All mandatory gates must pass before approval.");
         if (action.decision !== "approve" && !action.comment?.trim())
           return refuse("reason_required", "Explain the requested change or rejection.");
+        if (action.decision === "request_changes" && queueLocal(w) && !canVerifyRunner)
+          return refuse("no_capacity", "Runner verification unavailable.");
         if (action.decision === "request_changes")
           await tx.put("checkpoint", queueKey(runId), queueLocal(w) ? "{}" : "");
         if (directory && action.decision === "approve") {
@@ -1011,9 +1045,16 @@ export function coordinator(
         ) {
           const hash = r.approvals?.at(-1)?.bindsTo.find((x) => x.name === "change")?.hash;
           if (!hash || !executor?.rerun) return refuse("not_applicable", "No verifier available.");
-          const task = taskOf(w, r),
-            evidence: Change["evidence"] = await executor.rerun(task, hash);
-          await gatePass(b, task, blobs, hash, evidence, id());
+          const task = await reviewedTask(taskOf(w, r), r, blobs);
+          const selected = gates.filter((g) => !action.gate || g === action.gate);
+          const results = await executor.rerun(task, hash, selected);
+          const checks = selected.flatMap((gate) => {
+            const check = results[gate];
+            return check ? [{ gate, ...check }] : [];
+          });
+          if (checks.length !== selected.length)
+            return refuse("not_applicable", "Verifier did not return all requested results.");
+          await gatePass(b, task, blobs, hash, id(), checks, task.target?.baseSha);
         } else return refuse("not_applicable", "Action unavailable at this stage.");
       } else return refuse("not_applicable", "Run is no longer active.");
       await append(writer, b, tx);
@@ -1286,7 +1327,6 @@ export function coordinator(
       const runId = field(input, "runId");
       await command(async (writer, tx) => {
         const { lease } = await activeClaim(writer, tx, w, runnerId, input, runId);
-        if (!lease.leaseId) fail(409, "Claim does not support renewal");
         lease.until = Date.now() + 5 * 60_000;
         const b = batch(runId);
         b.add("lease.renewed", {
@@ -1301,8 +1341,42 @@ export function coordinator(
     },
     async report(w: Workspace, runnerId: string, input: Record<string, unknown>) {
       const runId = field(input, "runId");
+      const receipt = "runner-report/" + digest(JSON.stringify([runId, runnerId, input.leaseId]));
+      const signature = digest(JSON.stringify(input));
+      const replayed = async (tx: StoreTransaction) => {
+        checkRunner(w, runnerId);
+        const prior = await tx.get("checkpoint", receipt);
+        if (prior && prior !== signature) fail(409, "Lease already reported");
+        return !!prior;
+      };
+      let prepared: Change | undefined;
+      if (input.outcome === "prepared") {
+        // Verify outside the workspace transaction, then fence the result again before commit.
+        const task = await command(async (writer, tx) => {
+          if (await replayed(tx)) return;
+          const { r } = await activeClaim(writer, tx, w, runnerId, input, runId);
+          return taskOf(w, r);
+        });
+        if (!task) return;
+        prepared = reportedChange(input);
+        if (!previewOnly || executor?.verify) {
+          if (!executor?.verify || !prepared.baseSha || !prepared.treeSha)
+            fail(409, "Runner verification unavailable");
+          const target = { baseSha: prepared.baseSha, treeSha: prepared.treeSha };
+          const verifiedChange = await executor.verify(
+            { ...task, target },
+            digest(prepared.diff),
+            Buffer.from(prepared.diff),
+          );
+          prepared.evidence = verifiedChange.evidence;
+          prepared.results = verifiedChange.results;
+          // A runner may have been revoked or its repository disconnected during verification.
+          w = await workspace();
+        }
+      }
       let failedReport: { revision: number; reasonCode: string } | undefined;
       const committed = await command(async (writer, tx) => {
+        if (await replayed(tx)) return;
         const { lease, r } = await activeClaim(writer, tx, w, runnerId, input, runId);
         const b = batch(runId);
         if (input.outcome === "failed") {
@@ -1337,10 +1411,10 @@ export function coordinator(
             detail: failureDetail(input.reasonCode),
           });
           failedReport = { revision: lease.revision, reasonCode: code };
-        } else if (input.outcome === "prepared") {
+        } else if (prepared) {
           const task = taskOf(w, r);
           if (task.revision !== lease.revision) fail(409, "Revision changed");
-          await recordReview(b, task, reportedChange(input), w, r, lease.leaseId);
+          await recordReview(b, task, prepared, w, r, lease.leaseId);
           const contributor = w.runners?.find((row) => row.id === runnerId)?.ownerId;
           if (contributor)
             await tx.put("checkpoint", `review-contributor/${runId}/${task.revision}`, contributor);
@@ -1350,6 +1424,7 @@ export function coordinator(
         checkRunner(w, runnerId);
         await append(writer, b, tx);
         await tx.put("checkpoint", queueKey(runId), "");
+        await tx.put("checkpoint", receipt, signature);
         return { facts: b.facts, previous: r };
       });
       // Log after the commit so a rejected or rolled-back report is not counted as a failure.

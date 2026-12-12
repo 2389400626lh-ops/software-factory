@@ -71,10 +71,13 @@ describe("prepare helpers", () => {
     expect(change.summary).toBe("Dry run for Update README");
     expect(change.diff).toContain("r_test1");
     expect(change.evidence.tests).toContain("Dry run");
+    expect(Object.values(change.results ?? {})).toEqual(Array(5).fill("skipped"));
   });
 
   it("runs checks directly in preisolated mode without Docker and preserves operator repo", async () => {
     const repoDir = await makeTempRepo({ test: "echo tests", lint: "echo lint" });
+    await mkdir(join(repoDir, "node_modules"));
+    await writeFile(join(repoDir, "node_modules", "state"), "original");
     const signal = new AbortController().signal;
     const ranScripts: string[] = [];
 
@@ -82,40 +85,148 @@ describe("prepare helpers", () => {
       sampleJob,
       repoDir,
       { claude: true, codex: false, docker: false, os: "linux" },
-      (program, args, cwd, sig, input) => {
+      async (program, args, cwd, sig, input, _chunk, env) => {
         if (program === "claude") return Promise.resolve(validPatch);
         if (program === "bun") {
+          expect(env).toEqual({ PATH: "/test/bin" });
           ranScripts.push(args.join(" "));
+          await writeFile(join(cwd, "node_modules", "state"), "changed");
           return Promise.resolve("");
         }
         return execute(program, args, cwd, sig, input);
       },
       signal,
-      { isolation: "preisolated" },
+      {
+        isolation: "preisolated",
+        checks: "host",
+        env: {
+          PATH: "/test/bin",
+          FACTORY_RUNNER_TOKEN: "test-token-runner",
+          OPENAI_API_KEY: "test-token-model",
+        },
+      },
     );
 
     expect(ranScripts).toEqual(["run test", "run lint"]);
+    expect(change.results).toEqual({
+      protected_paths: "pass",
+      secret_scan: "pass",
+      tests: "pass",
+      typecheck: "skipped",
+      lint: "pass",
+    });
     expect(change.evidence.tests).toContain("pre-isolated sandbox");
     expect(change.evidence.lint).toContain("pre-isolated sandbox");
     expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("old\n");
+    expect(await readFile(join(repoDir, "node_modules", "state"), "utf8")).toBe("original");
   });
 
-  it("fails closed in docker mode when Docker is unavailable", async () => {
+  it("never falls back to host checks on macOS with dependencies and Docker unavailable", async () => {
     const repoDir = await makeTempRepo({ test: "echo tests" });
+    await mkdir(join(repoDir, "node_modules"));
     const signal = new AbortController().signal;
+    const commands: string[] = [];
+    for (const checks of ["auto", "host"] as const) {
+      await expect(
+        prepareChange(
+          sampleJob,
+          repoDir,
+          { claude: true, codex: false, docker: false, os: "darwin" },
+          async (program, args, cwd, sig, input) => {
+            if (program === "git") return execute(program, args, cwd, sig, input);
+            if (program === "claude") return validPatch;
+            commands.push(program);
+            return "";
+          },
+          signal,
+          { isolation: "docker", checks },
+        ),
+      ).rejects.toMatchObject({ code: checks === "auto" ? "docker_required" : "checks_failed" });
+    }
+    expect(commands).toEqual([]);
+  });
+
+  it("rejects a committed edit followed by another uncommitted edit before checking", async () => {
+    const repoDir = await makeTempRepo();
+    let checked = false;
     await expect(
       prepareChange(
         sampleJob,
         repoDir,
-        { claude: true, codex: false, docker: false },
-        (program, args, cwd, sig, input) =>
-          program === "claude"
-            ? Promise.resolve(validPatch)
-            : execute(program, args, cwd, sig, input),
-        signal,
+        { claude: true, codex: false, docker: true },
+        async (program, args, cwd, sig, input) => {
+          if (program === "git") return execute(program, args, cwd, sig, input);
+          if (program === "claude") {
+            await writeFile(join(cwd, "README.md"), "committed\n");
+            await execute(
+              "git",
+              ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-am", "edit"],
+              cwd,
+              sig,
+            );
+            await writeFile(join(cwd, "notes.md"), "uncommitted\n");
+          } else checked = true;
+          return "";
+        },
+        new AbortController().signal,
         { isolation: "docker" },
       ),
-    ).rejects.toMatchObject({ code: "docker_required" });
+    ).rejects.toMatchObject({ code: "patch_invalid" });
+    expect(checked).toBe(false);
+  });
+
+  it("rebuilds the exact reported tree for Docker checks without ignored agent files", async () => {
+    const repoDir = await makeTempRepo();
+    await mkdir(join(repoDir, "node_modules"));
+    const signal = new AbortController().signal;
+    let agentDir = "";
+    let checkedTree = "";
+    const change = await prepareChange(
+      sampleJob,
+      repoDir,
+      { claude: true, codex: false, docker: true, os: "darwin" },
+      async (program, args, cwd, sig, input) => {
+        if (program === "git") return execute(program, args, cwd, sig, input);
+        if (program === "claude") {
+          agentDir = cwd;
+          await writeFile(join(cwd, "README.md"), "updated\n");
+          await writeFile(join(cwd, ".gitignore"), "scratch.txt\n");
+          await writeFile(join(cwd, "scratch.txt"), "not in patch");
+          return "";
+        }
+        expect([program, args[0]]).toEqual(["docker", "run"]);
+        const network = args.indexOf("--network");
+        expect(args.slice(network, network + 2)).toEqual(["--network", "none"]);
+        expect(cwd).not.toBe(agentDir);
+        expect(await readFile(join(cwd, "README.md"), "utf8")).toBe("updated\n");
+        expect(await lstat(join(cwd, "scratch.txt")).catch(() => null)).toBeNull();
+        checkedTree = (await execute("git", ["write-tree"], cwd, sig)).trim();
+        return "";
+      },
+      signal,
+      { isolation: "docker" },
+    );
+    expect(checkedTree).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(change.treeSha).toBe(checkedTree);
+    expect(change.diff).not.toContain("not in patch");
+  });
+
+  it("rejects a patch that applies cleanly but differs from the agent's staged tree", async () => {
+    const repoDir = await makeTempRepo();
+    await expect(
+      prepareChange(
+        sampleJob,
+        repoDir,
+        { claude: true, codex: false, docker: true },
+        async (program, args, cwd, sig, input) => {
+          if (program === "claude") return validPatch;
+          if (program !== "git") throw Error("Checks should not run");
+          const result = await execute(program, args, cwd, sig, input);
+          return args.includes("--binary") ? result.replace("+new", "+different") : result;
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("The patch did not reproduce the submitted tree.");
   });
 
   it("supports native isolation with a supplied host driver and fails closed without one", async () => {
@@ -263,6 +374,7 @@ describe("prepare helpers", () => {
     expect(preexisting.diff).toContain("+new");
     expect(preexisting.evidence.tests).toContain("pre-existing baseline failure");
     expect(preexisting.baselineFailures).toEqual(["tests", "typecheck", "lint"]);
+    expect(preexisting.results?.tests).toBe("inconclusive");
 
     // Base commit passes check, proposed change fails -> reject with checks_failed when repair is disabled.
     let bunCalls = 0;
@@ -475,6 +587,7 @@ describe("prepare helpers", () => {
 
     expect(seenReadme).toBe("upstream\n");
     expect(change.baseSha).toBe(upstreamSha);
+    expect(change.results?.tests).toBe("skipped");
     expect(logs.join("\n")).toContain(
       `origin/main (${upstreamSha.slice(0, 12)}), 1 commit(s) ahead`,
     );
@@ -534,8 +647,7 @@ describe("prepare helpers", () => {
     await mkdir(join(repoDir, "node_modules"), { recursive: true });
     const logs: string[] = [];
     let ranHostCheck = false;
-    // On macOS with node_modules present, auto mode would run host checks against the
-    // operator's (stale) dependencies. Drift must route checks to Docker instead.
+    // Drift is still surfaced to the operator even when Docker is unavailable.
     await expect(
       prepareChange(
         sampleJob,

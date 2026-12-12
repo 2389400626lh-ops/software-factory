@@ -161,7 +161,7 @@ async function runHosted(
         });
         if (!repoDir)
           io.err(
-            "Workspace checkout missing. Previewing the job. Set --repo-dir or populate the workspace cache.\n",
+            "Workspace checkout missing. Cannot prepare the job. Set --repo-dir or populate the workspace cache.\n",
           );
       } catch {
         cacheError = new Error("Could not prepare workspace checkout");
@@ -204,7 +204,7 @@ async function runHosted(
       isolation,
       get repoDir(): string {
         if (cacheError) throw cacheError;
-        // The hosted runner previews when repoDir is empty.
+        // An empty path reports a missing checkout to the coordinator.
         return repoDir ?? "";
       },
     },

@@ -15,8 +15,9 @@ import {
 } from "../src/runner-prepare.ts";
 import { captureTurn } from "../src/runner-transcript.ts";
 import { digest } from "../src/storage.ts";
-import { type Fixture, fixture, model, repo } from "./fixture.ts";
+import { byoExecutor, type Fixture, fixture, model, passing, repo } from "./fixture.ts";
 
+const attestation = { ...passing, baseSha: "a".repeat(40), treeSha: "b".repeat(40) };
 type Client = ReturnType<Fixture["client"]>;
 function enroll(c: Client, id: string) {
   return c.json<{
@@ -32,6 +33,11 @@ async function claim(f: Fixture, token: string) {
   const res = await send(f, token, "claim");
   expect(res.status).toBe(200);
   return ((await res.json()) as { job: Job | null }).job;
+}
+async function claimJob(f: Fixture, token: string) {
+  const job = await claim(f, token);
+  if (!job?.leaseId) throw Error("Expected a leased job");
+  return job;
 }
 function send(f: Fixture, token: string, path: string, body: unknown = {}) {
   return fetch(`${f.origin}/api/hosted/runner/${path}`, {
@@ -203,7 +209,8 @@ it("binds the claimed revision and artifact to its workspace and completes a key
       outcome: "prepared",
       diff,
       summary: "Readme update",
-      evidence: { tests: "Ran project checks successfully." },
+      ...attestation,
+      leaseId: renewal.leaseId,
     };
     for (const t of [foreign.token, other])
       expect((await send(f, t, "report", report)).status).toBe(409);
@@ -214,12 +221,18 @@ it("binds the claimed revision and artifact to its workspace and completes a key
     ).toBe(400);
     for (const invalid of [
       { transcript: "not json" },
+      { evidence: undefined },
+      { results: undefined },
+      { treeSha: undefined },
+      { results: { tests: "pass" } },
+      { evidence: { tests: "test" } },
       { transcript: "{}" },
       { telemetry: { harness: "codex", costUsd: -1, activeMs: 0 } },
     ])
       expect((await send(f, claimant, "report", { ...report, ...invalid })).status).toBe(400);
     expect((await send(f, claimant, "report", report)).status).toBe(200);
-    expect((await send(f, claimant, "report", report)).status).toBe(409);
+    expect((await send(f, claimant, "report", report)).status).toBe(200);
+    expect((await send(f, claimant, "report", { ...report, summary: "changed" })).status).toBe(409);
     const detail = await c.json<RunDetailResponse>("GET", path),
       approval = detail.approvals![0]!;
     for (const e of detail.events) expect(validate("Event", e).ok).toBe(true);
@@ -269,7 +282,8 @@ it("records baseline-tolerated checks as inconclusive with the base commit, not 
     await c.json("POST", "/api/v0/estimate", form);
     const { runId } = await c.json<{ runId: string }>("POST", "/api/v0/work-items", form, 202),
       path = `/api/v0/runs/${runId}`;
-    expect(await claim(f, token)).toMatchObject({ runId, revision: 1 });
+    const job = await claimJob(f, token);
+    expect(job).toMatchObject({ runId, revision: 1 });
     const diff =
       "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
     const baseSha = "a".repeat(40);
@@ -279,7 +293,13 @@ it("records baseline-tolerated checks as inconclusive with the base commit, not 
       outcome: "prepared",
       diff,
       summary: "Readme update",
-      evidence: { tests: "pnpm run test failed on proposed changes and also fails on the base." },
+      ...attestation,
+      leaseId: job.leaseId,
+      results: { ...passing.results, tests: "inconclusive" },
+      evidence: {
+        ...passing.evidence,
+        tests: "pnpm run test failed on proposed changes and also fails on the base.",
+      },
       baselineFailures: ["tests"],
       baseSha,
     };
@@ -303,34 +323,27 @@ it("records baseline-tolerated checks as inconclusive with the base commit, not 
     expect(detail.events.find((e) => e.type === "gate.pass_completed")?.payload).toMatchObject({
       outcome: "inconclusive",
     });
-    // A person still decides: the run waits for approval and the gate is in the inbox.
     expect(detail.run.status).toBe("awaiting_approval");
-    expect(JSON.stringify(await c.json("GET", "/api/v0/inbox"))).toContain(`inconclusive:`);
     const approval = detail.approvals![0]!;
     await c.json(
       "POST",
-      `${path}/actions`,
+      path + "/actions",
       {
         kind: "decide",
         decision: "approve",
         approvalId: approval.approvalId,
         bindsTo: approval.bindsTo,
       },
-      202,
+      409,
     );
-    let status = detail.run.status;
-    for (let i = 0; i < 100 && status !== "succeeded"; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      status = (await c.json<RunDetailResponse>("GET", path)).run.status;
-    }
-    expect(status).toBe("succeeded");
+    expect((await c.json<RunDetailResponse>("GET", path)).run.status).toBe("awaiting_approval");
   } finally {
     await f.close();
   }
 });
 
 it("verifies setup tokens and queues BYO work before a runner connects", async () => {
-  const f = await fixture({ executorMode: "byo_worker" });
+  const f = await fixture({ executor: byoExecutor, executorMode: "byo_worker" });
   try {
     const c = f.client();
     await c.register();
@@ -359,6 +372,26 @@ it("verifies setup tokens and queues BYO work before a runner connects", async (
       { url: f.origin, token, once: true, dryRun: true },
       { capabilities: caps, log: () => {} },
     );
+    const afterDryRun = await c.json<RunDetailResponse>("GET", path);
+    expect(
+      afterDryRun.events.some(
+        (e) => e.type === "lease.granted" || e.type === "gate.result_recorded",
+      ),
+    ).toBe(false);
+    const first = await claimJob(f, token);
+    expect(
+      (
+        await send(f, token, "report", {
+          runId,
+          revision: 1,
+          leaseId: first.leaseId,
+          outcome: "prepared",
+          diff: "+test",
+          summary: "test",
+          ...attestation,
+        })
+      ).status,
+    ).toBe(200);
     const detail = await c.json<RunDetailResponse>("GET", path),
       approval = detail.approvals![0]!;
     await c.json(
@@ -373,13 +406,14 @@ it("verifies setup tokens and queues BYO work before a runner connects", async (
       },
       202,
     );
-    const job = await claim(f, token);
+    const job = await claimJob(f, token);
     expect(job).toMatchObject({ runId, revision: 2, feedback: "Add more detail" });
     expect(
       (
         await send(f, token, "report", {
           runId,
           revision: 2,
+          leaseId: job.leaseId,
           outcome: "failed",
           error: "test-token-sensitive-detail",
           reasonCode: "agent_failed",
@@ -451,6 +485,24 @@ it("prepares a real git diff in a temporary clone and leaves the operator checko
     );
     const detail = await c.json<RunDetailResponse>("GET", `/api/v0/runs/${runId}`);
     expect(detail.run.status).toBe("awaiting_approval");
+    expect(
+      detail.events
+        .filter((e) => e.type === "gate.result_recorded" && e.payload.result === "inconclusive")
+        .map((e) => e.payload),
+    ).toMatchObject([{ gate: "typecheck" }, { gate: "lint" }]);
+    const approval = detail.approvals?.[0];
+    if (!approval) throw Error("Missing review");
+    await c.json(
+      "POST",
+      `/api/v0/runs/${runId}/actions`,
+      {
+        kind: "decide",
+        decision: "approve",
+        approvalId: approval.approvalId,
+        bindsTo: approval.bindsTo,
+      },
+      409,
+    );
     expect(checked).toBe(true);
     expect(await readFile(join(dir, "README.md"), "utf8")).toBe("old\n");
   } finally {
@@ -484,13 +536,16 @@ it("reassigns an expired lease and requires a different eligible reviewer in a s
     const expired = Date.now() + 6 * 60_000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => expired);
     try {
-      expect(await claim(f, second.token)).toMatchObject({ runId, revision: 1 });
+      const next = await claimJob(f, second.token);
+      expect(next).toMatchObject({ runId, revision: 1 });
       const report = {
         runId,
         revision: 1,
         outcome: "prepared",
         diff: "+patch",
         summary: "Updated.",
+        ...attestation,
+        leaseId: next.leaseId,
       };
       expect((await send(f, first.token, "report", report)).status).toBe(409);
       expect((await send(f, second.token, "report", report)).status).toBe(200);
@@ -657,7 +712,7 @@ it("rejects unsafe, invalid and empty proposals even when scripts are skipped", 
   }
 });
 
-it("uses the pnpm host installation on macOS and isolates manifest and lockfile edits", async () => {
+it("requires explicit pre-isolation for pnpm on macOS and isolates manifest and lockfile edits", async () => {
   const r = await checkout();
   try {
     await mkdir(join(r.dir, "node_modules"));
@@ -675,7 +730,7 @@ it("uses the pnpm host installation on macOS and isolates manifest and lockfile 
         else if (changedFile) await writeFile(join(cwd, changedFile), "updated");
       } else if (program === "pnpm") {
         expect(args).toEqual(["run", "check"]);
-        expect(await realpath(join(cwd, "node_modules"))).toBe(
+        expect(await realpath(join(cwd, "node_modules"))).not.toBe(
           await realpath(join(r.dir, "node_modules")),
         );
       } else if (program === "docker") {
@@ -692,8 +747,8 @@ it("uses the pnpm host installation on macOS and isolates manifest and lockfile 
       return "";
     };
     const caps = { ...localCaps, os: "darwin" };
-    expect((await r.prepare(exec, {}, caps)).evidence.tests).toBe(
-      "pnpm run check exited successfully (host check).",
+    expect((await r.prepare(exec, { isolation: "preisolated" }, caps)).evidence.tests).toBe(
+      "pnpm run check exited successfully (pre-isolated sandbox).",
     );
     for (changedFile of ["package.json", "pnpm-lock.yaml"])
       await expect(r.prepare(exec, {}, caps)).rejects.toMatchObject({ code: "docker_required" });
@@ -972,5 +1027,154 @@ it("retains the recorded Claude reasoning and Read calls when the agent makes no
     );
   } finally {
     await r.close();
+  }
+});
+
+it("rejects unsupported workflows and unconfigured BYO execution before admitting work", async () => {
+  for (const options of [
+    { executorMode: "byo_worker" as const },
+    { executorMode: "simulated" as const },
+  ]) {
+    const f = await fixture(options);
+    try {
+      const c = f.client();
+      await c.register();
+      const { id } = await c.workspace();
+      const root = `/api/hosted/workspaces/${id}`;
+      await c.json("PUT", root + "/model-keys", model);
+      await c.json("POST", root + "/repos", repo, 201);
+      const list = await c.json<{ name: string }[]>("GET", "/api/v0/workflows");
+      expect(list.map((w) => w.name)).toEqual(["dev.issue-to-pr"]);
+      const form = {
+        title: "Check a PR",
+        workflow: options.executorMode === "simulated" ? "verify.pull-request" : "dev.issue-to-pr",
+      };
+      await c.json("POST", "/api/v0/work-items", form, 400);
+      const { token } = await enroll(c, id);
+      expect(await claim(f, token)).toBeNull();
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+it("fences a reclaimed revision even when the same runner omits its lease ID", async () => {
+  const f = await fixture();
+  try {
+    const c = f.client();
+    await c.register();
+    const { id } = await c.workspace();
+    await c.json("POST", `/api/hosted/workspaces/${id}/repos`, repo, 201);
+    const { token } = await enroll(c, id);
+    await send(f, token, "heartbeat", { capabilities: localCaps });
+    const { runId } = await c.json<{ runId: string }>(
+      "POST",
+      "/api/v0/work-items",
+      { title: "Reclaim" },
+      202,
+    );
+    const first = await claimJob(f, token);
+    const later = Date.now() + 360000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+    try {
+      const next = await claimJob(f, token);
+      expect(next.leaseId).not.toBe(first.leaseId);
+      for (const leaseId of [undefined, first.leaseId]) {
+        for (const action of ["progress", "report"])
+          expect(
+            (await send(f, token, action, { runId, revision: 1, leaseId, outcome: "failed" }))
+              .status,
+          ).toBe(409);
+      }
+      expect((await send(f, token, "progress", next)).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+it("independently verifies BYO reports and reruns only the bound gate on the approved tree", async () => {
+  const diff = "+checked",
+    hash = digest(diff),
+    target = { baseSha: attestation.baseSha, treeSha: attestation.treeSha };
+  const apply = vi.fn(byoExecutor.apply);
+  const f = await fixture({
+    executorMode: "byo_worker",
+    executor: {
+      ...byoExecutor,
+      apply,
+      async verify(task, sha, bytes) {
+        expect(task.target).toEqual(target);
+        expect(sha).toBe(hash);
+        expect(new TextDecoder().decode(bytes)).toBe(diff);
+        return { ...passing, results: { ...passing.results, tests: "fail" } };
+      },
+      async rerun(task, sha, selected) {
+        expect(task).toMatchObject({ revision: 1, target });
+        expect(sha).toBe(hash);
+        expect(selected).toEqual(["tests"]);
+        return { tests: { result: "pass", evidence: "Independently reran tests" } };
+      },
+    },
+  });
+  try {
+    const c = f.client();
+    await c.register();
+    const { id } = await c.workspace();
+    await c.json("POST", `/api/hosted/workspaces/${id}/repos`, repo, 201);
+    const { token } = await enroll(c, id);
+    await send(f, token, "heartbeat", { capabilities: localCaps });
+    const { runId } = await c.json<{ runId: string }>(
+      "POST",
+      "/api/v0/work-items",
+      { title: "Check again" },
+      202,
+    );
+    const path = "/api/v0/runs/" + runId,
+      job = await claimJob(f, token);
+    expect(
+      (
+        await send(f, token, "report", {
+          ...job,
+          ...attestation,
+          diff,
+          summary: "test",
+          outcome: "prepared",
+        })
+      ).status,
+    ).toBe(200);
+    const before = await c.json<RunDetailResponse>("GET", path);
+    const approval = before.approvals?.[0];
+    if (!approval) throw Error("Missing review");
+    expect(approval.bindsTo.some((b) => b.name === "verification")).toBe(true);
+    const decision = {
+      kind: "decide",
+      decision: "approve",
+      approvalId: approval.approvalId,
+      bindsTo: approval.bindsTo,
+    };
+    await c.json("POST", path + "/actions", decision, 409);
+    expect(apply).not.toHaveBeenCalled();
+    await c.json("POST", path + "/actions", { kind: "rerun_gate", gate: "tests" }, 202);
+    const after = await c.json<RunDetailResponse>("GET", path);
+    const results = after.events.filter((e) => e.type === "gate.result_recorded");
+    expect(results).toHaveLength(6);
+    expect(results.at(-1)?.payload).toMatchObject({
+      gate: "tests",
+      stage: { attempt: 1 },
+      result: "pass",
+      artifactHash: hash,
+      baseSha: target.baseSha,
+    });
+    await c.json("POST", path + "/actions", decision, 202);
+    for (let i = 0; i < 100 && !apply.mock.calls.length; i++)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0]?.[0]).toMatchObject({ revision: 1, target });
+    expect(apply.mock.calls[0]?.[1]).toBe(hash);
+  } finally {
+    await f.close();
   }
 });

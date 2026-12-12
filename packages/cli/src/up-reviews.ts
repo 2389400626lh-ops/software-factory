@@ -21,7 +21,8 @@
  * - Every page of the review list is read on every poll, each with its own ETag: an unchanged
  *   first page doesn't hide a review on a later one.
  * - The act key is `github-review:<repo>#<pr>:<review id>`, so a review seen again (after a
- *   restart) lands once.
+ *   restart) lands once. A dismissed vote retires the round, allowing the next round to
+ *   collect the remaining votes with fresh receipts.
  * - Eligible comment-only reviews contribute guidance. The bridge finishes collecting same-head
  *   remarks before scheduling one implementation retry. Each contribution has its own receipt.
  * - A refused decision (not an approver, excluded, stale) is reported once and not retried; a
@@ -33,6 +34,7 @@ import type { PlanComment, Principal, RunActionRequest } from "@agentrail/contra
 import type { reader as intakeReader } from "@agentrail/intake";
 import {
   type DirectoryView,
+  dismissedPredecessor,
   type ForgeObserver,
   feedbackText,
   gitChangeOf,
@@ -52,7 +54,7 @@ export type ActWithChannel = WorkflowCoordinator["act"];
 export type ReviewBridgeOptions = {
   get: ReturnType<typeof intakeReader>["get"];
   runs: { active(): Promise<string[]>; view(runId: string): Promise<RunView | null> };
-  coordinator: Pick<WorkflowCoordinator, "act" | "finishReviews">;
+  coordinator: Pick<WorkflowCoordinator, "act" | "finishReviews" | "dismissReview">;
   /** GitHub login (lowercased) → factory principal. Default: `user:<login>`. */
   identities?: Record<string, Principal>;
   directory?: () => DirectoryView | Promise<DirectoryView>;
@@ -191,6 +193,29 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     if (!change || !pull) return 0;
     const slug = change.git.repo;
     const reviews = await reviewsOf(slug, pull.number);
+    // Invalidate before delivering any new vote. Older records lack the GitHub ID, so
+    // conservatively refresh their round once when we see a dismissal on this head.
+    if (approval.status === "open" && !approval.guidance?.length) {
+      const votes = approval.decisions.filter(
+        (d) => d.channel === "github_review" && d.decision === "approve",
+      );
+      const dismissed = reviews.find(
+        (r) =>
+          r.state.toUpperCase() === "DISMISSED" &&
+          votes.some(
+            (d) =>
+              d.githubReviewId === r.id ||
+              (d.githubReviewId === undefined && r.commit_id === change.git.headSha),
+          ),
+      );
+      if (dismissed) {
+        await options.coordinator.dismissReview(runId, approval.approvalId, dismissed.id);
+        return 0;
+      }
+    }
+    const previousVotes = dismissedPredecessor(view, view.current.stage)?.decisions.filter(
+      (d) => d.channel === "github_review" && d.decision === "approve",
+    );
     const positions = currentPositions(reviews);
     const requests = positions.filter((r) => r.state.toUpperCase() === "CHANGES_REQUESTED");
     const requestIds = new Set(requests.map((r) => r.id));
@@ -212,7 +237,18 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
       ...approvals.map((review) => ({ review, kind: "vote" as const })),
     ];
     for (const { review, kind } of contributions) {
-      const key = `github-review:${slug}#${pull.number}:${review.id}${kind === "inline" ? ":remarks" : ""}`;
+      // Only a dismissal reopens the same round for still-valid votes. Other approval
+      // stages and implementation retries must not consume the same review twice.
+      const suffix =
+        kind === "inline"
+          ? ":remarks"
+          : kind === "vote" &&
+              previousVotes?.some(
+                (d) => d.githubReviewId === undefined || d.githubReviewId === review.id,
+              )
+            ? `:${approval.approvalId}`
+            : "";
+      const key = `github-review:${slug}#${pull.number}:${review.id}${suffix}`;
       if (done.has(key)) continue;
       if (kind === "vote" && needsRetry) break;
       const guidance = kind === "guidance" || kind === "inline";
@@ -269,7 +305,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
       const via: ReviewDelivery = {
         channel: "github_review",
         ...(d.authenticatedBy && { authenticatedBy: d.authenticatedBy }),
-        ...(collect ? { reviewApprovalId: approval.approvalId } : {}),
+        ...(collect ? { reviewApprovalId: approval.approvalId } : { githubReviewId: review.id }),
       };
       const result = await options.coordinator.act(runId, action, d.actor, key, via);
       if (result.ok) {
@@ -387,14 +423,20 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
     return { response, body: response.ok ? ((await response.json()) as unknown) : undefined };
   }
   /** Every item of a paged list, up to `maxPages`. */
-  async function pages(path: string, items: (body: unknown) => unknown[]): Promise<unknown[]> {
+  async function pages(
+    path: string,
+    items: (body: unknown) => unknown[],
+    allow: readonly number[] = [],
+  ): Promise<unknown[]> {
     const out: unknown[] = [];
     let next: string | undefined = path;
     for (let n = 0; next && n < maxPages; n++) {
-      const { response, body } = await json(next);
+      const { response, body } = await json(next, n === 0 ? allow : []);
+      if (!response.ok && n === 0 && allow.includes(response.status)) return [];
       out.push(...items(body));
       next = nextLink(response);
     }
+    if (next) throw Error("Incomplete GitHub pagination");
     return out;
   }
 
@@ -440,29 +482,44 @@ export function createForgeObserver(options: ForgeObserverOptions): ForgeObserve
 
   async function checks(repo: string, commit: string): Promise<Map<string, CheckState>> {
     const found = new Map<string, CheckState>();
-    const runs = await pages(`repos/${repo}/commits/${commit}/check-runs?per_page=100`, (b) =>
-      isObject(b) && Array.isArray(b.check_runs) ? b.check_runs : [],
-    );
+    // A successful check run cannot mask a pending or failed commit status of the same name.
+    function observe(name: string, state: CheckState) {
+      const before = found.get(name);
+      if (before !== "fail" && !(before === "pending" && state === "pass")) found.set(name, state);
+    }
+    const readAll = async (endpoint: string, field: string, allow: readonly number[] = []) => {
+      let expected: number | undefined;
+      const rows = await pages(
+        `repos/${repo}/commits/${commit}/${endpoint}`,
+        (b) => {
+          if (!isObject(b) || !Array.isArray(b[field])) throw Error("Invalid GitHub check list");
+          if (typeof b.total_count === "number") expected = b.total_count;
+          return b[field];
+        },
+        allow,
+      );
+      if (expected !== undefined && expected !== rows.length)
+        throw Error("Incomplete GitHub check list");
+      return rows;
+    };
+    const runs = await readAll("check-runs?per_page=100", "check_runs");
     for (const run of runs) {
-      if (!isObject(run) || typeof run.name !== "string" || own.has(run.name)) continue;
+      if (!isObject(run) || typeof run.name !== "string") throw Error("Invalid GitHub check run");
+      if (own.has(run.name)) continue;
       const state: CheckState =
         run.status !== "completed"
           ? "pending"
           : PASSING.has(String(run.conclusion))
             ? "pass"
             : "fail";
-      // A check re-run under the same name: any failing run fails, a pending one waits.
-      const before = found.get(run.name);
-      if (before !== "fail" && !(before === "pending" && state === "pass"))
-        found.set(run.name, state);
+      observe(run.name, state);
     }
-    const { body } = await json(`repos/${repo}/commits/${commit}/status`, [404]);
-    const statuses = isObject(body) && Array.isArray(body.statuses) ? body.statuses : [];
+    const statuses = await readAll("status", "statuses", [404]);
     for (const status of statuses) {
-      if (!isObject(status) || typeof status.context !== "string" || own.has(status.context))
-        continue;
-      if (found.has(status.context)) continue;
-      found.set(
+      if (!isObject(status) || typeof status.context !== "string")
+        throw Error("Invalid GitHub commit status");
+      if (own.has(status.context)) continue;
+      observe(
         status.context,
         status.state === "success" ? "pass" : status.state === "pending" ? "pending" : "fail",
       );

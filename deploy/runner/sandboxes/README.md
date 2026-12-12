@@ -16,7 +16,24 @@ Configuration is environment-only:
 | `FACTORY_PREISOLATED` | `1` selects `--isolation preisolated`. |
 | `FACTORY_AGENT` | `auto` (default), `claude` or `codex`; same as `--agent`. |
 | `FACTORY_CHECKS` | `auto` (default), `docker`, `host` or `skip`; same as `--checks`. |
-| `FACTORY_ALLOW_BASELINE_FAILURES` | `1` accepts a failing check when the unmodified base commit fails it too (`--allow-baseline-failures`). Such gates are recorded as inconclusive for a person to decide, never as passed. Off by default. |
+| `FACTORY_ALLOW_BASELINE_FAILURES` | `1` accepts a failing check when the unmodified base commit fails it too (`--allow-baseline-failures`). Such gates remain inconclusive and block approval until they pass. Off by default. |
+
+Use `--isolation preisolated` only inside a disposable sandbox. This is the only mode
+that permits `--checks host`. Docker mode requires Docker for repository scripts on every OS.
+Skipped or missing scripts cannot satisfy mandatory gates. `--dry-run` checks connectivity
+without claiming a job. A normal run needs a checkout in the workspace cache or an explicit
+`--repo-dir`. Missing checkouts fail preparation.
+
+Upgrade the runner and coordinator together. Reports must include the current lease ID,
+base commit, verified Git tree, and a result and evidence for every gate. An identical
+retry on the same lease is safe. A conflicting report is rejected.
+
+The hosted coordinator currently accepts `dev.issue-to-pr` only. Use the local PR verifier
+for `verify.pull-request`. In BYO mode, configure a hosted executor with independent
+`verify` and `apply` implementations before submitting work. The verifier must reconstruct
+the reported diff on the pinned base and check its tree against `task.target.treeSha`.
+The apply adapter must reject base drift or a different resulting tree. The built-in
+simulator produces synthetic receipts and does not write to a forge.
 
 Never bake tokens into an image or commit them. Pass them as environment variables or secrets.
 

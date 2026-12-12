@@ -34,6 +34,8 @@ export interface Change {
   baselineFailures?: RunnerGate[];
   /** Commit the change was prepared against (may be newer than the operator's HEAD). */
   baseSha?: string;
+  treeSha?: string;
+  results?: Record<RunnerGate, "pass" | "inconclusive" | "skipped">;
 }
 
 export interface RunnerCapabilities {
@@ -108,6 +110,8 @@ export interface RunnerOptions extends PrepareOptions {
 }
 
 export interface RunnerDeps {
+  /** Schedule a one-shot lease timer and return its cancellation function. */
+  scheduleLeaseTimer?: (callback: () => void, ms: number) => () => void;
   fetch?: (...args: Parameters<typeof fetch>) => Promise<Response>;
   exec?: Exec;
   /** Return matching local checkouts from the workspace's connected repositories. */

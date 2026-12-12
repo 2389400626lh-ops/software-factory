@@ -117,13 +117,21 @@ export function reportedChange(input: Record<string, unknown>): Change {
   };
   const diff = bounded("diff", 2 * 1024 * 1024),
     summary = bounded("summary", 65536);
-  const notes = input.evidence ?? {};
-  if (typeof notes !== "object" || Array.isArray(notes)) fail(400, "Invalid evidence");
+  const notes = input.evidence;
+  const supplied = input.results;
+  if (!supplied || typeof supplied !== "object" || Array.isArray(supplied))
+    fail(400, "Invalid gate results");
+  const results = {} as Change["results"];
+  if (!notes || typeof notes !== "object" || Array.isArray(notes)) fail(400, "Invalid evidence");
   const evidence = {} as Change["evidence"];
   for (const gate of gates) {
     const record = notes as Record<string, unknown>;
-    evidence[gate] =
-      record[gate] === undefined ? "No additional runner note." : field(record, gate, 65536);
+    evidence[gate] = field(record, gate, 65536);
+    results[gate] = choice((supplied as Record<string, unknown>)[gate], [
+      "pass",
+      "skipped",
+      "inconclusive",
+    ]);
   }
   // The runner tolerated these failing checks because the base fails them too. Only
   // check gates qualify; protected_paths and secret_scan never fail softly.
@@ -136,18 +144,23 @@ export function reportedChange(input: Record<string, unknown>): Change {
   )
     fail(400, "Invalid baselineFailures");
   const baselineFailures = gates.filter((g) => (baseline as string[] | undefined)?.includes(g));
-  const baseSha = input.baseSha;
-  if (
-    baseSha !== undefined &&
-    (typeof baseSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseSha))
-  )
-    fail(400, "Invalid baseSha");
+  for (const gate of gates) {
+    if ((results[gate] === "inconclusive") !== baselineFailures.includes(gate))
+      fail(400, "Inconsistent baseline result");
+  }
+  const baseSha = field(input, "baseSha", 64),
+    treeSha = field(input, "treeSha", 64);
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  if (!oid.test(baseSha) || !oid.test(treeSha) || baseSha.length !== treeSha.length)
+    fail(400, "Invalid Git identity");
   return {
     diff,
     summary,
     evidence,
     ...(baselineFailures.length > 0 && { baselineFailures }),
-    ...(typeof baseSha === "string" && { baseSha }),
+    results,
+    baseSha,
+    treeSha,
     ...reportTrace(input),
   };
 }

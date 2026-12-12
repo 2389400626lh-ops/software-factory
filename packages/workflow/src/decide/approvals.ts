@@ -18,6 +18,7 @@ import {
   type ApprovalRecord,
   type ArtifactRecord,
   currentChange,
+  dismissedPredecessor,
   feedbackText,
   type LineComment,
 } from "../state.ts";
@@ -184,6 +185,42 @@ export function reopenForIndependence(m: DecisionContext, a: ApprovalRecord, eff
   restartApproval(m, a);
 }
 
+/** Retire the entire round atomically. The forge bridge replays surviving votes. */
+export function dismissReview(m: DecisionContext, approvalId: string, reviewId: number) {
+  const { current, approvals, runId } = m.s;
+  if (current.kind !== "approval" || current.approvalId !== approvalId) return;
+  const a = approvals[approvalId];
+  const stale = a?.bindsTo[0];
+  if (
+    !a ||
+    !stale ||
+    a.status !== "open" ||
+    a.guidance?.length ||
+    !a.decisions.some(
+      (d) =>
+        d.decision === "approve" &&
+        d.channel === "github_review" &&
+        (d.githubReviewId === undefined || d.githubReviewId === reviewId),
+    )
+  )
+    return;
+  emit(m, "approval.invalidated", {
+    runId,
+    approvalId,
+    cause: "approver_ineligible",
+    stale,
+    currentHash: stale.hash,
+  });
+  for (const t of Object.values(m.s.timers))
+    if (t.open && t.approvalId === approvalId)
+      emit(m, "timer.canceled", { timerId: t.timerId, reason: "approval_closed" });
+  stageCompleted(m, a.stage, "canceled", undefined, {
+    code: "review_dismissed",
+    message: `GitHub review ${reviewId} was dismissed.`,
+  });
+  restartApproval(m, a);
+}
+
 export function restartApproval(m: DecisionContext, a: ApprovalRecord) {
   const stage = { ...a.stage, attempt: (m.s.attempts[a.stage.id] ?? a.stage.attempt) + 1 };
   status(m, "running", { reason: "stage_started", stage });
@@ -230,12 +267,14 @@ export function openApproval(
         );
       bindsTo.push({ name: b, hash: a.hash });
     }
+  const refresh = dismissedPredecessor(m.s, cmd.stage);
   const approvalId =
-    fallback?.humanApprovalId ??
+    (!refresh && fallback ? fallback.humanApprovalId : undefined) ??
     `${m.s.runId}:${stage.id}${cmd.stage.iteration ? ".i" + cmd.stage.iteration : ""}:${cmd.stage.attempt}:approval`;
   const autonomy = m.config.definition.spec.autonomy;
   const authority =
     !fallback &&
+    !refresh &&
     cmd.authority &&
     validateRef("events.schema.json#/$defs/DecisionAuthoritySnapshot", cmd.authority).ok
       ? cmd.authority

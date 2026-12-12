@@ -67,7 +67,7 @@ import {
   ownerMcpSessions,
 } from "../src/index.ts";
 import { eligiblePushTokens } from "../src/push.ts";
-import { type Fixture, fixture, model, repo } from "./fixture.ts";
+import { byoExecutor, type Fixture, fixture, model, repo } from "./fixture.ts";
 
 const email = "owner@example.test",
   password = "test-password",
@@ -429,6 +429,7 @@ it("requires a fresh eligible approval on the same artifact immediately before a
 });
 it("cancels queued and claimed runs and fences a late worker report", async () => {
   const { owner, c, member, connect, submit, root, f } = await setup({
+    executor: byoExecutor,
     executorMode: "byo_worker",
   });
   const admin = await member("admin@example.test", "admin");

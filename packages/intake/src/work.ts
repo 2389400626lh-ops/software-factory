@@ -322,7 +322,7 @@ export function workIntake(deps: WorkIntakeDeps) {
       await record({ ...base(source), outcome: "ignored", reason: "requester_is_bot" });
       return;
     }
-    if ((await permissionRank(deps.get, repo, requester.login)) < admission.minRank)
+    if ((await permissionRank(deps.get, repo, requester.login, requester.id)) < admission.minRank)
       return reject("requester_not_admitted", requester.login);
 
     const dedupeKey = admission.dedupeKey

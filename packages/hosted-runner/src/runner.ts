@@ -2,7 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { diagnostic, type RunnerFailureCode, RunnerPrepareError } from "./failures.ts";
 import { detectCapabilities, detectIsolation } from "./platform.ts";
-import { execute, prepareChange, previewChange, repositoryOrigin } from "./prepare.ts";
+import { execute, prepareChange, repositoryOrigin } from "./prepare.ts";
 import type {
   Change,
   Job,
@@ -15,6 +15,98 @@ import type {
 const DEFAULT_POLL_MS = 2000;
 const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5000;
+const RENEW_MS = 60_000;
+// Hosted grants last five minutes. Leave 30 seconds for reporting and clock skew.
+const WORK_WINDOW_MS = 270_000;
+
+class RunnerHttpError extends Error {
+  readonly status: number;
+  constructor(path: string, status: number) {
+    super(`Runner ${path} returned HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+function scheduleTimer(callback: () => void, ms: number) {
+  const timer = setTimeout(callback, ms);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+// Start the clock before sending, so request latency never extends a grant. Check both
+// clocks because some laptops suspend the monotonic clock during sleep.
+function workWindow() {
+  const wall = Date.now();
+  const mono = performance.now();
+  return () => WORK_WINDOW_MS - Math.max(Date.now() - wall, performance.now() - mono);
+}
+
+function watchLease(
+  remaining: ReturnType<typeof workWindow>,
+  renew: (signal: AbortSignal) => Promise<unknown>,
+  log: (message: string) => void,
+  schedule = scheduleTimer,
+) {
+  const lost = new AbortController();
+  const stopped = new AbortController();
+  const expire = () => lost.abort();
+  let cancelExpiry = schedule(expire, remaining());
+  let cancelRenewal = schedule(tick, RENEW_MS);
+  function active() {
+    if (remaining() <= 0) expire();
+    return !lost.signal.aborted && !stopped.signal.aborted;
+  }
+  async function tick() {
+    if (!active()) return;
+    const next = workWindow();
+    try {
+      await renew(AbortSignal.any([lost.signal, stopped.signal, AbortSignal.timeout(15_000)]));
+      if (!active()) return;
+      remaining = next;
+      cancelExpiry();
+      cancelExpiry = schedule(expire, remaining());
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof RunnerHttpError && [401, 403, 409].includes(error.status)) {
+        expire();
+        return;
+      }
+      log("Runner lease renewal failed.");
+    }
+    if (active()) cancelRenewal = schedule(tick, RENEW_MS);
+  }
+  return {
+    signal: lost.signal,
+    active,
+    stop() {
+      stopped.abort();
+      cancelRenewal();
+      cancelExpiry();
+    },
+  };
+}
+
+async function deliverReport(
+  send: () => Promise<unknown>,
+  signal: AbortSignal,
+  replayable: boolean,
+) {
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await send();
+    } catch (error) {
+      if (!replayable || signal.aborted || attempt === 3) throw error;
+      if (
+        error instanceof RunnerHttpError &&
+        error.status < 500 &&
+        ![408, 429].includes(error.status)
+      )
+        throw error;
+      await sleep(100 * attempt, undefined, { signal });
+    }
+  }
+}
 
 function validateOrigin(rawUrl: string): URL {
   const url = new URL(rawUrl);
@@ -47,7 +139,8 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
   const isolation = detectIsolation(options.isolation, env);
-  const signal = deps.signal ?? new AbortController().signal;
+  const revoked = new AbortController();
+  const signal = deps.signal ? AbortSignal.any([deps.signal, revoked.signal]) : revoked.signal;
   const fetchImpl = deps.fetch ?? fetch;
   const execImpl = deps.exec ?? execute;
 
@@ -63,7 +156,12 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
       headers: { authorization: `Bearer ${options.token}`, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error(`Runner ${path} returned HTTP ${res.status}`);
+    if (!res.ok) {
+      const error = new RunnerHttpError(path, res.status);
+      if (res.status === 401 || res.status === 403 || (path === "heartbeat" && res.status === 409))
+        revoked.abort(error);
+      throw error;
+    }
     return res.json() as Promise<T>;
   };
 
@@ -135,6 +233,10 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
     );
   }
 
+  if (options.dryRun) {
+    log("Dry run complete. No job claimed.");
+    return;
+  }
   const timer = setInterval(() => {
     if (signal.aborted) return;
     void heartbeat().catch(() => log("Runner heartbeat failed."));
@@ -145,6 +247,7 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
     do {
       if (signal.aborted) break;
       let job: Job | null;
+      const remaining = workWindow();
       try {
         if (available?.length === 0) job = null;
         else
@@ -156,6 +259,10 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
         if (signal.aborted) break;
         throw error;
       }
+      if (job && remaining() <= 0) {
+        log("Runner received a stale claim. Skipped preparation.");
+        job = null;
+      }
       if (job) {
         log(
           `Claimed ${job.runId} rev ${job.revision} (${diagnostic(job.repo)}): ${diagnostic(job.title)}`,
@@ -165,83 +272,113 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
           revision: job.revision,
           ...(job.leaseId ? { leaseId: job.leaseId } : {}),
         };
-        const renewal = setInterval(() => {
-          if (signal.aborted) return;
-          void post("progress", claim).catch(() => log("Runner lease renewal failed."));
-        }, 60_000);
-        renewal.unref?.();
+        const lease = watchLease(
+          remaining,
+          (renewal) => post("progress", claim, AbortSignal.any([signal, renewal])),
+          log,
+          deps.scheduleLeaseTimer,
+        );
 
-        let report:
-          | ({ outcome: "prepared" } & Change)
-          | ({ outcome: "failed"; reasonCode: RunnerFailureCode } & Pick<
-              Change,
-              "transcript" | "telemetry"
-            >);
         try {
-          const change =
-            options.dryRun || !options.repoDir
-              ? previewChange(job)
-              : await prepareChange(
-                  job,
-                  options.repoDir,
-                  capabilities,
-                  execImpl,
-                  AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-                  {
-                    ...options,
-                    isolation,
-                    platform,
-                    env,
-                    log,
-                    ...(deps.runNativeCheck ? { runNativeCheck: deps.runNativeCheck } : {}),
-                    onEvent(event) {
-                      options.onEvent?.(event);
-                      if (event.type === "tool.started") {
-                        const path = (event.input as { file_path?: unknown } | null)?.file_path;
-                        log(
-                          `[rev ${job.revision}] tool: ${diagnostic(event.name)}${typeof path === "string" ? ` ${diagnostic(path)}` : ""}`,
-                        );
-                      }
-                      if (event.type === "file.changed") {
-                        log(`[rev ${job.revision}] file: ${diagnostic(event.path)}`);
-                      }
-                    },
-                  },
-                );
-          report = { outcome: "prepared", ...change };
-        } catch (error) {
-          const reasonCode =
-            error instanceof RunnerPrepareError
-              ? error.code
-              : signal.aborted
-                ? "timeout"
-                : "agent_failed";
-          log(
-            `${job.runId} rev ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
-          );
-          report = {
-            outcome: "failed",
-            reasonCode,
-            ...(error instanceof RunnerPrepareError &&
-              error.telemetry && { telemetry: error.telemetry }),
-            ...(error instanceof RunnerPrepareError &&
-              error.transcript &&
-              reasonCode !== "secret_detected" && { transcript: error.transcript }),
-          };
+          let report:
+            | ({ outcome: "prepared" } & Change)
+            | ({ outcome: "failed"; reasonCode: RunnerFailureCode } & Pick<
+                Change,
+                "transcript" | "telemetry"
+              >);
+          try {
+            if (!options.repoDir) throw new RunnerPrepareError("clone_failed");
+            const change = await prepareChange(
+              job,
+              options.repoDir,
+              capabilities,
+              execImpl,
+              AbortSignal.any([signal, lease.signal, AbortSignal.timeout(timeoutMs)]),
+              {
+                ...options,
+                isolation,
+                platform,
+                env,
+                log,
+                ...(deps.runNativeCheck ? { runNativeCheck: deps.runNativeCheck } : {}),
+                onEvent(event) {
+                  options.onEvent?.(event);
+                  if (event.type === "tool.started") {
+                    const path = (event.input as { file_path?: unknown } | null)?.file_path;
+                    log(
+                      `[rev ${job.revision}] tool: ${diagnostic(event.name)}${typeof path === "string" ? ` ${diagnostic(path)}` : ""}`,
+                    );
+                  }
+                  if (event.type === "file.changed") {
+                    log(`[rev ${job.revision}] file: ${diagnostic(event.path)}`);
+                  }
+                },
+              },
+            );
+            report = { outcome: "prepared", ...change };
+          } catch (error) {
+            const reasonCode =
+              error instanceof RunnerPrepareError
+                ? error.code
+                : signal.aborted
+                  ? "timeout"
+                  : "agent_failed";
+            log(
+              `${job.runId} rev ${job.revision} failed (${reasonCode}): ${diagnostic(error instanceof Error ? error.message : "Unknown error")}`,
+            );
+            report = {
+              outcome: "failed",
+              reasonCode,
+              ...(error instanceof RunnerPrepareError &&
+                error.telemetry && { telemetry: error.telemetry }),
+              ...(error instanceof RunnerPrepareError &&
+                error.transcript &&
+                reasonCode !== "secret_detected" && { transcript: error.transcript }),
+            };
+          }
+          revoked.signal.throwIfAborted();
+          if (!lease.active()) {
+            log(`${job.runId} rev ${job.revision} lease lost. Discarded local result.`);
+            if (options.once) break;
+            continue;
+          }
+          // Prepared reports can run a full verification pass before acknowledgement. Keep
+          // renewing during verification and give it one shared budget across retries.
+          const prepared = report.outcome === "prepared";
+          const reportSignal = signal.aborted
+            ? AbortSignal.any([revoked.signal, lease.signal, AbortSignal.timeout(shutdownGraceMs)])
+            : AbortSignal.any([
+                signal,
+                lease.signal,
+                AbortSignal.timeout(prepared ? timeoutMs : 15_000),
+              ]);
+          try {
+            const payload = { ...claim, ...report };
+            await deliverReport(
+              () =>
+                post(
+                  "report",
+                  payload,
+                  prepared
+                    ? reportSignal
+                    : AbortSignal.any([reportSignal, AbortSignal.timeout(5000)]),
+                ),
+              reportSignal,
+              Boolean(claim.leaseId),
+            );
+            log(`${job.runId} rev ${job.revision} ${report.outcome}.`);
+          } catch (error) {
+            if (error instanceof RunnerHttpError && error.status === 409) {
+              log(`${job.runId} rev ${job.revision} report not confirmed (HTTP 409).`);
+              if (options.once) throw error;
+            } else if (signal.aborted)
+              log(`${job.runId} rev ${job.revision} shutdown report skipped.`);
+            else if (lease.signal.aborted)
+              log(`${job.runId} rev ${job.revision} report not confirmed (lease lost).`);
+            else throw error;
+          }
         } finally {
-          clearInterval(renewal);
-        }
-        // On graceful shutdown, flush the in-flight job report using a bounded drain timeout
-        // so the coordinator doesn't wait for lease expiration.
-        const reportSignal = signal.aborted
-          ? AbortSignal.timeout(shutdownGraceMs)
-          : AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-        try {
-          await post("report", { ...claim, ...report }, reportSignal);
-          log(`${job.runId} rev ${job.revision} ${report.outcome}.`);
-        } catch (error) {
-          if (!signal.aborted) throw error;
-          log(`${job.runId} rev ${job.revision} shutdown report skipped.`);
+          lease.stop();
         }
       }
       if (options.once || signal.aborted) break;
@@ -255,6 +392,7 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   } finally {
     clearInterval(timer);
   }
+  revoked.signal.throwIfAborted();
 }
 
 /** Reads boolean environment switches such as `FACTORY_ALLOW_BASELINE_FAILURES=1`. */

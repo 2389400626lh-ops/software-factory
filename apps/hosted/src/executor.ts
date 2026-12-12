@@ -17,6 +17,8 @@ export type Task = TeamScope & {
   executorMode: Mode;
   revision: number;
   feedback?: string;
+  /** Required for applying a runner-produced patch. Refuse if the base or resulting tree differs. */
+  target?: Target;
 };
 export type Telemetry = {
   harness: "claude-code" | "codex" | "simulated";
@@ -26,12 +28,18 @@ export type Telemetry = {
   inputTokens?: number;
   outputTokens?: number;
 };
-export interface Change {
+export type Target = { baseSha: string; treeSha: string };
+export type GateResult = "pass" | "inconclusive" | "skipped" | "fail" | "error";
+export type Verification = {
+  evidence: Record<Gate, string>;
+  results: Record<Gate, GateResult>;
+};
+export interface Change extends Verification {
   transcript?: string;
   telemetry?: Telemetry;
   diff: string;
   summary: string;
-  evidence: Record<Gate, string>;
+  treeSha?: string;
   /** Gates whose check also failed on the unmodified base; recorded as inconclusive. */
   baselineFailures?: Gate[];
   /** Commit the change was prepared against. */
@@ -41,7 +49,13 @@ export type Applied = { headSha: string; mergeSha: string; url?: string };
 export class ApplyRefused extends Error {}
 export interface HostedExecutor {
   prepare(task: Task, signal?: AbortSignal): Promise<Change>;
-  rerun?(task: Task, hash: string): Promise<Change["evidence"]>;
+  /** Independently reconstruct the patch on target.baseSha and verify its tree and gates. */
+  verify?(task: Task & { target: Target }, hash: string, diff: Uint8Array): Promise<Verification>;
+  rerun?(
+    task: Task,
+    hash: string,
+    selected: readonly Gate[],
+  ): Promise<Partial<Record<Gate, { result: GateResult; evidence: string }>>>;
   /** Read-only lookup after an ambiguous dispatch. Undefined leaves the effect pending. */
   reconcile?(task: Task, hash: string): Promise<Applied | undefined>;
   /** Apply exact bytes idempotently under runId and hash. Throw ApplyRefused only for a known refusal. */
@@ -55,6 +69,11 @@ export function executorMode() {
   );
 }
 export type Mode = ReturnType<typeof executorMode>;
+export const simulatedApply: HostedExecutor["apply"] = async (_task, hash) => ({
+  headSha: hash.slice(7, 47),
+  mergeSha: hash.slice(-40),
+});
+
 export function simulatedExecutor(): HostedExecutor {
   return {
     async prepare(task) {
@@ -100,23 +119,37 @@ export function simulatedExecutor(): HostedExecutor {
         ]
           .filter(Boolean)
           .join("\n\n"),
+        results: {
+          protected_paths: "pass",
+          secret_scan: "pass",
+          tests: "pass",
+          typecheck: "pass",
+          lint: "pass",
+        },
         evidence: Object.fromEntries(
           gates.map((g) => [g, `Simulated ${g} passed for revision ${task.revision}.`]),
         ) as Change["evidence"],
       };
     },
-    async rerun(task, hash) {
+    async rerun(task, hash, selected) {
+      // A simulator cannot upgrade a real runner's evidence.
+      if (task.target) return {};
       return Object.fromEntries(
-        gates.map((g) => [g, `Simulated ${g} rerun passed on ${hash} in ${task.repo}.`]),
-      ) as Change["evidence"];
+        selected.map((g) => [
+          g,
+          {
+            result: "pass" as const,
+            evidence: `Simulated ${g} rerun passed on ${hash} in ${task.repo}.`,
+          },
+        ]),
+      );
     },
-    async apply(_task, hash) {
-      return { headSha: hash.slice(7, 47), mergeSha: hash.slice(-40) };
-    },
+    apply: simulatedApply,
   };
 }
 export type PoolDriver = {
   prepare(task: Task, sandbox: Sandbox, signal?: AbortSignal): Promise<Change>;
+  verify?: HostedExecutor["verify"];
   apply: HostedExecutor["apply"];
   reconcile?: HostedExecutor["reconcile"];
 };
@@ -171,6 +204,7 @@ export function pooledExecutor(
   });
   return {
     apply: driver.apply,
+    ...(driver.verify && { verify: driver.verify }),
     ...(driver.reconcile && { reconcile: driver.reconcile }),
     async prepare(task, signal) {
       signal?.throwIfAborted();

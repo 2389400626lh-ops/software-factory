@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readlink, rm, unlink } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { CheckScriptError, isManifestPath, lstatIfPresent, runChecks } from "./checks.ts";
@@ -120,6 +120,13 @@ export function previewChange(job: Job): Change {
   return {
     diff: `diff --git a/runner-preview.md b/runner-preview.md\nnew file mode 100644\n--- /dev/null\n+++ b/runner-preview.md\n@@ -0,0 +1 @@\n+Local runner preview for ${job.runId} revision ${job.revision}\n`,
     summary: `Dry run for ${job.title}`,
+    results: {
+      protected_paths: "skipped",
+      secret_scan: "skipped",
+      tests: "skipped",
+      typecheck: "skipped",
+      lint: "skipped",
+    },
     evidence: {
       protected_paths: note,
       secret_scan: note,
@@ -155,7 +162,7 @@ export async function repositoryOrigin(exec: Exec, repo: string, signal: AbortSi
   return extractRepoPath(url);
 }
 
-const COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 /**
  * Checks whether the local repository's `HEAD` is strictly behind a locally fetched
@@ -305,7 +312,10 @@ async function collectAndValidateDiff(
   run: (name: string, args: string[], input?: string) => Promise<string>,
   cwd: string,
   output: string,
-): Promise<{ diff: string; changed: string[] }> {
+  baseSha: string,
+): Promise<{ diff: string; treeSha: string }> {
+  if ((await run("git", ["rev-parse", "--verify", "HEAD"])).trim() !== baseSha)
+    throw new RunnerPrepareError("patch_invalid", "The agent moved HEAD from the pinned base.");
   if (await run("git", ["status", "--porcelain", "-z"])) {
     const paths = await run("git", [
       "ls-files",
@@ -323,15 +333,64 @@ async function collectAndValidateDiff(
     const patch = normalized.slice(start).split(/^```[ \t]*$/m)[0] ?? "";
     await run("git", ["apply", "--index", "--whitespace=nowarn", "-"], patch.replace(/\n?$/, "\n"));
   }
-  const diff = await run("git", ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"]);
+  const diff = await run("git", [
+    "diff",
+    "--cached",
+    "--binary",
+    "--no-ext-diff",
+    "--no-textconv",
+    baseSha,
+    "--",
+  ]);
   if (!diff.trim()) throw new RunnerPrepareError("no_changes");
-  const paths = await run("git", ["diff", "--cached", "--name-only", "--no-renames", "-z"]);
-  if (paths.split("\0").some((p) => PROTECTED_PATH_RE.test(p)))
-    throw new RunnerPrepareError("protected_path");
   if (SECRET_DIFF_RE.test(diff)) throw new RunnerPrepareError("secret_detected");
+  const treeSha = (await run("git", ["write-tree"])).trim();
+  if (!COMMIT_SHA_RE.test(treeSha)) throw new RunnerPrepareError("patch_invalid");
+  return { diff, treeSha };
+}
+
+// Reconstruct from the operator's repository, never the agent's mutable clone. Only
+// the patch is transferred; ignored files and repository-local settings stay behind.
+async function reconstruct(
+  exec: Exec,
+  repo: string,
+  dir: string,
+  signal: AbortSignal,
+  baseSha: string,
+  diff: string,
+  treeSha: string,
+) {
+  const cwd = join(dir, "repo");
+  await exec(
+    "git",
+    [
+      "clone",
+      "--local",
+      "--no-hardlinks",
+      "--no-checkout",
+      "-c",
+      "core.autocrlf=false",
+      "--",
+      repo,
+      cwd,
+    ],
+    dir,
+    signal,
+  );
+  const git = (args: string[], input?: string) => exec("git", args, cwd, signal, input);
+  await git(["checkout", "--detach", baseSha]);
+  await git(["apply", "--index", "--whitespace=nowarn", "-"], diff);
+  if ((await git(["write-tree"])).trim() !== treeSha)
+    throw new RunnerPrepareError(
+      "patch_invalid",
+      "The patch did not reproduce the submitted tree.",
+    );
+  const paths = await git(["diff", "--cached", "--name-only", "--no-renames", "-z", baseSha, "--"]);
   const changed = paths.split("\0").filter(Boolean);
+  if (changed.some((p) => PROTECTED_PATH_RE.test(p)))
+    throw new RunnerPrepareError("protected_path");
   await checkLinks(cwd, changed);
-  return { diff, changed };
+  return { cwd, changed };
 }
 
 export async function prepareChange(
@@ -382,8 +441,7 @@ export async function prepareChange(
     );
     const run = (name: string, args: string[], input?: string) =>
       exec(name, args, cwd, signal, input);
-    // Checks link the operator's node_modules into this clone. A `node_modules/` ignore rule
-    // matches directories only, not that symlink, so exclude it for every later diff.
+    // Keep locally generated dependencies out of the proposed patch.
     await mkdir(join(cwd, ".git", "info"), { recursive: true });
     await appendFile(join(cwd, ".git", "info", "exclude"), "\n/node_modules\n");
 
@@ -417,10 +475,8 @@ export async function prepareChange(
         );
       }
     }
-    const headSha = (await run("git", ["rev-parse", "--verify", "HEAD"]).catch(() => ""))
-      .trim()
-      .toLowerCase();
-    const baseSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha) ? headSha : undefined;
+    const baseSha = (await run("git", ["rev-parse", "--verify", "HEAD"])).trim();
+    if (!COMMIT_SHA_RE.test(baseSha)) throw new RunnerPrepareError("clone_failed");
 
     const runAgent = async (prompt: string, turnSuffix = "") => {
       stage = "agent_failed";
@@ -443,16 +499,6 @@ export async function prepareChange(
       return finished.output;
     };
 
-    // Return the clone to "agent edits only" before a repair turn: drop files the checks
-    // wrote and unlink the operator's node_modules so the agent cannot write through it.
-    const resetAfterChecks = async () => {
-      const link = join(cwd, "node_modules");
-      if ((await lstatIfPresent(link))?.isSymbolicLink()) await unlink(link);
-      await run("git", ["checkout-index", "--all", "--force"]);
-      await run("git", ["clean", "-d", "--force", "--quiet"]);
-      await run("git", ["reset", "--quiet"]);
-    };
-
     const initialPrompt = [
       "Edit or create files directly in this repository to implement the task. Do not commit. Avoid protected paths (.git, .github, .env, .claude, auth, billing, migrations, infra, .factory). Finish with a brief 1-2 sentence summary.",
       job.title,
@@ -464,22 +510,25 @@ export async function prepareChange(
 
     let output = await runAgent(initialPrompt);
     let diff = "";
-    let changed: string[] = [];
+    let treeSha = "";
+    let results: Change["results"];
     let evidence: Change["evidence"] | undefined;
     let baselineFailures: RunnerGate[] = [];
 
     for (let attempt = 0; ; attempt += 1) {
       stage = "patch_invalid";
-      ({ diff, changed } = await collectAndValidateDiff(run, cwd, output));
-      stage = "checks_failed";
+      ({ diff, treeSha } = await collectAndValidateDiff(run, cwd, output, baseSha));
+      const scratch = await mkdtemp(join(tmpdir(), "sf-local-runner-check-"));
       try {
-        ({ evidence, baselineFailures } = await runChecks(
+        const verified = await reconstruct(exec, repo, scratch, signal, baseSha, diff, treeSha);
+        stage = "checks_failed";
+        ({ evidence, results, baselineFailures } = await runChecks(
           exec,
           repo,
-          cwd,
+          verified.cwd,
           signal,
           caps,
-          changed,
+          verified.changed,
           options.checks,
           {
             isolation,
@@ -500,7 +549,8 @@ export async function prepareChange(
         )
           throw checkError;
         pendingCheckFailure = checkError;
-        await resetAfterChecks();
+        // The original checkout has only the agent edits. Unstage them for the repair turn.
+        await run("git", ["reset", "--quiet"]);
         const detail = checkFailureDetail(checkError);
         output = await runAgent(
           [
@@ -512,6 +562,8 @@ export async function prepareChange(
             .join("\n\n"),
           `-repair-${attempt + 1}`,
         );
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
       }
     }
     signal.throwIfAborted();
@@ -520,7 +572,9 @@ export async function prepareChange(
       summary: job.title,
       evidence,
       ...(baselineFailures.length > 0 && { baselineFailures }),
-      ...(baseSha && { baseSha }),
+      baseSha,
+      treeSha,
+      results,
       ...trace,
     };
   } catch (error) {

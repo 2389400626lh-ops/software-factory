@@ -121,7 +121,7 @@ describe("factory runner", () => {
     }
   });
 
-  it("uses the claimed repository's cached checkout and previews a cache miss", async () => {
+  it("uses the claimed repository's cached checkout and fails a cache miss", async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "sf-runner-claim-"));
     try {
       const repoDir = join(workspaceDir, "owner", "cached");
@@ -136,12 +136,13 @@ describe("factory runner", () => {
         if (program === "claude") {
           return "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
         }
+        if (args[0] === "rev-parse" || args[0] === "write-tree") return "a".repeat(40);
         if (args.includes("--binary")) return "test diff";
         return "";
       };
       for (const [name, summary] of [
         ["cached", "test diff"],
-        ["missing", "Dry run"],
+        ["missing", "clone_failed"],
       ]) {
         const reports: Record<string, unknown>[] = [];
         const action: NonNullable<Parameters<typeof runner>[1]["fetch"]> = async (url, init) => {
@@ -179,9 +180,9 @@ describe("factory runner", () => {
           }),
         ).toBe(0);
         expect(reports).toHaveLength(1);
-        expect(reports[0]?.outcome).toBe("prepared");
-        if (name === "cached") expect(reports[0]?.diff).toBe(summary);
-        else expect(reports[0]?.summary).toContain(summary);
+        if (name === "cached")
+          expect(reports[0]).toMatchObject({ outcome: "prepared", diff: summary });
+        else expect(reports[0]).toMatchObject({ outcome: "failed", reasonCode: summary });
       }
       expect(commands.filter(([tool]) => tool === "claude")).toHaveLength(1);
     } finally {

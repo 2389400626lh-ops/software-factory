@@ -72,7 +72,10 @@ function issueJson(issue: FakeIssue) {
 export function issueForge(options: { pageSize?: number } = {}) {
   const pageSize = options.pageSize ?? 100;
   const issues: FakeIssue[] = [];
-  const roles = new Map<string, { permission: string; role_name: string }>();
+  const roles = new Map<
+    string,
+    { permission: string; role_name: string; user: User & { id?: number } }
+  >();
   const requests: { path: string; etag: string | null; status: number }[] = [];
   let clock = Date.UTC(2026, 10, 25, 12);
   let failure: Response | undefined;
@@ -135,7 +138,7 @@ export function issueForge(options: { pageSize?: number } = {}) {
       const login = decodeURIComponent(permission[1] as string);
       const role = roles.get(login);
       if (!role) return reply(404, Response.json({ message: "Not Found" }, { status: 404 }));
-      return reply(200, Response.json({ ...role, user: user(login) }));
+      return reply(200, Response.json(role));
     }
     return reply(404, Response.json({ message: "Not Found" }, { status: 404 }));
   };
@@ -149,9 +152,13 @@ export function issueForge(options: { pageSize?: number } = {}) {
     },
     issues,
     requests,
-    grant(login: string, role: "read" | "triage" | "write" | "maintain" | "admin") {
+    grant(login: string, role: "read" | "triage" | "write" | "maintain" | "admin", id?: number) {
       const permission = role === "maintain" ? "write" : role === "triage" ? "read" : role;
-      roles.set(login, { permission, role_name: role });
+      roles.set(login, {
+        permission,
+        role_name: role,
+        user: { ...user(login), ...(id !== undefined && { id }) },
+      });
     },
     /** Adds an issue labelled (or assigned) by `actor`. */
     add(fields: Partial<FakeIssue> & { actor?: string; actorId?: number } = {}): FakeIssue {

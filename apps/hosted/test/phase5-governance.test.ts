@@ -56,7 +56,7 @@ import {
   ownerDeviceMembership,
   ownerMcpSessions,
 } from "../src/index.ts";
-import { type Fixture, fixture, model, repo } from "./fixture.ts";
+import { byoExecutor, type Fixture, fixture, model, repo } from "./fixture.ts";
 
 const email = "owner@example.test";
 const scimPrefix = "/api/hosted/scim/v2";
@@ -172,7 +172,7 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const hmacSecret = "test-token-jira-hmac";
     const governance: HostedGovernanceOptions = {};
-    const f = await openHosted({ governance, executorMode: "byo_worker" });
+    const f = await openHosted({ governance, executor: byoExecutor, executorMode: "byo_worker" });
     const { workspace, root, c, userId } = await workspaceFor(f, "Jira Org");
     const rt = await f.app.governanceWorkspace(workspace);
     const runs = () =>
@@ -524,6 +524,7 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
           userId === hostedUserId && scimId ? { tenantId: "tenant-1", scimId } : undefined,
       },
       governance,
+      executor: byoExecutor,
       executorMode: "byo_worker",
     });
     const { c, workspace, userId, root } = await workspaceFor(f, "Gov Org");
@@ -1041,7 +1042,7 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
         },
       },
     };
-    const f = await openHosted({ governance, executorMode: "byo_worker" });
+    const f = await openHosted({ governance, executor: byoExecutor, executorMode: "byo_worker" });
     const { root, workspace, c, userId } = await workspaceFor(f, "Withdraw Org");
     const rt = await f.app.governanceWorkspace(workspace);
     const proxy = rt.proxy!;
@@ -1109,7 +1110,12 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
     expect(await refused.json()).toMatchObject({ error: "model_withdrawn" });
     await f.stop();
     partitioned = false;
-    const restarted = await openHosted({ dataDir: f.dir, governance, executorMode: "byo_worker" });
+    const restarted = await openHosted({
+      dataDir: f.dir,
+      governance,
+      executor: byoExecutor,
+      executorMode: "byo_worker",
+    });
     const client = restarted.client();
     await client.json("POST", "/api/hosted/auth/login", { email, password: "test-password" });
     await client.json("POST", root + "/select", {});

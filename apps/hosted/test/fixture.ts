@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
+import { simulatedExecutor, type Verification } from "../src/executor.ts";
 import { createHostedApp, type HostedOptions } from "../src/index.ts";
 export async function fixture(options: HostedOptions = {}) {
   const dir = await mkdtemp(join(tmpdir(), "sf-hosted-"));
@@ -86,3 +87,21 @@ export const repo = {
   authMode: "pat",
   token: "test-token-hosted-forge",
 };
+
+export const passing: Verification = {
+  evidence: {
+    protected_paths: "Paths checked",
+    secret_scan: "Secrets checked",
+    tests: "Tests passed",
+    typecheck: "Types checked",
+    lint: "Lint passed",
+  },
+  results: {
+    protected_paths: "pass",
+    secret_scan: "pass",
+    tests: "pass",
+    typecheck: "pass",
+    lint: "pass",
+  },
+};
+export const byoExecutor = { ...simulatedExecutor(), verify: async () => passing };

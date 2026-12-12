@@ -426,6 +426,7 @@ describe("GitHub reviews into approvals", () => {
       ap_1: {
         approvalId: "ap_1",
         status: "open",
+        decisions: [],
         bindsTo: [{ name: "change", hash: change.hash }],
       },
     },
@@ -477,6 +478,7 @@ describe("GitHub reviews into approvals", () => {
       },
       runs: { active: async () => ["r_1"], view: async () => view },
       coordinator: {
+        dismissReview: async () => {},
         finishReviews: async () => {},
         act: async (...args: unknown[]) => {
           calls.push(args);
@@ -498,7 +500,7 @@ describe("GitHub reviews into approvals", () => {
         },
         { kind: "user", id: "reviewer" },
         "github-review:acme/widget#8:4",
-        { channel: "github_review" },
+        { channel: "github_review", githubReviewId: 4 },
       ],
     ]);
     // Seen reviews aren't sent again, and a quiet PR costs a 304.
@@ -520,7 +522,7 @@ describe("GitHub reviews into approvals", () => {
     const bridge = createReviewBridge({
       get: async () => Response.json([reviews[3]]),
       runs: { active: async () => ["r_1"], view: async () => view },
-      coordinator: { finishReviews: async () => {}, act },
+      coordinator: { dismissReview: async () => {}, finishReviews: async () => {}, act },
       onWarning: (m) => warnings.push(m),
     });
     await bridge.poll();
@@ -658,6 +660,31 @@ describe("the forge observer: GitHub after the merge", () => {
         { name: "deploy", status: "in_progress" },
       ]),
     ).toEqual({ ok: true, value: { result: "fail", summary: "ci failed on ddddddd." } });
+  });
+
+  it("combines overlapping check runs and statuses and refuses truncated lists", async () => {
+    const green = { name: "ci", status: "completed", conclusion: "success" };
+    const at = (state: string, maxPages = 10) =>
+      createForgeObserver({
+        get: forge({
+          [checksAt]: runs([green]),
+          [statusAt]: { items: { statuses: [{ context: "ci", state }] }, next: "page2" },
+          page2: { statuses: [{ context: "deploy", state: "failure" }] },
+        }).get,
+        maxPages,
+      });
+    const signal = new AbortController().signal;
+    const named = live({ kind: "builtin.required_checks", checks: ["ci"] });
+    expect(await at("failure").liveCheck(named, signal)).toMatchObject({
+      value: { result: "fail" },
+    });
+    expect(await at("pending").liveCheck(named, signal)).toMatchObject({
+      value: { result: "pending" },
+    });
+    expect(
+      await at("success").liveCheck(live({ kind: "builtin.required_checks" }), signal),
+    ).toMatchObject({ value: { result: "fail" } });
+    expect(await at("success", 1).liveCheck(named, signal)).toMatchObject({ ok: false });
   });
 
   it("with no checks named, needs every check that ran to pass, and passes an empty commit after the grace", async () => {

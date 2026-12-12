@@ -43,7 +43,7 @@ beforeEach(() => {
   now = Date.UTC(2026, 10, 25, 12, 0, 30);
   errors = [];
   gh.grant("maintainer", "maintain");
-  gh.grant("writer", "write");
+  gh.grant("writer", "write", 207);
   gh.grant("reader", "read");
 });
 afterEach(() => rmSync(dir, { force: true, recursive: true }));
@@ -141,6 +141,7 @@ describe("issue intake", () => {
       groups: [],
       bindings: [{ id, identity, from: new Date(now).toISOString() }],
     });
+    gh.grant("writer", "write", 999);
     gh.add({ labels: ["factory"], actor: "writer", actorId: 999 });
 
     await once({ requesterDirectory: () => directory });
@@ -324,6 +325,21 @@ describe("issue intake", () => {
     gh.add({ labels: ["factory"], author: "maintainer", actor: "reader" });
     await once();
     expect(outcomes()).toEqual([`${repo}#1 rejected requester_not_admitted`]);
+  });
+
+  it("binds label and assignment permissions to the triggering account when its ID is known", async () => {
+    gh.add({ labels: ["factory"], actor: "writer", actorId: 101 });
+    gh.add({ assignees: [bot], actor: "writer", actorId: 101 });
+    gh.add({ labels: ["factory"], actor: "maintainer", actorId: 101 });
+    gh.add({ assignees: [bot], actor: "writer", actorId: 207 });
+    await once();
+    expect(outcomes()).toEqual([
+      `${repo}#1 rejected requester_not_admitted`,
+      `${repo}#2 rejected requester_not_admitted`,
+      `${repo}#3 rejected requester_not_admitted`,
+      `${repo}#4 matched assigned_to_bot`,
+    ]);
+    expect(coordinator.submitted).toHaveLength(1);
   });
 
   it("rejects when no event names a requester", async () => {

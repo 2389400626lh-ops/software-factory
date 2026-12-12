@@ -145,7 +145,10 @@ export type ApprovalRecord = {
   excluded: Principal[];
   expiresAt?: string;
   status: "open" | "satisfied" | "changes_requested" | "rejected" | "expired" | "invalidated";
+  /** Another ballot in this round was dismissed on GitHub. */
+  dismissedReview?: true;
   decisions: {
+    githubReviewId?: number;
     actor: Principal;
     decision: Decision;
     channel: ApprovalDecidedPayload["channel"];
@@ -616,6 +619,14 @@ export const sameStageInstance = (a: StageInstance | undefined, b: StageInstance
   a.attempt === b.attempt &&
   a.branch === b.branch;
 const same = sameStageInstance;
+
+/** Look up the preceding attempt by stage, independent of key ordering after replay. */
+export function dismissedPredecessor(view: RunView, stage: StageInstance) {
+  const previous = { ...stage, attempt: stage.attempt - 1 };
+  return Object.values(view.approvals).find(
+    (a) => a.dismissedReview && sameStageInstance(a.stage, previous),
+  );
+}
 
 export function passIdFor(runId: string, stage: StageInstance, n: number): string {
   const id =
@@ -1312,8 +1323,11 @@ export function reduceRun(
     case "approval.decided": {
       const p = e.payload;
       const a = s.approvals[p.approvalId];
+      const review =
+        p.channel === "github_review" && e.correlationId?.match(/^github-review:(\d+)$/);
       if (a)
         a.decisions.push({
+          ...(review && { githubReviewId: Number(review[1]) }),
           actor: actorPrincipal(e),
           decision: p.decision,
           channel: p.channel,
@@ -1326,7 +1340,9 @@ export function reduceRun(
         s.lastComment = feedbackText(p.comment, p.comments, p.channel);
       if (a && p.decision === "request_changes") {
         a.status = "changes_requested";
-        if (s.approvalRecheck?.fenced?.humanApprovalId === a.approvalId) delete s.approvalRecheck;
+        // A dismissed GitHub vote can give the same human fallback stage a fresh approval ID.
+        if (s.approvalRecheck?.fenced && s.approvalRecheck.approvalStage === a.stage.id)
+          delete s.approvalRecheck;
       }
       if (a && p.decision === "reject") a.status = "rejected";
       break;
@@ -1347,7 +1363,10 @@ export function reduceRun(
     }
     case "approval.invalidated": {
       const a = s.approvals[e.payload.approvalId];
-      if (a) a.status = "invalidated";
+      if (a) {
+        a.status = "invalidated";
+        if (e.payload.cause === "approver_ineligible") a.dismissedReview = true;
+      }
       break;
     }
     case "approval.expired": {
