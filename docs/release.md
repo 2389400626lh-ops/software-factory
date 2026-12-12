@@ -35,7 +35,7 @@ Every channel installs the same archives, checked against the same `SHA256SUMS`.
 | Runner image | `docker pull ghcr.io/agentrail-co/factory-runner:<version>` |
 | Manual | Download an archive and `SHA256SUMS` from GitHub Releases, verify, extract and put `bin/` on `PATH` |
 
-`get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, straight from this repository at the release tag.
+`get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, straight from this repository's `main` branch. [deploy/agentrail-get](../deploy/agentrail-get/README.md) has the Vercel config, which also serves the JSON Schemas at `schemas.agentrail.co`.
 
 `install.sh` is POSIX `sh`. It detects the OS, architecture (an x64 shell under Rosetta gets the arm64 build) and, on Linux, musl versus glibc. It downloads the archive and `SHA256SUMS` with `curl` or `wget`, verifies the archive with `sha256sum`, `shasum -a 256` or `openssl`, and stops before touching the install directories if the checksum does not match. It unpacks to `$FACTORY_PREFIX_DIR/versions/<archive directory>`, points `$FACTORY_PREFIX_DIR/current` at it and links `factory` and `factory-net` into `$FACTORY_INSTALL_DIR`, then prints the `PATH` line to add if that directory is not on `PATH`.
 
@@ -117,7 +117,7 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 | `ENABLE_HOMEBREW_PUBLISH` | Opens a pull request on `agentrail-co/homebrew-tap` that writes `Formula/factory.rb` (full releases only) | Secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with contents and pull request write access to the tap only |
 
 8. **Owner.** Winget submissions are manual for now. Copy the three manifests from the release into a fork of `microsoft/winget-pkgs` under `manifests/a/Agentrail/Factory/<version>/`, validate them with `winget validate`, and open the pull request.
-9. **Owner.** Make sure `get.agentrail.co` serves `install/install.sh` and `install/install.ps1` from the release tag.
+9. **Owner.** Check that `https://get.agentrail.co` and `https://get.agentrail.co/install.ps1` serve the installers from `main`, and that they install the release you just published.
 
 ## Mac app DMG
 
