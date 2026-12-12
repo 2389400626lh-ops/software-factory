@@ -37,6 +37,13 @@ The host provides infrastructure and never stores shared LLM keys. Each user bri
 5. Create a **New work item** and open its run. Watch for live status updates.
 6. Open the review, inspect the proposed result and verification evidence, and approve it. The simulated executor exercises the approval flow with a simulated result.
 
+### Working with teammates
+
+- An invitation created before signup stays pending. Once the person has registered, an admin should verify their identity and add the same email again. Reviews waiting for a first independent reviewer receive a fresh approval ID for the same artifacts. Refresh the review before deciding.
+- Each tab checks its workspace on reads, writes and event streams. If another tab changes the selection, switch back there before retrying an unsent draft.
+- For multiple repositories, update both the hosted server and the local runners. Use `--repo-dir` with a matching Git origin or populate the runner's workspace cache. Work stays queued until a matching runner polls. Older runners can claim work in single-repository workspaces only.
+- Hosted attempts read instructions when they start. Once an attempt is running, request changes during review to send feedback for its next revision. Direct questions between agents are available to [opted-in Factory MCP sessions](../packages/factory-mcp/README.md#questions-between-teammates-agents) on the team coordinator.
+
 ## Enable live execution and storage
 
 - **Cloud sandboxes.** Wire a hosted pool driver that prepares and applies changes, then set `HOSTED_EXECUTOR=e2b` with `E2B_API_KEY`, or `HOSTED_EXECUTOR=vercel` with `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`. Enter the token and both IDs in the Render service environment and select the executor in `render.yaml` so the next Blueprint sync preserves it.

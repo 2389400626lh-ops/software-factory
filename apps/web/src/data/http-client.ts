@@ -49,6 +49,7 @@ import type {
   WorkItemCreated,
   WorkItemsResponse,
 } from "@agentrail/contracts";
+import { MOBILE_WORKSPACE_HEADER } from "@agentrail/contracts";
 import { API_ROUTES as ROUTES } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
@@ -607,36 +608,40 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     error: e instanceof Error ? e.message : String(e),
   });
 
-  /** A JSON POST. A failed request (4xx/5xx) is a value; only a dropped connection throws. */
-  async function post(
-    path: string,
-    body: unknown,
-    headers: Record<string, string> = {},
-  ): Promise<{ status: number; ok: boolean; body: unknown }> {
-    const res = await fetchFn(url(path), {
+  /** Retry a dropped keyed POST once, including a drop while reading its receipt. */
+  async function post(path: string, body: unknown, key?: string) {
+    const request = {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json", ...headers },
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        ...(key && { "idempotency-key": key }),
+      },
       body: JSON.stringify(body),
-    });
-    return { status: res.status, ok: res.ok, body: await readJson(res).catch(() => undefined) };
+    };
+    async function send() {
+      const res = await fetchFn(url(path), request);
+      const data = await readJson(res).catch((error) => {
+        // An HTTP refusal or malformed JSON is an answer, not a transport failure.
+        if (res.ok && !(error instanceof ApiFailure)) throw error;
+        return undefined;
+      });
+      return { status: res.status, ok: res.ok, body: data };
+    }
+    try {
+      return await send();
+    } catch (error) {
+      if (!key) throw error;
+      return send();
+    }
   }
 
-  /**
-   * POST runs/:id/actions with an `Idempotency-Key`. A dropped connection is retried once with
-   * the same key, so the action lands once whether or not the first request arrived.
-   */
   async function sendAction(runId: string, request: RunActionRequest): Promise<Result> {
-    const headers = { "idempotency-key": newKey() };
-    const path = withId(ROUTES.runActions, runId);
     let res: Awaited<ReturnType<typeof post>>;
     try {
-      res = await post(path, request, headers);
-    } catch {
-      try {
-        res = await post(path, request, headers);
-      } catch (e) {
-        return failure(e);
-      }
+      res = await post(withId(ROUTES.runActions, runId), request, newKey());
+    } catch (e) {
+      return failure(e);
     }
     const parsed: RunActionResponse | unknown = res.body;
     if (res.ok && isObject(parsed) && parsed.ok === true) return { ok: true, value: undefined };
@@ -774,7 +779,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     async createWorkItem(request) {
       if (!capabilities.workItems) return { ok: false, error: NOT_AVAILABLE };
       try {
-        const res = await post(ROUTES.workItems, request);
+        const res = await post(ROUTES.workItems, request, newKey());
         if (res.ok && isWorkItemCreated(res.body))
           return {
             ok: true,
@@ -1115,6 +1120,29 @@ export type Connected =
        */
       refused?: { health?: HealthResponse; access: AccessError };
     };
+
+/** Keep the tab's original selection even when a different tab changes the shared cookie. */
+export function connectHostedWorkspace(
+  workspaceId: string,
+  opts: ConnectOptions,
+): Promise<Connected> {
+  return connectHttpClient({
+    ...opts,
+    fetch(input, init) {
+      const headers = new Headers(init?.headers);
+      headers.set(MOBILE_WORKSPACE_HEADER, workspaceId);
+      return opts.fetch(input, { ...init, headers });
+    },
+    // Native EventSource accepts no request headers. Preserve the resume cursor on reconnect.
+    EventSource: class extends opts.EventSource {
+      constructor(url: string) {
+        super(
+          `${url}${url.includes("?") ? "&" : "?"}expectedWorkspace=${encodeURIComponent(workspaceId)}`,
+        );
+      }
+    },
+  });
+}
 
 /**
  * Asks /health and /me, then builds the client. What the server can do comes from /health's

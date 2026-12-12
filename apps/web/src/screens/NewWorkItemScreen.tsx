@@ -1,6 +1,6 @@
 /**
  * New work item (§8): describe the work, see the cost estimate with its range and basis, then
- * start the run. Submitting an open work item's exact title again opens the run it already has.
+ * start the run. A retried submission may recover a run the server already started.
  */
 import type { QuickCommandView } from "@agentrail/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -211,10 +211,7 @@ function NewWorkItemForm({
     const r = await client.createWorkItem(requestOf(draft));
     setBusy(false);
     if (!r.ok) return toast.error("Not started", { description: r.error });
-    if (r.value.duplicate)
-      toast.info("This is already being worked on", {
-        description: "An open work item with the same title has a run. Opening it.",
-      });
+    if (r.value.duplicate) toast.info("Opening the existing run for this request");
     else toast.success("Run started", { description: "Triage comes first." });
     navigate({ to: "/runs/$runId", params: { runId: r.value.runId } });
   };

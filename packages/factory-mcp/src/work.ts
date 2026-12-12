@@ -1,6 +1,7 @@
 import type { BlackboardPage } from "@agentrail/sync";
 import {
   type Dispatcher,
+  type GuidanceDelivery,
   gitChangeHash,
   hashBytes,
   type ProducedArtifact,
@@ -159,11 +160,18 @@ export function sessionWork(
       );
       return r.ok ? { ok: true, ...r.value } : refused(r.error);
     },
-    async heartbeat(id: string) {
+    async heartbeat(id: string, delivered?: GuidanceDelivery[]) {
       const rec = await owned(id);
       if (!rec) return lost;
+      if (delivered?.length) {
+        if (!d.guidanceDelivered) return { ok: false, error: "unsupported" };
+        const ack = await d.guidanceDelivered(s.worker, rec.fence, delivered);
+        if (!ack.ok) return refused(ack.error);
+      }
       const r = await d.renew(s.worker, rec.fence);
-      return r.ok ? { ok: true, expiresAt: r.value.expiresAt } : { ok: false, error: r.error.code };
+      if (!r.ok) return { ok: false, error: r.error.code };
+      const { expiresAt, guidance } = r.value;
+      return { ok: true, expiresAt, ...(guidance?.length && { guidance }) };
     },
     async submit(id: string, outputs: z.infer<typeof output>[], summary?: string) {
       const rec = await owned(id);

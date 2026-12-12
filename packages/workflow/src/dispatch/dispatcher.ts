@@ -210,7 +210,7 @@ import { submitReport } from "./reports.ts";
 import { reviewService } from "./review-previews.ts";
 import { guidanceDelivered, sessionEvents } from "./sessions.ts";
 import { sweep } from "./sweep.ts";
-import { leaseBlackboard, leaseBlobs } from "./worker-data.ts";
+import { leaseBlackboard, leaseBlobs, workerSecretGuard } from "./worker-data.ts";
 
 export function createDispatcher(options: DispatcherOptions) {
   const context = createDispatchContext(options);
@@ -309,6 +309,10 @@ export function createDispatcher(options: DispatcherOptions) {
       }),
     blobs: leaseBlobs(context),
     blackboard: leaseBlackboard(context),
+    /** Peer questions use the same credential guard as shared branch notes. */
+    redactWorkerText(text: string, bearer: string) {
+      return workerSecretGuard(context, text, bearer).redact(text);
+    },
     kick: () => kick(context),
     acceptedHead: (runId: string, ref: string) => acceptedHead(context, runId, ref),
     /** The durable record of a lease (tests, the node list). */

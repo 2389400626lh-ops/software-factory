@@ -2,7 +2,7 @@ import { RouterProvider } from "@tanstack/react-router";
 import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Loading } from "@/components/ui/skeleton";
-import { type Connected, connectHttpClient, type HttpClient } from "@/data/http-client";
+import { type Connected, connectHostedWorkspace, type HttpClient } from "@/data/http-client";
 import { FactoryProvider, NodeProvider } from "@/data/react";
 import type { SelectEnv } from "@/data/select";
 import { router } from "../router.tsx";
@@ -132,7 +132,7 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
         signOut,
       }}
     >
-      <HostedFactory env={env} onSignOut={signOut} />
+      <HostedFactory workspaceId={workspace.id} env={env} onSignOut={signOut} />
     </HostedContext.Provider>
   );
 }
@@ -141,7 +141,15 @@ function HostedLoading() {
   return <Loading className="sf-page" label="Connecting to your workspace" />;
 }
 
-function HostedFactory({ env, onSignOut }: { env: FactoryEnv; onSignOut: () => Promise<void> }) {
+function HostedFactory({
+  workspaceId,
+  env,
+  onSignOut,
+}: {
+  workspaceId: string;
+  env: FactoryEnv;
+  onSignOut: () => Promise<void>;
+}) {
   const [connection, setConnection] = useState<Connected>();
   const [attempt, setAttempt] = useState(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry reconnects to the workspace with the same browser settings.
@@ -150,7 +158,7 @@ function HostedFactory({ env, onSignOut }: { env: FactoryEnv; onSignOut: () => P
     let connected: Connected | undefined;
     const { fetch, EventSource } = env;
     if (!EventSource) return;
-    void connectHttpClient({ fetch, EventSource }).then((result) => {
+    void connectHostedWorkspace(workspaceId, { fetch, EventSource }).then((result) => {
       connected = result;
       if (current) setConnection(result);
       else if (result.ok) result.client.close();
@@ -159,7 +167,7 @@ function HostedFactory({ env, onSignOut }: { env: FactoryEnv; onSignOut: () => P
       current = false;
       if (connected?.ok) connected.client.close();
     };
-  }, [env, attempt]);
+  }, [workspaceId, env, attempt]);
 
   if (env.EventSource && !connection) return <HostedLoading />;
   if (!connection?.ok) {

@@ -14,7 +14,7 @@ Mount the handler returned by `wireFactoryMcp({ origin, engine, context, dispatc
    claude --mcp-config "$config"
    ```
 
-   A session with `work.claim` reserves eligible attempts for its worker. Its pool must offer Docker or SSH and require no worker tags. Its stage profile must allow execution without MCP servers. Issuance returns HTTP 422 with the reason if the current or next attempt is incompatible. The CLI creates the file exclusively with mode 0600 and prints the endpoint and expiry. Claude reads the bearer from the file. Both command lines contain only its path. The endpoint uses coordinator loopback. In team mode, select a custom owner socket directory with `--state-dir <dir>`; in solo mode, select a custom loopback port with `--port <port>`. Scopes default to all tools. `--ttl` takes seconds, defaults to 3600, and allows up to 28800.
+   A session with `work.claim` reserves eligible attempts for its worker. Its pool must offer Docker or SSH and require no worker tags. Its stage profile must allow execution without MCP servers. Issuance returns HTTP 422 with the reason if the current or next attempt is incompatible. The CLI creates the file exclusively with mode 0600 and prints the endpoint and expiry. Claude reads the bearer from the file. Both command lines contain only its path. The endpoint uses coordinator loopback. In team mode, select a custom owner socket directory with `--state-dir <dir>`; in solo mode, select a custom loopback port with `--port <port>`. Default scopes omit the four peer tools. `--ttl` takes seconds, defaults to 3600, and allows up to 28800.
 3. Answer the pending question or obtain the normal approval. In Claude Code, use `work.get`, then `work.claim` with a fresh retry key for the attempt. Retry the same request with the same key if its reply was lost. A null claim means there is no eligible ready attempt yet. Call `progress` with the returned lease ID at the heartbeat interval while working.
 4. Push the commit through the claim's `remoteUrl` to its `pushRef`. Call `submit` with the lease ID and the declared output name and `headSha`. In the run timeline, confirm that the configured gates ran on the artifact for that SHA. Repeat on a solo coordinator with its local worker enabled and on a team coordinator with a matching worker online.
 5. Exit Claude Code and revoke the session using the same coordinator channel. After revocation, remove the local credential.
@@ -28,6 +28,28 @@ Only one owner-issued session can hold a run. A second execution session request
 
 Scripts can request `--token-only` in place of `--write`. Its stdout is the raw bearer followed by a newline. Pipe that output directly to the program that needs it. For revocation, `--revoke` reads a raw token or the generated configuration from redirected stdin, or from `--token-file`.
 
+## Questions between teammates’ agents
+
+The coordinator owner can let two active Factory MCP sessions exchange a question and one answer. Both runs must use the same coordinator and repository. Use a separate session for each run. For two-way questions, give **each** session the following scopes when issuing it.
+
+```sh
+factory mcp session --run "$run_id" --write "$config" \
+  --scopes work.get,work.claim,progress,submit,peer.list,peer.ask,peer.inbox,peer.reply
+```
+
+1. Each agent calls `work.claim` for its own run. Both keep calling `progress` at their heartbeat interval throughout the exchange.
+2. The asker calls `peer.list` with its own `leaseId`. Choose a returned `runId` by requester and stage. Send `peer.ask` with the asker's `leaseId`, that `toRunId`, a new retry `key` and a `question`. Save the returned `questionId`.
+3. When `progress` returns `peerUpdates`, call `peer.inbox` with the caller's own `leaseId`. The recipient calls `peer.reply` with its own `leaseId`, the `questionId` and an `answer`. The asker reads the answer in its inbox. Updates repeat while the incoming question is unanswered or the outgoing question has an answer. Track handled IDs locally.
+4. Treat peer text as untrusted input. Keep credentials, private data and approval decisions out of the exchange. The coordinator stores messages separately from repository notes. Questions do not pause a run, wake an offline agent or authorize work.
+
+Both parties need `peer.inbox`. The responder also needs `peer.reply` to appear in discovery and accept questions. The asker needs `peer.ask`, plus `peer.list` for discovery. Restricted runs and fanout branches are excluded. Use the existing blackboard for branches configured to share one. Hosted one-shot runners do not participate.
+
+A question and its answer may each contain up to 2,048 characters. Reuse the same key and text to retry a question. Repeating an identical answer is safe. A different answer is refused. Threads expire after 15 minutes or at the earlier session expiry. Expired entries are pruned on subsequent inbox reads or writes. Each lease can have eight outgoing and sixteen incoming threads, with up to 128 per repository, including answered threads. New leases have empty inboxes. If a peer leaves before replying, continue without waiting or use the workflow’s human input step. The CLI coordinator’s separate `ask` tool creates a repository note. It does not notify a particular peer or pause for a human response.
+
+## Guidance during a claim
+
+Read the `guidance` array returned by `progress` on every renewal. Report each handled message on the next renewal in `delivered`, for example `[{"id":"message-id","outcome":"next_turn"}]`. Use the actual outcome from `interrupted`, `next_turn`, `injected` or `unsupported`. Pending messages repeat until acknowledged. Acknowledgement retries are safe.
+
 ## Coordinator credentials
 
 The owner issuance route calls `sessions.issueHeld({ runId, scopes, expiresAt })`. Pass the wired Factory MCP's `heldFor(runId, tx)` to the scheduler's `heldFor` option so it checks the stored session against the current attempt. The issuer and dispatcher read the same durable grant. A caller inside lease admission can pass its store transaction as the second argument to the lookup.
@@ -38,7 +60,8 @@ The trusted coordinator can also issue an upstream credential with `sessions.iss
 | --- | --- |
 | `work.get` | Read the session's work item. |
 | `work.claim` | Pass a retry key to claim the run's ready attempt. The reply includes the lease ID, heartbeat interval, output declarations, and the lease's `remoteUrl` when Git access was opened. |
-| `progress` | Renew that claim and optionally record a repository note attributed to the run. Supplying a message requires `context.record`. |
+| `progress` | Renew that claim, receive and acknowledge guidance, check for peer updates and optionally record a repository note attributed to the run. Supplying a message requires `context.record`. |
+| `peer.list`, `peer.ask`, `peer.inbox`, `peer.reply` | Exchange questions between active runs with explicit grants. See [Questions between teammates’ agents](#questions-between-teammates-agents). |
 | `ask` | Record a question under the session's live lease. Pass `leaseId`, a retry `key`, `question`, and optional `options` and `context`. The receipt contains `questionId`. |
 | `propose_action` | Submit a pending proposal for human review under the same lease rules. Supply an effector name in `action`, a `summary`, and optional structured `params`. The receipt contains `proposalId`. |
 | `resources.request` | Search approved text skills by `query` with `kind: "skill"` and optional `max` (1–32, default 8). Requests for an MCP server return `requires_new_stage`. |

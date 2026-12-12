@@ -12,6 +12,7 @@
 import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 import type { RunAction } from "../../data/client.ts";
 import { useCaps, useFactory } from "../../data/react.tsx";
+import { useHosted } from "../../hosted/context.tsx";
 import { clock } from "../../lib/format.ts";
 import {
   addSessionEvent,
@@ -92,6 +93,7 @@ export function LiveSessionPanel({
   state: SessionState;
 }) {
   const caps = useCaps(run.requesterId);
+  const hosted = useHosted();
   const guidance = liveGuidance(run, caps);
   return (
     <Section
@@ -104,11 +106,13 @@ export function LiveSessionPanel({
     >
       <SessionView lines={log.lines} missed={log.missed} ended={state === "ended"} />
       {state !== "ended" &&
-        (guidance.enabled ? (
+        (guidance.enabled && !hosted ? (
           <GuidanceForm runId={run.id} stages={guidance.stages} />
         ) : (
           <p className="sf-muted" data-no-guidance>
-            {guidance.reason}
+            {guidance.enabled
+              ? "This hosted attempt is already running. Request changes during review to guide the next revision."
+              : guidance.reason}
           </p>
         ))}
     </Section>

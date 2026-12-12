@@ -68,15 +68,58 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
   };
 
   const capabilities = deps.capabilities ?? detectCapabilities({ platform, env });
-  const heartbeat = () =>
-    post<{ workspaceName: string; repos?: string[] }>("heartbeat", { capabilities });
-  const { workspaceName, repos = [] } = await heartbeat();
+  const sendHeartbeat = () =>
+    post<{ workspaceName: string; repos?: string[]; claimByRepo?: boolean }>("heartbeat", {
+      capabilities,
+    });
+  const initial = await sendHeartbeat();
+  const { workspaceName, repos = [] } = initial;
   const log = deps.log ?? console.info;
   const yn = (v: boolean) => (v ? "yes" : "no");
   const preflight = options.dryRun ? undefined : options.repoDir;
-  const origin = preflight
-    ? await repositoryOrigin(execImpl, preflight, signal).catch(() => "")
-    : "";
+  const probeOrigin = () =>
+    preflight
+      ? repositoryOrigin(
+          execImpl,
+          preflight,
+          AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        ).catch(() => "")
+      : "";
+  const origin = await probeOrigin();
+  // Send only names already known to the workspace, never the local path or remote URL.
+  // Refresh checkout availability on heartbeats so a newly populated cache can take work.
+  async function checkouts(info: typeof initial) {
+    if (!info.repos) return undefined;
+    if (info.repos.length > 1 && !info.claimByRepo) {
+      if (info === initial)
+        log("Multiple repositories require a coordinator with repository-aware claims.");
+      return [];
+    }
+    if (preflight) {
+      const name = (info === initial ? origin : await probeOrigin()).toLowerCase();
+      return info.repos.some((repo) => repo.toLowerCase() === name) ? [name] : [];
+    }
+    if (deps.cachedRepos) {
+      return deps.cachedRepos(info.repos, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+    }
+    return undefined;
+  }
+  let available = await checkouts(initial);
+  if (deps.cachedRepos && available?.length === 0 && initial.claimByRepo)
+    log("Waiting for a cached checkout matching a connected repository.");
+  let refreshing = false;
+  async function heartbeat() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      available = await checkouts(await sendHeartbeat());
+    } catch (error) {
+      available = [];
+      throw error;
+    } finally {
+      refreshing = false;
+    }
+  }
   log(
     `Local runner connected to ${workspaceName} (claude: ${yn(capabilities.claude)}, codex: ${yn(capabilities.codex)}, docker: ${yn(capabilities.docker)}, isolation: ${isolation})${preflight ? `, repository: ${diagnostic(origin) || "unknown"}` : ""}`,
   );
@@ -103,7 +146,12 @@ export async function runRunner(options: RunnerOptions, deps: RunnerDeps = {}): 
       if (signal.aborted) break;
       let job: Job | null;
       try {
-        ({ job } = await post<{ job: Job | null }>("claim", { agent: options.agent }));
+        if (available?.length === 0) job = null;
+        else
+          ({ job } = await post<{ job: Job | null }>("claim", {
+            agent: options.agent,
+            repos: available,
+          }));
       } catch (error) {
         if (signal.aborted) break;
         throw error;

@@ -1,6 +1,6 @@
 import { validRunId } from "@agentrail/context";
 import { z } from "zod";
-import { TOOLS } from "./sessions.ts";
+import { DEFAULT_TOOLS, TOOLS } from "./sessions.ts";
 
 /** The coordinator and CLI accept the same run, scope names and TTL in seconds. */
 export const sessionRequest = z.strictObject({
@@ -8,7 +8,7 @@ export const sessionRequest = z.strictObject({
     .strictObject({ transport: z.enum(["https", "tailnet"]), key: z.string().min(1).max(256) })
     .optional(),
   runId: z.string().refine(validRunId),
-  scopes: z.array(z.enum(TOOLS)).default([...TOOLS]),
+  scopes: z.array(z.enum(TOOLS)).default([...DEFAULT_TOOLS]),
   ttlSeconds: z
     .int()
     .min(1)

@@ -137,7 +137,11 @@ async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: 
     },
   });
   // A second ready run first in the dispatcher's candidates: only the session's run is claimed.
-  const other = await t.submit({ dedupeKey: "acme/app#99", workflow: "dev.issue-to-pr" });
+  const other = await t.submit({
+    dedupeKey: "acme/app#99",
+    workflow: "dev.issue-to-pr",
+    requester: { kind: "user", id: "teammate" },
+  });
   const runId = await t.submit(workflow ? { workflow } : {});
   await t.drain();
   const dispatcher = t.scheduler.workers;
@@ -679,6 +683,10 @@ it("lets each branch's session read the blackboard and append under its own leas
     ["blackboard.append", { leaseId: a.leaseId, text: "mine now", previousDigest: first.digest }],
   ] as const)
     expect(await two.call(tool, args)).toEqual({ ok: false, error: "unknown_claim" });
+  // Even opt-in peer grants cannot route an independent run into a fanout branch.
+  expect(await one.call("peer.inbox", { leaseId: a.leaseId })).toMatchObject({
+    error: "unknown_claim",
+  });
   const second = await two.call("blackboard.append", {
     leaseId: b.leaseId,
     text: "Profile: 61% of time in quote scanning.",
@@ -1272,5 +1280,202 @@ it("admits a tailnet session over the private socket only for its current WhoIs 
   } finally {
     await front.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("delivers pending live guidance until the owning MCP session acknowledges it", async () => {
+  const f = await fixture();
+  const a = await client(f.token, f.handle);
+  const b = await client(await f.sessions.issue(f.grant), f.handle);
+  try {
+    const { claim } = await a.call("work.claim", { key: "a" });
+    const item = await a.call("work.get");
+    const message = "Check the parser";
+    expect(
+      (await f.t.act(f.runId, { kind: "guide", live: "next_turn", message }, item.requester)).ok,
+    ).toBe(true);
+    const base = { key: "heartbeat", leaseId: claim.leaseId };
+    const pending = await a.call("progress", base);
+    expect(pending.guidance).toMatchObject([{ mode: "next_turn", message }]);
+    expect((await a.call("progress", base)).guidance).toEqual(pending.guidance);
+    const ack = { ...base, delivered: [{ id: pending.guidance[0].id, outcome: "next_turn" }] };
+    expect(await b.call("progress", ack)).toMatchObject({ ok: false, error: "unknown_claim" });
+    expect((await a.call("progress", ack)).guidance).toBeUndefined();
+    expect((await a.call("progress", ack)).ok).toBe(true);
+    expect(
+      (await f.t.types(f.runId)).filter((t) => t === "session.guidance_delivered"),
+    ).toHaveLength(1);
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+
+it("routes a private question and one reply across active MCP runs in the same repository", async () => {
+  const f = await fixture();
+  const a = await client(f.token, f.handle);
+  const token = await f.sessions.issue({ ...f.grant, runId: f.other });
+  const b = await client(token, f.handle);
+  try {
+    const { claim: x } = await a.call("work.claim", { key: "a" });
+    const { claim: y } = await b.call("work.claim", { key: "b" });
+    const sender = { leaseId: x.leaseId },
+      recipient = { leaseId: y.leaseId };
+    expect(await a.list()).toContain("peer.ask");
+    expect(await a.call("peer.list", sender)).toMatchObject({
+      peers: [{ runId: f.other, requester: "teammate" }],
+    });
+    const question = {
+      ...sender,
+      key: "parser",
+      toRunId: f.other,
+      question: "Parser? " + f.token + " test-token-registered-opaque",
+    };
+    const q = await a.call("peer.ask", question);
+    expect(q.ok).toBe(true);
+    expect(typeof q.questionId).toBe("string");
+    expect(await a.call("peer.ask", question)).toEqual(q);
+    expect(await a.call("peer.ask", { ...question, question: "Something else" })).toMatchObject({
+      error: "key_conflict",
+    });
+    expect(await b.call("peer.inbox", sender)).toMatchObject({ ok: false });
+    const incoming = await b.call("peer.inbox", recipient);
+    expect(incoming.threads).toHaveLength(1);
+    expect(incoming.threads[0]).toMatchObject({
+      questionId: q.questionId,
+      fromRunId: f.runId,
+      question: expect.stringContaining("Parser?"),
+    });
+    expect(JSON.stringify(incoming)).not.toContain(f.token);
+    expect(JSON.stringify(incoming)).not.toContain("test-token-registered-opaque");
+    expect((await b.call("progress", { ...recipient, key: "check" })).peerUpdates).toEqual([
+      q.questionId,
+    ]);
+    const reply = { ...recipient, questionId: q.questionId, answer: "Use JSON" };
+    expect(await a.call("peer.reply", { ...reply, ...sender })).toMatchObject({ ok: false });
+    const both = await Promise.all([b.call("peer.reply", reply), b.call("peer.reply", reply)]);
+    expect(both[0]).toMatchObject({ ok: true });
+    expect(both[1]).toEqual(both[0]);
+    expect(await b.call("peer.reply", { ...reply, answer: "YAML" })).toMatchObject({ ok: false });
+    const again = await client(f.token, f.wire(origin).handle);
+    try {
+      expect(await again.call("peer.inbox", sender)).toMatchObject({
+        threads: [{ questionId: q.questionId, answer: reply.answer }],
+      });
+      expect((await again.call("progress", { ...sender, key: "check" })).peerUpdates).toEqual([
+        q.questionId,
+      ]);
+    } finally {
+      await again.close();
+    }
+    expect((await a.call("context.search", { text: "Parser" })).total).toBe(0);
+    await f.sessions.revoke(token);
+    expect(await a.call("peer.list", sender)).toMatchObject({ peers: [] });
+    expect(await a.call("peer.ask", { ...question, key: "new" })).toMatchObject({
+      error: "peer_unavailable",
+    });
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+it("limits peer discovery and delivery to eligible repository leases", async () => {
+  const f = await fixture();
+  const a = await client(f.token, f.handle);
+  const other = await f.t.submit({ dedupeKey: "acme/private#1", repo: "acme/private" });
+  await f.t.drain();
+  const b = await client(await f.sessions.issue({ ...f.grant, runId: other }), f.handle);
+  try {
+    const { claim: x } = await a.call("work.claim", { key: "a" });
+    const { claim: y } = await b.call("work.claim", { key: "b" });
+    expect(y).toBeTruthy();
+    const sender = { leaseId: x.leaseId };
+    expect(await a.list()).toContain("peer.list");
+    expect(await a.call("peer.list", sender)).toMatchObject({ peers: [] });
+    for (const toRunId of [other, f.runId, f.other])
+      expect(
+        await a.call("peer.ask", { ...sender, toRunId, key: "q", question: "Who?" }),
+      ).toMatchObject({ error: "peer_unavailable" });
+    f.clock.now = x.expiresAt + 1;
+    expect(await a.call("peer.inbox", sender)).toMatchObject({ error: "unknown_claim" });
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+
+it("keeps active runs private without both inbox and reply grants", async () => {
+  for (const scopes of [
+    ["work.claim"],
+    ["work.claim", "peer.inbox"],
+    ["work.claim", "peer.reply"],
+  ] as const) {
+    const f = await fixture();
+    const a = await client(f.token, f.handle);
+    const b = await client(
+      await f.sessions.issue({ ...f.grant, runId: f.other, scopes }),
+      f.handle,
+    );
+    try {
+      const { claim } = await a.call("work.claim", { key: "a" });
+      expect((await b.call("work.claim", { key: "b" })).claim).toBeTruthy();
+      const sender = { leaseId: claim.leaseId };
+      expect(await a.call("peer.list", sender)).toEqual({ ok: true, peers: [] });
+      expect(
+        await a.call("peer.ask", { ...sender, key: "q", toRunId: f.other, question: "Who?" }),
+      ).toMatchObject({ error: "peer_unavailable" });
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  }
+});
+
+it("limits outstanding peer questions without preventing a retry", async () => {
+  const f = await fixture();
+  const a = await client(f.token, f.handle);
+  const b = await client(await f.sessions.issue({ ...f.grant, runId: f.other }), f.handle);
+  try {
+    const { claim } = await a.call("work.claim", { key: "a" });
+    await b.call("work.claim", { key: "b" });
+    const question = { leaseId: claim.leaseId, toRunId: f.other, question: "What format?" };
+    for (let i = 0; i < 8; i++)
+      expect((await a.call("peer.ask", { ...question, key: String(i) })).ok).toBe(true);
+    expect(await a.call("peer.ask", { ...question, key: "extra" })).toMatchObject({
+      error: "inbox_full",
+    });
+    expect((await a.call("peer.ask", { ...question, key: "0" })).ok).toBe(true);
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+
+it("keeps simultaneous questions distinct and drops unanswered exchanges after revocation", async () => {
+  const f = await fixture();
+  const token = await f.sessions.issue({ ...f.grant, runId: f.other });
+  const a = await client(f.token, f.handle);
+  const b = await client(token, f.handle);
+  try {
+    const { claim: x } = await a.call("work.claim", { key: "a" });
+    const { claim: y } = await b.call("work.claim", { key: "b" });
+    const [first, second] = await Promise.all([
+      a.call("peer.ask", { leaseId: x.leaseId, key: "q", toRunId: f.other, question: "API?" }),
+      b.call("peer.ask", { leaseId: y.leaseId, key: "q", toRunId: f.runId, question: "UI?" }),
+    ]);
+    expect(first.ok && second.ok).toBe(true);
+    expect(first.questionId).not.toBe(second.questionId);
+    expect((await a.call("progress", { leaseId: x.leaseId, key: "a" })).peerUpdates).toEqual([
+      second.questionId,
+    ]);
+    expect((await b.call("progress", { leaseId: y.leaseId, key: "b" })).peerUpdates).toEqual([
+      first.questionId,
+    ]);
+    await f.sessions.revoke(token);
+    expect((await a.call("peer.inbox", { leaseId: x.leaseId })).threads).toEqual([]);
+    expect(
+      await a.call("peer.reply", {
+        leaseId: x.leaseId,
+        questionId: second.questionId,
+        answer: "Form",
+      }),
+    ).toMatchObject({ error: "peer_unavailable" });
+  } finally {
+    await Promise.all([a.close(), b.close()]);
   }
 });

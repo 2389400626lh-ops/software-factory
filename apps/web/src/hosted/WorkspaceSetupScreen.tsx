@@ -766,8 +766,14 @@ function Members() {
                 <div className="sf-hosted-actions">
                   <strong>{member.name}</strong>
                   <Badge>{member.role}</Badge>
+                  {member.pending && <Badge>Pending</Badge>}
                 </div>
                 <span className="sf-muted">{member.email}</span>
+                {member.pending && (
+                  <p className="sf-muted">
+                    After signup, verify their account and add this email again to grant access.
+                  </p>
+                )}
               </li>
             ))}
           </ul>
@@ -784,9 +790,9 @@ function Members() {
                     email: String(data.get("email")).trim(),
                     role: data.get("role") as WorkspaceRole,
                   });
-                  query.setData(upsert(members, member, (row) => row.userId));
+                  query.setData(upsert(members, member, (row) => row.email));
                   form.reset();
-                  toast.success("Member added");
+                  toast.success(member.pending ? "Invitation pending signup" : "Member added");
                 });
               }}
             >

@@ -98,7 +98,13 @@ export type ConnectedRepoView = Pick<
 
 type Login = { email: string; password: string };
 type MemberInput = { email: string; name?: string; role: WorkspaceRole };
-type MemberView = MemberInput & { userId: string; name: string; joinedAt: string };
+type MemberView = MemberInput & {
+  userId: string;
+  name: string;
+  joinedAt?: string;
+  invitedAt?: string;
+  pending?: boolean;
+};
 type AuthResponse = { user: HostedUser; session: unknown };
 type WorkspaceResponse = { workspace: WorkspaceSummary };
 type Ok = { ok: true };

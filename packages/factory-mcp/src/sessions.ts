@@ -3,7 +3,7 @@ import { validRunId } from "@agentrail/context";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { isTerminal, type RunView, runStream } from "@agentrail/workflow";
 
-export const TOOLS = [
+export const DEFAULT_TOOLS = [
   "work.get",
   "work.claim",
   "progress",
@@ -21,6 +21,14 @@ export const TOOLS = [
   "paths.release",
   "blackboard.read",
   "blackboard.append",
+] as const;
+// Cross-run communication requires explicit grants on both sides.
+export const TOOLS = [
+  ...DEFAULT_TOOLS,
+  "peer.list",
+  "peer.ask",
+  "peer.inbox",
+  "peer.reply",
 ] as const;
 export type Scope = (typeof TOOLS)[number];
 export type SessionPeer = { transport: "https" | "tailnet"; key: string };

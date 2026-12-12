@@ -92,6 +92,7 @@ export interface Workspace {
   slug: string;
   createdAt: string;
   members: { userId: string; role: Role; joinedAt: string }[];
+  invitations?: { id: string; email: string; name: string; role: Role; invitedAt: string }[];
   keys: ModelKey[];
   repos: Repo[];
 }
@@ -103,7 +104,10 @@ export interface Catalog {
   users: User[];
   workspaces: Workspace[];
 }
-export function summary({ members, keys, repos, runners = [], ...info }: Workspace, role: Role) {
+export function summary(
+  { members, invitations, keys, repos, runners = [], ...info }: Workspace,
+  role: Role,
+) {
   return {
     ...info,
     role,

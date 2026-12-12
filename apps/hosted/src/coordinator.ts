@@ -140,17 +140,26 @@ export function coordinator(
       revision: (r.approvals?.at(-1)?.stage.attempt ?? 0) + 1,
     };
   }
-  function recordReview(
+  function reviewersFor(w: Workspace) {
+    return w.members
+      .filter((m) => m.role !== "viewer" && (!directory || directory.active(m.userId)))
+      .map((m) => ({ kind: "user" as const, id: m.userId }));
+  }
+  async function recordReview(
     b: ReturnType<typeof batch>,
     task: Task,
     change: Change,
-    w: Workspace,
+    claimedWorkspace: Workspace,
     r: RunDetailResponse,
     leaseId?: string,
   ) {
-    const reviewers = w.members
-      .filter((m) => m.role !== "viewer")
-      .map((m) => ({ kind: "user" as const, id: m.userId }));
+    // Invitations can be linked while the executor prepares the change.
+    const w = await workspace();
+    if (w.id !== claimedWorkspace.id) throw Error("Workspace changed before review");
+    const reviewers = reviewersFor(w);
+    const independent =
+      w.members.filter((m) => m.role !== "viewer").length > 1 ||
+      !!w.invitations?.some((invite) => invite.role !== "viewer");
     return review(
       b,
       task,
@@ -165,6 +174,7 @@ export function coordinator(
           e.payload.stage.attempt === task.revision,
       ),
       leaseId,
+      independent,
     );
   }
   function cancelOwner(b: ReturnType<typeof batch>, r: RunDetailResponse) {
@@ -184,16 +194,29 @@ export function coordinator(
       reason: "owner_deprovisioned",
     });
   }
-  function requestFresh(b: ReturnType<typeof batch>, r: RunDetailResponse, w: Workspace) {
+  function requestFresh(
+    b: ReturnType<typeof batch>,
+    r: RunDetailResponse,
+    w: Workspace,
+    replacement?: Principal[],
+  ) {
     const from = r.run.status;
-    if (from !== "approved" && from !== "applying") throw Error("Run has no satisfied approval");
+    if (
+      from !== "approved" &&
+      from !== "applying" &&
+      !(from === "awaiting_approval" && replacement)
+    )
+      throw Error("Run has no replaceable approval");
     const previous = r.events.findLast((e) => e.type === "approval.requested");
     if (previous?.type !== "approval.requested") throw Error("Missing original approval");
     b.facts.length = 0;
     const deadline = new Date(Date.now() + 7 * 86400000).toISOString();
-    // Preserve the original quorum and exclusions. A reactivated member still needs
-    // a new session and a fresh decision on the exact bindings.
-    const nextReviewer = previous.payload.quorum
+    // Preserve exclusions, artifact bindings and quorum requirements. Only an
+    // unstaffed hosted review can replace its empty or legacy placeholder list.
+    const quorum = replacement
+      ? previous.payload.quorum.map((group) => ({ ...group, eligible: replacement }))
+      : previous.payload.quorum;
+    const nextReviewer = quorum
       .flatMap((group) => group.eligible ?? [])
       .find(
         (principal) =>
@@ -212,6 +235,7 @@ export function coordinator(
     });
     b.add("approval.requested", {
       ...previous.payload,
+      quorum,
       expiresAt: deadline,
       approvalId: id(),
     });
@@ -220,11 +244,60 @@ export function coordinator(
       from,
       to: "awaiting_approval",
       reason: "approval_required",
+      ...(replacement && { detail: "An independent reviewer can now review this change." }),
       waiting: {
         owner: nextReviewer ?? { kind: "system", id: "coordinator" },
         deadline,
       },
     });
+  }
+  async function reassignUnstaffedReviews() {
+    const w = await workspace();
+    const reviewers = reviewersFor(w);
+    if (reviewers.length < 2) return;
+    const reassigned = await command(async (writer, tx) => {
+      const updates: { facts: ReturnType<typeof batch>["facts"]; previous: RunDetailResponse }[] =
+        [];
+      for (const run of await writer.listRuns()) {
+        if (run.status !== "awaiting_approval" || !(await allowed(tx, run.id))) continue;
+        const r = await writer.getRun(run.id);
+        const a = r?.approvals?.at(-1);
+        const group = a?.quorum[0];
+        const requester = r?.workItem?.requester;
+        // Do not expand a live reviewer list, replace an expired decision, or
+        // transfer a vote. Older catalogs may pin a placeholder removed on linking.
+        if (
+          !r ||
+          a?.status !== "open" ||
+          (a.expiresAt && Date.parse(a.expiresAt) <= Date.now()) ||
+          a.decisions.length ||
+          a.quorum.length !== 1 ||
+          group?.group !== "reviewers" ||
+          group.required !== 1 ||
+          requester?.kind !== "user" ||
+          !a.excluded.some((p) => p.kind === "user" && p.id === requester.id) ||
+          group.eligible.some((p) => w.members.some((m) => m.userId === p.id))
+        )
+          continue;
+        const eligible = reviewers.filter(
+          (p) => !a.excluded.some((x) => x.kind === "user" && x.id === p.id),
+        );
+        if (!eligible.length) continue;
+        const b = batch(run.id);
+        requestFresh(b, r, w, eligible);
+        await append(writer, b, tx);
+        updates.push({ facts: b.facts, previous: r });
+      }
+      return updates;
+    });
+    if (notifier)
+      for (const update of reassigned) {
+        try {
+          await dispatchRunPush(store, workspace, notifier, update.facts, update.previous);
+        } catch {
+          console.error("Hosted mobile push dispatch unavailable");
+        }
+      }
   }
   function checkRunner(w: Workspace, runnerId: string) {
     const runner = w.runners?.find((row) => row.id === runnerId);
@@ -308,9 +381,9 @@ export function coordinator(
             const controller = new AbortController();
             preparing.set(runId, controller);
             // Hand off under the admission lock, then release it while the worker runs.
-            const result = prepareRun(executor, request, r, ownerStamp, controller)
-              .catch(() => undefined)
-              .finally(() => preparing.delete(runId));
+            const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
+              () => undefined,
+            );
             return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
           }
           const change = await prepareRun(executor, request, r, ownerStamp);
@@ -383,6 +456,8 @@ export function coordinator(
     });
     if (committed?.prepare) {
       const { result, task, ownerStamp } = committed.prepare;
+      // Keep the attempt marked busy until the result is committed. Late guidance
+      // and a second scheduler tick must not race the handoff back to the coordinator.
       const change = await result;
       committed.facts = await command(async (writer, tx) => {
         const b = batch(runId),
@@ -404,7 +479,7 @@ export function coordinator(
           });
         await append(writer, b, tx);
         return b.facts;
-      });
+      }).finally(() => preparing.delete(runId));
     }
     if (committed && "dispatch" in committed && committed.dispatch) {
       const { task, binding, blob, approval, run, ownerStamp, approverStamp } = committed.dispatch;
@@ -908,19 +983,28 @@ export function coordinator(
             to: "canceled",
             ...(action.reason && { detail: action.reason }),
           });
-        else if (action.kind === "guide" && status === "running")
+        else if (action.kind === "guide" && status === "running") {
+          // Hosted preparation takes a single prompt. Never promise an interruption
+          // or carry a late message into a different revision.
+          const queue = await tx.get("checkpoint", queueKey(runId));
+          if (action.live || preparing.has(runId) || (queue && JSON.parse(queue).started))
+            return refuse(
+              "not_applicable",
+              "Hosted agents take guidance before starting. Request changes during review instead.",
+            );
+          const revision = (r.approvals?.at(-1)?.stage.attempt ?? 0) + 1;
           b.add(
             "session.guidance_sent",
             {
               runId,
-              stage: stage("implement"),
+              stage: stage("implement", revision),
               guidanceId: id(),
-              mode: action.live ?? "next_turn",
+              mode: "next_turn",
               message: action.message,
             },
             actor,
           );
-        else if (
+        } else if (
           action.kind === "rerun_gate" &&
           status === "awaiting_approval" &&
           (!action.gate || gates.some((g) => g === action.gate))
@@ -953,6 +1037,8 @@ export function coordinator(
   };
   async function resume(event?: import("@agentrail/directory").Revocation) {
     const runs = await source.listRuns();
+    if (!event && runs.some((run) => run.status === "awaiting_approval"))
+      await reassignUnstaffedReviews();
     if (event && directory) {
       const { runners } = await workspace();
       const revoked = new Set(
@@ -1004,6 +1090,7 @@ export function coordinator(
     store,
     withWriter,
     schedule,
+    reassignUnstaffedReviews,
     async indexExisting(tx: StoreTransaction, w: Workspace) {
       if (!withdrawal) return;
       await withWriter(tx, async (writer) => {
@@ -1102,7 +1189,12 @@ export function coordinator(
         );
       });
     },
-    async claim(w: Workspace, runnerId: string, agent?: unknown) {
+    async claim(w: Workspace, runnerId: string, agent?: unknown, repos?: readonly string[]) {
+      // Older runners do not identify a checkout. Only a single-repository workspace
+      // gives such a claim an unambiguous destination. An explicit empty list means none.
+      const names = repos ?? (w.repos.length === 1 ? w.repos.map((r) => r.fullName) : []);
+      const available = new Set(names.map((r) => r.toLowerCase()));
+      if (!available.size) return null;
       return command(async (writer, tx) => {
         const runs = (await writer.listRuns()).filter((r) => r.status === "running").reverse();
         for (const run of runs) {
@@ -1138,6 +1230,7 @@ export function coordinator(
             continue;
           }
           const { title, body, revision, repo, runId } = task;
+          if (!available.has(repo.toLowerCase())) continue;
           const runner = checkRunner(w, runnerId);
           const leaseId = id(),
             until = Date.now() + 5 * 60_000;

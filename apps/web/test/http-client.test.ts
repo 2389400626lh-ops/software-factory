@@ -7,6 +7,7 @@ import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { BLOB_HASH, BLOB_TEXT } from "../src/data/demo/blobs.ts";
 import {
   AGENT_CAPABILITIES,
+  connectHostedWorkspace,
   connectHttpClient,
   createHttpClient,
   ROUTES,
@@ -759,7 +760,155 @@ describe("blobs", () => {
   });
 });
 
+it("pins hosted snapshots, writes and reconnecting streams to the tab's workspace", async () => {
+  const s = agentState();
+  const server = fakeFetch(s);
+  const clock = manualTimers();
+  const headers: Headers[] = [];
+  const connected = await connectHostedWorkspace("workspace-a", {
+    fetch: (input, init) => {
+      headers.push(new Headers(init?.headers));
+      return server.fetch(input, init);
+    },
+    EventSource: FakeEventSource,
+    timers: clock.timers,
+    backoff: BACKOFF,
+  });
+  if (!connected.ok) throw Error(connected.error);
+  const c = connected.client;
+  await c.listRuns();
+  await c.estimate({ title: "Draft" });
+  await c.createWorkItem({ title: "Draft" });
+  expect(headers.length).toBeGreaterThanOrEqual(5);
+  for (const h of headers) expect(h.get("x-factory-workspace")).toBe("workspace-a");
+  expect(headers.at(-1)?.get("idempotency-key")).toBeTruthy();
+  expect(headers.at(-1)?.get("content-type")).toBe("application/json");
+  const off = c.subscribe(() => {});
+  const source = FakeEventSource.latest();
+  source.open();
+  source.send(runEvent(statusEvent, 42));
+  source.dropForGood();
+  clock.advance(100);
+  expect(FakeEventSource.latest().lastEventIdParam).toBe("coord-a:42");
+  const offRun = c.subscribeRun(VERIFY_ID, () => {});
+  const offSession = c.watchSession(VERIFY_ID, { onEvent: () => {} });
+  expect(FakeEventSource.instances).toHaveLength(4);
+  for (const { url } of FakeEventSource.instances)
+    expect(new URL(url, "http://localhost").searchParams.get("expectedWorkspace")).toBe(
+      "workspace-a",
+    );
+  offSession();
+  offRun();
+  off();
+  c.close();
+});
+
+it("keeps the draft and workspace binding when a second tab switches away and back", async () => {
+  const server = fakeFetch(agentState());
+  let selected = "first";
+  const clock = manualTimers();
+  const connect = (id: string) =>
+    connectHostedWorkspace(id, {
+      fetch: (input, init) =>
+        new Headers(init?.headers).get("x-factory-workspace") === selected
+          ? server.fetch(input, init)
+          : Promise.resolve(
+              Response.json(
+                { ok: false, code: "workspace_changed", error: "Switch back before retrying." },
+                { status: 409 },
+              ),
+            ),
+      EventSource: FakeEventSource,
+      timers: clock.timers,
+      backoff: BACKOFF,
+    });
+  const a = await connect(selected);
+  if (!a.ok) throw Error(a.error);
+  const draft = { title: "Unsaved request", body: "Keep these details." };
+  expect((await a.client.estimate(draft)).ok).toBe(true);
+  const stopA = a.client.subscribe(() => {});
+  const original = FakeEventSource.latest();
+  selected = "second";
+  const b = await connect(selected);
+  if (!b.ok) throw Error(b.error);
+  const stopB = b.client.subscribe(() => {});
+  expect(FakeEventSource.latest().url).toContain("expectedWorkspace=second");
+  original.dropForGood();
+  clock.advance(100);
+  expect(FakeEventSource.latest().url).toBe(original.url);
+  expect(await a.client.createWorkItem(draft)).toEqual({
+    ok: false,
+    error: "Switch back before retrying.",
+  });
+  // A per-request refusal keeps the form mounted, unlike a lost session.
+  expect(a.client.refusal()).toBeUndefined();
+  expect(server.hits.some((h) => h.route === "workItems" && h.method === "POST")).toBe(false);
+  selected = "first";
+  expect((await a.client.createWorkItem(draft)).ok).toBe(true);
+  expect(server.hits.at(-1)?.body).toEqual({
+    title: "Unsaved request",
+    body: "Keep these details.",
+  });
+  stopA();
+  stopB();
+  a.client.close();
+  b.client.close();
+});
+
 describe("work items, the estimate and workflows", () => {
+  it("reuses a key for a dropped submission, and issues a fresh key for a new click", async () => {
+    const server = fakeFetch(agentState());
+    let key = 0;
+    const c = createHttpClient({
+      fetch: async (input, init) => {
+        const result = await server.fetch(input, init);
+        if (server.hits.length === 1) throw new TypeError("Connection dropped");
+        return result;
+      },
+      EventSource: FakeEventSource,
+      me: AVERY,
+      capabilities: AGENT_CAPABILITIES,
+      newKey: () => `submission-${++key}`,
+    });
+    const req = { title: "A separate task" };
+    expect((await c.createWorkItem(req)).ok).toBe(true);
+    expect((await c.createWorkItem(req)).ok).toBe(true);
+    expect(server.hits.map((h) => h.headers["idempotency-key"])).toEqual([
+      "submission-1",
+      "submission-1",
+      "submission-2",
+    ]);
+    expect((await c.createWorkItem({ title: " " })).ok).toBe(false);
+    expect(server.hits).toHaveLength(4);
+  });
+  it("retries a lost response body with the original key and serialized draft", async () => {
+    const server = fakeFetch(agentState());
+    const draft = { title: "Initial task" };
+    const c = createHttpClient({
+      fetch: async (input, init) => {
+        const result = await server.fetch(input, init);
+        if (server.hits.length === 1) {
+          draft.title = "Another task";
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new TypeError("Connection dropped"));
+              },
+            }),
+            { status: 202 },
+          );
+        }
+        return result;
+      },
+      EventSource: FakeEventSource,
+      me: AVERY,
+      capabilities: AGENT_CAPABILITIES,
+    });
+    expect((await c.createWorkItem(draft)).ok).toBe(true);
+    expect(server.hits).toHaveLength(2);
+    expect(server.hits[0]).toEqual(server.hits[1]);
+  });
+
   it("lists work items with their runs", async () => {
     const { c } = agentClient();
     const rows = await c.listWorkItems();

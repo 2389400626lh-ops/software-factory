@@ -195,6 +195,7 @@ export async function review(
   requester: Principal | undefined,
   started = false,
   leaseId?: string,
+  independent = reviewers.length > 1,
 ) {
   const { runId, revision } = task,
     impl = stage("implement", revision),
@@ -254,7 +255,7 @@ export async function review(
     change,
   );
   b.add("stage.completed", { runId, stage: verify, outcome: "succeeded" });
-  const barred = reviewers.length > 1 && requester?.kind === "user" ? requester : undefined;
+  const barred = independent && requester?.kind === "user" ? requester : undefined;
   const eligible = barred ? reviewers.filter((r) => r.id !== barred.id) : reviewers;
   b.add("run.risk_classified", {
     runId,
@@ -271,12 +272,23 @@ export async function review(
     excluded: barred ? [barred] : [],
     expiresAt: deadline,
   });
-  b.add("run.status_changed", {
+  const pending = {
     runId,
     from: "verifying",
     to: "awaiting_approval",
     stage: stage("review", revision),
     reason: "approval_required",
+  } as const;
+  if (!eligible.length) {
+    b.add("run.status_changed", {
+      ...pending,
+      waiting: { owner: { kind: "system", id: "coordinator" }, deadline },
+      detail: "Waiting for a workspace admin to add an independent reviewer after signup.",
+    });
+    return;
+  }
+  b.add("run.status_changed", {
+    ...pending,
     waiting: { owner: eligible[0] ?? requester ?? { kind: "system", id: "coordinator" }, deadline },
     detail: "Review the plan and verified diff.",
   });

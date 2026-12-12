@@ -351,6 +351,9 @@ it("verifies setup tokens and queues BYO work before a runner connects", async (
     );
     const path = `/api/v0/runs/${runId}`,
       { token } = await enroll(c, w.id);
+    // This queued instruction belongs to revision 1. The next claim must only
+    // include the reviewer's request for changes.
+    await c.json("POST", path + "/actions", { kind: "guide", message: "First draft" }, 202);
     const caps = { docker: false, claude: true, codex: false };
     await runRunner(
       { url: f.origin, token, once: true, dryRun: true },
@@ -701,7 +704,7 @@ it("uses the pnpm host installation on macOS and isolates manifest and lockfile 
   }
 });
 
-it("preflights origin, logs claims and reports only a fixed reason on mismatch", async () => {
+it("leaves a job queued when a runner checks out an unrelated repository", async () => {
   const f = await fixture();
   try {
     const c = f.client();
@@ -713,6 +716,7 @@ it("preflights origin, logs claims and reports only a fixed reason on mismatch",
       ok: true,
       workspaceName: "Acme",
       repos: [repo.fullName],
+      claimByRepo: true,
     });
     const { runId } = await c.json<{ runId: string }>(
       "POST",
@@ -730,11 +734,10 @@ it("preflights origin, logs claims and reports only a fixed reason on mismatch",
       },
     );
     expect(logs.join("\n")).toContain("Warning: --repo-dir origin other/checkout");
-    expect(logs.join("\n")).toContain(`Claimed ${runId} rev 1`);
-    expect(logs.join("\n")).toContain("failed (repo_mismatch)");
-    expect(JSON.stringify(await c.json("GET", `/api/v0/runs/${runId}`))).toContain(
-      "Local runner repository origin does not match the connected workspace repository.",
-    );
+    expect(logs.join("\n")).not.toContain("Claimed");
+    const detail = await c.json<RunDetailResponse>("GET", `/api/v0/runs/${runId}`);
+    expect(detail.run.status).toBe("running");
+    expect(detail.events.some((e) => e.type === "lease.granted")).toBe(false);
   } finally {
     await f.close();
   }

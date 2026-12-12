@@ -110,6 +110,8 @@ export interface RunnerOptions extends PrepareOptions {
 export interface RunnerDeps {
   fetch?: (...args: Parameters<typeof fetch>) => Promise<Response>;
   exec?: Exec;
+  /** Return matching local checkouts from the workspace's connected repositories. */
+  cachedRepos?: (connected: readonly string[], signal: AbortSignal) => Promise<string[]>;
   capabilities?: RunnerCapabilities;
   signal?: AbortSignal;
   log?: (message: string) => void;

@@ -17,6 +17,7 @@ import {
 import { z } from "zod";
 import metadata from "../package.json" with { type: "json" };
 import { type ExtensionOptions, extensionTools } from "./extensions.ts";
+import { peerTools } from "./peers.ts";
 import { canonicalMcpOrigin } from "./session-request.ts";
 import type { factorySessions, Scope, Session, SessionPeer } from "./sessions.ts";
 import { key, leaseId, tool } from "./tool.ts";
@@ -42,6 +43,7 @@ const paths = z.array(z.string().min(1).max(256)).min(1).max(64);
 const revision = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 function tools(opts: FactoryMcpOptions, s: Session, bearer: string) {
   const { context } = opts;
+  const peers = peerTools(opts, s, bearer);
   const work = sessionWork(
     opts.dispatcher,
     opts.claimRun ?? opts.dispatcher.claimRun,
@@ -79,6 +81,7 @@ function tools(opts: FactoryMcpOptions, s: Session, bearer: string) {
     });
   return [
     ...extensionTools(opts, s),
+    ...peers.tools,
     tool("work.get", "Read this session's work item.", z.strictObject({}), item),
     tool(
       "work.claim",
@@ -88,15 +91,33 @@ function tools(opts: FactoryMcpOptions, s: Session, bearer: string) {
     ),
     tool(
       "progress",
-      "Renew this session's claim. Including a repository note also requires context.record.",
-      z.strictObject({ leaseId, key, message: z.string().min(1).max(2048).optional() }),
-      async ({ leaseId, key, message }) => {
+      "Renew the claim and receive pending human guidance. Acknowledge each handled id in delivered. A progress note requires context.record.",
+      z.strictObject({
+        leaseId,
+        key,
+        message: z.string().min(1).max(2048).optional(),
+        delivered: z
+          .array(
+            z.strictObject({
+              id: key,
+              outcome: z.enum(["interrupted", "next_turn", "injected", "unsupported"]),
+            }),
+          )
+          .min(1)
+          .max(64)
+          .optional(),
+      }),
+      async ({ leaseId, key, message, delivered }) => {
         if (message !== undefined && !s.scopes.includes("context.record"))
           return { ok: false, error: "scope_required", scope: "context.record" };
-        const renewed = await work.heartbeat(leaseId);
-        if (!renewed.ok || message === undefined) return renewed;
-        const recorded = await note("progress", key, "Progress", message);
-        return recorded.ok ? renewed : recorded;
+        const renewed = await work.heartbeat(leaseId, delivered);
+        if (!renewed.ok) return renewed;
+        if (message !== undefined) {
+          const recorded = await note("progress", key, "Progress", message);
+          if (!recorded.ok) return recorded;
+        }
+        const peerUpdates = await peers.updates(leaseId);
+        return peerUpdates.length ? { ...renewed, peerUpdates } : renewed;
       },
     ),
     tool(

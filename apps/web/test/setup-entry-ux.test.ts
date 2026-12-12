@@ -7,8 +7,10 @@ import {
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { LiveSession } from "../src/components/agent/LiveSession.tsx";
 import { WorkItemForm } from "../src/components/agent/WorkItemForm.tsx";
 import type { FactoryClient } from "../src/data/client.ts";
+import { SESSION_RUN } from "../src/data/demo/wave4.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
 import { FactoryProvider } from "../src/data/react.tsx";
 import CreateWorkspaceScreen from "../src/hosted/CreateWorkspaceScreen.tsx";
@@ -64,6 +66,20 @@ function withinWorkspace(screen: ReturnType<typeof createElement>, onlineRunnerC
 }
 
 describe("hosted entry", () => {
+  it("explains the review path instead of offering unsupported live interruptions", async () => {
+    const factory = createFixtureClient({ team: true, scheduler: manualScheduler() });
+    factory.setActingAs("u_marco");
+    const run = await factory.getRun(SESSION_RUN);
+    if (!run) throw Error("Missing test run");
+    const html = renderToStaticMarkup(
+      withinWorkspace(
+        createElement(Provider, { client: factory }, createElement(LiveSession, { run })),
+      ),
+    );
+    expect(html.includes("data-guidance-form")).toBe(false);
+    expect(html).toContain("Request changes during review");
+  });
+
   it("previews setup and only renders the single sign-on section when configured", () => {
     const props = { client, onSignedIn: noop };
     const withoutSso = renderToStaticMarkup(

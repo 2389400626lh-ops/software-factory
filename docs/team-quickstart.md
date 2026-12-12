@@ -17,6 +17,10 @@ Set up one repository for 3–15 engineers. Plan on 45–60 minutes *(est.)*, pl
 - Slack and Linear requests need a linked directory user with the requester role. An unbound person is offered a link. If a GitHub requester is unbound, use GitHub for approvals that exclude the requester.
 - Admins, maintainers and approvers need the provider's stable numeric account ID on each GitHub and tailnet binding.
 
+## Questions between agents
+
+Two teammates running Factory MCP sessions on the same coordinator and repository can opt into [direct questions and replies](../packages/factory-mcp/README.md#questions-between-teammates-agents). The coordinator owner grants the peer scopes separately for each run. The receiving agent checks its inbox during heartbeats. Both attempts must be active for an exchange. Use [team context](team-context.md) for information that should outlive an attempt.
+
 ## 1. Before you start
 
 - [ ] **Machines.** Set aside the coordinator and at least one worker. Install Git and the factory on each machine, and Docker on the coordinator and workers. A second worker lets you try the [worker-offline runbook](runbooks/worker-offline.md).

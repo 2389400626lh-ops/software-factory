@@ -29,11 +29,17 @@ export function modelFor(
     };
 }
 export function feedbackFor(r: RunDetailResponse) {
-  const last = r.approvals?.at(-1)?.decisions.at(-1);
+  const approval = r.approvals?.at(-1);
+  const last = approval?.decisions.at(-1);
+  const revision = (approval?.stage.attempt ?? 0) + 1;
   return [
     last?.comment,
     ...(last?.comments ?? []).map((c) => c.text),
-    ...r.events.flatMap((e) => (e.type === "session.guidance_sent" ? [e.payload.message] : [])),
+    ...r.events.flatMap((e) =>
+      e.type === "session.guidance_sent" && e.payload.stage.attempt === revision
+        ? [e.payload.message]
+        : [],
+    ),
   ]
     .filter(Boolean)
     .join("\n");

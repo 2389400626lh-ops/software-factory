@@ -11,7 +11,14 @@ import { SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
 import { readBytes } from "@agentrail/server/body";
 import type { StoreTransaction } from "@agentrail/store";
 import { Hono } from "hono";
-import { auth, createWorkspace, type Identity, identify, members } from "./accounts.ts";
+import {
+  auth,
+  createWorkspace,
+  type Identity,
+  identify,
+  members,
+  separateInvitations,
+} from "./accounts.ts";
 import { credentials, type Verifier, vaultFor } from "./credentials.ts";
 import { type DemoOptions, seedAppReviewDemo } from "./demo-seed.ts";
 import type { ReviewChange } from "./events.ts";
@@ -212,6 +219,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         write && options.placement
           ? new Map(s.workspaces.map((w) => [w.id, JSON.stringify(w)]))
           : undefined;
+      separateInvitations(s);
       const result = await fn(s, tx);
       if (write) {
         const next = JSON.stringify(s);
@@ -343,10 +351,24 @@ export async function createHostedApp(options: HostedOptions = {}) {
           ok: true,
           workspaceName: w.name,
           repos: w.repos.map((r) => r.fullName),
+          claimByRepo: true,
         });
       const rt = await activeRuntime(w);
-      if (protocol === "claim")
-        return Response.json({ job: await rt.claim(w, runner.id, b.agent) });
+      if (protocol === "claim") {
+        const repos = b.repos;
+        if (
+          repos !== undefined &&
+          (!Array.isArray(repos) ||
+            !repos.every(
+              (repo) =>
+                typeof repo === "string" &&
+                repo.length <= 256 &&
+                /^[a-z\d_-][a-z\d._-]*\/[a-z\d_-][a-z\d._-]*$/i.test(repo),
+            ))
+        )
+          fail(400, "Invalid runner repositories");
+        return Response.json({ job: await rt.claim(w, runner.id, b.agent, repos) });
+      }
       if (protocol === "progress") await rt.progress(w, runner.id, b);
       else await rt.report(w, runner.id, b);
       return Response.json({ ok: true });
@@ -509,6 +531,21 @@ export async function createHostedApp(options: HostedOptions = {}) {
           { code: "no_workspace", error: "Create or select a workspace first" },
           { status: 409 },
         );
+      // A browser shares the selection cookie across tabs. The tab's workspace is a
+      // precondition only, never authority to select one. EventSource cannot set headers.
+      if (
+        !bearer &&
+        ((workspaceHeader !== null && workspaceHeader !== w.id) ||
+          new URL(req.url).searchParams.getAll("expectedWorkspace").some((id) => id !== w.id))
+      )
+        return Response.json(
+          {
+            ok: false,
+            code: "workspace_changed",
+            error: "The active workspace changed. Switch back in the other tab before retrying.",
+          },
+          { status: 409 },
+        );
       if (
         !["GET", "HEAD"].includes(req.method) &&
         !(
@@ -611,6 +648,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         ),
       );
     }
+    let addedReviewer: string | undefined;
     const response = await catalog(method !== "GET", async (s, tx) => {
       const whoAmI = await who(s, tx);
       if (bearer && !whoAmI.user) fail(401, "Invalid device session");
@@ -638,8 +676,20 @@ export async function createHostedApp(options: HostedOptions = {}) {
           cookie(workspaceName, w.id);
           return Response.json({ workspace: summary(w, role) });
         }
-        if (p.length === 3 && p[2] === "members")
-          return members(s, w, b, method, ["owner", "admin"].includes(role), role === "owner");
+        if (p.length === 3 && p[2] === "members") {
+          const before = w.members.length;
+          const result = members(
+            s,
+            w,
+            b,
+            method,
+            ["owner", "admin"].includes(role),
+            role === "owner",
+          );
+          if (w.members.length > before && w.members.at(-1)?.role !== "viewer")
+            addedReviewer = w.id;
+          return result;
+        }
         if (p[2] === "runners" && p[3] === "device" && p[4] === "approve" && p.length === 5) {
           if (method !== "POST") fail(405, "Unsupported method");
           return approveRunnerDevice(s, w, role, b, u.id, directory);
@@ -659,6 +709,12 @@ export async function createHostedApp(options: HostedOptions = {}) {
         );
       });
     });
+    // Never start a workspace transaction while holding the account catalog lock.
+    // A cold runtime performs the same recovery on startup.
+    if (addedReviewer) {
+      const rt = await runtimes.get(addedReviewer);
+      if (rt) await rt.governance.worker.reassignUnstaffedReviews();
+    }
     for (const cookie of cookies) response.headers.append("set-cookie", cookie);
     return response;
   }

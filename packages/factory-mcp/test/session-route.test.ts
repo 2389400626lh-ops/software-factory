@@ -17,7 +17,7 @@ import {
   runnerYaml,
   setup,
 } from "../../workflow/test/fixture.ts";
-import { TOOLS } from "../src/index.ts";
+import { DEFAULT_TOOLS } from "../src/index.ts";
 
 const origin = "http://127.0.0.1:7347";
 const issue = TEAM_API_ROUTES.factoryMcpSessions;
@@ -88,7 +88,8 @@ it("uses the same owner channels for issuing and revoking, including on uninitia
     const response = await api.fetch(post(issue, { runId: f.runId }));
     expect(response.status).toBe(201);
     const defaults = (await response.json()) as FactoryMcpSessionResponse;
-    expect(defaults.scopes).toEqual(TOOLS);
+    expect(defaults.scopes).toEqual(DEFAULT_TOOLS);
+    expect(defaults.scopes.some((s) => s.startsWith("peer."))).toBe(false);
     expect(defaults.expiresAt).toBe(new Date(f.t.clock.now + 3600_000).toISOString());
     expect((await api.fetch(post(revoke, { token: defaults.token }))).status).toBe(204);
   }

@@ -9,6 +9,7 @@ import {
   type Job,
   probeTool,
   type RunnerCapabilities,
+  repositoryOrigin,
   runRunner,
 } from "@agentrail/hosted-runner";
 import type { RunnerArgs } from "./runner-args.ts";
@@ -209,6 +210,23 @@ async function runHosted(
     },
     {
       capabilities: metadata,
+      ...(!configuredRepo &&
+        !args.dryRun && {
+          async cachedRepos(connected: readonly string[], signal: AbortSignal) {
+            const available: string[] = [];
+            for (const name of connected) {
+              signal.throwIfAborted();
+              // Without a remote URL this checks the cache only. Never clone while polling.
+              const dir = await ensureWorkspaceRepo(workspaceDir, name, { signal }).catch(
+                () => undefined,
+              );
+              if (!dir) continue;
+              const origin = await repositoryOrigin(exec, dir, signal).catch(() => "");
+              if (origin.toLowerCase() === name.toLowerCase()) available.push(name);
+            }
+            return available;
+          },
+        }),
       env: io.env,
       exec,
       signal,

@@ -132,6 +132,34 @@ export async function createWorkspace(
   cookie(workspaceName, w.id);
   return Response.json({ workspace: summary(w, "owner") }, { status: 201 });
 }
+// Older catalogs placed passwordless invitation placeholders directly in membership.
+// Demo workspaces deliberately have a synthetic passwordless requester.
+export function separateInvitations(state: Catalog) {
+  const placeholders = new Map(state.users.filter((u) => !u.passwordHash).map((u) => [u.id, u]));
+  if (!placeholders.size) return;
+  for (const w of state.workspaces) {
+    if (w.appReviewDemo) continue;
+    w.members = w.members.filter((m) => {
+      const u = placeholders.get(m.userId);
+      if (!u) return true;
+      w.invitations ??= [];
+      w.invitations.push({
+        id: u.id,
+        email: u.email,
+        name: u.name,
+        role: m.role,
+        invitedAt: m.joinedAt,
+      });
+      return false;
+    });
+  }
+}
+
+function invitationView(invitation: NonNullable<Workspace["invitations"]>[number]) {
+  const { id, ...details } = invitation;
+  return { ...details, userId: id, pending: true };
+}
+
 export function members(
   state: Catalog,
   w: Workspace,
@@ -144,7 +172,13 @@ export function members(
     const u = state.users.find((i) => i.id === m.userId)!;
     return { ...m, email: u.email, name: u.name };
   }
-  if (method === "GET") return Response.json({ members: w.members.map(view) });
+  if (method === "GET")
+    return Response.json({
+      members: [
+        ...w.members.map(view),
+        ...(admin ? (w.invitations ?? []).map(invitationView) : []),
+      ],
+    });
   if (method !== "POST") return fail(405, "Unsupported method");
   if (!admin) fail(403, "Admin role required");
   const email = emailOf(b),
@@ -152,22 +186,23 @@ export function members(
   if (role === "owner" && !isOwner) fail(403, "Owner role required");
   // A public registration cannot claim another person's invitation by guessing the email.
   // The inviter links the registered account by adding it again after sign-up.
-  let user =
-    state.users.find((u) => u.email === email && u.passwordHash) ??
-    state.users.find((u) => u.email === email);
+  const user = state.users.find((u) => u.email === email && u.passwordHash);
   if (!user) {
-    user = {
+    if (w.invitations?.some((entry) => entry.email === email))
+      fail(409, "Invitation already pending. Add this person again after signup.");
+    const invitation = {
       id: id(),
       email,
       name: b.name === undefined ? email : field(b, "name", 120),
-      createdAt: now(),
+      role,
+      invitedAt: now(),
     };
-    state.users.push(user);
+    w.invitations ??= [];
+    w.invitations.push(invitation);
+    return Response.json({ member: invitationView(invitation) }, { status: 201 });
   }
   if (w.members.some((m) => m.userId === user.id)) fail(409, "Already a member");
-  w.members = w.members.filter(
-    (m) => !state.users.some((u) => u.id === m.userId && !u.passwordHash && u.email === email),
-  );
+  if (w.invitations) w.invitations = w.invitations.filter((entry) => entry.email !== email);
   const member = { userId: user.id, role, joinedAt: now() };
   w.members.push(member);
   return Response.json({ member: view(member) }, { status: 201 });
