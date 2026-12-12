@@ -198,11 +198,12 @@ describe("no credential reaches the agent", () => {
     const run = await startRun(coordinator, { profile: "bugfix-small" });
     const session = await openSession(run.token);
     // Without SESSION_KEY agentgateway emits readable base64 JSON naming the targets.
+    // Don't check a single leading byte like `decoded.startsWith("{")`: with encryption on,
+    // a random nonce starts with 0x7b ('{') in 1 of 256 runs.
     const decoded = Buffer.from(session, "base64").toString("latin1");
     for (const readable of ["tracker", "wiki", "mcp", '"t"', run.claims.run_id]) {
       expect(decoded.includes(readable)).toBe(false);
     }
-    expect(decoded.startsWith("{")).toBe(false);
     expect(() => JSON.parse(decoded) as unknown).toThrow();
     // Encrypted with a random nonce: the same run gets a different id each time.
     expect(await openSession(run.token)).not.toBe(session);

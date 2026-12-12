@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,6 +101,58 @@ func TestStreamsBeforeUpstreamCompletes(t *testing.T) {
 		t.Fatalf("first: %q, %v", line, err)
 	}
 	nextChunk <- struct{}{}
+	if line, err := lines.ReadString('\n'); err != nil || line != "second\n" {
+		t.Fatalf("second: %q, %v", line, err)
+	}
+}
+
+func TestEarlyResponseWhilePostBodyInFlight(t *testing.T) {
+	nextChunk := make(chan struct{})
+	var release sync.Once
+	releaseNext := func() { release.Do(func() { close(nextChunk) }) }
+	defer releaseNext()
+	_, model := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		_, _ = io.WriteString(w, "first\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-nextChunk:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "second\n")
+	})
+	plane := DataPlane(model, model, Upstream{}, func(*http.Request) context.Context { return context.Background() })
+	_, next := upstream(t, plane.ServeHTTP)
+	worker, _ := upstream(t, Worker(next).ServeHTTP)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, err := http.NewRequest("POST", worker.URL+"/model/openai/v1/responses", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 4
+	req.Header.Set("Authorization", "Bearer test-token-model")
+	go func() {
+		_, _ = pw.Write([]byte("00"))
+	}()
+	client := &http.Client{Timeout: 5 * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	lines := bufio.NewReader(res.Body)
+	if line, err := lines.ReadString('\n'); err != nil || line != "first\n" {
+		t.Fatalf("first: %q, %v", line, err)
+	}
+	if _, err := pw.Write([]byte("00")); err != nil {
+		t.Fatalf("finish request body: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close request body: %v", err)
+	}
+	releaseNext()
 	if line, err := lines.ReadString('\n'); err != nil || line != "second\n" {
 		t.Fatalf("second: %q, %v", line, err)
 	}

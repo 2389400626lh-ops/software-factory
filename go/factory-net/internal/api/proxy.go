@@ -115,6 +115,7 @@ func (p *outboundProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if parts := strings.SplitN(r.URL.EscapedPath(), "/", 5); len(parts) == 5 {
 		t.rawPath = "/" + parts[4]
 	}
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), proxyTargetKey{}, t)))
 }
 

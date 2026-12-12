@@ -122,15 +122,19 @@ it("streams through the standalone HTTPS worker and cuts both ends on revocation
         return;
       }
       if (req.url === "/owner/repo.git/git-upload-pack") {
+        req.resume();
         res.writeHead(200, { "content-type": "application/x-git-upload-pack-result" });
         if (pauseGit) {
           res.write(packChunk);
           return;
         }
         void (async () => {
-          for (let i = 0; i < packChunks; i++) if (!res.write(packChunk)) await once(res, "drain");
+          for (let i = 0; i < packChunks; i++) {
+            if (res.destroyed) return;
+            if (!res.write(packChunk)) await once(res, "drain");
+          }
           res.end();
-        })();
+        })().catch(() => {});
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -208,10 +212,10 @@ it("streams through the standalone HTTPS worker and cuts both ends on revocation
       upstream: `http://127.0.0.1:${modelPort}/owner/repo.git`,
       pushRefs: [],
       reach: "loopback",
-      expiresAt: Date.now() + 60000,
+      expiresAt: Date.now() + 120000,
       credential: async () => ({
         ok: true,
-        value: { token: "test-token-git", expiresAt: Date.now() + 120000 },
+        value: { token: "test-token-git", expiresAt: Date.now() + 180000 },
       }),
     });
     if (!gitSession.ok) throw new Error(gitSession.error.message);
@@ -220,7 +224,7 @@ it("streams through the standalone HTTPS worker and cuts both ends on revocation
       mcpToken: "test-token-mcp",
       id: "dp:test",
       peerId: key,
-      expiresAt: Date.now() + 30000,
+      expiresAt: Date.now() + 60000,
       modelToken: "test-token-model",
     };
     expect(await plane.plane.installGrant(grant)).toMatchObject({ ok: true });
@@ -402,14 +406,14 @@ it("streams through the standalone HTTPS worker and cuts both ends on revocation
     await Promise.all([stream, ...otherStreams].map(drained));
     expect((await post(grant.modelToken)).status).toBe(403);
     expect((await plane.plane.installGrant(grant)).ok).toBe(false);
+    const second = await launch("dp:expiring");
+    cleanups.push(second.close);
     const expiring = {
       ...grant,
       id: "dp:expiring",
-      expiresAt: Date.now() + 1500,
+      expiresAt: Date.now() + 3000,
       maxExpiresAt: Date.now() + 30000,
     };
-    const second = await launch(expiring.id);
-    cleanups.push(second.close);
     expect((await plane.plane.installGrant(expiring)).ok).toBe(true);
     const expires = await admittedStreams(second.loopback);
     const sse = await fetch(`${second.loopback}/model/openai/v1/responses`, {

@@ -91,6 +91,9 @@ func workerProxy(proxy *httputil.ReverseProxy) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Enable full-duplex so an upstream response arriving before r.Body finishes
+		// copying does not make net/http close r.Body underneath ReverseProxy.
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		proxy.ServeHTTP(w, r)
 	})
 }
@@ -123,6 +126,7 @@ func DataPlane(modelTarget, gitTarget, mcpTarget Upstream, grant func(*http.Requ
 		stop := context.AfterFunc(grantCtx, cancel)
 		defer stop()
 		r = r.WithContext(ctx)
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		switch kind {
 		case model:
 			modelProxy.ServeHTTP(w, r)

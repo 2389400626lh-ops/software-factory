@@ -48,6 +48,10 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, bridge bool) {
 	var body io.Reader
 	if r.Method == "POST" {
 		body = r.Body
+		// Go's http.Transport flushes headers before reading a streaming POST body.
+		// Enable full-duplex so writing an early upstream response does not close
+		// r.Body while p.client is still copying it upstream.
+		_ = http.NewResponseController(w).EnableFullDuplex()
 	}
 	res, c, done, err := p.forward(r, s, service, body, r.ContentLength)
 	defer done()

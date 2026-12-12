@@ -214,3 +214,69 @@ func TestRealGit(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadPackEarlyResponseWhileBodyInFlight(t *testing.T) {
+	chunk := bytes.Repeat([]byte("@"), 64*1024)
+	nextChunk := make(chan struct{})
+	var release sync.Once
+	releaseNext := func() { release.Do(func() { close(nextChunk) }) }
+	defer releaseNext()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Respond before reading r.Body to mirror an early-responding upstream while
+		// the proxy's outbound transport is still copying a streaming POST body.
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(chunk)
+		w.(http.Flusher).Flush()
+		select {
+		case <-nextChunk:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write(chunk)
+	}))
+	defer up.Close()
+	p := proxy(t, 4096)
+	s := open(t, p, request(up.URL))
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, err := http.NewRequest("POST", s.RemoteURL+"/git-upload-pack", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 4
+	req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+	go func() {
+		_, _ = pw.Write([]byte("00"))
+	}()
+	client := &http.Client{Timeout: 5 * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	// Read the first chunk before finishing the request body so gitproxy's server
+	// has already written headers while p.client is still waiting on r.Body.
+	first := make([]byte, 32*1024)
+	if _, err := io.ReadFull(res.Body, first); err != nil {
+		t.Fatalf("read first chunk: %v", err)
+	}
+	if _, err := pw.Write([]byte("00")); err != nil {
+		t.Fatalf("finish request body: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close request body: %v", err)
+	}
+	releaseNext()
+	rest, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read remaining pack: %v", err)
+	}
+	if got, want := len(first)+len(rest), 2*len(chunk); got != want {
+		t.Fatalf("pack length = %d, want %d", got, want)
+	}
+}

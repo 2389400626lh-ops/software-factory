@@ -149,6 +149,7 @@ func handler(r route, target string, transport http.RoundTripper) http.Handler {
 			http.Error(w, "factory: invalid gateway credentials", http.StatusForbidden)
 			return
 		}
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		proxy.ServeHTTP(w, req)
 	})
 }
