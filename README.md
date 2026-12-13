@@ -6,7 +6,7 @@
 
 [![Try the demo](docs/ui/try-demo.svg)](#try-the-demo)
 
-[Download for your OS](https://github.com/agentrail-co/software-factory/releases) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
+[Download for your OS](https://github.com/agentrail-co/software-factory/releases) · [**Join Discord**](https://discord.gg/sH6g2jAQk) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
 
 Built by [AgentRail](https://agentrail.co/?utm_source=github&utm_medium=readme&utm_campaign=software-factory) (`factory` CLI, web app, and self-hosted server). One open-source codebase runs locally with SQLite, across a team over Tailscale/Headscale, or self-hosted with Postgres RLS.
 
