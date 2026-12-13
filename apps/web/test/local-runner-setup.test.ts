@@ -6,13 +6,12 @@ import { detectRunnerPlatform, RunnerSetupInstructions } from "../src/hosted/Loc
 const commands = {
   unix: "test-unix-command",
   windows: "test-windows-command",
-  npx: "test-npx-command",
   docker: "test-container-command",
   macAppUrl:
     "agentrail://connect-runner?url=https%3A%2F%2Fhost.example.test&token=sfe_test-enrollment-token",
 };
 
-it("defaults to the visitor's desktop OS and offers npx for an unknown OS", () => {
+it("defaults to the visitor's desktop OS and offers POSIX commands for an unknown OS", () => {
   expect(detectRunnerPlatform({ platform: "Win32", userAgent: "" })).toEqual({
     tab: "windows",
     mac: false,
@@ -26,13 +25,13 @@ it("defaults to the visitor's desktop OS and offers npx for an unknown OS", () =
     mac: false,
   });
   expect(detectRunnerPlatform({ platform: "Linux armv8l", userAgent: "Android" })).toEqual({
-    tab: "npx",
+    tab: "unix",
     mac: false,
   });
 });
 
 it("shows exactly one copyable command as the selected tab changes", () => {
-  const tabs = ["unix", "windows", "npx", "docker"] as const;
+  const tabs = ["unix", "windows", "docker"] as const;
   for (const tab of tabs) {
     const markup = renderToStaticMarkup(
       createElement(RunnerSetupInstructions, {

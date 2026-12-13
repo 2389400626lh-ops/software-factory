@@ -70,7 +70,6 @@ export type CreatedRunnerResponse = {
 export type RunnerSetupCommands = {
   unix: string;
   windows: string;
-  npx: string;
   docker: string;
   macAppUrl: string;
 };

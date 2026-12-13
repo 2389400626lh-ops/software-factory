@@ -188,7 +188,6 @@ describe("hosted control plane", () => {
       setupCommands: {
         unix: "test-unix-command",
         windows: "test-windows-command",
-        npx: "test-npx-command",
         docker: "test-container-command",
         macAppUrl:
           "agentrail://connect-runner?url=https%3A%2F%2Fhost.example.test&token=sfe_test-enrollment-token",

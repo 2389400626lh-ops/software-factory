@@ -181,9 +181,21 @@ function vendoredRecordProblems(): string[] {
   const vendoredDir = "apps/web/src/components/ui";
   if (!existsSync(join(ROOT, vendoredDir))) return [];
   const thirdParty = readFileSync(join(ROOT, "THIRD_PARTY.md"), "utf8");
-  return thirdParty.includes(`${vendoredDir}/`)
-    ? []
-    : [`vendored code in ${vendoredDir}/ is not recorded in THIRD_PARTY.md`];
+  const registry = JSON.parse(
+    readFileSync(join(ROOT, "apps/web/affectui.lock.json"), "utf8"),
+  ) as Record<string, { tier: string }>;
+  const count = (tier: string) =>
+    Object.values(registry).filter((item) => item.tier === tier).length;
+  return [
+    `${vendoredDir}/`,
+    `affectUI free items (${count("free")} components)`,
+    `affectUI Pro items (${count("pro")} components)`,
+    "Permission is hereby granted",
+    "Copyright (c) 2020, Juan Font",
+    "Copyright (c) 2020 Tailscale Inc & contributors",
+  ]
+    .filter((text) => !thirdParty.includes(text))
+    .map((text) => `missing from THIRD_PARTY.md: ${text}`);
 }
 
 function main(): void {

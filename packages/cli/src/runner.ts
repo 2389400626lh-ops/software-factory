@@ -252,7 +252,21 @@ export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
       if (raw) url = parseOrigin(raw);
       if (!token?.trim()) {
         // No token given: use the credential `factory runner login` or `enroll` saved.
-        const saved = await savedCredential(credentials(), url);
+        const store = credentials();
+        let saved = await savedCredential(store, url);
+        // The runner image receives a single-use token on first start. Bind it to
+        // the configured origin, never a command-line override. Restarts reuse the saved token.
+        if (
+          !saved &&
+          url &&
+          !args.url &&
+          io.env.FACTORY_ENROLL_TOKEN &&
+          isTruthyFlag(io.env.FACTORY_PREISOLATED)
+        ) {
+          const result = await account({ op: "enroll", url }, { ...io, out: () => {} }, store);
+          if (result !== 0) return result;
+          saved = await savedCredential(store, url);
+        }
         if (saved) {
           url = saved.url;
           token = saved.token;
@@ -316,7 +330,11 @@ export async function runner(args: RunnerArgs, io: RunnerIo): Promise<number> {
       );
       return 0;
     }
-    if (url && token) await runHosted(args, io, url, token, isolation, workspaceDir);
+    if (url && token) {
+      const env = { ...io.env };
+      delete env.FACTORY_ENROLL_TOKEN;
+      await runHosted(args, { ...io, env }, url, token, isolation, workspaceDir);
+    }
     return 0;
   } catch (error) {
     if (io.signal?.aborted) return 0;

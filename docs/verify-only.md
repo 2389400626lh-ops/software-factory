@@ -14,10 +14,11 @@ There are three ways to run it:
 
 ## Set up a repository
 
-From a software-factory checkout (until release archives are published, alias the CLI as the [README](../README.md) shows):
+From a software-factory checkout (until release archives are published, define the shell function as the [README](../README.md) shows):
 
 ```sh
-alias factory="bun $PWD/packages/cli/src/bin.ts"
+factory_root="$PWD"
+factory() { bun "$factory_root/packages/cli/src/bin.ts" "$@"; }
 cd /path/to/your-repo
 factory init --verify-only     # writes .factory/ with a verify workflow and gates
 factory baseline               # runs the command gates once on your current commit
@@ -42,6 +43,8 @@ intake:
 A pull request matches on any listed label (case-insensitive) or any author glob. A source with neither list matches every pull request. The full matching rules are in [`packages/verify/README.md`](../packages/verify/README.md).
 
 ## Local mode: `factory gate run --base`
+
+Commit the generated `.factory/` on the base branch before testing a change. The default Docker verifier uses its pinned Gitleaks image. For trusted local commands, [install the pinned scanner and export `FACTORY_GITLEAKS_PATH`](../README.md#option-b-run-gates-locally-on-your-own-repo-no-github-app-needed). The verifier rejects unrecognized executable checksums.
 
 Local mode checks the diff between two commits of the repository you are in. It needs no GitHub App, no token and no pull request.
 

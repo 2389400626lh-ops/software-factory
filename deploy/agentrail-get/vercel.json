@@ -1,30 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "outputDirectory": "dist",
+  "buildCommand": null,
+  "installCommand": null,
   "rewrites": [
     {
       "source": "/",
       "has": [{ "type": "host", "value": "get.agentrail.co" }],
-      "destination": "https://raw.githubusercontent.com/agentrail-co/software-factory/main/install/install.sh"
-    },
-    {
-      "source": "/install.ps1",
-      "has": [{ "type": "host", "value": "get.agentrail.co" }],
-      "destination": "https://raw.githubusercontent.com/agentrail-co/software-factory/main/install/install.ps1"
-    },
-    {
-      "source": "/factory/v1beta1/:file",
-      "has": [{ "type": "host", "value": "schemas.agentrail.co" }],
-      "destination": "https://raw.githubusercontent.com/agentrail-co/software-factory/main/schemas/v1beta1/:file"
-    },
-    {
-      "source": "/packs/perf/v1/:file",
-      "has": [{ "type": "host", "value": "schemas.agentrail.co" }],
-      "destination": "https://raw.githubusercontent.com/agentrail-co/software-factory/main/packs/perf/skills/perf/schemas/:file"
-    },
-    {
-      "source": "/packs/design/:file",
-      "has": [{ "type": "host", "value": "schemas.agentrail.co" }],
-      "destination": "https://raw.githubusercontent.com/agentrail-co/software-factory/main/packs/design/skills/design/schemas/:file"
+      "destination": "/install.sh"
     }
   ]
 }

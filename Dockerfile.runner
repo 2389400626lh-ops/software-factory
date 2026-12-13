@@ -31,6 +31,8 @@ COPY --parents ./apps/*/package.json ./packages/*/package.json ./spikes/*/packag
 FROM manifests AS factory-build
 ARG TARGETARCH
 RUN bun install --frozen-lockfile
+COPY LICENSE NOTICE THIRD_PARTY.md /notices/
+COPY --parents ./scripts/release/notices.ts ./scripts/release/licenses ./packages/cel/licenses ./
 COPY --parents ./packages/*/src ./packages/workflow/templates ./schemas ./tsconfig.base.json ./
 RUN case "${TARGETARCH}" in \
       amd64) bun_target=bun-linux-x64 ;; \
@@ -38,7 +40,9 @@ RUN case "${TARGETARCH}" in \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
     bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
-      --target="${bun_target}" packages/cli/src/bin.ts --outfile /out/factory
+      --target="${bun_target}" --metafile=/tmp/cli.json packages/cli/src/bin.ts --outfile /out/factory && \
+    bun scripts/release/notices.ts /tmp/cli.json > /notices/CLI.txt && \
+    bun -p 'require("./packages/cli/package.json").version' > /out/version
 
 # factory-net (git proxy and egress gateway), statically linked.
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS net-build
@@ -47,8 +51,12 @@ WORKDIR /src
 COPY go/factory-net/go.mod go/factory-net/go.sum ./
 RUN go mod download
 COPY go/factory-net/ ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
-    go build -trimpath -ldflags="-s -w" -o /out/factory-net ./cmd/factory-net
+COPY --from=manifests /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=factory-build /out/version /tmp/version
+COPY scripts/release/notices.ts /tmp/notices.ts
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
+RUN bun /tmp/notices.ts > /out-net-notices.txt && \
+    go build -trimpath -ldflags="-s -w -X main.version=$(cat /tmp/version)" -o /out/factory-net ./cmd/factory-net
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && \
@@ -59,6 +67,8 @@ RUN apt-get update && \
     mkdir -p /var/lib/agentrail/workspaces && \
     chown -R runner:runner /var/lib/agentrail /home/runner
 
+COPY --from=factory-build /notices/ /usr/share/doc/factory/
+COPY --from=net-build /out-net-notices.txt /usr/share/doc/factory/NET.txt
 COPY --from=factory-build /out/factory /usr/local/bin/factory
 COPY --from=net-build /out/factory-net /usr/local/bin/factory-net
 

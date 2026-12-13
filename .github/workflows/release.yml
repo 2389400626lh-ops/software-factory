@@ -3,7 +3,7 @@
 # (the `release: published` event) runs the opt-in channel jobs, each gated by a repository
 # variable so forks and unconfigured repositories skip them:
 #   ENABLE_GHCR_PUBLISH=true      push ghcr.io/agentrail-co/factory-runner (linux/amd64, linux/arm64)
-#   ENABLE_NPM_PUBLISH=true       publish agentrail-cli through npm Trusted Publishing (OIDC)
+#   ENABLE_NPM_PUBLISH=true       publish agentrail-factory through npm Trusted Publishing (OIDC)
 #   ENABLE_HOMEBREW_PUBLISH=true  open a formula PR on agentrail-co/homebrew-tap (secret HOMEBREW_TAP_TOKEN)
 name: Release
 
@@ -272,7 +272,7 @@ jobs:
             "$image:$version-amd64" "$image:$version-arm64"
 
   npm:
-    name: Publish agentrail-cli to npm
+    name: Publish agentrail-factory to npm
     if: github.event_name == 'release' && vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -23,7 +23,6 @@ const statusTone: Record<LocalRunnerView["status"], BadgeTone> = {
 const setupTabs = [
   { value: "unix", label: "macOS / Linux" },
   { value: "windows", label: "Windows" },
-  { value: "npx", label: "npm / npx" },
   { value: "docker", label: "Docker / Sandbox" },
 ] as const;
 type SetupTab = (typeof setupTabs)[number]["value"];
@@ -33,12 +32,12 @@ export function detectRunnerPlatform(nav: Pick<Navigator, "platform" | "userAgen
   mac: boolean;
 } {
   const { platform, userAgent } = nav;
-  if (/Android|iPhone|iPad|iPod|CrOS/i.test(userAgent)) return { tab: "npx", mac: false };
+  if (/Android|iPhone|iPad|iPod|CrOS/i.test(userAgent)) return { tab: "unix", mac: false };
   if (/^Win/i.test(platform) || /\bWindows\b/i.test(userAgent))
     return { tab: "windows", mac: false };
   const mac = /^Mac/i.test(platform) || /\bMacintosh\b/i.test(userAgent);
   if (mac || /\bLinux\b/i.test(`${platform} ${userAgent}`)) return { tab: "unix", mac };
-  return { tab: "npx", mac: false };
+  return { tab: "unix", mac: false };
 }
 
 export function RunnerSetupInstructions({
@@ -75,6 +74,19 @@ export function RunnerSetupInstructions({
         options={setupTabs.map((option) => ({ ...option, controls: panel }))}
       />
       <div id={panel} role="tabpanel" aria-label={platform}>
+        <p className="sf-muted">
+          {tab === "docker" ? (
+            <>
+              Build the runner image in the Software Factory checkout first with{" "}
+              <code>docker build -f Dockerfile.runner -t agentrail-factory-runner:local .</code>.
+            </>
+          ) : (
+            <>
+              Use a terminal with the Software Factory <code>factory</code> CLI installed. Leave it
+              open while the runner is active.
+            </>
+          )}
+        </p>
         <TextField
           key={tab}
           label={tab === "windows" ? "PowerShell 7 command" : "Terminal command"}

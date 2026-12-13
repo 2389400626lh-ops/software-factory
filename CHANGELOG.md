@@ -6,6 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Package the `factory` command as `agentrail-factory` for npm. The runner setup uses a locally installed CLI or locally built image. Containers can exchange a single-use enrollment token and reuse the saved credential on restart.
+- Run local secret scans with a checksum-verified Gitleaks executable selected by `FACTORY_GITLEAKS_PATH`.
+- Ship dependency notices with standalone archives, npm platform packages and the runner image.
 - Run one coordinator with workers on peer machines. Maintainers and admins can browse a read-only replica on their own machine, even when offline. The replica banner shows how stale the copy is.
 - Add people to a team directory, assign roles and groups, and bind provider identities. Use role-based and CODEOWNERS approvals with separation of duties across channels.
 - Start work from Slack commands, Linear assignments, Sentry alerts and PagerDuty incidents. Send Slack approval cards, mobile web push and signed outbound webhooks. Receive push intake directly or through the webhook relay.
@@ -34,11 +37,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Reject requests for a workspace that no longer matches the active workspace. Verify runner changes independently before approval and honor dismissed GitHub reviews.
 - Upstream credentials stay at the coordinator. Workers and sandboxes use scoped grants. The secret guard redacts keys and values, including Slack, Linear and Tailscale credential shapes.
 - Forged intake and unauthorized approvals are refused server-side. Full replicas contain restricted data and are reserved for maintainers and admins.
 
 ### Known limitations
 
+- macOS preview binaries use ad hoc signatures. Developer ID signing, notarization and Windows Authenticode are pending.
 - One coordinator writes for the team. There is no standby, promotion or handoff. If its machine goes away, the team waits for it to return with its store. Replicas can browse their last synced copy. Restoring a coordinator from a backup is unsupported. Replicas stop on a restored store, and effects after the backup may run again.
 - A lookup effect can duplicate if the provider commits the first call more than two minutes after the factory lost track of it. If the outcome cannot be settled, a person reviews the block. Notifications are delivered at least once.
 - Workers connect over a Unix socket or factory-net on a tailnet. HTTPS peer transport serves replica sync and enrolment only. Start factory-net separately.
@@ -61,7 +66,7 @@ These paths pass on recorded fixtures, fakes and local Docker, but haven't yet b
 - MCP with a real OAuth server and hosted client metadata (CIMD) through PKCE, filtered tools, remote Docker and the local Factory MCP claim and submit flow. Linux Docker and the real worker egress path. OpenCode and Pi against their live harnesses.
 - Live fanout of three, spawn with dependencies, a git catalog profile, previews and guidance on two tailnet machines, concurrent group-budget admission and the weekly report. A four-week team pilot, following the [pilot guide](docs/design-partners.md).
 
-## [0.1.0] - Unreleased
+## 0.1.0 development history (never published)
 
 ### Added
 

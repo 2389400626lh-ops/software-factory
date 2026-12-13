@@ -69,7 +69,7 @@ Covered by a dedicated Docker red-team suite (`packages/redteam/`) that pits a s
 
 **Prerequisites:** `git`, **[Bun](https://bun.sh) ≥ 1.4.5**, and **Node.js 24** (`.nvmrc` pins it; with nvm, run `nvm use`).
 
-> Prebuilt release archives and `npm install -g agentrail-cli` are not published yet; install from source for now. See [Troubleshooting](#troubleshooting) if anything fails.
+> Prebuilt release archives and `npm install -g agentrail-factory` are not published yet; install from source for now. See [Troubleshooting](#troubleshooting) if anything fails.
 
 ### Option A: Explore the CLI simulator and web UI demo (2 minutes, no API key or Docker)
 
@@ -78,7 +78,8 @@ git clone https://github.com/agentrail-co/software-factory.git
 cd software-factory
 bun install --frozen-lockfile
 bun run web:build
-alias factory="bun $PWD/packages/cli/src/bin.ts"
+factory_root="$PWD"
+factory() { bun "$factory_root/packages/cli/src/bin.ts" "$@"; }
 
 # Validate .factory/ and simulate a workflow offline
 factory validate
@@ -95,12 +96,28 @@ Open **http://127.0.0.1:7347** to inspect the Approval Inbox, Gate Evidence Card
 > `--isolation local` runs gate commands directly on your machine with no sandbox — use it for trusted code only. For untrusted PRs, use `--isolation docker`.
 
 ```sh
-# With the `factory` alias set from Option A:
+# In the same shell as Option A, from the Software Factory checkout
+export GITLEAKS_INSTALL_DIR="$HOME/.local/share/factory/tools"
+bash scripts/ci/install-gitleaks.sh
+export FACTORY_GITLEAKS_PATH="$GITLEAKS_INSTALL_DIR/gitleaks"
+
+# Use a trusted project with a clean main branch and at least one commit.
+# Install Python 3.12+ and your project toolchain first.
 cd /path/to/your-repo
+git switch main
 factory init --verify-only
 factory baseline --isolation local
+# Review the generated policy and land it on main (via PR if required)
+git add .factory
+git diff --cached
+git commit -m "Configure Factory verification"
+
+git switch -c try-factory
+# Make a change, stage the files you edited, and commit before running the gate.
 factory gate run --base main --head HEAD --isolation local
 ```
+
+The workflow comes from the working tree. Commit the policy on the **base branch** so the verifier can read the protected paths there. Only committed changes are checked. The pinned scanner installer supports Linux x64 and Apple Silicon macOS. Keep `FACTORY_GITLEAKS_PATH` set for local runs.
 
 For offline Docker verification (`--isolation docker`), start from one of the verifier (gates-only) Dockerfiles and layer your project's dependencies:
 - [Node/TypeScript](action/runner/Dockerfile.node) · [Python](action/runner/Dockerfile.python) · [Go](action/runner/Dockerfile.go)
@@ -177,7 +194,7 @@ Software Factory is **pre-1.0** (source version `0.2.0`, unreleased). The `facto
 | --- | --- |
 | `bun run web:build` fails with `SyntaxError: ... 'node:util' does not provide an export named 'styleText'` | Node is older than 24. Run `nvm use` in the repo, or install Node 24, then rebuild. |
 | `bun install --frozen-lockfile` fails | Check `bun --version`. This repo requires Bun 1.4.5 or later (`bun upgrade`). |
-| `factory: command not found` | Set `alias factory="bun $PWD/packages/cli/src/bin.ts"` from your checkout directory. |
+| `factory: command not found` | Define the shell function from Option A in your Factory checkout. |
 | `factory up` can't bind port 7347 | Another process is using it. Pass `--port <n>`. |
 | Live agent runs fail at startup with a Docker or gateway error | Live agent runs require Docker, the egress gateway image, and an agent runner image containing the agent CLI (see [`action/runner/Dockerfile.agent`](action/runner/Dockerfile.agent) and [Solo Quickstart](docs/quickstart.md)). |
 

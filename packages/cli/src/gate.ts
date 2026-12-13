@@ -96,6 +96,13 @@ export function repoFromRemote(url: string): string | undefined {
   return m ? `${m[1]}/${m[2]}` : undefined;
 }
 
+// Only the operator can select a local executable. The verifier checks its bytes against
+// the pinned digests before use. Docker always reads from the pinned container image.
+function localScanner(isolation: string, rt: GateRuntime) {
+  const path = rt.env.FACTORY_GITLEAKS_PATH;
+  return isolation === "local" && path ? { gitleaksPath: resolve(rt.cwd, path) } : {};
+}
+
 async function gitOutput(cwd: string, args: string[]): Promise<string | undefined> {
   try {
     const { stdout } = await exec("git", ["-C", cwd, ...args], {
@@ -329,6 +336,7 @@ async function runLocalGatePass(
       verifier: buildVerifier({
         settings: {
           isolation: args.isolation,
+          ...localScanner(args.isolation, rt),
           containerPrefix: rt.containerPrefix ?? "agentrail-verifier",
         },
         evidence,
@@ -464,6 +472,7 @@ export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<numbe
       log: sourceVerifyLog(log.source),
       verifier: {
         isolation: args.isolation,
+        ...localScanner(args.isolation, rt),
         gitAuth,
         ...(rt.containerPrefix ? { containerPrefix: rt.containerPrefix } : {}),
       },

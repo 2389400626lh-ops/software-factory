@@ -65,13 +65,12 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
     });
     expect(/^sfr_[\w-]{43}$/.test(token)).toBe(true);
     expect(setupCommand).toBe(
-      `curl -fsSL https://get.agentrail.co | sh -s -- --enroll ${f.origin} ${enrollToken} --service`,
+      `factory runner enroll --url ${f.origin} --token ${enrollToken} && factory runner run --url ${f.origin}`,
     );
     expect(setupCommands).toEqual({
       unix: setupCommand,
-      windows: `irm https://get.agentrail.co/install.ps1 | iex; factory runner enroll --url ${f.origin} --token ${enrollToken} && factory runner service install`,
-      npx: `npx -y agentrail-cli runner enroll --url ${f.origin} --token ${enrollToken} && npx -y agentrail-cli runner run`,
-      docker: `docker run -d --restart unless-stopped -e FACTORY_URL=${f.origin} -e FACTORY_ENROLL_TOKEN=${enrollToken} ghcr.io/agentrail-co/factory-runner`,
+      windows: `factory runner enroll --url ${f.origin} --token ${enrollToken} && factory runner run --url ${f.origin}`,
+      docker: `docker run --pull=never -d --restart unless-stopped -e FACTORY_URL=${f.origin} -e FACTORY_ENROLL_TOKEN=${enrollToken} agentrail-factory-runner:local`,
       macAppUrl: `agentrail://connect-runner?url=${encodeURIComponent(f.origin)}&token=${encodeURIComponent(enrollToken)}`,
     });
     for (const command of Object.values(setupCommands)) {

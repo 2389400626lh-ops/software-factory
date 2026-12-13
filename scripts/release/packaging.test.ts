@@ -55,6 +55,8 @@ function releaseInventoryFixture(target: Target = "linux-x64") {
     "NOTICE",
     "README.md",
     "THIRD_PARTY.md",
+    "share/factory/DEPENDENCY_NOTICES.txt",
+    `${host.web}/THIRD_PARTY_WEB.md`,
     host.factory,
     host.factoryNet,
   ]) {

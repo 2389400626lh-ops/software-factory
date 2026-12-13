@@ -1,11 +1,13 @@
 # Third-party code
 
-Code copied or adapted from other projects. Each entry pins the exact commit we copied from. We never track upstream `main`.
+Code copied or adapted from other projects. Entries identify upstream revisions or registry content hashes. Release archives include `share/factory/DEPENDENCY_NOTICES.txt` for the CLI, CEL and network helper, and `share/factory/web/THIRD_PARTY_WEB.md` for the web bundle.
 
 | What | Source | Commit | License | Where it lives here |
 | ---- | ------ | ------ | ------- | ------------------- |
 | affectUI free items (37 components) | https://www.affectui.com/r/{name}.json | hashes in `apps/web/affectui.lock.json` | MIT | `apps/web/src/components/ui/` |
-| affectUI Pro items (40 components) | https://www.affectui.com/r/{name}.json (paid, needs a seat) | hashes in `apps/web/affectui.lock.json` | [affectUI Pro license](https://www.affectui.com/license): allowed inside this product with the notice at the top of each file; never published on its own, as a package, or in a UI kit or component library | `apps/web/src/components/ui/` |
+| affectUI Pro items (14 components) | https://www.affectui.com/r/{name}.json (paid, needs a seat) | hashes in `apps/web/affectui.lock.json` | [affectUI Pro license](https://www.affectui.com/license): allowed inside this product with the notice at the top of each file; never published on its own, as a package, or in a UI kit or component library | `apps/web/src/components/ui/` |
+| Bun 1.4.5 runtime notices | https://github.com/oven-sh/bun/blob/bun-v1.4.5/LICENSE.md | `a7733435cf40429e3b35c36072769df2052b80f1` | MIT and linked library licenses including JavaScriptCore | `scripts/release/licenses/bun-1.4.5.txt` |
+| saxes 6.0.0 license omitted from the npm tarball | https://github.com/lddubeau/saxes/blob/v6.0.0/LICENSE | `211fa0ebec9b628affc09219199639887174bfc3` | ISC | `scripts/release/licenses/saxes-6.0.0.txt` |
 | Go 1.24.1 | https://github.com/golang/go | `339c903a75c3fe936fb4ed6c355d15e6081d6af3` | BSD-3-Clause, IANA zone data public domain | Runtime, standard library and zone data linked into `packages/cel/src/cel.wasm.gz`. Notices in `packages/cel/licenses/`. |
 | cel-go v0.32.0 | https://github.com/cel-expr/cel-go | `f2039bc647bca407d882d90436fc8b91bab1ae62` | Apache-2.0 | Parser, checker and evaluator linked into `packages/cel/src/cel.wasm.gz`. License in `packages/cel/licenses/`. |
 | CEL spec Go bindings v0.25.1 | https://github.com/cel-expr/cel-spec | `7f3c4c513b42d471d0be9439bf5bde38f45f8404` | Apache-2.0 | Protobuf bindings linked into `packages/cel/src/cel.wasm.gz`. License in `packages/cel/licenses/`. The spike downloads the v0.26.0 suite at `21ec6f4e52e8d694687ff9ed7408d3eccbb955d7` through its Go module. |
@@ -20,3 +22,92 @@ Code copied or adapted from other projects. Each entry pins the exact commit we 
 | T3 Code `ProviderAdapterV2` interface and `OrchestrationV2ProviderCapabilities` matrix: design adapted, no code copied (rewritten in plain TypeScript, cut down) | https://github.com/pingdotgg/t3code/blob/f9b19a7f855b7e10f057cab6b4bc17ea43188623/packages/provider-core/src/server/ProviderAdapter.ts and .../packages/contracts/src/orchestrationV2.ts | f9b19a7f855b7e10f057cab6b4bc17ea43188623 | MIT | `packages/harness/src/driver.ts`, `packages/harness/src/capabilities.ts` |
 | gitleaks (container image, run by the `builtin.secret_scan` gate; not copied into the repo) | https://github.com/gitleaks/gitleaks, image `zricethezav/gitleaks` | pinned by image digest and binary SHA-256 in `packages/verifier/src/gitleaks.ts` | MIT | Pulled at run time into the verifier sandbox |
 | Electrobun 2.0.7 (the Mac app shell: launcher, core dylibs, `bspatch`, `zig-zstd`) and the Bun 1.4.4 it bundles; built by Hutch 0.30.0. Downloaded at build time with SHA-256 checks, not copied into the repo | https://github.com/blackboardsh/electrobun | release 2.0.7 (versions pinned in `apps/mac/shell/hutch.config.ts`) | MIT for the npm package and for Bun. Prebuilt Mac app bundles are not distributed yet; the downloaded release archives carry no license file, so upstream binary licensing is gated on confirmation before any Mac DMG release (ADR-0010, condition 5) | Local `apps/mac` source builds only (not committed or distributed) |
+
+## Headscale
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2020, Juan Font
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Tailscale
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2020 Tailscale Inc & contributors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## affectUI free registry components (MIT)
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

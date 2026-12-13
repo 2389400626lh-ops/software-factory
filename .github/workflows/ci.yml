@@ -275,7 +275,8 @@ jobs:
         env:
           FACTORY_SMOKE_SKIP_DOCKER: "1"
         run: |
-          bun test scripts/release/packaging.test.ts
+          node deploy/agentrail-get/stage.ts
+          bun test scripts/release
           bun scripts/release/build.ts --targets linux-x64
           bun scripts/release/smoke.ts
 

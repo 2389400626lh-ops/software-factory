@@ -32,6 +32,8 @@ import { GATE_EXIT, type GateRunArgs, parseGateArgs } from "../src/gate-args.ts"
 import { gateResolve } from "../src/gate-resolve.ts";
 import { allEvents, ledgerImport, openLog } from "../src/ledger.ts";
 import { parseLedgerArgs } from "../src/ledger-args.ts";
+import { run } from "../src/main.ts";
+import { tempRepo } from "./repos.ts";
 
 const sqliteOpen = (
   process.versions.bun
@@ -102,6 +104,24 @@ function runtime(apiUrl: string, extra: Partial<GateRuntime> = {}) {
 }
 
 describe("factory gate run", () => {
+  it("verifies the operator's local scanner checksum before executing it", async () => {
+    const local = tempRepo({ "package.json": '{"name":"demo","scripts":{"test":"exit 0"}}' });
+    try {
+      local.init();
+      expect(run(["init", "--verify-only", "--no-editor"], { cwd: local.dir }).code).toBe(0);
+      const base = local.commit();
+      local.write({ "README.md": "change" });
+      local.commit();
+      const io = runtime("", { cwd: local.dir, env: { FACTORY_GITLEAKS_PATH: "README.md" } });
+      const parsed = parseGateArgs(["run", "--base", base, "--isolation", "local"]);
+      if (parsed === "help" || !parsed.ok) throw new Error("bad test args");
+      expect(await gateRun(parsed.args, io.rt)).not.toBe(0);
+      expect(io.text()).toMatch(/error\s+secret_scan.*pinned .* executable checksum/);
+    } finally {
+      local.dispose();
+    }
+  }, 15_000);
+
   it("reports a remote HTTP judge proxy as a configuration error before any request", async () => {
     let requests = 0;
     const apiUrl = "https://forge.example.test";

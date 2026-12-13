@@ -11,7 +11,7 @@ Configuration is environment-only:
 | -------- | ------- |
 | `FACTORY_URL` | Base URL of your factory server (required). |
 | `FACTORY_RUNNER_TOKEN` | Runner token for ephemeral, stateless sandboxes. |
-| `FACTORY_ENROLL_TOKEN` | Single-use enrollment token, an alternative to the runner token. |
+| `FACTORY_ENROLL_TOKEN` | On first start with `FACTORY_PREISOLATED=1` and `FACTORY_URL`, the runner exchanges this token and saves its credential. Restarting the same container reuses that credential. A replacement container needs a new token or a persistent, private config directory. |
 | `FACTORY_WORKSPACE_DIR` | Workspace cache (default `/var/lib/agentrail/workspaces`). |
 | `FACTORY_PREISOLATED` | `1` selects `--isolation preisolated`. |
 | `FACTORY_AGENT` | `auto` (default), `claude` or `codex`; same as `--agent`. |

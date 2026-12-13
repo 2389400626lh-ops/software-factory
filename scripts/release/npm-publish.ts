@@ -18,6 +18,12 @@ function readManifest(directory: string, name: string) {
   )
     throw new Error(`Expected ${name}@${version} in ${file}`);
   if ("scripts" in manifest) throw new Error(`Unexpected scripts in ${file}`);
+  if (name === npmName) {
+    if (!("bin" in manifest) || !isDeepStrictEqual(manifest.bin, { factory: "./bin/factory.mjs" }))
+      throw new Error(`Expected only the factory command in ${file}`);
+  } else if ("bin" in manifest) {
+    throw new Error(`Unexpected command in ${file}`);
+  }
   return manifest;
 }
 

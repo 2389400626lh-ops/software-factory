@@ -15,6 +15,7 @@ Each release ships one archive per target, named `factory-<version>-<target>` wi
 | `bin/factory-net` (`bin/factory-net.exe`) | Go git proxy |
 | `share/factory/web/` | Built web app served by `factory up` |
 | `share/factory/gateway/` | Docker context for the egress gateway image |
+| `share/factory/DEPENDENCY_NOTICES.txt`, `share/factory/web/THIRD_PARTY_WEB.md` | Bundled dependency licenses |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `README.md`, `CHANGELOG.md` | License, attribution and release documentation |
 
 `factory` finds `factory-net` and `share/factory/` relative to its own resolved path, so keep the archive layout intact. A symlink to `bin/factory` works; a copy of the binary on its own does not.
@@ -29,13 +30,13 @@ Every channel installs the same archives, checked against the same `SHA256SUMS`.
 | --- | --- |
 | macOS and Linux installer | `curl -fsSL https://get.agentrail.co \| sh` |
 | Windows installer | `irm https://get.agentrail.co/install.ps1 \| iex` |
-| npm (Node 18 or later) | `npm install -g agentrail-cli` |
+| npm (Node 18 or later) | `npm install -g agentrail-factory` |
 | Homebrew (macOS, glibc Linux) | `brew install agentrail-co/tap/factory` |
 | Winget | `winget install Agentrail.Factory` |
 | Runner image | `docker pull ghcr.io/agentrail-co/factory-runner:<version>` |
 | Manual | Download an archive and `SHA256SUMS` from GitHub Releases, verify, extract and put `bin/` on `PATH` |
 
-`get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, straight from this repository's `main` branch. [deploy/agentrail-get](../deploy/agentrail-get/README.md) has the Vercel config, which also serves the JSON Schemas at `schemas.agentrail.co`.
+`get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, from a reviewed snapshot of the installers and schemas. [deploy/agentrail-get](../deploy/agentrail-get/README.md) has the Vercel config, which also serves the JSON Schemas at `schemas.agentrail.co`.
 
 `install.sh` is POSIX `sh`. It detects the OS, architecture (an x64 shell under Rosetta gets the arm64 build) and, on Linux, musl versus glibc. It downloads the archive and `SHA256SUMS` with `curl` or `wget`, verifies the archive with `sha256sum`, `shasum -a 256` or `openssl`, and stops before touching the install directories if the checksum does not match. It unpacks to `$FACTORY_PREFIX_DIR/versions/<archive directory>`, points `$FACTORY_PREFIX_DIR/current` at it and links `factory` and `factory-net` into `$FACTORY_INSTALL_DIR`, then prints the `PATH` line to add if that directory is not on `PATH`.
 
@@ -100,12 +101,14 @@ Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its
 
 ## Cut a release
 
+Before tagging, review `share/factory/DEPENDENCY_NOTICES.txt` and `share/factory/web/THIRD_PARTY_WEB.md` in the built archives. The build reads the Bun compiler graph and the target-specific Go dependencies. New Bun releases require a matching upstream license file in `scripts/release/licenses/`. Confirm the corresponding sources and relinking instructions for [Bun and its linked libraries](https://bun.com/docs/project/license) are available with the release. Keep the Mac app distribution gate in ADR-0010 separate.
+
 The release workflow is [.github/workflows/release.yml](../.github/workflows/release.yml). A `v<version>` tag builds and drafts; publishing the draft runs the opt-in distribution jobs.
 
 1. **Owner.** Confirm the version in `packages/cli/package.json`. Bump it if needed and regenerate `bun.lock` with Bun when the workspace version changes.
 2. **Owner.** Date the changelog entry and confirm it describes what actually ships.
 3. **Owner.** Verify `bun run ui:check` and `bun run license:check` pass, and confirm the archive includes `LICENSE`, `NOTICE`, and `THIRD_PARTY.md` attribution for bundled UI components, npm dependencies, Bun runtime and Go dependencies. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
-4. **Owner, once.** Protect `v*` tags with rulesets before the first tag. Restrict tag creation to release owners. Block updates and deletions in a separate ruleset with no bypass actors. The workflow is active as soon as it is on `main`.
+4. **Owner, once.** Verify both active `v*` tag rulesets before the first tag. Only repository admins may create release tags. Block updates and deletions in a separate ruleset with no bypass actors. The workflow is active as soon as it is on `main`.
 5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds all eight archives on `macos-15` (Darwin), `ubuntu-latest` (glibc and musl Linux) and `windows-latest` (Windows), runs the packaging and installer tests and the host smoke test on each, attests provenance for every `.tar.gz` and `.zip`, and creates a draft release. The draft carries the archives, one combined `SHA256SUMS`, the Homebrew formula `factory.rb` and the three Winget manifests (also kept as the `factory-package-manifests` workflow artifact). A manual run must target the same existing tag.
 6. **Owner.** Review the draft, verify all eight archives, their checksum file and attestations, then publish the draft.
 7. **Automatic, opt-in.** Publishing the draft triggers the jobs below. Each runs only when its repository variable is `true`, so forks and unconfigured repositories skip it.
@@ -113,11 +116,11 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 | Variable | Job | Setup it needs |
 | --- | --- | --- |
 | `ENABLE_GHCR_PUBLISH` | Builds `Dockerfile.runner` natively on amd64 and arm64 runners, pushes `ghcr.io/agentrail-co/factory-runner:<version>-<arch>`, then combines them into `:<version>` and, for a full release, `:latest` | Allow the workflow's `GITHUB_TOKEN` to write the `factory-runner` package |
-| `ENABLE_NPM_PUBLISH` | Downloads and re-verifies the published archives, stages them with `scripts/release/npm-stage.ts` and publishes `agentrail-cli` and its eight platform packages with `scripts/release/npm-publish.ts --provenance` (dist-tag `next` for a prerelease) | Configure npm Trusted Publishing for each package with this repository and `release.yml` |
+| `ENABLE_NPM_PUBLISH` | Downloads and re-verifies the published archives, stages them with `scripts/release/npm-stage.ts` and publishes `agentrail-factory` and its eight platform packages with `scripts/release/npm-publish.ts --provenance` (dist-tag `next` for a prerelease) | Verify ownership of all nine names and configure npm Trusted Publishing for each package with this repository and `release.yml` |
 | `ENABLE_HOMEBREW_PUBLISH` | Opens a pull request on `agentrail-co/homebrew-tap` that writes `Formula/factory.rb` (full releases only) | Secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with contents and pull request write access to the tap only |
 
 8. **Owner.** Winget submissions are manual for now. Copy the three manifests from the release into a fork of `microsoft/winget-pkgs` under `manifests/a/Agentrail/Factory/<version>/`, validate them with `winget validate`, and open the pull request.
-9. **Owner.** Check that `https://get.agentrail.co` and `https://get.agentrail.co/install.ps1` serve the installers from `main`, and that they install the release you just published.
+9. **Owner.** Deploy the [reviewed installer and schema snapshot](../deploy/agentrail-get/README.md). Check that `https://get.agentrail.co` and `https://get.agentrail.co/install.ps1` serve the installers from the tagged commit, and that they install the release you just published.
 
 ## Mac app DMG
 

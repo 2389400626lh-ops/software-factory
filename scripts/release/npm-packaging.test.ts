@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -17,17 +18,17 @@ import { writeTarGz, writeZipArchive } from "./build.ts";
 import { hostTarget, layout, ROOT, type Target, version } from "./layout.ts";
 
 const matrix = [
-  ["darwin-arm64", "darwin", "arm64", undefined, "agentrail-cli-darwin-arm64"],
-  ["darwin-x64", "darwin", "x64", undefined, "agentrail-cli-darwin-x64"],
-  ["linux-x64", "linux", "x64", "glibc", "agentrail-cli-linux-x64-gnu"],
-  ["linux-arm64", "linux", "arm64", "glibc", "agentrail-cli-linux-arm64-gnu"],
-  ["linux-x64-musl", "linux", "x64", "musl", "agentrail-cli-linux-x64-musl"],
-  ["linux-arm64-musl", "linux", "arm64", "musl", "agentrail-cli-linux-arm64-musl"],
-  ["windows-x64", "win32", "x64", undefined, "agentrail-cli-win32-x64"],
-  ["windows-arm64", "win32", "arm64", undefined, "agentrail-cli-win32-arm64"],
+  ["darwin-arm64", "darwin", "arm64", undefined, "agentrail-factory-darwin-arm64"],
+  ["darwin-x64", "darwin", "x64", undefined, "agentrail-factory-darwin-x64"],
+  ["linux-x64", "linux", "x64", "glibc", "agentrail-factory-linux-x64-gnu"],
+  ["linux-arm64", "linux", "arm64", "glibc", "agentrail-factory-linux-arm64-gnu"],
+  ["linux-x64-musl", "linux", "x64", "musl", "agentrail-factory-linux-x64-musl"],
+  ["linux-arm64-musl", "linux", "arm64", "musl", "agentrail-factory-linux-arm64-musl"],
+  ["windows-x64", "win32", "x64", undefined, "agentrail-factory-win32-x64"],
+  ["windows-arm64", "win32", "arm64", undefined, "agentrail-factory-win32-arm64"],
 ] as const;
 
-const meta = "agentrail-cli";
+const meta = "agentrail-factory";
 const bin = "bin/factory.mjs";
 const launcher = join(ROOT, "packages/npm-dist", meta, bin);
 const stageScript = join(import.meta.dirname, "npm-stage.ts");
@@ -52,6 +53,8 @@ async function fixture(release: string, target: Target) {
     LICENSE: "Apache-2.0",
     NOTICE: "notice",
     "THIRD_PARTY.md": "third party",
+    "share/factory/DEPENDENCY_NOTICES.txt": "bundle",
+    [`${paths.web}/THIRD_PARTY_WEB.md`]: "web",
     "README.md": "# Release",
   };
   for (const [file, content] of Object.entries(files)) {
@@ -100,6 +103,7 @@ it("stages every archive and validates all manifests before reporting publish or
     expect(pkg).toMatchObject({ name, version, license: "Apache-2.0", os: [os], cpu: [arch] });
     expect(pkg.libc).toEqual(libc ? [libc] : undefined);
     expect(pkg.scripts).toBeUndefined();
+    expect(pkg.bin).toBeUndefined();
     expect(pkg.optionalDependencies).toBeUndefined();
     for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY.md", "README.md"])
       expect(statSync(join(out, name, file)).isFile()).toBe(true);
@@ -119,8 +123,8 @@ it("stages every archive and validates all manifests before reporting publish or
     name: meta,
     version,
     license: "Apache-2.0",
-    bin: { factory: "./bin/factory.mjs", agentrail: "./bin/factory.mjs" },
   });
+  expect(pkg.bin).toEqual({ factory: "./bin/factory.mjs" });
   expect(pkg.optionalDependencies).toEqual(deps);
   expect(pkg.scripts).toBeUndefined();
 
@@ -144,6 +148,18 @@ it("stages every archive and validates all manifests before reporting publish or
     ),
   );
 
+  // A stale launcher must never overwrite commands owned by another package.
+  const wrapper = join(out, meta, "package.json");
+  writeFileSync(
+    wrapper,
+    JSON.stringify({ ...pkg, bin: { ...pkg.bin, agentrail: "./bin/factory.mjs" } }),
+  );
+  const collision = spawnSync(process.execPath, [publishScript, ...args], { encoding: "utf8" });
+  expect(collision.status).toBe(1);
+  expect(collision.stdout).toBe("");
+  expect(collision.stderr).toContain("only the factory command");
+  writeFileSync(wrapper, JSON.stringify(pkg));
+
   const badName = matrix[7][4];
   const badPath = join(out, badName, "package.json");
   writeFileSync(badPath, JSON.stringify({ ...manifest(out, badName), version: "0.0.0-invalid" }));
@@ -157,7 +173,7 @@ it("stages every archive and validates all manifests before reporting publish or
 });
 
 it.skipIf(process.platform === "win32")(
-  "packs a selected target and runs both installed aliases with lifecycle scripts disabled",
+  "packs a selected target and runs only the factory command with lifecycle scripts disabled",
   async () => {
     const target = hostTarget();
     const platform = matrix.find(([entry]) => entry === target)?.[4];
@@ -189,6 +205,8 @@ it.skipIf(process.platform === "win32")(
               "LICENSE",
               "NOTICE",
               "THIRD_PARTY.md",
+              "share/factory/DEPENDENCY_NOTICES.txt",
+              `${layoutPaths.web}/THIRD_PARTY_WEB.md`,
               "README.md",
             ];
       for (const file of [...expected, "package.json"]) expect(files.has(file)).toBe(true);
@@ -217,14 +235,13 @@ it.skipIf(process.platform === "win32")(
     );
 
     const args = ["runner", "two words", "--", "literal&"];
-    for (const alias of ["factory", "agentrail"]) {
-      const result = spawnSync(join(project, "node_modules/.bin", alias), args, {
-        encoding: "utf8",
-      });
-      expect(result.stderr).toBe("");
-      expect(result.status).toBe(37);
-      expect(JSON.parse(result.stdout)).toEqual(args);
-    }
+    expect(existsSync(join(project, "node_modules/.bin/agentrail"))).toBe(false);
+    const linked = spawnSync(join(project, "node_modules/.bin", "factory"), args, {
+      encoding: "utf8",
+    });
+    expect(linked.stderr).toBe("");
+    expect(linked.status).toBe(37);
+    expect(JSON.parse(linked.stdout)).toEqual(args);
     const installedLauncher = join(project, "node_modules", meta, bin);
     const result = spawnSync(process.execPath, [installedLauncher, ...args], { encoding: "utf8" });
     expect(result.status).toBe(37);

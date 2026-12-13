@@ -87,7 +87,8 @@ in-container lifetime ends.
   The Docker provider sources the executable from a digest-pinned OCI image
   and validates its SHA-256 before transfer. For an offline worker or the local
   provider, `gitleaksPath` points to a verified executable from that image
-  (Linux amd64 or arm64) or the CI install script (macOS arm64). Raw findings
+  (Linux amd64 or arm64) or the CI install script (macOS arm64 or Linux amd64).
+  For local CLI gates, set `FACTORY_GITLEAKS_PATH` to that file. Raw findings
   remain inside the scanner sandbox. Only the path and line become findings
   evidence. A scanner error or an incomplete changed-file diff prevents a
   passing result.

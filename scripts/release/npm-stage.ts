@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import template from "../../packages/npm-dist/agentrail-cli/package.json" with { type: "json" };
+import template from "../../packages/npm-dist/agentrail-factory/package.json" with { type: "json" };
 import { archiveEntries, layout, ROOT, selectTargets, TARGETS, version } from "./layout.ts";
 import { extractArchive } from "./smoke.ts";
 
@@ -27,7 +27,7 @@ export const platformPackages = TARGETS.map((target) => {
     manifest: {
       name,
       version,
-      description: `Agentrail CLI binaries for ${os} ${paths.arch}${paths.libc ? ` (${paths.libc})` : ""}`,
+      description: `Software Factory CLI binaries for ${os} ${paths.arch}${paths.libc ? ` (${paths.libc})` : ""}`,
       license: template.license,
       repository: template.repository,
       os: [os],
@@ -79,6 +79,8 @@ function main() {
         "LICENSE",
         "NOTICE",
         "THIRD_PARTY.md",
+        "share/factory/DEPENDENCY_NOTICES.txt",
+        `${paths.web}/THIRD_PARTY_WEB.md`,
         "README.md",
       ]) {
         if (!lstatSync(join(prefix, file)).isFile())

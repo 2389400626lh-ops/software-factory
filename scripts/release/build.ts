@@ -28,6 +28,7 @@ import {
   type Target,
   version,
 } from "./layout.ts";
+import { cliNotices, netNotices } from "./notices.ts";
 import { writeZip } from "./zip.ts";
 
 const GO_MODULE = join(ROOT, "go/factory-net");
@@ -86,6 +87,8 @@ function buildTarget(stage: string, target: Target) {
   const prefix = join(stage, paths.directory);
   const binary = join(prefix, paths.factory);
   const net = join(prefix, paths.factoryNet);
+  const meta = join(stage, "cli-meta.json");
+  const env = { ...process.env, CGO_ENABLED: "0", GOOS: paths.goos, GOARCH: paths.goarch };
   mkdirSync(dirname(binary), { recursive: true });
   run(
     "go",
@@ -99,13 +102,14 @@ function buildTarget(stage: string, target: Target) {
       "./cmd/factory-net",
     ],
     GO_MODULE,
-    { ...process.env, CGO_ENABLED: "0", GOOS: paths.goos, GOARCH: paths.goarch },
+    env,
   );
   run(
     "bun",
     [
       "build",
       "--compile",
+      `--metafile=${meta}`,
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
       `--target=${paths.bunTarget}`,
@@ -114,6 +118,11 @@ function buildTarget(stage: string, target: Target) {
       binary,
     ],
     ROOT,
+  );
+  mkdirSync(join(prefix, "share/factory"), { recursive: true });
+  writeFileSync(
+    join(prefix, "share/factory/DEPENDENCY_NOTICES.txt"),
+    cliNotices(ROOT, meta) + netNotices(GO_MODULE, env),
   );
   if (paths.os === "darwin") {
     const identity = signingIdentity();

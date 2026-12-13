@@ -20,11 +20,22 @@ export function smoke(): void {
   if (hasImage()) throw new Error(`remove the existing smoke image ${TAG} before running`);
   try {
     run(["build", "-f", "Dockerfile.runner", "--target", "runtime", "-t", TAG, "."]);
-    const output = run(["run", "--rm", "--entrypoint", "factory", TAG, "--version"], "pipe").trim();
-    if (!output.includes(version)) {
-      throw new Error(`expected "factory --version" to report ${version}, got: ${output}`);
+    for (const program of ["factory", "factory-net"]) {
+      const output = run(["run", "--rm", "--entrypoint", program, TAG, "--version"], "pipe").trim();
+      if (!output.includes(version)) {
+        throw new Error(`expected "${program} --version" to report ${version}, got: ${output}`);
+      }
+      console.log(`ok: ${TAG} reports ${program} ${output}`);
     }
-    console.log(`ok: ${TAG} reports factory ${output}`);
+    run([
+      "run",
+      "--rm",
+      "--entrypoint",
+      "sh",
+      TAG,
+      "-c",
+      "cd /usr/share/doc/factory && test -s CLI.txt && test -s NET.txt && test -s THIRD_PARTY.md",
+    ]);
   } finally {
     if (hasImage()) run(["image", "rm", TAG]);
   }

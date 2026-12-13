@@ -15,7 +15,7 @@ How should Software Factory distribute the CLI and local/remote runners so users
 | ------ | --- | ------- |
 | Source checkout (`git clone` + `bun install` + `bun apps/hosted/src/runner-cli.ts`) | Already exists in `apps/hosted` | High friction; requires git, Bun ≥ 1.4.5, full monorepo checkout, manual `--repo-dir` editing, and exposes raw bearer tokens in shell history |
 | Standalone pure-JS npm package for hosted runner only | Small bundle (~10 KB), zero native signing needed, works on Node ≥ 22 | Splits hosted runner from `factory` CLI (`factory worker` / `factory up`); requires Node pre-installed; does not cover `factory-net` or zero-prereq containers/VMs |
-| Unified standalone `factory` CLI binary (8 OS/arch/libc targets) + multi-arch OCI image + multi-channel front-doors (`agentrail-cli` npm `optionalDependencies`, `https://get.agentrail.co`, Homebrew, Winget, GHCR, Mac app deep link) | One binary and one runner lifecycle across solo, team, hosted, and sandbox modes; zero Node/Bun runtime drift; works behind corporate proxies (`optionalDependencies`, no `postinstall`); fits ADR-0007 | Larger binary downloads (~35 MB gzipped); requires Apple Developer ID notarization and Windows Authenticode signing before public GA |
+| Unified standalone `factory` CLI binary (8 OS/arch/libc targets) + multi-arch OCI image + multi-channel front-doors (`agentrail-factory` npm `optionalDependencies`, `https://get.agentrail.co`, Homebrew, Winget, GHCR, Mac app deep link) | One binary and one runner lifecycle across solo, team, hosted, and sandbox modes; zero Node/Bun runtime drift; works behind corporate proxies (`optionalDependencies`, no `postinstall`); fits ADR-0007 | Larger binary downloads (~35 MB gzipped); requires Apple Developer ID notarization and Windows Authenticode signing before public GA |
 
 ## Evidence
 
@@ -34,7 +34,7 @@ How should Software Factory distribute the CLI and local/remote runners so users
    - Binaries: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `windows-x64`, `windows-arm64` (`.tar.gz` on Unix, `.zip` with `.exe` on Windows).
    - Multi-arch OCI image: `ghcr.io/agentrail-co/factory-runner` (`linux/amd64`, `linux/arm64`) for Docker, Kubernetes, CI, and cloud sandboxes (`FACTORY_PREISOLATED=1`).
 4. **Native 1-command distribution channels (PR-6, PR-7):**
-   - **npm (`agentrail-cli`):** Unscoped meta-package with 8 platform `optionalDependencies` (`agentrail-cli-{darwin,linux,win32}-*`), zero `postinstall` scripts, published via npm OIDC Trusted Publishing.
+   - **npm (`agentrail-factory`):** Unscoped meta-package with 8 platform `optionalDependencies` (`agentrail-factory-{darwin,linux,win32}-*`), zero `postinstall` scripts, published via npm OIDC Trusted Publishing.
    - **Zero-prereq installers (`https://get.agentrail.co`):** POSIX `install.sh` (auto-detecting OS, arch, and glibc vs musl) and PowerShell `install.ps1`, both verifying `SHA256SUMS` and supporting `--enroll` + `--service`.
    - **OS package managers:** Homebrew tap (`agentrail-co/homebrew-tap`) and Winget manifests generated automatically per tag.
 5. **Daemon lifecycle, self-update & 1-click UI (PR-8, PR-9):** Add `factory runner service` (`launchd`, `systemd`, Windows Service/Task Scheduler), `factory upgrade`, OS-aware 1-command setup tabs in `LocalRunnerSetup.tsx`, and an `agentrail://connect-runner` deep link in `apps/mac`.

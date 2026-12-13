@@ -152,6 +152,8 @@ export function checkInventory(
     "NOTICE",
     "README.md",
     "THIRD_PARTY.md",
+    "share/factory/DEPENDENCY_NOTICES.txt",
+    `${host.web}/THIRD_PARTY_WEB.md`,
     host.factory,
     host.factoryNet,
     `${host.web}/index.html`,
@@ -198,6 +200,19 @@ function main(archive: string) {
   try {
     extractArchive(archive, root);
     checkInventory(archive, root, host);
+    const share = join(root, host.directory, "share/factory");
+    const licenses = readFileSync(join(share, "DEPENDENCY_NOTICES.txt"), "utf8");
+    for (const marker of [
+      "===== Bun ",
+      "===== CEL / cel-go.LICENSE",
+      "===== ajv@",
+      "===== tailscale.com@",
+    ]) {
+      assert(licenses.includes(marker), `missing dependency notices for ${marker}`);
+    }
+    const webLicenses = readFileSync(join(share, "web/THIRD_PARTY_WEB.md"), "utf8");
+    assert.match(webLicenses, /## react - /);
+    assert.match(webLicenses, /OFL-1.1/);
     cpSync(join(ROOT, "examples"), join(root, "examples"), { recursive: true });
     if (!existsSync(join(root, host.directory, host.factory)))
       throw new Error(`expected ${host.factory} under ${host.directory} in ${archive}`);

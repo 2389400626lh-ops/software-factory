@@ -1,19 +1,18 @@
 {
-  "name": "agentrail-cli",
+  "name": "agentrail-factory",
   "version": "0.0.0",
-  "description": "Agentrail CLI and runner",
+  "description": "Software Factory CLI and runner",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/agentrail-co/software-factory.git",
-    "directory": "packages/npm-dist/agentrail-cli"
+    "directory": "packages/npm-dist/agentrail-factory"
   },
   "engines": {
     "node": ">=18"
   },
   "bin": {
-    "factory": "./bin/factory.mjs",
-    "agentrail": "./bin/factory.mjs"
+    "factory": "./bin/factory.mjs"
   },
   "files": [
     "bin/"

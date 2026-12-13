@@ -40,8 +40,8 @@ describe("factory upgrade arguments and detection", () => {
     const kind = (path: string, compiled = true) => detectInstallMethod([path], compiled);
     expect(kind("/opt/homebrew/Cellar/factory/0.1.0/bin/factory")).toBe("homebrew");
     expect(kind("/home/linuxbrew/.linuxbrew/bin/factory")).toBe("homebrew");
-    expect(kind("/usr/local/lib/node_modules/agentrail-cli-linux-x64/bin/factory")).toBe("npm");
-    expect(kind("/opt/homebrew/lib/node_modules/agentrail-cli-darwin-arm64/bin/factory")).toBe(
+    expect(kind("/usr/local/lib/node_modules/agentrail-factory-linux-x64/bin/factory")).toBe("npm");
+    expect(kind("/opt/homebrew/lib/node_modules/agentrail-factory-darwin-arm64/bin/factory")).toBe(
       "npm",
     );
     expect(kind("C:\\Users\\a\\AppData\\Local\\Microsoft\\WinGet\\Packages\\X\\factory.exe")).toBe(
@@ -49,8 +49,8 @@ describe("factory upgrade arguments and detection", () => {
     );
     expect(kind("/home/a/.agentrail/bin/factory")).toBe("standalone");
     expect(kind("/home/a/.bun/bin/bun", false)).toBe("source");
-    expect(manualUpgrade("homebrew").command).toBe("brew upgrade agentrail/tap/factory");
-    expect(manualUpgrade("npm").command).toBe("npm install -g agentrail-cli@latest");
+    expect(manualUpgrade("homebrew").command).toBe("brew upgrade agentrail-co/tap/factory");
+    expect(manualUpgrade("npm").command).toBe("npm install -g agentrail-factory@latest");
     expect(manualUpgrade("winget").command).toBe("winget upgrade Agentrail.Factory");
     expect(manualUpgrade("source").message).toContain("source checkout");
   });
@@ -335,12 +335,12 @@ describe("factory upgrade against a loopback release server", () => {
       [
         "/opt/homebrew/Cellar/factory/0.1.0/bin/factory",
         true,
-        "brew upgrade agentrail/tap/factory",
+        "brew upgrade agentrail-co/tap/factory",
       ],
       [
-        "/usr/lib/node_modules/agentrail-cli-linux-x64/bin/factory",
+        "/usr/lib/node_modules/agentrail-factory-linux-x64/bin/factory",
         true,
-        "npm install -g agentrail-cli@latest",
+        "npm install -g agentrail-factory@latest",
       ],
       [
         "C:\\Users\\a\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Agentrail\\factory.exe",

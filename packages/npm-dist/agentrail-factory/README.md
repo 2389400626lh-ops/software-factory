@@ -1,18 +1,18 @@
-# Agentrail CLI
+# Software Factory CLI
 
 Install with npm on Node.js 18 or newer.
 
 ```sh
-npm install -g agentrail-cli
+npm install -g agentrail-factory
 factory --help
 ```
 
-`agentrail` is an alias for `factory`. The package uses optional dependencies to
+This package installs only the `factory` command. It uses optional dependencies to
 install the matching native binaries for x64 and arm64 on macOS, Linux (glibc
 or musl), and Windows. Installation works with npm lifecycle scripts disabled.
 
 If npm skipped the platform package, reinstall with
-`npm install -g agentrail-cli --include=optional`. The launcher reports the
+`npm install -g agentrail-factory --include=optional`. The launcher reports the
 package name it needs. For a standalone install, visit
 [the Agentrail installer](https://get.agentrail.co).
 
@@ -31,5 +31,5 @@ Publishing requires all eight platform packages. The dry run validates the
 manifests and prints the publish order offline.
 
 To publish from a release environment with registry access, omit `--dry-run`.
-The script publishes the platform packages first and then `agentrail-cli`.
+The script publishes the platform packages first and then `agentrail-factory`.
 It accepts `--tag <distTag>`, `--registry <url>`, and `--provenance`.

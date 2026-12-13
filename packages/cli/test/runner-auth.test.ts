@@ -320,6 +320,39 @@ describe("factory runner login, enroll and logout", () => {
     expect(await store.list()).toEqual([]);
   });
 
+  it("enrolls the runner image once and reuses its saved token on restart", async () => {
+    const store = fileRunnerCredentialStore({ path: join(await tempDir(), "c.json") });
+    const once = enrollToken("E");
+    const requests: string[] = [];
+    const origin = await hosted((route, body, req) => {
+      requests.push(route);
+      if (route === "enroll" && body.token === once)
+        return [
+          200,
+          {
+            runner: { id: "runner-2", name: "container" },
+            workspaceId: "ws-2",
+            workspaceName: "Acme",
+            token: runnerToken("Y"),
+          },
+        ];
+      if (req.headers.authorization !== `Bearer ${runnerToken("Y")}`) return [401, {}];
+      return [200, route === "claim" ? { job: null } : { ok: true, workspaceName: "Acme" }];
+    });
+    const run = io(store, {
+      env: { FACTORY_PREISOLATED: "1", FACTORY_URL: origin, FACTORY_ENROLL_TOKEN: once },
+      probe: () => false,
+    });
+    expect(await command(["run", "--once", "--url", "https://other.example.test"], run)).toBe(2);
+    expect(requests).toEqual([]);
+    for (let start = 0; start < 2; start++) {
+      expect(await command(["run", "--once", "--dry-run"], run)).toBe(0);
+    }
+    expect(requests.filter((r) => r === "enroll")).toHaveLength(1);
+    expect(requests.filter((r) => r === "heartbeat")).toHaveLength(2);
+    expect([...run.lines, ...run.errors].join("")).not.toMatch(/sfr_|sfe_/);
+  });
+
   it("runs with the saved credential when no token is given and shows it in status", async () => {
     const store = fileRunnerCredentialStore({ path: join(await tempDir(), "c.json") });
     const origin = "https://runner.example.test";

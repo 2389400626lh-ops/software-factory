@@ -141,10 +141,10 @@ describe("local runner setup", () => {
 
   it("shows one-click platform commands and announces check-in", () => {
     const commands = {
-      unix: "curl -fsSL https://get.agentrail.co | sh -s -- --enroll https://factory.example sfe_test --service",
-      windows: "irm https://get.agentrail.co/install.ps1 | iex",
-      npx: "npx -y agentrail-cli runner enroll --url https://factory.example --token sfe_test",
-      docker: "ghcr.io/agentrail-co/factory-runner",
+      unix: "factory runner enroll --url https://factory.example --token sfe_test && factory runner run",
+      windows:
+        "factory runner enroll --url https://factory.example --token sfe_test && factory runner run",
+      docker: "agentrail-factory-runner:local",
       macAppUrl: "agentrail://connect-runner?url=https%3A%2F%2Ffactory.example&token=sfe_test",
     };
     const waiting = renderToStaticMarkup(

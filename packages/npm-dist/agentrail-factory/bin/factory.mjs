@@ -16,7 +16,7 @@ export function resolvePlatformPackage(platform, arch, isMusl) {
     );
   }
   const libc = platform === "linux" ? (isMusl ? "-musl" : "-gnu") : "";
-  return `agentrail-cli-${platform}-${arch}${libc}`;
+  return `agentrail-factory-${platform}-${arch}${libc}`;
 }
 
 function detectMusl() {
@@ -37,7 +37,7 @@ function detectMusl() {
 }
 
 function fail(message) {
-  console.error(`agentrail-cli: ${message}`);
+  console.error(`agentrail-factory: ${message}`);
   process.exitCode = 1;
 }
 
@@ -56,7 +56,7 @@ function run() {
     manifest = require.resolve(`${name}/package.json`);
   } catch {
     fail(
-      `Missing ${name}. Reinstall with npm install -g agentrail-cli --include=optional or visit ${installer}.`,
+      `Missing ${name}. Reinstall with npm install -g agentrail-factory --include=optional or visit ${installer}.`,
     );
     return;
   }
@@ -72,7 +72,9 @@ function run() {
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
   child.once("error", (error) => {
-    fail(`Could not run ${name}: ${error.message}. Reinstall agentrail-cli or visit ${installer}.`);
+    fail(
+      `Could not run ${name}: ${error.message}. Reinstall agentrail-factory or visit ${installer}.`,
+    );
   });
   child.once("close", (code, signal) => {
     process.removeListener("SIGINT", interrupt);
@@ -81,7 +83,7 @@ function run() {
   });
 }
 
-// npm symlinks both commands to this file on POSIX.
+// npm symlinks the factory command to this file on POSIX.
 const entry = process.argv[1];
 if (
   entry &&

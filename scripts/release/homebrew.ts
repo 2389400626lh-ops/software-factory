@@ -55,7 +55,7 @@ export function homebrewFormula({
     "  def install",
     '    bin.install "bin/factory", "bin/factory-net"',
     '    share.install "share/factory"',
-    '    doc.install "THIRD_PARTY.md"',
+    '    doc.install "THIRD_PARTY.md", "LICENSE", "NOTICE"',
     "  end",
     "",
     "  test do",

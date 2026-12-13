@@ -174,6 +174,7 @@ gate run options:
                         Default: an in-memory store, gone when the command ends.
   --isolation <kind>    docker (default) or local. local runs gate commands on this machine
                         with no isolation: only for trusted code or a throwaway CI machine.
+    Set FACTORY_GITLEAKS_PATH to the pinned gitleaks executable for local secret scans.
   --rerun               Verify a head that was already verified, ignoring cached results.
   --app <slug>          Which stored GitHub App to use when several are stored.
   --json                Print the result as JSON.

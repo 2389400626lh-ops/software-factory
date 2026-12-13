@@ -9,6 +9,7 @@ export const GITLEAKS_VERSION = "8.30.1";
 export const GITLEAKS_DOCKER_IMAGE =
   "zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f";
 const executableDigests = new Set([
+  "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509", // release Linux amd64
   "db4d43dd4ab54f047a2d18d210a8d2294e2e5cc26d1e26a299a9675916f5647d", // OCI Linux arm64
   "09d435057df51b800201bc3bbe0820554b1cac3cd98162e9e02b20c8b441b5bd", // OCI Linux amd64
   "ba52fb1bfabbcde42f032afad3d6e0b19dff8ed105229a16e7caa338bbc0e84f", // release macOS arm64

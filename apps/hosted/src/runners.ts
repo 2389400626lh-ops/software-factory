@@ -85,10 +85,9 @@ function runnerSetupCommands(origin: string, token: string) {
   const posix = safe ? origin : `'${origin.replaceAll("'", "'\\''")}'`;
   const powershell = safe ? origin : `'${origin.replaceAll("'", "''")}'`;
   return {
-    unix: `curl -fsSL https://get.agentrail.co | sh -s -- --enroll ${posix} ${token} --service`,
-    windows: `irm https://get.agentrail.co/install.ps1 | iex; factory runner enroll --url ${powershell} --token ${token} && factory runner service install`,
-    npx: `npx -y agentrail-cli runner enroll --url ${posix} --token ${token} && npx -y agentrail-cli runner run`,
-    docker: `docker run -d --restart unless-stopped -e FACTORY_URL=${posix} -e FACTORY_ENROLL_TOKEN=${token} ghcr.io/agentrail-co/factory-runner`,
+    unix: `factory runner enroll --url ${posix} --token ${token} && factory runner run --url ${posix}`,
+    windows: `factory runner enroll --url ${powershell} --token ${token} && factory runner run --url ${powershell}`,
+    docker: `docker run --pull=never -d --restart unless-stopped -e FACTORY_URL=${posix} -e FACTORY_ENROLL_TOKEN=${token} agentrail-factory-runner:local`,
     macAppUrl: `agentrail://connect-runner?url=${encodeURIComponent(origin)}&token=${encodeURIComponent(token)}`,
   };
 }

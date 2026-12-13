@@ -31,5 +31,5 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | [0025](0025-mobile-apps.md) | Native mobile review, device sessions, approval channels and push privacy | PR-M0 | accepted: go with conditions |
 | [0026](0026-phase-4-domains-and-autonomy.md) | Phase 4: Domain packs, replayable control stages, earned autonomy and self-improvement | P4-D26 | accepted: go with conditions |
 | [0027](0027-phase-5-scale-and-enterprise.md) | Phase 5: Scale & enterprise adapters (NATS, Kubernetes, native runners, forges, governance, Temporal) | P5-D27 | accepted: go with conditions |
-| [0028](0028-runner-distribution.md) | Unified cross-platform CLI and 1-click runner distribution (`agentrail-cli`, `get.agentrail.co`, 8 targets, OCI, enrollment) | DIST-PR1 | accepted: go with conditions |
+| [0028](0028-runner-distribution.md) | Unified cross-platform CLI and 1-click runner distribution (`agentrail-factory`, `get.agentrail.co`, 8 targets, OCI, enrollment) | DIST-PR1 | accepted: go with conditions |
 | [0029](0029-routers-config-studio-benchmarks.md) | Declarative model routers, Web Config Studio, and Benchmark Pareto UI | Parity-29 | accepted |

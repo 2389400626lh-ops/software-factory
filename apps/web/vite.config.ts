@@ -16,6 +16,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: {
+    license: { fileName: "THIRD_PARTY_WEB.md" },
     rolldownOptions: {
       output: {
         codeSplitting: {

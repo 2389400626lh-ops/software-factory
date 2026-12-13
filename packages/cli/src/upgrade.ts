@@ -26,8 +26,8 @@ const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 export type InstallKind = "homebrew" | "npm" | "winget" | "source" | "standalone";
 
 const managers: Record<"homebrew" | "npm" | "winget", { command: string; name: string }> = {
-  homebrew: { name: "Homebrew", command: "brew upgrade agentrail/tap/factory" },
-  npm: { name: "npm", command: "npm install -g agentrail-cli@latest" },
+  homebrew: { name: "Homebrew", command: "brew upgrade agentrail-co/tap/factory" },
+  npm: { name: "npm", command: "npm install -g agentrail-factory@latest" },
   winget: { name: "winget", command: "winget upgrade Agentrail.Factory" },
 };
 
@@ -46,7 +46,7 @@ export function manualUpgrade(kind: Exclude<InstallKind, "standalone">): {
   const { name, command } = managers[kind];
   return {
     command,
-    message: `This factory is managed by ${name}. Run \`${command}\` instead.${kind === "npm" ? " (or `npx agentrail-cli@latest`)" : ""}`,
+    message: `This factory is managed by ${name}. Run \`${command}\` instead.${kind === "npm" ? " (or `npx agentrail-factory@latest`)" : ""}`,
   };
 }
 
