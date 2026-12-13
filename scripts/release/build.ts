@@ -14,7 +14,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
 import { createGzip } from "node:zlib";
@@ -170,9 +170,20 @@ export async function writeTarGz(stage: string, directory: string, output: strin
       ]
     : ["--owner=root:0", "--group=root:0"];
   try {
+    // Git for Windows ships GNU tar, which interprets a drive letter as a remote host.
     run(
       "tar",
-      ["-cf", tar, "--format", "ustar", ...owners, "--no-recursion", "--null", "-T", manifest],
+      [
+        "-cf",
+        basename(tar),
+        "--format",
+        "ustar",
+        ...owners,
+        "--no-recursion",
+        "--null",
+        "-T",
+        basename(manifest),
+      ],
       stage,
     );
     await pipeline(createReadStream(tar), createGzip({ level: 9 }), createWriteStream(output));

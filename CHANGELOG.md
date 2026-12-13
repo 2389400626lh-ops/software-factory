@@ -2,7 +2,9 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 0.2.0 — 2026-12-13
+## 0.2.1 — 2026-12-13
+
+This is the first public release. The 0.2.0 build stopped during Windows packaging, before any release was published. This version fixes Windows archive checks and adds a native Windows build and smoke test to pull request CI.
 
 ### Added
 
@@ -49,7 +51,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Workers connect over a Unix socket or factory-net on a tailnet. HTTPS peer transport serves replica sync and enrolment only. Start factory-net separately.
 - The relay can read delivery bodies. A delivery evicted before the coordinator pulls it is lost and recorded as lost. The relay's timestamps are untrusted.
 - Slack and Linear requesters need directory accounts. Privileged GitHub and tailnet bindings need stable provider IDs. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
-- Joining means watching and sending guidance. Taking over a sandbox, and previews during approval review, aren't part of 0.2.0. Tailnet policy must allow access to the worker's preview ports.
+- Joining means watching and sending guidance. Taking over a sandbox, and previews during approval review, aren't part of 0.2.1. Tailnet policy must allow access to the worker's preview ports.
 
 ### Upgrade notes
 

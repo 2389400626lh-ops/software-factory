@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in contributing to Software Factory. The project is under active pre-1.0 development (current version `0.2.0`), and we welcome bug reports, design feedback, documentation improvements, and pull requests.
+Thanks for your interest in contributing to Software Factory. The project is under active pre-1.0 development (current version `0.2.1`), and we welcome bug reports, design feedback, documentation improvements, and pull requests.
 
 Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating, and report security vulnerabilities privately via [SECURITY.md](SECURITY.md).
 

@@ -11,7 +11,7 @@ import {
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { gatewayInputs } from "./build.ts";
 import {
   DEFAULT_OUT,
@@ -114,15 +114,26 @@ export function muslTarget(arch: string = process.arch): "linux-x64-musl" | "lin
 /** Archive member paths without trailing slashes, for `.tar.gz` and `.zip` alike. */
 export function archiveListing(archive: string): string[] {
   if (archive.endsWith(".zip")) return readZip(archive).map((entry) => entry.name);
-  return execFileSync("tar", ["-tzf", archive], { encoding: "utf8" })
+  // GNU tar escapes UTF-8 bytes as octal in the C locale, including on Git for Windows.
+  // bsdtar does not support --quoting-style.
+  const gnu = execFileSync("tar", ["--version"], { encoding: "utf8" }).includes("GNU tar");
+  const flags = gnu ? ["--quoting-style=literal"] : [];
+  return execFileSync("tar", [...flags, "-tzf", basename(archive)], {
+    cwd: dirname(archive),
+    encoding: "utf8",
+  })
     .trimEnd()
-    .split("\n")
+    .split(/\r?\n/)
     .map((entry) => entry.replace(/\/$/, ""));
 }
 
 export function extractArchive(archive: string, destination: string) {
   if (archive.endsWith(".zip")) extractZip(archive, destination);
-  else execFileSync("tar", ["-xzf", archive, "-C", destination], { stdio: "inherit" });
+  else
+    execFileSync("tar", ["-xzf", basename(archive), "-C", resolve(destination)], {
+      cwd: dirname(archive),
+      stdio: "inherit",
+    });
 }
 
 /** Check the release layout against the web assets from the same build. */
@@ -172,7 +183,8 @@ export function checkInventory(
   for (const file of files) {
     let path = join(host.directory, file);
     while (path !== ".") {
-      expected.add(path);
+      // Archive members use forward slashes on every host.
+      expected.add(path.split(sep).join("/"));
       path = dirname(path);
     }
   }

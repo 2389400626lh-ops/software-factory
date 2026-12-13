@@ -253,7 +253,7 @@ describe.skipIf(!pwsh)("install.ps1", () => {
     } finally {
       served.server.close();
     }
-  });
+  }, 30_000);
 });
 
 /** SHA256SUMS for all eight targets with distinct, recognisable hashes. */

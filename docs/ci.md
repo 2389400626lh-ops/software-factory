@@ -19,8 +19,8 @@ selects the remaining jobs.
 | `docs` | Listed prose files only | None |
 | `web` | Web source, tests, public assets or affectUI notice inputs | Typecheck, shard coverage, notices, licenses, both app test runners and Vite |
 | `mobile` | Mobile app, source or tests | Typecheck, shard coverage, notices, licenses and both app test runners |
-| `deploy` | Static site Vercel configuration | JSON validation, Linux release archive and smoke tests |
-| `full` | Everything else, including CI, shared packages, lockfiles and executable docs | All regular shards, integrations and the Linux release archive, which builds the web app |
+| `deploy` | Static site Vercel configuration | JSON validation, Linux and Windows release archives and smoke tests |
+| `full` | Everything else, including CI, shared packages, lockfiles and executable docs | All regular shards, integrations and Linux and Windows release builds, including the web app |
 
 Listed prose can accompany a scoped change. Keep test inputs such as
 `docs/quickstart.md`, the credentials matrix and decision records out of the
@@ -45,7 +45,7 @@ itself. Mobile CI is separate from the required aggregate.
 | `test-node` | Vitest on Node 24, four shards | full | `node scripts/ci/test-shard.ts node N/4` |
 | `test-bun` | Bun's own runner, three shards | full | `node scripts/ci/test-shard.ts bun N/3` |
 | `app-check` | Focused app tests on Node and Bun, plus Vite for web | web, mobile | `bun run test "apps/$APP/"`, `bun test "./apps/$APP/"`, `bun run web:build` |
-| `release-build` | The packaging tests, then build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | full, deploy | `bun test scripts/release/packaging.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
+| `release-build` | Run packaging and installer tests on Linux and Windows, build Linux x64 and both Windows ZIPs, and smoke-test the extracted x64 archive on each host | full, deploy | `bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
 | `license-check` | Every installed dependency has an allowed license | full, web, mobile | `bun run license:check` |
 | `store-postgres` | Store tests against a Postgres service container | full, hook | `scripts/ci/store-postgres.sh` |
 | `factory-binary` | The compiled `factory` binary runs | full, hook | `scripts/ci/factory-binary-smoke.sh` |

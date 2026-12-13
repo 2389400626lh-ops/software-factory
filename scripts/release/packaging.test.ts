@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   checksums,
@@ -87,7 +87,7 @@ function releaseInventoryFixture(target: Target = "linux-x64") {
     check() {
       const archive = join(dir, host.archive);
       if (host.archiveFormat === "zip") writeZipArchive(dir, host.directory, archive, 0);
-      else execFileSync("tar", ["-czf", archive, "-C", dir, host.directory]);
+      else execFileSync("tar", ["-czf", basename(archive), host.directory], { cwd: dir });
       checkInventory(archive, dir, host, builtAssets);
     },
   };
@@ -150,10 +150,10 @@ it("admits exactly the tracked workspace manifests and lockfile to the agent ima
     { cwd: ROOT, encoding: "utf8" },
   )
     .trim()
-    .split("\n");
+    .split(/\r?\n/);
   const patterns = readFileSync(join(ROOT, "action/runner/Dockerfile.agent.dockerignore"), "utf8")
     .trim()
-    .split("\n")
+    .split(/\r?\n/)
     .filter((line) => !line.startsWith("#"));
   expect(patterns.shift()).toBe("**");
   expect(patterns.sort()).toEqual(
@@ -527,7 +527,7 @@ describe("Windows release inventory", () => {
   it("rejects a Windows layout shipped as a tarball", () => {
     const { host, builtAssets } = releaseInventoryFixture("windows-arm64");
     const archive = join(dir, `${host.directory}.tar.gz`);
-    execFileSync("tar", ["-czf", archive, "-C", dir, host.directory]);
+    execFileSync("tar", ["-czf", basename(archive), host.directory], { cwd: dir });
     expect(() => checkInventory(archive, dir, host, builtAssets)).toThrow("expected a zip archive");
   });
 

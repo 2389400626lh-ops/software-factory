@@ -289,10 +289,20 @@ jobs:
         run: bun run web:build
 
   release-build:
-    name: Release archive (Linux x64)
+    name: Release archive (${{ matrix.platform }})
     needs: detect
     if: needs.detect.outputs.scope == 'full' || needs.detect.outputs.scope == 'deploy'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x64
+            runner: ubuntu-latest
+            targets: linux-x64
+          - platform: Windows x64
+            runner: windows-latest
+            targets: windows-x64,windows-arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -311,14 +321,25 @@ jobs:
           go-version-file: go/factory-net/go.mod
           cache-dependency-path: go/factory-net/go.sum
 
+      - name: Check the installer site and all release tooling
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          node deploy/agentrail-get/stage.ts
+          bun test scripts/release
+
+      - name: Check Windows packaging and installers
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts
+
       - name: Build and smoke-test the archive
         shell: bash
         env:
           FACTORY_SMOKE_SKIP_DOCKER: "1"
+          TARGETS: ${{ matrix.targets }}
         run: |
-          node deploy/agentrail-get/stage.ts
-          bun test scripts/release
-          bun scripts/release/build.ts --targets linux-x64
+          bun scripts/release/build.ts --targets "$TARGETS"
           bun scripts/release/smoke.ts
 
   license-check:
