@@ -7,6 +7,7 @@ Software Factory is an open-source, local-first orchestration and verification p
 | Guide | What it covers |
 | --- | --- |
 | [README](../README.md) | Overview, 2-minute demo, local gate run, security model, and comparison |
+| [Contributor roadmap](roadmap.md) | Find a first issue, explore upcoming work, and prepare a pull request |
 | [Solo Quickstart](quickstart.md) | `factory init`, Docker verifier/agent runner images, egress gateway, GitHub App, and your first live agent PR |
 | [Team Quickstart](team-quickstart.md) | Team coordinator + peer workers over Tailscale/Headscale, directory, policies, Slack/Linear/Sentry/PagerDuty intake, and read-only replicas |
 | [GitHub Action & Verify-Only Mode](../action/README.md) | Run offline deterministic gates and `.factory/` config diffs on pull requests from any agent or developer |

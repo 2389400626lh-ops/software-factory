@@ -22,9 +22,11 @@ Each release ships one archive per target, named `factory-<version>-<target>` wi
 
 ## Install
 
-> **Not live yet.** No release has been published, so none of the channels below works today. Install from source with the [README quickstart](../README.md#quickstart). The channels go live with the first release, once `get.agentrail.co` serves the installers and the release workflow's npm, Homebrew, Winget and GHCR jobs are enabled.
+Use [GitHub Releases](https://github.com/agentrail-co/software-factory/releases) for the CLI and bundled web app. Choose the archive for your platform above and download `SHA256SUMS`. [Verify the download](#verify-downloaded-archives), extract it, and keep the entire directory together. See [Try the demo](../README.md#try-the-demo) or [build from source](../README.md#quickstart).
 
-Every channel installs the same archives, checked against the same `SHA256SUMS`.
+### Optional distribution channels
+
+These are separate publishing steps. The GitHub release alone does not enable the following channels. Check availability before using them.
 
 | Channel | Command |
 | --- | --- |
@@ -34,7 +36,6 @@ Every channel installs the same archives, checked against the same `SHA256SUMS`.
 | Homebrew (macOS, glibc Linux) | `brew install agentrail-co/tap/factory` |
 | Winget | `winget install Agentrail.Factory` |
 | Runner image | `docker pull ghcr.io/agentrail-co/factory-runner:<version>` |
-| Manual | Download an archive and `SHA256SUMS` from GitHub Releases, verify, extract and put `bin/` on `PATH` |
 
 `get.agentrail.co` serves [install/install.sh](../install/install.sh) at `/` and [install/install.ps1](../install/install.ps1) at `/install.ps1`, from a reviewed snapshot of the installers and schemas. [deploy/agentrail-get](../deploy/agentrail-get/README.md) has the Vercel config, which also serves the JSON Schemas at `schemas.agentrail.co`.
 
@@ -98,6 +99,10 @@ On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA
 Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.2.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
 
 Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.2.0-darwin-arm64.tar.gz`.
+
+## Runtime sources and rebuilding
+
+The standalone CLI includes Bun. See the [Bun 1.4.5 license and relinking instructions](../scripts/release/licenses/bun-1.4.5.txt), the [Bun source at the release commit](https://github.com/oven-sh/bun/tree/a7733435cf40429e3b35c36072769df2052b80f1) and its [pinned WebKit source](https://github.com/oven-sh/WebKit/tree/d6375c72affe0f70222cdcb45012b10f0bf3a9d5). To rebuild with a modified runtime, follow those instructions in the Bun checkout, check out the matching Software Factory tag, and add `"--compile-executable-path=/absolute/path/to/rebuilt/bun"` to the `bun build --compile` arguments in the [build script](../scripts/release/build.ts). Use a rebuilt binary for your host platform and run the host build and smoke test above. Review the bundled dependency notices in the extracted archive.
 
 ## Cut a release
 

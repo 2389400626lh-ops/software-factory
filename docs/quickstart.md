@@ -31,13 +31,10 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 
 ## 2. Install (about 2 minutes, est.)
 
-> No release has been published yet. `<release URL>` stands for the release page, once there is one. Until then, use [From source](#from-source) below.
-
-1. Download the archive for your machine and `SHA256SUMS` from `<release URL>`. Archives are named `factory-<version>-<os>-<arch>.tar.gz`, where `os` is `darwin` or `linux` and `arch` is `arm64` or `x64`.
-2. Check the download, then extract it:
+1. Download the archive for your machine and `SHA256SUMS` from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases). Archives are named `factory-<version>-<os>-<arch>.tar.gz`, where `os` is `darwin` or `linux` and `arch` is `arm64` or `x64`.
+2. Check the download and extract it only after the checksum passes. This example uses Apple Silicon. Substitute your archive name throughout and use `sha256sum -c -` on Linux.
    ```sh
-   shasum -a 256 --ignore-missing -c SHA256SUMS   # on Linux: sha256sum --ignore-missing -c SHA256SUMS
-   tar -xzf factory-0.2.0-darwin-arm64.tar.gz
+   grep '  factory-0.2.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c - && tar -xzf factory-0.2.0-darwin-arm64.tar.gz
    ```
    Success: `factory-0.2.0-darwin-arm64.tar.gz: OK`.
 3. **macOS only:** the binaries are signed ad hoc but not notarized, so Gatekeeper blocks a downloaded copy. Clear the quarantine flag:
@@ -56,7 +53,7 @@ The archive also holds `bin/factory-net` (the git proxy), `share/factory/web/` (
 
 ### From source
 
-Until a release exists, run `factory` from a checkout of this repository.
+Alternatively, run `factory` from a checkout of this repository.
 
 <details>
 <summary>Build from source</summary>

@@ -4,6 +4,10 @@
 
 **Run Claude Code, OpenAI Codex, Gemini CLI, OpenCode, Pi, or ACP agents on your repository in sandboxes with no write credentials, verify every change with offline gates, and approve the exact plan or commit before it merges.**
 
+[![Try the demo](docs/ui/try-demo.svg)](#try-the-demo)
+
+[Download for your OS](https://github.com/agentrail-co/software-factory/releases) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
+
 Built by [AgentRail](https://agentrail.co/?utm_source=github&utm_medium=readme&utm_campaign=software-factory) (`factory` CLI, web app, and self-hosted server). One open-source codebase runs locally with SQLite, across a team over Tailscale/Headscale, or self-hosted with Postgres RLS.
 
 [![CI](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml)
@@ -65,11 +69,17 @@ Covered by a dedicated Docker red-team suite (`packages/redteam/`) that pits a s
 
 ---
 
+## Try the demo
+
+Explore a review with sample data. No API key, Docker, or GitHub account is required.
+
+1. Download the archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases). [Verify the archive](docs/release.md#verify-downloaded-archives), then extract it. Keep the directory intact. You can also [build from source](#quickstart).
+2. From the extracted directory run `./bin/factory up --demo` on macOS or Linux, or `.\bin\factory.exe up --demo` in Windows PowerShell.
+3. Open [127.0.0.1:7347](http://127.0.0.1:7347). Pick a run in the Inbox, inspect its gate results and compare the commit under review with the evidence. Press `Ctrl+C` to discard the in-memory demo.
+
 ## Quickstart
 
-**Prerequisites:** `git`, **[Bun](https://bun.sh) ≥ 1.4.5**, and **Node.js 24** (`.nvmrc` pins it; with nvm, run `nvm use`).
-
-> Prebuilt release archives and `npm install -g agentrail-factory` are not published yet; install from source for now. See [Troubleshooting](#troubleshooting) if anything fails.
+**Source prerequisites:** `git`, **[Bun](https://bun.sh) ≥ 1.4.5**, and **Node.js 24** (`.nvmrc` pins it; with nvm, run `nvm use`).
 
 ### Option A: Explore the CLI simulator and web UI demo (2 minutes, no API key or Docker)
 
@@ -182,7 +192,7 @@ Coming from Symphony, Attractor, or custom agent loops? Read [Moving from Sympho
 
 ## Project Status
 
-Software Factory is **pre-1.0** (source version `0.2.0`, unreleased). The `factory/v1beta1` configuration schemas may still evolve before freeze.
+Software Factory is **pre-1.0** (version `0.2.0`). The `factory/v1beta1` configuration schemas may still evolve before freeze.
 
 **Live verification status:** The full issue → agent → offline verifier → GitHub App Check Runs → human approval → merged PR loop has **not** yet been verified end-to-end with a real GitHub App (live agent execution through Draft PR creation has been exercised with a personal token, where separation of duties blocks self-approval). Slack, Linear, Sentry, PagerDuty, web push, MCP OAuth, OpenCode/Pi live runs, multi-attempt fanout, and multi-machine tailnet sync are covered by automated tests on recorded fixtures and fakes, not yet live services. See [`CHANGELOG.md`](CHANGELOG.md) for the complete status table.
 
@@ -228,6 +238,8 @@ Full index: [docs/README.md](docs/README.md)
 
 ## Contributing
 
+Start with the [contributor roadmap](docs/roadmap.md) or browse [open requests for help](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22).
+
 Contributions are welcome — especially **sandbox adapters**, **harness drivers** for more agent CLIs, **built-in verification gates**, and **domain packs** (workflow templates, gates, and artifact renderers).
 
 ```sh
@@ -241,7 +253,7 @@ bun run check                     # lint, typecheck, tests on Node and on Bun
 - Report security vulnerabilities privately via [SECURITY.md](SECURITY.md) — never in a public issue.
 - Everyone participating follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Star the repository to follow releases.
+Star the repository to save it. To get release notifications, choose **Watch → Custom → Releases**.
 
 ---
 
