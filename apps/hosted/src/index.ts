@@ -7,7 +7,7 @@ import {
   MOBILE_WORKSPACE_HEADER,
   parseMobileLoginRequest,
 } from "@agentrail/contracts";
-import { SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
+import { CSP, SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
 import { readBytes } from "@agentrail/server/body";
 import type { StoreTransaction } from "@agentrail/store";
 import { Hono } from "hono";
@@ -111,6 +111,8 @@ export interface HostedExecutor extends BaseExecutor {
   prepare(task: Task, signal?: AbortSignal): Promise<ReviewChange>;
 }
 export interface HostedOptions {
+  posthogProjectToken?: string | undefined;
+  posthogRegion?: string | undefined;
   placement?: HostedPlacement;
   dataDir?: string;
   webDir?: string;
@@ -128,6 +130,17 @@ export interface HostedOptions {
   verifyCredential?: Verifier;
 }
 export async function createHostedApp(options: HostedOptions = {}) {
+  // Regional cells must not export recordings to an unapproved destination.
+  const projectToken = !options.placement && options.posthogProjectToken?.trim();
+  const region = options.posthogRegion ?? "us";
+  if (
+    projectToken &&
+    (!/^phc_[a-zA-Z0-9_-]+$/.test(projectToken) || (region !== "us" && region !== "eu"))
+  )
+    throw Error("Expected a public PostHog project token and region us or eu");
+  const replay = projectToken
+    ? { token: projectToken, host: `https://${region}.i.posthog.com` }
+    : undefined;
   const version = "0.2.0",
     dir = resolve(options.dataDir ?? process.env.HOSTED_DATA_DIR ?? ".factory-local/hosted"),
     webDir =
@@ -245,6 +258,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       version,
       executorMode: mode,
       storageMode: storage.mode,
+      ...(who.user && replay && { replay }),
       user: who.user ? publicUser(who.user) : null,
       activeWorkspace: workspaces.find((w) => w.id === who.activeId) ?? null,
       workspaces,
@@ -429,6 +443,12 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const association = wellKnown(path, options.mobileLinks);
       if (association) return req.method === "HEAD" ? new Response(null, association) : association;
       const file = await serveStatic(webDir, path);
+      if (replay && file.headers["content-type"]?.startsWith("text/html")) {
+        file.headers["content-security-policy"] = CSP.replace(
+          "connect-src 'self'",
+          `connect-src 'self' ${replay.host} https://${region}-assets.i.posthog.com`,
+        );
+      }
       return new Response(req.method === "HEAD" ? null : (file.body as Uint8Array<ArrayBuffer>), {
         status: file.status,
         headers: file.headers,

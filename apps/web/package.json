@@ -24,6 +24,7 @@
     "@fontsource-variable/outfit": "^5.3.1",
     "@fontsource/chakra-petch": "^5.3.1",
     "@tanstack/react-router": "^1.170.46",
+    "posthog-js": "^1.458.9",
     "react": "19",
     "react-dom": "19"
   },

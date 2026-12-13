@@ -6,7 +6,10 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) throw Error("Invalid PO
 const serve = process.versions.bun
   ? (await import("@agentrail/server/serve-bun")).serveBun
   : (await import("@agentrail/server/serve-node")).serveNode;
-const app = await createHostedApp();
+const app = await createHostedApp({
+  posthogProjectToken: process.env.HOSTED_POSTHOG_PROJECT_TOKEN,
+  posthogRegion: process.env.HOSTED_POSTHOG_REGION,
+});
 try {
   const server = await serve({ port, hostname, fetch: app.fetch });
   console.info(`Hosted factory listening on port ${server.port}`);

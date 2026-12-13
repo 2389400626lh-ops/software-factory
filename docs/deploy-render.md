@@ -26,6 +26,26 @@ Open [http://127.0.0.1:7347](http://127.0.0.1:7347) and follow the browser walkt
 
 Starter keeps the service running so Server-Sent Events (SSE) and background runs can continue between requests. The persistent disk requires a brief service interruption during redeploys. See [Render persistent disks](https://render.com/docs/disks).
 
+## Optional PostHog session replay
+
+To enable replay, set `HOSTED_POSTHOG_PROJECT_TOKEN` in the hosted service environment
+to the public project token beginning with `phc_`. For EU Cloud, also set
+`HOSTED_POSTHOG_REGION=eu`. The default region is `us`. Restart the service and
+enable [session replay](https://posthog.com/docs/session-replay/installation) in the
+same PostHog project. Sign in, navigate between screens, then check **Replay** in
+PostHog. Remove the token and restart to disable replay for new page loads.
+
+The browser loads the bundled recorder for signed-in hosted users, excluding the
+runner approval page. It records interactions and pageviews with screen names.
+Text and inputs are masked, including button labels. Console logs, network bodies,
+query strings, and run IDs are excluded. The SDK uses in-memory identifiers, so
+full page reloads start new recordings. Review your notice and consent requirements
+before enabling this for users.
+
+Local `factory up`, browser fixtures, and servers with regional placement controls
+do not enable replay. Only configured hosted HTML allows connections to the selected
+PostHog region. Scripts still load from the app's own origin.
+
 ## Browser walkthrough
 
 The host provides infrastructure and never stores shared LLM keys. Each user brings their own Anthropic, OpenAI, or Gemini API key or supported subscription inside their workspace. Credentials are KMS-sealed and model usage has $0 platform markup. Providers bill users directly.
