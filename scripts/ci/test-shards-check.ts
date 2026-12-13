@@ -101,13 +101,25 @@ function checkSandbox(discovered: Set<string>, sandbox: Set<string>): void {
   if (sandbox.size !== sandboxFiles.length)
     throw new Error("Duplicate entry in sandbox-test-files.txt");
   if (sandbox.size === 0) throw new Error("No sandbox tests listed");
-  const launch = spawnSync("bash", ["packages/sandbox/fixtures/check.sh", "--report-only"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  if (launch.status !== 0) throw new Error(`Sandbox invocation check failed: ${launch.stderr}`);
-  const dispatch = launch.stdout.split("\n");
-  for (const runner of ["Vitest", "Bun"]) {
+  for (const [runtime, runner] of [
+    ["node", "Vitest"],
+    ["bun", "Bun"],
+  ] as const) {
+    const launch = spawnSync("bash", ["packages/sandbox/fixtures/check.sh", "--report-only"], {
+      env: { ...process.env, SF_SANDBOX_RUNNER: runtime },
+      cwd: root,
+      encoding: "utf8",
+    });
+    if (launch.status !== 0) throw new Error(`Sandbox invocation check failed: ${launch.stderr}`);
+    const dispatch = launch.stdout.split("\n");
+    if (
+      dispatch.some(
+        (line) =>
+          line.startsWith("sandbox-test-file ") && !line.startsWith(`sandbox-test-file ${runner} `),
+      )
+    ) {
+      throw new Error(`Sandbox ${runtime} job dispatched the other runtime`);
+    }
     const prefix = `sandbox-test-file ${runner} ./`;
     const files = dispatch.filter((line) => line.startsWith(prefix));
     const selected = new Set(files.map((line) => line.slice(prefix.length)));

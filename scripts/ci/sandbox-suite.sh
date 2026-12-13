@@ -3,7 +3,7 @@
 #
 # Delegates to packages/sandbox/fixtures/check.sh. That script starts an sshd container
 # on an ephemeral 127.0.0.1 port, makes a throwaway Ed25519 key and pins the server host key, then runs
-# the Docker and SSH test files on both runners.
+# the Docker and SSH test files on the selected runner (both locally).
 #
 # check.sh skips with exit 0 when Docker is missing. That is right on a laptop and wrong in
 # CI, so this wrapper checks the tools first: in CI (CI=true) a missing tool fails the job,
@@ -44,7 +44,11 @@ if [ "$(uname -s)" = Linux ]; then
   fi
   # check.sh builds this pinned runner image during Docker conformance.
   export SF_P2_41_PREVIEW_IMAGE=sf-p2-10-runner:local
-  bun run test packages/sandbox/test/preview.test.ts
-  bun test packages/sandbox/test/preview.test.ts
+  if [[ "${SF_SANDBOX_RUNNER:-both}" != bun ]]; then
+    bun run test packages/sandbox/test/preview.test.ts
+  fi
+  if [[ "${SF_SANDBOX_RUNNER:-both}" != node ]]; then
+    bun test packages/sandbox/test/preview.test.ts
+  fi
 fi
 echo "sandbox-suite: ok"

@@ -8,6 +8,7 @@ on:
       - "packages/sdk/**"
       - ".github/workflows/mobile-ci.yml"
   push:
+    branches: [main]
     paths:
       - "apps/mobile/**"
       - "packages/contracts/**"
@@ -36,17 +37,21 @@ jobs:
       - name: Set up workspace
         uses: ./.github/actions/setup-workspace
 
+      # Automatic runs already get these checks from CI. Keep manual runs self-contained.
       - name: Lint and check workspace imports
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           bun run lint
           bun run workspace-imports:check
 
       - name: Typecheck mobile
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: bun run tsc -p apps/mobile/tsconfig.json
 
       - name: Test mobile on Node 24 and Bun
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           bun run test apps/mobile/test

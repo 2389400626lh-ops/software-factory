@@ -2,32 +2,62 @@
 
 CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). `bun run ci` runs the regular test suites unsharded and runs the local hooks whose tools and inputs are available.
 
+## Pull request scope
+
+Every PR starts CI and reports `CI passed`. Detection compares the checked-out
+merge tree against its base after verifying both parents. A depth-two checkout
+provides the trees. Rename detection is disabled so both the removed and added
+paths count. Missing history, an empty diff, unknown paths and changes spanning
+multiple scopes default to full CI. Pushes to main always use full CI.
+
+All scopes run Biome, workspace import checks, actionlint, the full history
+secret scan and the PR sign-off check. [The allowlist](../scripts/ci/pr-scope.ts)
+selects the remaining jobs.
+
+| Scope | Changes | Additional checks |
+| --- | --- | --- |
+| `docs` | Listed prose files only | None |
+| `web` | Web source, tests, public assets or affectUI notice inputs | Typecheck, shard coverage, notices, licenses, both app test runners and Vite |
+| `mobile` | Mobile app, source or tests | Typecheck, shard coverage, notices, licenses and both app test runners |
+| `deploy` | Static site Vercel configuration | JSON validation, Linux release archive and smoke tests |
+| `full` | Everything else, including CI, shared packages, lockfiles and executable docs | All regular shards, integrations and the Linux release archive, which builds the web app |
+
+Listed prose can accompany a scoped change. Keep test inputs such as
+`docs/quickstart.md`, the credentials matrix and decision records out of the
+prose allowlist. A missing root README requires full CI because the archive
+includes it.
+
+[Mobile CI](../.github/workflows/mobile-ci.yml) exports iOS and Android bundles
+on matching PRs and pushes to main. Automatic runs use the regular CI checks
+for lint, typechecking and tests. A manual mobile run includes those checks
+itself. Mobile CI is separate from the required aggregate.
+
 ## Jobs
 
 | Job | What it checks | Runs | Script or command |
 | --- | --- | --- | --- |
-| `detect` | Which hooks apply (below) | always | `scripts/ci/detect-hooks.sh` |
+| `detect` | PR scope and available hooks | always | `scripts/ci/pr-scope.ts`, `scripts/ci/detect-hooks.sh` |
 | `workflows-lint` | Syntax and expressions in the workflow files (actionlint) | always | `scripts/ci/workflows-lint.sh` |
 | `secret-scan` | Secrets in the full git history (gitleaks, pinned) | always | `scripts/ci/secret-scan.sh` |
 | `lint` | Biome over the whole repo | always | `bun run lint` |
-| `typecheck` | TypeScript for the workspaces and for `scripts/ci`, plus test file coverage | always | `bun run typecheck`, `bun run typecheck:ci`, `node scripts/ci/test-shards-check.ts` |
-| `ui-check` | Every affectUI Pro file carries the license notice | always | `bun run ui:check` |
-| `test-node` | Vitest on Node 24, four shards | always | `node scripts/ci/test-shard.ts node N/4` |
-| `test-bun` | Bun's own runner, three shards | always | `node scripts/ci/test-shard.ts bun N/3` |
-| `web-build` | `apps/web` builds with Vite | always | `bun run web:build` (`cd apps/web && bunx vite build`) |
-| `release-build` | The packaging tests, then build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | always | `bun test scripts/release/packaging.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
-| `license-check` | Every installed dependency has an allowed license | always | `bun run license:check` |
-| `store-postgres` | Store tests against a Postgres service container | hook | `scripts/ci/store-postgres.sh` |
-| `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |
-| `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | hook | `scripts/ci/factory-net-test.sh` |
-| `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | hook | `scripts/ci/cel-wasm-test.sh` |
-| `sandbox-suite` | Docker and SSH sandbox conformance on Node and Bun, plus Linux cross-UID preview | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
-| `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
-| `redteam` | Docker red-team suites on Vitest and Bun, in parallel matrix jobs | always | `REDTEAM_SUITE=1 bun run test packages/redteam` and `REDTEAM_SUITE=1 bun test packages/redteam`, after building `factory-net` |
+| `typecheck` | TypeScript for the workspaces and for `scripts/ci`, plus test file coverage | full, web, mobile | `bun run typecheck`, `bun run typecheck:ci`, `node scripts/ci/test-shards-check.ts` |
+| `ui-check` | Every affectUI Pro file carries the license notice | full, web, mobile | `bun run ui:check` |
+| `test-node` | Vitest on Node 24, four shards | full | `node scripts/ci/test-shard.ts node N/4` |
+| `test-bun` | Bun's own runner, three shards | full | `node scripts/ci/test-shard.ts bun N/3` |
+| `app-check` | Focused app tests on Node and Bun, plus Vite for web | web, mobile | `bun run test "apps/$APP/"`, `bun test "./apps/$APP/"`, `bun run web:build` |
+| `release-build` | The packaging tests, then build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | full, deploy | `bun test scripts/release/packaging.test.ts`, `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
+| `license-check` | Every installed dependency has an allowed license | full, web, mobile | `bun run license:check` |
+| `store-postgres` | Store tests against a Postgres service container | full, hook | `scripts/ci/store-postgres.sh` |
+| `factory-binary` | The compiled `factory` binary runs | full, hook | `scripts/ci/factory-binary-smoke.sh` |
+| `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | full, hook | `scripts/ci/factory-net-test.sh` |
+| `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | full, hook | `scripts/ci/cel-wasm-test.sh` |
+| `sandbox-suite` | Docker and SSH sandbox conformance on Node and Bun, plus Linux cross-UID preview | full, hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
+| `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | full, hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
+| `redteam` | Docker red-team suites on Vitest and Bun, in parallel matrix jobs | full | `REDTEAM_SUITE=1 bun run test packages/redteam` and `REDTEAM_SUITE=1 bun test packages/redteam`, after building `factory-net` |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
-Branch protection on `main` requires `CI passed` (from GitHub Actions), not each job. It depends on both matrix job IDs, so a failure in any shard fails the aggregate check. A job skipped by design (a hook that doesn't apply yet, or `dco` on a push) counts as passed.
+Branch protection on `main` requires the GitHub Actions check `CI passed`. It depends on all matrix jobs, so a failure in any shard or runtime fails the aggregate check. The gate requires successful detection, common checks and the selected test jobs. It permits intentional skips, including `dco` on a push, and rejects failures and cancellations in any job.
 
 Setup shared by the jobs lives in [`.github/actions/setup-workspace`](../.github/actions/setup-workspace/action.yml): Node 24 from `.nvmrc`, Bun 1.4.5, a cache of Bun's install cache keyed on `bun.lock`, and `bun install --frozen-lockfile`.
 
@@ -40,8 +70,11 @@ discovers files through [`vitest.config.ts`](../vitest.config.ts). Bun scans
 `packages`, `apps`, `spikes/harness-isolation` and `spikes/harness-driver`.
 [`scripts/ci/test-shard.ts`](../scripts/ci/test-shard.ts) applies the sandbox
 manifest as exclusions and uses each runner's native `--shard` option.
-Four Vitest shards leave room for the recovery suites and the longer worker
-and agent-stage tests. The coverage check compares both runners' full file
+For four-way Vitest runs, the sequencer in `vitest.config.ts` then moves the
+GitHub and adjunct recovery files to shard 1 and serve-workers to shard 3.
+Their measured run times made shards 2 and 4 the slowest in 27 of 30 runs
+on Dec 10–12, 2026. Recheck timings after large suite changes or shard count
+changes. Other shard counts use native assignments. The coverage check compares both runners' full file
 sets and verifies that every file belongs to its intended job.
 [`scripts/ci/test-shards.json`](../scripts/ci/test-shards.json) supplies the
 indices to both the workflow and the coverage check. To resize a matrix, update
@@ -57,10 +90,10 @@ The hooks must exercise building their own binary in a temporary directory.
 
 For tests that need the Docker daemon or SSH fixture, also add the repo-relative
 path to [`scripts/ci/sandbox-test-files.txt`](../scripts/ci/sandbox-test-files.txt).
-The sandbox job starts the SSH fixture, exports `SANDBOX_REFERENCE_TESTS=1` and
-the `SANDBOX_SSH_*` settings, and runs that file list serially under both
-runners. The Docker and SSH files run together in this job to avoid duplicate
-daemon work and CPU contention on the two-CPU runners. The shard jobs retain
+The two sandbox jobs run concurrently on separate hosts. Each sets
+`SF_SANDBOX_RUNNER` to `node` or `bun`, starts its own SSH fixture, exports
+`SANDBOX_REFERENCE_TESTS=1` and the `SANDBOX_SSH_*` settings, and runs that
+file list serially. Locally the default is `both` with one shared fixture. The shard jobs retain
 access to Docker. The checker runs the sandbox launcher in report-only mode and
 compares the reported paths from both runner invocations with the manifest. It
 scans each test and follows relative imports up to three levels for fixture
@@ -119,7 +152,7 @@ Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGR
 
 ### When the Docker suites run
 
-`sandbox-suite` and `gateway-stack` run on every pull request and push to
+`sandbox-suite` and `gateway-stack` run in full CI, including every push to
 `main`. Both depend on shared packages and the lockfile. The gateway stack
 mounts `packages/broker` and runs the unit tests of `packages/broker` and
 `packages/model-proxy`. A path filter would need to cover those dependencies.
@@ -130,7 +163,7 @@ The sandbox suite publishes its sshd fixture on an ephemeral `127.0.0.1` port (P
 
 1. Pick the marker: a file or directory that exists only once the feature exists. Add a line to `scripts/ci/detect-hooks.sh`.
 2. Write `scripts/ci/<name>.sh`. Start with `cd` to the repo root, then exit 0 with a `skipped` message when the marker is missing. Then run the real checks. Run them under `bun` or `bunx`, which are available in every job.
-3. Add a job to `ci.yml`: `needs: detect`, `if: needs.detect.outputs.<key> == 'true'`, the setup action, and the script. Add the job to the `needs:` list of `ci-passed`.
+3. Add a job to `ci.yml`: `needs: detect`, `if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.<key> == 'true'`, the setup action, and the script. Add the job to the `needs:` list of `ci-passed`.
 4. Add the step to `STEPS` in `scripts/ci/run-ci.ts` with `hook: "<key>"`, so `bun run ci` runs it too.
 5. Update the table above.
 

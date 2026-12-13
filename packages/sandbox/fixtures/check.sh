@@ -3,6 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
 report_only=${1:-}
+runtime=${SF_SANDBOX_RUNNER:-both}
+case "$runtime" in
+  node|bun|both) ;;
+  *) echo "Expected SF_SANDBOX_RUNNER=node, bun or both" >&2; exit 1 ;;
+esac
 if [[ "$report_only" != --report-only ]]; then
   if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
     echo "Skipping Docker and SSH conformance: Docker CLI or daemon unavailable."
@@ -39,7 +44,7 @@ if [[ "$report_only" != --report-only ]]; then
   export SANDBOX_SSH_PORT="${binding##*:}"
 
   ready=0
-  for attempt in {1..30}; do
+  for _ in {1..30}; do
     if public_key=$("${compose[@]}" exec -T sshd cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null); then
       printf '[127.0.0.1]:%s %s\n' "$SANDBOX_SSH_PORT" "$public_key" > "$SANDBOX_SSH_KNOWN_HOSTS"
       if ssh -F /dev/null -T -p "$SANDBOX_SSH_PORT" -l sandbox -i "$SANDBOX_SSH_IDENTITY_FILE" \
@@ -95,5 +100,9 @@ if [[ ${#tests[@]} -eq 0 ]]; then
 fi
 echo "sandbox-suite: Docker and SSH test files"
 printf '  %s\n' "${tests[@]}"
-bun run test --no-file-parallelism "${tests[@]}"
-bun test "${tests[@]}"
+if [[ "$runtime" != bun ]]; then
+  bun run test --no-file-parallelism "${tests[@]}"
+fi
+if [[ "$runtime" != node ]]; then
+  bun test "${tests[@]}"
+fi

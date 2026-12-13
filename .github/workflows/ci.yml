@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      scope: ${{ steps.scope.outputs.scope }}
       store_postgres: ${{ steps.detect.outputs.store_postgres }}
       factory_binary: ${{ steps.detect.outputs.factory_binary }}
       factory_net: ${{ steps.detect.outputs.factory_net }}
@@ -40,6 +41,26 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Determine PR scope
+        id: scope
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci/pr-scope.ts | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check the static deployment configuration
+        if: steps.scope.outputs.scope == 'deploy' || steps.scope.outputs.scope == 'full'
+        shell: bash
+        run: jq -e 'type == "object"' deploy/agentrail-get/vercel.json > /dev/null
 
       - name: Decide which hooks apply
         id: detect
@@ -121,6 +142,8 @@ jobs:
 
   typecheck:
     name: Typecheck
+    needs: detect
+    if: needs.detect.outputs.scope != 'docs' && needs.detect.outputs.scope != 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -144,6 +167,8 @@ jobs:
 
   ui-check:
     name: affectUI notice check
+    needs: detect
+    if: needs.detect.outputs.scope != 'docs' && needs.detect.outputs.scope != 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -163,6 +188,7 @@ jobs:
   test-node:
     name: Tests (Node 24, Vitest) ${{ matrix.shard }}
     needs: detect
+    if: needs.detect.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -199,6 +225,7 @@ jobs:
   test-bun:
     name: Tests (Bun runner) ${{ matrix.shard }}
     needs: detect
+    if: needs.detect.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -232,8 +259,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: node scripts/ci/test-shard.ts bun "$SHARD"
 
-  web-build:
-    name: Web app build
+  # Full CI runs the app tests in shards and builds Vite inside the archive.
+  app-check:
+    name: App tests and build
+    needs: detect
+    if: needs.detect.outputs.scope == 'web' || needs.detect.outputs.scope == 'mobile'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -245,12 +275,23 @@ jobs:
       - name: Set up workspace
         uses: ./.github/actions/setup-workspace
 
+      - name: Test the affected app on Node 24 and Bun
+        shell: bash
+        env:
+          APP: ${{ needs.detect.outputs.scope }}
+        run: |
+          bun run test "apps/$APP/"
+          bun test "./apps/$APP/"
+
       - name: Build apps/web
+        if: needs.detect.outputs.scope == 'web'
         shell: bash
         run: bun run web:build
 
   release-build:
     name: Release archive (Linux x64)
+    needs: detect
+    if: needs.detect.outputs.scope == 'full' || needs.detect.outputs.scope == 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -282,6 +323,8 @@ jobs:
 
   license-check:
     name: Dependency licenses
+    needs: detect
+    if: needs.detect.outputs.scope != 'docs' && needs.detect.outputs.scope != 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -301,7 +344,7 @@ jobs:
   store-postgres:
     name: Store tests (Postgres)
     needs: detect
-    if: needs.detect.outputs.store_postgres == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.store_postgres == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -339,7 +382,7 @@ jobs:
   factory-binary:
     name: Factory binary smoke test
     needs: detect
-    if: needs.detect.outputs.factory_binary == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.factory_binary == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -359,7 +402,7 @@ jobs:
   factory-net:
     name: Go tests (factory-net)
     needs: detect
-    if: needs.detect.outputs.factory_net == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.factory_net == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -382,7 +425,7 @@ jobs:
   cel-wasm:
     name: Go tests (cel-wasm)
     needs: detect
-    if: needs.detect.outputs.cel_wasm == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.cel_wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -402,13 +445,17 @@ jobs:
         run: bash scripts/ci/cel-wasm-test.sh
 
   # Hook: runs once packages/sandbox/fixtures/check.sh exists (P0-06, P0-17). Needs Docker and
-  # OpenSSH, both on ubuntu-latest. Runs on every pull request and every push to main (docs/ci.md).
+  # OpenSSH, both on ubuntu-latest. Runs in full CI (docs/ci.md).
   sandbox-suite:
-    name: Sandbox conformance (Docker and SSH)
+    name: Sandbox conformance (Docker and SSH) ${{ matrix.runner }}
     needs: detect
-    if: needs.detect.outputs.sandbox_suite == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.sandbox_suite == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [node, bun]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -439,15 +486,18 @@ jobs:
             docker pull "$image"
           done
 
-      # Runs the Docker and SSH test files on both runners with the SSH fixture up.
       - name: Run the Docker and SSH conformance suite
         shell: bash
+        env:
+          SF_SANDBOX_RUNNER: ${{ matrix.runner }}
         run: bash scripts/ci/sandbox-suite.sh
 
   # The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy,
   # model proxy and gates. Each runner uses its own job for Docker and its own timeout.
   redteam:
     name: Red-team suite (Docker) ${{ matrix.runner }}
+    needs: detect
+    if: needs.detect.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -485,12 +535,11 @@ jobs:
         shell: bash
         run: bun test packages/redteam
 
-  # Hook: runs once spikes/gateway/run.sh exists (P0-08). Needs Docker. Runs on every pull request
-  # and every push to main (docs/ci.md).
+  # Hook: runs once spikes/gateway/run.sh exists (P0-08). Needs Docker.
   gateway-stack:
     name: Gateway stack and mutation check
     needs: detect
-    if: needs.detect.outputs.gateway_stack == 'true'
+    if: needs.detect.outputs.scope == 'full' && needs.detect.outputs.gateway_stack == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -542,7 +591,7 @@ jobs:
       - ui-check
       - test-node
       - test-bun
-      - web-build
+      - app-check
       - release-build
       - license-check
       - store-postgres
@@ -560,7 +609,24 @@ jobs:
         shell: bash
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          SCOPE: ${{ needs.detect.outputs.scope }}
         run: |
+          # A skipped job is only acceptable outside the selected checks.
+          required=(detect workflows-lint secret-scan lint)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then required+=(dco); fi
+          case "$SCOPE" in
+            full) required+=(typecheck ui-check license-check test-node test-bun release-build redteam) ;;
+            web|mobile) required+=(typecheck ui-check license-check app-check) ;;
+            deploy) required+=(release-build) ;;
+            docs) ;;
+            *) echo "Missing or unknown CI scope" >&2; exit 1 ;;
+          esac
+          for job in "${required[@]}"; do
+            if ! jq -e --arg job "$job" '.[$job].result == "success"' <<< "$NEEDS_JSON" >/dev/null; then
+              echo "Required job $job did not pass for $SCOPE" >&2
+              exit 1
+            fi
+          done
           bad="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')"
           if [ -n "$bad" ]; then
             echo "Jobs that did not pass:" >&2
