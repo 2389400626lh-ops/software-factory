@@ -241,7 +241,7 @@
         "@agentrail/telemetry": "workspace:*",
         "@agentrail/verify": "workspace:*",
         "@agentrail/workflow": "workspace:*",
-        "yaml": "2.8.1",
+        "yaml": "2.9.1",
       },
       "devDependencies": {
         "@agentrail/verifier": "workspace:*",
@@ -253,7 +253,7 @@
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
         "tar-stream": "^2.1.4",
-        "yaml": "2.8.1",
+        "yaml": "2.9.1",
       },
       "devDependencies": {
         "@agentrail/gates": "workspace:*",
@@ -785,7 +785,7 @@
         "@agentrail/net": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
-        "yaml": "2.8.1",
+        "yaml": "2.9.1",
       },
     },
     "packages/workflow": {
@@ -799,7 +799,7 @@
         "@agentrail/harness": "workspace:*",
         "@agentrail/sandbox": "workspace:*",
         "@agentrail/store": "workspace:*",
-        "yaml": "2.8.1",
+        "yaml": "2.9.1",
       },
       "devDependencies": {
         "@agentrail/agent-stage": "workspace:*",
@@ -2368,17 +2368,9 @@
 
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
 
-    "@agentrail/cli/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
-
-    "@agentrail/config/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
-
     "@agentrail/store/kysely": ["kysely@0.28.20", "", {}, "sha512-D7rXCs0Psxq2hqjg15PGzk/k2bsWY1ohT9o/Xzl8SzgWExT6GiHCz4Z0NP1z5uOE3WBG7gJ46kYdgLYCOlaLoA=="],
 
-    "@agentrail/verify/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
-
     "@agentrail/web/@types/react": ["@types/react@19.3.0", "", { "dependencies": { "csstype": "^3.2.2" } }, "sha512-N0rFCuH9YoxG9/m61l9MfpJKfmLOVU0em7ipIz6TRgSSkvReLB9vL85GB+yr8Bs5leqpvg96JSwF4ZS1s4viQg=="],
-
-    "@agentrail/workflow/yaml": ["yaml@2.8.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw=="],
 
     "@babel/core/semver": ["semver@6.3.2", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ=="],
 
