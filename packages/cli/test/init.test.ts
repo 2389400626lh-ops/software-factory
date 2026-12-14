@@ -503,4 +503,17 @@ describe("init helpers", () => {
     expect(githubSlug("https://github.com/acme")).toBeUndefined();
     expect(githubSlug(undefined)).toBeUndefined();
   });
+
+  it("explains lockfile generation instead of npm ci when an npm repo has no lockfile", () => {
+    const repo = tempRepo({ "package.json": "{}" });
+    const out = run(["init", repo.dir, "--verify-only", "--no-editor"], {
+      cwd: repo.dir,
+      remoteUrl: NO_REMOTE,
+    });
+    expect(out.code).toBe(0);
+    const runner = readFileSync(join(repo.dir, ".factory/runners/default.yaml"), "utf8");
+    expect(runner).toContain("no npm lockfile was found");
+    expect(runner).toContain("npm install --package-lock-only");
+    expect(existsSync(join(repo.dir, "package-lock.json"))).toBe(false);
+  });
 });

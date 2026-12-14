@@ -159,4 +159,17 @@ describe("detectStack", () => {
   it("runs nothing and never throws on a directory that doesn't exist", () => {
     expect(detectStack("/nonexistent/sf-p1-17").kind).toBe("unknown");
   });
+
+  it("leaves install unset for npm repos without an npm lockfile", () => {
+    const inferred = detect({ "package.json": "{}" });
+    expect(inferred.packageManager).toBe("npm");
+    expect(inferred.commands.install).toBeUndefined();
+
+    const explicit = detect({ "package.json": JSON.stringify({ packageManager: "npm@10.9.0" }) });
+    expect(explicit.packageManager).toBe("npm");
+    expect(explicit.commands.install).toBeUndefined();
+
+    const shrinkwrap = detect({ "package.json": "{}", "npm-shrinkwrap.json": "{}" });
+    expect(shrinkwrap.commands.install).toBe("npm ci");
+  });
 });

@@ -334,7 +334,11 @@ ${commands.join("\n")}`
   #   verify_commands: { test: "make test" }
   # then add a \`command\` gate that runs \`{{ runner.verify_commands.test }}\` (see the README).`;
   const found = stack.evidence.map((e) => `#   ${e}`).join("\n");
-  const installed = `the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""}`;
+  const npmNoLock =
+    stack.kind === "node" && stack.packageManager === "npm" && !stack.commands.install;
+  const installed = npmNoLock
+    ? "the installed dependencies (no npm lockfile was found; run `npm install --package-lock-only` and commit `package-lock.json` before building the image, then install with `npm ci`)"
+    : `the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""}`;
   const needs = input.verifyOnly
     ? `# The sandbox has no network and no credentials. So the image must already hold the toolchain,
 # ${installed} and Python 3.12+, which the sandbox's

@@ -126,7 +126,10 @@ function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
   const build = script(["build"]);
   if (build) commands.build = run(build);
 
-  commands.install =
+  const hasNpmLockfile =
+    existsSync(join(dir, "package-lock.json")) || existsSync(join(dir, "npm-shrinkwrap.json"));
+
+  const install =
     pm === "bun"
       ? "bun install --frozen-lockfile"
       : pm === "pnpm"
@@ -135,7 +138,10 @@ function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
           ? yarnMajor >= 2
             ? "yarn install --immutable"
             : "yarn install --frozen-lockfile"
-          : "npm ci";
+          : hasNpmLockfile
+            ? "npm ci"
+            : undefined;
+  if (install) commands.install = install;
 
   const testScript = String(scripts.test ?? "");
   const failToPass =
