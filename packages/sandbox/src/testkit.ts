@@ -144,6 +144,25 @@ export function sandboxConformance(
     );
 
     it(
+      "gives a command immediate EOF when stdin is omitted or empty",
+      () =>
+        withSandbox(async (box) => {
+          const cases: ExecOptions[] = [
+            { timeoutMs: 5_000 },
+            { stdin: "", timeoutMs: 5_000 },
+            { stdin: new Uint8Array(0), timeoutMs: 5_000 },
+          ];
+          for (const options of cases) {
+            const result = await run(box, ["cat"], options);
+            assert.equal(result.stdout, "", "an omitted or empty stdin must not echo output");
+            assert.equal(result.stderr, "", "an omitted or empty stdin must not write an error");
+            assert.deepEqual(result.exit, { code: 0, reason: "exit" });
+          }
+        }),
+      timeout,
+    );
+
+    it(
       "delivers SIGINT to a command that traps it",
       () =>
         withSandbox(async (box) => {
