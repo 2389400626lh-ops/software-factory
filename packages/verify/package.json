@@ -13,6 +13,7 @@
     "@agentrail/github": "workspace:*",
     "@agentrail/judge": "workspace:*",
     "@agentrail/sandbox": "workspace:*",
+    "@agentrail/store": "workspace:*",
     "@agentrail/verifier": "workspace:*",
     "@agentrail/workflow": "workspace:*"
   },
@@ -20,7 +21,6 @@
     "@agentrail/ledger": "workspace:*",
     "@agentrail/net": "workspace:*",
     "@agentrail/server": "workspace:*",
-    "@agentrail/store": "workspace:*",
     "yaml": "2.9.1"
   }
 }

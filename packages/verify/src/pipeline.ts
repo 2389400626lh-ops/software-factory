@@ -7,6 +7,7 @@
  * the check runs on the forge, so a later verification finishes what an interrupted one left
  * undone before it answers `already_verified` (R1 finding VER-01).
  */
+
 import type {
   Actor,
   EvidenceCard,
@@ -19,6 +20,7 @@ import type {
 } from "@agentrail/contracts";
 import {
   type Change,
+  type ChangeReader,
   changeInputsDigest,
   createMemoryGateCache,
   type DedupeLookup,
@@ -31,10 +33,17 @@ import {
   type ResolvedGate,
   runGatePass,
 } from "@agentrail/gates";
+import { agentrailExecutionId } from "@agentrail/gates/evidence-summary";
 import { type GitHubClient, gitPointer, readPullRequest } from "@agentrail/github";
+import {
+  type AgentrailAccess,
+  type AgentrailRecovery,
+  createAgentrailEvaluator,
+  SIMULATION_KIND,
+} from "@agentrail/verifier";
 import { buildEvidenceCard, conclusionOf, evidenceRows } from "./card.ts";
 import { cancelCheck, completeCheck, createCheck, listChecks } from "./checks.ts";
-import type { ConfigLoader } from "./config.ts";
+import type { ConfigLoader, FactoryConfig } from "./config.ts";
 import type { VerifyOutcome, VerifyPullRequest, VerifyResult } from "./contract.ts";
 import {
   buildEvaluators,
@@ -45,13 +54,14 @@ import {
 import { memoryEvidenceSink } from "./evidence.ts";
 import { verifyRunIdFor, workItemIdFor } from "./ids.ts";
 import { matchPullRequest, PULL_REQUEST_SOURCE } from "./intake.ts";
-import { withRunLock } from "./lock.ts";
+import { withRunLock, withSimulationLock } from "./lock.ts";
 import type { VerifyFact, VerifyLog } from "./log.ts";
 import { countReopens, localPeriod } from "./periods.ts";
 import { resolveVerifyPlan, type VerifyPlan } from "./resolve.ts";
 import { FINAL, type LoggedPass, passIdFor, reusablePass, runStateOf } from "./state.ts";
 
 export type PullRequestVerifierDeps = {
+  agentrail?: AgentrailAccess;
   /** Reads the PR and publishes the check run. Needs `checks: write` to publish. */
   github: GitHubClient;
   /** The forge host in the ids (default "github.com"). */
@@ -136,6 +146,44 @@ async function passKey(plan: VerifyPlan, change: Change): Promise<string> {
   return digest.slice("sha256:".length, "sha256:".length + 12);
 }
 
+// A restart creates a new Factory pass, but must replay the original paid request.
+// Walk back through consecutive interruptions of the same plan and artifact only.
+function interruptedLaunches(
+  history: readonly LoggedPass[],
+  plan: VerifyPlan,
+  artifact: string,
+  key: string,
+) {
+  const resume = new Map<string, AgentrailRecovery>();
+  for (const gate of plan.gates) {
+    if (gate.spec.kind !== SIMULATION_KIND) continue;
+    const recovery: AgentrailRecovery = { timedOut: [] };
+    for (let i = history.length - 1; i >= 0; i--) {
+      const prior = history[i];
+      if (!prior || prior.artifactHash !== artifact || prior.key !== key) break;
+      if (prior.completed) {
+        const result = prior.results.get(gate.name);
+        const metrics = result?.metrics;
+        // An acknowledged launch ends recovery. Older results only recorded the attempt.
+        if (metrics?.launch_unconfirmed === 0 || metrics?.attempt !== undefined) break;
+        if (metrics?.launch_unconfirmed !== 1) {
+          // The engine records a hard timeout as a failure without evaluator metrics.
+          // Only a saved intent can establish that this pass reached launch.
+          if (result?.result === "fail") recovery.timedOut.push(prior.passId);
+          continue;
+        }
+        // An evidence link can survive even when both writes to the launch record failed.
+        const report = result?.evidence[0];
+        const id = report && agentrailExecutionId(report);
+        if (id) recovery.executionId ??= id;
+      }
+      recovery.origin = prior.passId;
+    }
+    if (recovery.origin || recovery.timedOut.length) resume.set(gate.name, recovery);
+  }
+  return resume;
+}
+
 export function createPullRequestVerifier(deps: PullRequestVerifierDeps): VerifyPullRequest {
   const cache = deps.cache ?? createMemoryGateCache();
   const host = deps.host ?? "github.com";
@@ -193,28 +241,63 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
       runId = (await localPeriod(deps.log, host, slug, pr.number)).runId;
     } else runId = await verifyRunIdFor(host, slug, pr.number, counted.reopens);
 
-    // One verification of a run at a time (VER-07).
+    const workItemId = await workItemIdFor(host, slug, pr.number);
+    const change = {
+      ...read.value.change,
+      pullRequest: pr,
+      workItem: { id: workItemId, title: pr.title, ...(pr.body ? { body: pr.body } : {}) },
+    };
+    // 3. Configuration from the base revision, never the head. Read every time: a new base is a
+    //    new artifact version, verified under that base's configuration (INR-01), and the intake
+    //    source must still admit the PR before an earlier result is reused (GATE-01).
+    const loaded = await deps.loadConfig(change, signal);
+    if (!loaded.ok) return { ok: false, error: loaded.error };
+    if (!loaded.config)
+      return skipped("no_matching_source", loaded.detail ?? "the base revision has no .factory/");
+    const config = loaded.config;
+
+    // 4. Intake: which source admits it, and the workflow's gates.
+    const match = matchPullRequest(config.factory, change);
+    if (!match.matched) return skipped(match.reason, match.detail);
+    const resolved = await resolveVerifyPlan(config, match.source.workflow);
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const plan = resolved.plan;
+
+    // Lock before reading history so a competing process sees the pass we published.
+    const work = () =>
+      verifyRun({
+        slug,
+        runId,
+        change,
+        reader: read.value.reader,
+        config,
+        plan,
+        rerun: options.rerun,
+        signal,
+      });
+    const dir = deps.agentrail?.launchDir;
     return withRunLock(deps.log, runId, () =>
-      verifyRun({ slug, runId, read: read.value, pr, rerun: options.rerun, signal }),
+      dir && plan.gates.some((gate) => gate.spec.kind === SIMULATION_KIND)
+        ? withSimulationLock(dir, runId, signal, work)
+        : work(),
     );
   }
 
   async function verifyRun(input: {
     slug: string;
     runId: string;
-    read: Extract<Awaited<ReturnType<typeof readPullRequest>>, { ok: true }>["value"];
-    pr: NonNullable<Change["pullRequest"]>;
+    change: Change & Required<Pick<Change, "pullRequest" | "workItem">>;
+    reader: ChangeReader;
+    config: FactoryConfig;
+    plan: VerifyPlan;
     rerun: string[] | undefined;
     signal: AbortSignal;
   }): Promise<VerifyResult> {
-    const { slug, runId, pr, signal } = input;
-    const { reader } = input.read;
-    const workItemId = await workItemIdFor(host, slug, pr.number);
-    const change: Change & { pullRequest: typeof pr } = {
-      ...input.read.change,
+    const { slug, runId, change, reader, config, plan, signal } = input;
+    const {
       pullRequest: pr,
-      workItem: { id: workItemId, title: pr.title, ...(pr.body ? { body: pr.body } : {}) },
-    };
+      workItem: { id: workItemId },
+    } = change;
     const runStream = `run:${runId}`;
     const at = () => now();
     const deadline = () => new Date(at() + (deps.waitingDays ?? 7) * DAY).toISOString();
@@ -246,21 +329,6 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         error: `run ${runId} has ended (${run.status}) but PR #${pr.number} is open; the forge does not show its reopen yet, so try again shortly`,
       };
 
-    // 3. Configuration from the base revision, never the head. Read every time: a new base is a
-    //    new artifact version, verified under that base's configuration (INR-01), and the intake
-    //    source must still admit the PR before an earlier result is reused (GATE-01).
-    const loaded = await deps.loadConfig(change, signal);
-    if (!loaded.ok) return { ok: false, error: loaded.error };
-    if (!loaded.config)
-      return skipped("no_matching_source", loaded.detail ?? "the base revision has no .factory/");
-    const config = loaded.config;
-
-    // 4. Intake: which source admits it, and the workflow's gates.
-    const match = matchPullRequest(config.factory, change);
-    if (!match.matched) return skipped(match.reason, match.detail);
-    const resolved = await resolveVerifyPlan(config, match.source.workflow);
-    if (!resolved.ok) return { ok: false, error: resolved.error };
-    const plan = resolved.plan;
     const key = await passKey(plan, change);
 
     const isolation = deps.verifier?.isolation === "local" ? "direct" : "container";
@@ -290,8 +358,12 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
     }
 
     // 6. An earlier pass that still answers for this artifact version and these inputs.
+    const resume = interruptedLaunches(run.history, plan, change.artifactHash, key);
+    const interrupted = resume.size > 0 && !run.history.at(-1)?.completed;
     const reused =
-      input.rerun === undefined ? reusablePass(run, change.artifactHash, key) : undefined;
+      input.rerun === undefined && !interrupted
+        ? reusablePass(run, change.artifactHash, key)
+        : undefined;
     if (reused) return reuse(reused);
 
     // 7. A new pass. Lifecycle up to `verifying`.
@@ -419,6 +491,11 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
       },
       {
         evaluators: buildEvaluators({
+          domains: {
+            extra: [
+              createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, passId, resume),
+            ],
+          },
           github: deps.github,
           ...(deps.githubPollMs === undefined ? {} : { githubPollMs: deps.githubPollMs }),
           ...(deps.dedupe ? { dedupe: deps.dedupe } : {}),

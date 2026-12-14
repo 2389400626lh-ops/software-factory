@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
+import { SIMULATION_KIND, simulationPlan } from "@agentrail/verifier";
 import {
   type CompileError,
   compileFactory,
@@ -161,6 +162,16 @@ function check(ws: Workspace, seams: Seams): ValidationReport {
     if (kind === undefined) continue;
     const r = reporters.get(e) as Reporter;
     if (kind === "WorkflowTemplate") checkStageIds(e, r);
+    const checkSimulation = (gate: unknown, path: string[]) => {
+      if (!isRec(gate) || gate.kind !== SIMULATION_KIND) return;
+      const parsed = simulationPlan(gate.with, gate.enforcement);
+      if (!parsed.ok) r.error(e, "schema", parsed.error, [...path, "with"]);
+    };
+    if (kind === "Gate" && isRec(e.data)) checkSimulation(e.data.spec, ["spec"]);
+    const gates = kind === "WorkflowTemplate" ? effective.get(e)?.spec.gates : undefined;
+    if (isRec(gates))
+      for (const [name, gate] of Object.entries(gates))
+        checkSimulation(gate, ["spec", "gates", name]);
     checkReferences(scoped, e, kind, effective.get(e), r);
     checkCel(e, kind, seams.cel, world, r);
     if (agents && kind === "WorkflowTemplate") checkAgentReferences(scoped, e, effective.get(e), r);

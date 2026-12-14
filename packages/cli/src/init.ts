@@ -157,7 +157,13 @@ export function runInit(args: InitArgs, rt: InitRuntime): InitResult | string {
   const stack = detectStack(root);
   const name = factoryName(root);
   const repo = githubSlug((rt.remoteUrl ?? gitRemote)(root));
-  const input = { name, stack, repo, verifyOnly: args.verifyOnly };
+  const input = {
+    name,
+    stack,
+    repo,
+    verifyOnly: args.verifyOnly,
+    ...(args.agentrailJob && { agentrailJob: args.agentrailJob }),
+  };
   const factoryDir = join(root, ".factory");
   const write = !args.dryRun;
 
@@ -197,6 +203,19 @@ export function runInit(args: InitArgs, rt: InitRuntime): InitResult | string {
     write && existsSync(factoryDir)
       ? validateFactory({ dir: factoryDir, cwd: root, seams: rt.seams ?? defaultSeams() })
       : null;
+  const next = nextSteps(stack, runnerImage(input), args.verifyOnly);
+  if (args.agentrailJob) {
+    const existing = files.some(
+      (f) => f.path.startsWith(".factory/workflows/") && f.action === "skipped",
+    );
+    if (existing)
+      next.unshift(
+        "Existing workflows were preserved. Add agentrail to the gate lists where you want the simulation to run.",
+      );
+    next.push(
+      "Review .factory/gates/agentrail.yaml and set AGENTRAIL_API_KEY on the coordinator. Each simulation checks the deployed product and uses Agentrail quota. Open the run’s Gates tab to inspect the verdict.",
+    );
+  }
   return {
     ok: validation?.ok ?? true,
     root,
@@ -205,7 +224,7 @@ export function runInit(args: InitArgs, rt: InitRuntime): InitResult | string {
     stack,
     files,
     validation,
-    next: nextSteps(stack, runnerImage(input), args.verifyOnly),
+    next,
   };
 }
 

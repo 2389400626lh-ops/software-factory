@@ -21,6 +21,7 @@ export interface InitInput {
   /** "owner/name" on GitHub, when the origin remote says so. */
   repo: string | undefined;
   verifyOnly: boolean;
+  agentrailJob?: string;
 }
 
 export interface TemplateFile {
@@ -123,6 +124,12 @@ function gateList(names: string[], indent: string): string {
   return names.map((n) => `${indent}- ${n}`).join("\n");
 }
 
+function selectedGates(input: InitInput) {
+  const names = gateNames(input.stack);
+  if (input.agentrailJob) names.push("agentrail");
+  return names;
+}
+
 function verifyWorkflow(input: InitInput): string {
   return `# Verify-only mode: the factory's gates on a pull request that another agent or a person
 # opened. The \`verify_prs\` intake source in factory.yaml picks the pull requests; this
@@ -142,7 +149,7 @@ spec:
     - id: verify
       kind: gate
       gates:
-${gateList(gateNames(input.stack), "        ")}
+${gateList(selectedGates(input), "        ")}
 
   # Two more gates worth adding once they have what they need. Define each under \`gates:\` here
   # (or as a file in ../gates/) and add its name to the stage's list.
@@ -160,7 +167,7 @@ ${gateList(gateNames(input.stack), "        ")}
 }
 
 function devWorkflow(input: InitInput): string {
-  const gates = gateNames(input.stack);
+  const gates = selectedGates(input);
   const commandNote = gates.some((g) => ["tests", "typecheck", "lint"].includes(g))
     ? " The commands they run are in\n      # ../runners/default.yaml (verify_commands), filled in from what `factory init` found."
     : " No test, lint or type-check command was\n      # found: add them to ../runners/default.yaml, then add their gates here.";
@@ -292,6 +299,24 @@ spec:
   kind: builtin.fail_to_pass
   timeout: 20m
   enforcement: soft_mandatory
+`,
+    });
+  if (input.agentrailJob)
+    files.push({
+      path: "gates/agentrail.yaml",
+      content: `# Runs against the deployed product and uses Agentrail execution quota.
+# Set AGENTRAIL_API_KEY on the coordinator. Never store it in this file.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: agentrail }
+spec:
+  kind: builtin.agentrail_simulation
+  enforcement: advisory
+  timeout: 15m
+  with:
+    target: deployed
+    surface: web_app
+    job: ${q(input.agentrailJob)}
 `,
     });
   return files;

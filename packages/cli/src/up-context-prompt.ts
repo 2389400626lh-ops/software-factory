@@ -94,6 +94,7 @@ export function wireCoordinatorCredentials(
         env.ANTHROPIC_API_KEY,
         env.OPENAI_API_KEY,
         env.FACTORY_JUDGE_PROXY_TOKEN,
+        env.AGENTRAIL_API_KEY,
       ])
         if (value) yield value;
       for (const values of stored.values()) yield* values;

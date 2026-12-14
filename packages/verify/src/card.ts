@@ -21,6 +21,7 @@ import {
 } from "@agentrail/contracts";
 import { type Change, digestOf, type GatePassOutcome, type GateTier } from "@agentrail/gates";
 import {
+  evidenceLinks,
   type ReadinessContext,
   readinessOf,
   summaryOfRows,
@@ -130,7 +131,7 @@ export function evidenceRows(
         if (p.findings !== undefined) row.findings = p.findings;
         if (p.metrics !== undefined) row.metrics = p.metrics;
         if (p.judge !== undefined) row.judge = p.judge;
-        if (p.evidence.length > 0) row.evidence = p.evidence;
+        if (p.evidence.length > 0) row.evidence = evidenceLinks(p.kind, p.evidence);
         rows.set(p.gate, row);
         break;
       }

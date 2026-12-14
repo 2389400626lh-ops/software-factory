@@ -37,7 +37,7 @@ import type {
   WorkItemLink,
   WorkItemsResponse,
 } from "@agentrail/contracts";
-import { readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
+import { evidenceLinks, readinessOf, summaryOfRows } from "@agentrail/gates/evidence-summary";
 import {
   appliesToLedger,
   entriesOf,
@@ -809,7 +809,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         if (p.findings !== undefined) row.findings = p.findings;
         if (p.metrics !== undefined) row.metrics = p.metrics;
         if (p.judge !== undefined) row.judge = p.judge;
-        if (p.evidence.length > 0) row.evidence = p.evidence;
+        if (p.evidence.length > 0) row.evidence = evidenceLinks(p.kind, p.evidence);
         c.rows.set(p.gate, row);
         run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);

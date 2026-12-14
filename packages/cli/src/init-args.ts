@@ -4,6 +4,7 @@ export interface InitArgs {
   /** The repository directory; default the current directory. */
   dir: string | undefined;
   verifyOnly: boolean;
+  agentrailJob?: string;
   /** Overwrite files that exist. */
   force: boolean;
   /** Say what would be written and write nothing. */
@@ -24,10 +25,19 @@ export function parseInitArgs(argv: readonly string[]): InitParsed {
     editor: true,
     json: false,
   };
-  for (const a of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] as string;
     if (a === "-h" || a === "--help") return "help";
     if (a === "--verify-only") args.verifyOnly = true;
-    else if (a === "--force") args.force = true;
+    else if (a === "--agentrail-job") {
+      const job = argv[++i]?.trim();
+      if (!job || job.startsWith("--") || job.length > 500 || args.agentrailJob)
+        return {
+          ok: false,
+          message: "Supply one --agentrail-job with a job of 1 to 500 characters.",
+        };
+      args.agentrailJob = job;
+    } else if (a === "--force") args.force = true;
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--no-editor") args.editor = false;
     else if (a === "--json") args.json = true;
@@ -39,7 +49,7 @@ export function parseInitArgs(argv: readonly string[]): InitParsed {
 }
 
 export const INIT_USAGE_LINE =
-  "factory init [dir] [--verify-only] [--force] [--dry-run] [--no-editor] [--json]";
+  "factory init [dir] [--verify-only] [--agentrail-job <job>] [--force] [--dry-run] [--no-editor] [--json]";
 
 export const INIT_USAGE = `init      Write .factory/ for a repository from what is detected in it: the package manager, the
           test, lint and type-check commands, and a devcontainer. Writes factory.yaml, the
@@ -51,6 +61,9 @@ init options:
   --verify-only  Only what verify-only mode needs: the github.pull_request intake source
                  (labels and agent authors), the verify.pull-request workflow, its gates and
                  the runner. Without it, also dev.issue-to-pr and its agents.
+  --agentrail-job <job>
+                 Add an advisory simulation for a deployed web app. Running the gate uses
+                 AGENTRAIL_API_KEY and workspace quota. Setup makes no API calls.
   --force        Overwrite files that already exist. Without it an existing file is never
                  changed; it is reported as skipped.
   --dry-run      Print what would be written and write nothing.

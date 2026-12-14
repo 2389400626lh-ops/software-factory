@@ -160,7 +160,9 @@ export const GATE_USAGE = `gate run  Verify a pull request (--pr) or a local git
           gates in a verifier sandbox, and publishes the evidence card as a GitHub check run.
           In --base mode: runs all local deterministic and command gates (protected_paths,
           diff_limits, secret_scan, tests, lint, typecheck, fail_to_pass) on base..head without
-          needing a GitHub App or pull request.
+          needing a GitHub App or pull request. Review the working tree policy before running.
+          In either mode, configured Agentrail simulations use AGENTRAIL_API_KEY and workspace
+          quota to check the deployed product.
 
 gate run options:
   --pr <n>              The pull request number (GitHub mode).

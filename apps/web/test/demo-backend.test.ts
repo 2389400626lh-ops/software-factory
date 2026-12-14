@@ -169,6 +169,11 @@ describe("the demo agent runs", () => {
     expect(plan.verifyOnly).toBeUndefined();
     const review = toRunDetail(b.detail("r_a05", OWNER) as never);
     expect(review.readiness?.state).toBe("ready");
+    expect(review.evidence.find((g) => g.kind === "builtin.agentrail_simulation")).toMatchObject({
+      gate: "invite_teammate",
+      result: "pass",
+      detail: "Attempt 1",
+    });
     // One transcript per agent stage attempt (Wave 8), not the evidence card's link
     expect(review.stageTranscripts).toEqual([
       { stageId: "triage", attempt: 1, hash: BLOB_HASH.transcriptTriage },

@@ -28,7 +28,7 @@ import type {
   VerifierPass,
   VerifierWorkspace,
 } from "./contract.ts";
-import { formatDuration } from "./duration.ts";
+import { formatDuration, MAX_TIMER_MS } from "./duration.ts";
 import { autoApprovalOf, decideOutcome, effectOf, gateSummaryOf, rowOf } from "./enforce.ts";
 import { fallbackFingerprint, passFingerprint } from "./fingerprint.ts";
 import { toSha256Ref } from "./hash.ts";
@@ -59,8 +59,6 @@ const ENFORCEMENTS: ReadonlySet<string> = new Set([
   "hard_mandatory",
 ]);
 const DEFAULT_VERIFIER_START_TIMEOUT_MS = 10 * 60_000;
-/** The longest delay setTimeout takes; a longer one would fire at once. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 const ABORTED = Symbol("aborted");
 type Aborted = typeof ABORTED;

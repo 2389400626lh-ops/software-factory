@@ -1,6 +1,9 @@
 /** The schema's Duration: a positive whole number and one unit (common.schema.json). */
 const DURATION = /^([1-9][0-9]*)(s|m|h|d|w)$/;
 
+/** The longest delay setTimeout takes; a longer one would fire at once. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 const UNIT_MS = {
   s: 1_000,
   m: 60_000,

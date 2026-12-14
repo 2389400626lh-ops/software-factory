@@ -110,6 +110,7 @@ function pipelineVerifier(
   const judge = judgeFrom(process.env);
   if (typeof judge === "string") warn(`${judge}; verifying without the judge`);
   return createPullRequestVerifier({
+    agentrail: { apiKey: process.env.AGENTRAIL_API_KEY, launchDir: join(stateDir, "agentrail") },
     github,
     host: connection.host,
     loadConfig: baseConfigLoader((dir) => loadFactoryConfig(dir), { gitAuth }),

@@ -19,6 +19,7 @@
  *    (`AgentCheckPublisher`); before that there is nothing to attach it to, and the publisher is
  *    called again when the pull request opens.
  */
+
 import type {
   FactoryEvent,
   GateSpec,
@@ -42,6 +43,7 @@ import {
   runGatePass,
 } from "@agentrail/gates";
 import type { GitHubClient } from "@agentrail/github";
+import { type AgentrailAccess, createAgentrailEvaluator } from "@agentrail/verifier";
 import type {
   ArtifactPassRequest,
   BlobStore,
@@ -67,6 +69,7 @@ export type GatePlan = {
 };
 
 export type GatePassRunnerDeps = {
+  agentrail?: AgentrailAccess;
   changes: ChangeSource;
   /** The pass's gates and runners, from the run's pinned configuration, for its stage. */
   plan(runId: string, stage: StageInstance): Promise<Result<GatePlan>>;
@@ -165,7 +168,10 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
         resolutions,
       },
       {
-        evaluators: deps.evaluators,
+        evaluators: [
+          ...deps.evaluators,
+          createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
+        ],
         verifier: buildVerifier({
           settings: deps.verifier ?? {},
           evidence,
@@ -276,7 +282,10 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
         resolutions,
       },
       {
-        evaluators: deps.evaluators,
+        evaluators: [
+          ...deps.evaluators,
+          createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
+        ],
         verifier: buildVerifier({
           settings: deps.verifier ?? {},
           evidence,

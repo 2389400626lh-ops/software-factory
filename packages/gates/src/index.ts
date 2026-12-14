@@ -13,7 +13,7 @@ export {
 } from "./cache.ts";
 export { type DiffStat, diffStat, touchedPaths } from "./change.ts";
 export type * from "./contract.ts";
-export { formatDuration, parseDuration } from "./duration.ts";
+export { formatDuration, MAX_TIMER_MS, parseDuration } from "./duration.ts";
 export {
   autoApprovalOf,
   decideOutcome,

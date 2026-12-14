@@ -539,6 +539,19 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
     },
     ...o.rows,
   });
+  if (d.spec.n === "a05")
+    rows.push({
+      name: "invite_teammate",
+      kind: "builtin.agentrail_simulation",
+      enforcement: "advisory",
+      state: "done",
+      result: "pass",
+      artifactHash: hash,
+      summary:
+        "Example verdict · The agent sent an invitation and confirmed the teammate appeared under Pending invites.",
+      metrics: { attempt: 1 },
+      durationMs: 42000,
+    });
   const card: EvidenceCard = {
     runId: id,
     workItem: d.run.workItem,

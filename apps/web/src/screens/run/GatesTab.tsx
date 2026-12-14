@@ -26,6 +26,8 @@ import type { EvidenceLink, GateEvidence, GateFinding, RunDetail } from "../../m
 /** A plain-language label for a gate kind, including `builtin.<name>`. */
 export function kindLabel(kind: GateEvidence["kind"]): string {
   switch (kind) {
+    case "builtin.agentrail_simulation":
+      return "Agentrail simulation · deployed product";
     case "command":
       return "command · verifier sandbox";
     case "policy":
@@ -280,8 +282,10 @@ export function GatesTab({ run }: { run: RunDetail }) {
       {showCard && <EvidenceCardSummary run={run} current={current} />}
       <div className="sf-gates__intro">
         <p className="sf-muted">
-          Results for version {run.artifact?.version} (<code>{short(hash)}</code>). Gates run in a
-          fresh verifier sandbox, never in the agent's box.
+          Results for version {run.artifact?.version} (<code>{short(hash)}</code>).{" "}
+          {current.some((e) => e.kind === "builtin.agentrail_simulation")
+            ? "Agentrail checks the deployed product. New verification passes can use Agentrail quota, including re-runs."
+            : "Gates run in a fresh verifier sandbox, never in the agent's box."}
         </p>
         {canRerun && run.verifyOnly && (
           <Button size="sm" variant="secondary" onClick={() => rerun()}>
@@ -294,7 +298,13 @@ export function GatesTab({ run }: { run: RunDetail }) {
           const s = semanticOfGate(e.result, e.enforcement);
           const failed = isFailing(e);
           const canWaive = canWaiveAtAll && e.enforcement === "soft_mandatory" && failed;
-          const showRerun = canRerun && (failed || e.result === "inconclusive" || e.flaky === true);
+          const simulation = e.kind === "builtin.agentrail_simulation";
+          const showRerun =
+            canRerun &&
+            ((simulation && run.verifyOnly && e.result === "pass") ||
+              failed ||
+              e.result === "inconclusive" ||
+              e.flaky === true);
           return (
             <Card
               key={e.gate}
@@ -320,7 +330,11 @@ export function GatesTab({ run }: { run: RunDetail }) {
                     ? { "data-not-run": e.gate, className: "sf-muted" }
                     : {})}
                 >
-                  {e.result === "not_run" ? (e.detail ?? e.summary) : e.summary}
+                  {simulation && (e.result === "pending" || e.result === "running")
+                    ? "Waiting for the Agentrail simulation verdict…"
+                    : e.result === "not_run"
+                      ? (e.detail ?? e.summary)
+                      : e.summary}
                   {e.flaky && (
                     <>
                       {" "}
@@ -338,10 +352,23 @@ export function GatesTab({ run }: { run: RunDetail }) {
                     </>
                   )}
                 </p>
-                {e.findings && e.findings.length > 0 && <Findings findings={e.findings} />}
-                {e.detail && e.result !== "not_run" && (
-                  <CodeBlock code={e.detail} language="bash" copyable wrap maxHeight={160} />
+                {simulation && e.result === "error" && e.summary.includes("AGENTRAIL_API_KEY") && (
+                  <a
+                    href="https://app.agentrail.co/account/api-keys"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Set up an Agentrail workspace key
+                  </a>
                 )}
+                {e.findings && e.findings.length > 0 && <Findings findings={e.findings} />}
+                {e.detail &&
+                  e.result !== "not_run" &&
+                  (simulation ? (
+                    <p className="sf-muted">{e.detail}</p>
+                  ) : (
+                    <CodeBlock code={e.detail} language="bash" copyable wrap maxHeight={160} />
+                  ))}
                 {e.reproduce && (
                   <div className="sf-reproduce">
                     <span className="sf-muted">Reproduce</span>
@@ -368,7 +395,7 @@ export function GatesTab({ run }: { run: RunDetail }) {
                   <div className="sf-row-actions">
                     {showRerun && (
                       <Button size="sm" variant="secondary" onClick={() => rerun(e.gate)}>
-                        Re-run gate
+                        {simulation ? "Re-run simulation" : "Re-run gate"}
                       </Button>
                     )}
                     {canWaive && (

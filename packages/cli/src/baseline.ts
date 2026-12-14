@@ -108,6 +108,7 @@ const NEEDS: Record<string, string> = {
   "builtin.protected_paths": "checks a change's diff",
   "builtin.dedupe": "checks a change against other runs",
   "builtin.changed_files_match_intent": "checks a change's diff against its work item",
+  "builtin.agentrail_simulation": "runs against the deployed product during a gate pass",
   "builtin.policy": "checks a change",
   "builtin.secret_scan": "scans a change",
   "builtin.required_checks": "reads a pull request's checks on the forge",

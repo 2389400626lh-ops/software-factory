@@ -519,6 +519,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   const judge = rt.judge ?? judgeFrom(env);
   if (typeof judge === "string") warn(`${judge}; gate passes run without the judge`);
   const gates = createGatePassRunner({
+    agentrail: { apiKey: env.AGENTRAIL_API_KEY, launchDir: join(input.stateDir, "agentrail") },
     changes,
     async plan(runId, stage) {
       const view = await engine.view(runId);

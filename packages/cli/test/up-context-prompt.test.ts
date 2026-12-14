@@ -202,6 +202,28 @@ describe("wireContextPrompt (P2-42)", () => {
     expect(JSON.stringify(context)?.includes(secret)).toBe(false);
   });
 
+  it("redacts the configured Agentrail key from selected context and the agent prompt", async () => {
+    const token = "test-token-agentrail-context";
+    const f = setup();
+    await f.addRecord("conv_rail", "convention", {
+      scope: { level: "team" },
+      title: "Simulation setup",
+      body: `Check this workspace key: ${token}`,
+    });
+    const registry = wireCoordinatorCredentials({ AGENTRAIL_API_KEY: token });
+    const load = wireContextPrompt({
+      service: f.service,
+      clock: f.clock,
+      credentials: registry.credentials,
+    });
+    const request = stageRequest();
+    const context = await load?.(request);
+    const prompt = initialPrompt(promptContextFor(request, context));
+    expect(prompt).toContain("Simulation setup");
+    expect(prompt).not.toContain(token);
+    expect(JSON.stringify(context)).not.toContain(token);
+  });
+
   it("registers the judge proxy credential (P2-F96)", () => {
     const token = "test-token-judge-proxy";
     const registry = wireCoordinatorCredentials({ FACTORY_JUDGE_PROXY_TOKEN: token });

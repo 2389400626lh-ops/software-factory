@@ -1,4 +1,28 @@
-import type { ApprovalView, EvidenceCard, GateRow, GateSummary } from "@agentrail/contracts";
+import type {
+  ApprovalView,
+  EvidenceCard,
+  EvidenceLink,
+  GateRow,
+  GateSummary,
+} from "@agentrail/contracts";
+
+/** Only a canonical Agentrail report label can identify an execution in the pass log. */
+export function agentrailExecutionId(ref: EvidenceLink): string | undefined {
+  if (ref.kind !== "report" || !ref.label) return undefined;
+  return /^https:\/\/app\.agentrail\.co\/executions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?attempt=[1-9]\d*)?$/.exec(
+    ref.label,
+  )?.[1];
+}
+
+// Events carry hash and label only. Restore links solely for canonical Agentrail
+// execution reports. Never turn arbitrary gate output into a clickable URL.
+export function evidenceLinks(kind: GateRow["kind"], refs: EvidenceLink[]): EvidenceLink[] {
+  if (kind !== "builtin.agentrail_simulation") return refs;
+  return refs.map((ref) => {
+    if (!ref.label || !agentrailExecutionId(ref)) return ref;
+    return { ...ref, url: ref.label, label: "View execution in Agentrail" };
+  });
+}
 
 /** Shared evidence counts. Shadow rows are informational and stay out of the counts.
  * Unrun gates count toward the total, and only gates still expected to run count as pending.

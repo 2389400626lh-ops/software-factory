@@ -135,6 +135,13 @@ For offline Docker verification (`--isolation docker`), start from one of the ve
 
 ---
 
+### Check a deployed product with Agentrail
+
+[Add an Agentrail simulation](docs/agentrail-simulations.md) to run a user journey and
+see the execution verdict in **Gates**. Try the sample in the demo’s **Trim whitespace
+from invite emails** run, or use `factory init --verify-only --agentrail-job "Find the trial signup form"`
+in a new project. Live runs require a workspace key and use execution quota.
+
 ## How It Works
 
 ```mermaid

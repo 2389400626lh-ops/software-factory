@@ -339,6 +339,12 @@ export function toGateEvidence(row: GateRow, notRun?: NotRun): GateEvidence {
   };
   if (skipped) out.detail = row.detail ?? notRunText(notRun, row.kind);
   else if (row.detail) out.detail = row.detail;
+  else if (row.kind === "builtin.agentrail_simulation" && row.metrics) {
+    const { attempt, cost_usd: costUsd } = row.metrics;
+    out.detail = [attempt && `Attempt ${attempt}`, costUsd !== undefined && `Cost $${costUsd}`]
+      .filter(Boolean)
+      .join(" · ");
+  }
   if (row.reproduce) out.reproduce = row.reproduce;
   if (row.findings) out.findings = row.findings;
   if (row.evidence) out.evidence = row.evidence;

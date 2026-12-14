@@ -36,6 +36,7 @@ import { type CatalogEntry, createProxyJudgeModel } from "@agentrail/judge";
 import { exportJsonl, projectLedger } from "@agentrail/ledger";
 import { loopbackHttpOrigin } from "@agentrail/net";
 import {
+  createAgentrailEvaluator,
   createCommandEvaluator,
   createFailToPassEvaluator,
   secretScanEvaluator,
@@ -231,13 +232,23 @@ function describe(result: VerifyResult, pr: number): string {
   return `factory gate run: PR #${pr} ${v.outcome} (run ${v.runId}, pass ${v.passId}, head ${v.headSha.slice(0, 12)}${v.checkRunId === undefined ? ", no check run" : `, check run ${v.checkRunId}`})\n`;
 }
 
+function simulationLink(row: EvidenceCard["gates"][number] | undefined) {
+  return row?.kind === "builtin.agentrail_simulation"
+    ? row.evidence?.find((e) => e.url)?.url
+    : undefined;
+}
+
 function gateLines(card: EvidenceCard): string {
   return card.gates
     .map(
       (g) =>
-        `  ${(g.result ?? g.state).padEnd(12)} ${g.name} (${g.enforcement})${g.summary ? `: ${g.summary}` : ""}\n`,
+        `  ${(g.result ?? g.state).padEnd(12)} ${g.name} (${g.enforcement})${g.summary ? `: ${g.summary}` : ""}\n${simulationLink(g) ? `    ${simulationLink(g)}\n` : ""}`,
     )
     .join("");
+}
+
+function agentrailAccess(rt: GateRuntime) {
+  return { apiKey: rt.env.AGENTRAIL_API_KEY, ...(rt.fetch && { fetch: rt.fetch }) };
 }
 
 const FORGE_ONLY_GATES = new Set(["builtin.required_checks", "external_check", "llm_judge"]);
@@ -317,11 +328,12 @@ async function runLocalGatePass(
           },
         }
       : config.runners;
+  const passId = `local-${randomUUID()}`;
   const passResult = await runGatePass(
     {
       runId: "local",
       stage: { id: plan.stageId, attempt: 1 },
-      passId: `local-${randomUUID()}`,
+      passId,
       trigger: "verify_only",
       change: read.value.change,
       gates: runnable,
@@ -332,6 +344,7 @@ async function runLocalGatePass(
         createCommandEvaluator(),
         createFailToPassEvaluator(),
         secretScanEvaluator,
+        createAgentrailEvaluator(agentrailAccess(rt), passId),
       ],
       verifier: buildVerifier({
         settings: {
@@ -372,6 +385,7 @@ async function runLocalGatePass(
         gates: [
           ...results.map((r) => ({
             gate: r.gate,
+            executionUrl: simulationLink(rows.get(r.gate)),
             kind: r.kind,
             enforcement: r.enforcement,
             result: r.status === "done" ? r.result : "not_run",
@@ -392,10 +406,11 @@ async function runLocalGatePass(
       `factory gate run: ${baseSha.slice(0, 7)}..${headSha.slice(0, 7)} ${outcome} (${plan.workflow.name}@${plan.workflow.version}, ${args.isolation})\n`,
     );
     for (const r of results) {
+      const url = simulationLink(rows.get(r.gate));
       const label = r.status === "done" ? r.result : "not_run";
       const summary = r.status === "done" ? rows.get(r.gate)?.summary : r.reason.message;
       rt.out(
-        `  ${label.padEnd(12)} ${r.gate} (${r.enforcement})${summary ? `: ${summary}` : ""}\n`,
+        `  ${label.padEnd(12)} ${r.gate} (${r.enforcement})${summary ? `: ${summary}` : ""}\n${url ? `    ${url}\n` : ""}`,
       );
     }
     for (const g of skipped) {
@@ -463,6 +478,10 @@ export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<numbe
     // The pass behind the card: the new one, or the earlier one an already verified head reuses.
     let shown: Extract<VerifyOutcome, { status: "verified" }> | undefined;
     const verify = createPullRequestVerifier({
+      agentrail: {
+        ...agentrailAccess(rt),
+        ...(stateDir && { launchDir: join(stateDir, "agentrail") }),
+      },
       github,
       host,
       loadConfig: baseConfigLoader((dir) => loadFactoryConfig(dir), {

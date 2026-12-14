@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { BlockedActions } from "../src/components/agent/BlockedActions.tsx";
 import { ALL_ACTIONS } from "../src/data/client.ts";
-import { toRunDetail } from "../src/data/contract-map.ts";
+import { toGateEvidence, toRunDetail } from "../src/data/contract-map.ts";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { createDemoConnections } from "../src/data/demo/connections.ts";
 import { OWNER } from "../src/data/demo/scenarios.ts";
@@ -186,4 +186,65 @@ describe("blocked-run recovery", () => {
     expect(html).not.toContain('data-server="github" data-connection-attention="true"');
     expect(within(createElement(ConnectionsScreen, { live }))).not.toContain("A run is waiting");
   });
+});
+
+it("shows an Agentrail verdict, cost and rerun in the gates tab", () => {
+  const run = detail();
+  const url = "https://app.agentrail.co/executions/10000000-0000-4000-8000-000000000001?attempt=2";
+  const html = within(
+    createElement(GatesTab, {
+      run: {
+        ...run,
+        verifyOnly: true,
+        evidence: [
+          toGateEvidence({
+            name: "signup",
+            state: "done",
+            kind: "builtin.agentrail_simulation",
+            enforcement: "advisory",
+            result: "pass",
+            summary: "The agent completed the job.",
+            artifactHash: run.artifact?.hash ?? "",
+            metrics: { attempt: 2, cost_usd: 0.25 },
+            evidence: [
+              { kind: "report", hash: "a".repeat(64), url, label: "View execution in Agentrail" },
+            ],
+          }),
+        ],
+      },
+    }),
+  );
+  for (const text of [
+    "Agentrail simulation · deployed product",
+    "The agent completed the job.",
+    "Attempt 2 · Cost $0.25",
+    url,
+    "Re-run simulation",
+  ])
+    expect(html).toContain(text);
+});
+
+it("distinguishes simulations waiting for a verdict from gates that never ran", () => {
+  const run = detail();
+  for (const result of ["pending", "running", "not_run"] as const) {
+    const html = within(
+      createElement(GatesTab, {
+        run: {
+          ...run,
+          evidence: [
+            {
+              ...gate("signup", result),
+              kind: "builtin.agentrail_simulation",
+              artifactHash: run.artifact?.hash ?? "",
+              detail: "Stopped at a required check",
+            },
+          ],
+        },
+      }),
+    );
+    expect(html.includes("Waiting for the Agentrail simulation verdict")).toBe(
+      result !== "not_run",
+    );
+    if (result === "not_run") expect(html).toContain("Stopped at a required check");
+  }
 });

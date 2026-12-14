@@ -298,7 +298,8 @@ suite("Phase 2 red team: a team's coordinator", () => {
   async function modelCall(token: string): Promise<number> {
     const response = await fetch(`${w.agents.modelProxy.url}/anthropic/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": token, "content-type": "application/json" },
+      // Lease expiry can outlast the proxy's keep-alive. Probe each token on a fresh socket.
+      headers: { "x-api-key": token, "content-type": "application/json", connection: "close" },
       body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 10, messages: [] }),
     });
     await response.arrayBuffer();

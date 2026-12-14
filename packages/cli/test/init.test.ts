@@ -517,3 +517,27 @@ describe("init helpers", () => {
     expect(existsSync(join(repo.dir, "package-lock.json"))).toBe(false);
   });
 });
+
+describe("Agentrail setup", () => {
+  it("opts in offline and validates the simulation before a run", async () => {
+    const repo = repoOf(EMPTY_REPO);
+    const job = 'Create a "trial" account';
+    const out = await initFull(repo, "--agentrail-job", job);
+    expect(out.code).toBe(0);
+    const path = join(repo.dir, ".factory/gates/agentrail.yaml");
+    const config = readFileSync(path, "utf8");
+    expect(config).toContain(JSON.stringify(job));
+    expect(config).toContain("enforcement: advisory");
+    for (const name of ["verify.pull-request", "dev.issue-to-pr"])
+      expect(readFileSync(join(repo.dir, `.factory/workflows/${name}.yaml`), "utf8")).toContain(
+        "- agentrail",
+      );
+    writeFileSync(path, config.replace("enforcement: advisory", "enforcement: hard_mandatory"));
+    expect(run(["validate"], { cwd: repo.dir }).code).toBe(1);
+    writeFileSync(path, config.replace("target: deployed", "target: head"));
+    expect(run(["validate"], { cwd: repo.dir }).code).toBe(1);
+  });
+  it("rejects an empty job", () => {
+    expect(init(repoOf(EMPTY_REPO), "--agentrail-job", "  ").code).toBe(2);
+  });
+});
